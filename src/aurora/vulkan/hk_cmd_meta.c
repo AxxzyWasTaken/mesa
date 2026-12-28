@@ -8523,6 +8523,16 @@ hk_g17p_copy_uncompressed_buffer_to_image_supported(
 }
 
 static void
+hk_note_tiled_xfer_write(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write) {
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
+      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
+   }
+}
+
+static void
 hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
                            struct libagx_copy_image_args args)
 {
@@ -8547,12 +8557,8 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
-   if (args.dest_tiled && cmd->current_cs.cs &&
-       cmd->current_cs.cs->has_unflushed_xfer_write) {
-      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
-      cmd->current_cs.cs->has_unflushed_xfer_buffer_only = false;
-      cmd->current_cs.cs->pending_opt_img_alias_flush = true;
-   }
+   if (args.dest_tiled)
+      hk_note_tiled_xfer_write(cmd);
 }
 
 static void
@@ -13225,6 +13231,54 @@ hk_compressed_copy_use_tile_pass(const struct hk_cmd_buffer *cmd,
           view == hk_meta_compressed_copy_format(dst->vk.format);
 }
 
+/* Whole planes with identical layouts can skip unused solid tile bytes. */
+static bool
+hk_copy_solid_tiles(struct hk_cmd_buffer *cmd, struct hk_image *src,
+                    struct hk_image *dst, unsigned p)
+{
+   struct ail_layout *layout = &src->planes[p].layout;
+   const struct ail_tile meta_tile = ail_metadata_tile(layout);
+   const unsigned blocksize_B = util_format_get_blocksize(layout->format);
+
+   if (src->vk.image_type != VK_IMAGE_TYPE_2D || src->vk.array_layers != 1 ||
+       layout->levels != 1 || layout->depth_px != 1 ||
+       layout->sample_count_sa != 1 || layout->mipmapped_z ||
+       !layout->compressed || !ail_is_level_logically_compressed(layout, 0) ||
+       meta_tile.width_el != 16 || meta_tile.height_el != 16 ||
+       layout->tilesize_el[0].width_el < 16 ||
+       layout->tilesize_el[0].height_el < 16 ||
+       (blocksize_B != 2 && blocksize_B != 4 && blocksize_B != 8 &&
+        blocksize_B != 16))
+      return false;
+
+   const uint32_t width_tl = ail_metadata_width_tl(layout, 0);
+   const uint32_t height_tl = ail_metadata_height_tl(layout, 0);
+   const uint64_t meta_offs =
+      layout->metadata_offset_B + layout->level_offsets_compressed_B[0];
+   const uint64_t body_offs = ail_get_layer_level_B(layout, 0, 0);
+   const uint64_t src_base = hk_image_base_address(src, p);
+   const uint64_t dst_base = hk_image_base_address(dst, p);
+   const bool was_overlap = hk_xfer_overlap_begin(
+      cmd, &(struct hk_xfer_range){src_base, src_base + layout->size_B,
+                                   dst_base, dst_base + layout->size_B});
+   const enum agx_barrier barrier =
+      hk_meta_overlap_barrier(hk_cmd_buffer_device(cmd));
+
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   if (cmd->state.xfer_upload_recording)
+      cmd->state.xfer_global_store_recording = true;
+   libagx_copy_solid_tiles(cmd, agx_2d(width_tl * 32, height_tl), barrier,
+                           dst_base + meta_offs, dst_base + body_offs,
+                           src_base + meta_offs, src_base + body_offs, width_tl,
+                           height_tl, layout->tilesize_el[0].width_el,
+                           layout->tilesize_el[0].height_el, blocksize_B / 2,
+                           (uint32_t)ail_tile_mode_solid(layout->format));
+   cmd->state.xfer_global_store_recording = was_global_store;
+   hk_note_tiled_xfer_write(cmd);
+   hk_xfer_overlap_end(cmd, was_overlap);
+   return true;
+}
+
 /*
  * Fast 128-bit raw compute copy for identical GPU-tiled images (AGX3 / M5).
  *
@@ -13639,8 +13693,14 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          hk_meta_reserve_compute_attachment_pair(
             cmd, hk_image_base_address(src, p), src->planes[p].layout.size_B,
             hk_image_base_address(dst, p), dst->planes[p].layout.size_B);
-         vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, spans[i].src_addr,
-                                       spans[i].dst_addr, spans[i].size);
+         if (spans[i].src_addr != hk_image_base_address(src, p) ||
+             spans[i].dst_addr != hk_image_base_address(dst, p) ||
+             spans[i].size != src->planes[p].layout.size_B ||
+             !hk_copy_solid_tiles(cmd, src, dst, p)) {
+            vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta,
+                                          spans[i].src_addr, spans[i].dst_addr,
+                                          spans[i].size);
+         }
          hk_meta_record_compute_attachment_pair(
             cmd, hk_image_base_address(src, p), src->planes[p].layout.size_B,
             hk_image_base_address(dst, p), dst->planes[p].layout.size_B);

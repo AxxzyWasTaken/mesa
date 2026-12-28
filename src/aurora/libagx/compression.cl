@@ -687,3 +687,32 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
       }
    }
 }
+
+/* A solid tile stores its colors in the first eight pixels, one lane's
+ * share. Mixed tiles need a full copy. */
+KERNEL(32)
+libagx_copy_solid_tiles(global uint2 *dst_meta, global uint4 *dst_body,
+                        global uint2 *src_meta, global uint4 *src_body,
+                        uint width_tl, uint height_tl, uint tile_w_el,
+                        uint tile_h_el, uint uint4s_per_item, uint solid_mode)
+{
+   uint index_tl = index_metadata(cl_group_id, width_tl, height_tl, 0);
+   uint2 modes = src_meta[index_tl];
+
+   if (cl_local_id.x == 0)
+      dst_meta[index_tl] = modes;
+   else if (modes.x == solid_mode && modes.y == solid_mode)
+      return;
+
+   ushort2 coord_px = (ushort2)(cl_group_id.x << 4, cl_group_id.y << 4);
+   uint twiddled = libagx_twiddle_coordinates(coord_px, tile_w_el, tile_h_el,
+                                              align(width_tl << 4, tile_w_el));
+
+   /* The first pixel of a tile is a multiple of 256, 8 pixels an item. */
+   uint64_t offs =
+      ((uint64_t)(twiddled >> 3) + cl_local_id.x) * uint4s_per_item;
+
+   for (uint i = 0; i < uint4s_per_item; ++i) {
+      dst_body[offs + i] = src_body[offs + i];
+   }
+}
