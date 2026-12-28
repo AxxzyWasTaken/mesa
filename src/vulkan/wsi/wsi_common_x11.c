@@ -1975,7 +1975,8 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
    assert(!chain->base.image_info.explicit_sync);
    struct x11_image *image = &chain->images[image_index];
 
-   const uint64_t present_id = image->present_id;
+   const uint64_t present_id =
+      chain->base.present_wait_enabled ? image->present_id : 0;
    /* Overlap the geometry query with the upload on remote connections
     * unless the caller needs confirmation that the server processed it.
     */
