@@ -1068,10 +1068,17 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
    struct kopper_swapchain *swapchain = cpi->swapchain;
    uint64_t previous = 0;
    if (swapchain->scci.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) {
-      /* Only the submitter knows which IDs were successfully queued. */
-      if (cdt->async)
+      /* The fence orders submissions but may be checked with a relaxed load.
+       * Read the successful ID under the same lock as the submitter.
+       */
+      if (cdt->async) {
          util_queue_fence_wait(&swapchain->present_fence);
-      previous = swapchain->queued_present_id;
+         simple_mtx_lock(&swapchain->lock);
+         previous = swapchain->queued_present_id;
+         simple_mtx_unlock(&swapchain->lock);
+      } else {
+         previous = swapchain->queued_present_id;
+      }
    }
    if (cdt->async) {
       p_atomic_inc(&cpi->swapchain->async_presents);
@@ -1089,13 +1096,23 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
     * submit worker or a thread holding the queue or swapchain lock.
     */
    if (previous) {
+      /* Older X11 PutImage implementations advertise present wait but
+       * never signal IDs. Until the first successful present completes,
+       * sample its status without blocking. Always query the same ID:
+       * the most recent submission may still be pending on every swap.
+       */
+      if (!swapchain->first_present_id)
+         swapchain->first_present_id = previous;
       const VkPresentWait2InfoKHR wait = {
          .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
-         .presentId = previous,
-         .timeout = UINT64_MAX,
+         .presentId = swapchain->present_progress ? previous : swapchain->first_present_id,
+         .timeout = swapchain->present_progress ? UINT64_MAX : 0,
       };
       VkResult ret = VKSCR(WaitForPresent2KHR)(screen->dev, swapchain->swapchain, &wait);
-      zink_screen_handle_vkresult(screen, ret);
+      if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR)
+         swapchain->present_progress = true;
+      else if (ret != VK_TIMEOUT)
+         zink_screen_handle_vkresult(screen, ret);
    }
    res->obj->indefinite_acquire = false;
    cdt->present_count++;
