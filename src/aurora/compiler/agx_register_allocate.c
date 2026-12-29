@@ -6062,9 +6062,13 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
        * check after agx_spill() sets ctx->ra_failed = true and discards the
        * trial cleanly without asserting. */
       const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
-      const unsigned remat_slack_headroom =
-         AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
+      unsigned remat_slack_headroom = AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
       const unsigned dem_remat = agx_calc_register_demand(ctx, true);
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          effective_demand > target &&
+          dem_remat >= target + remat_slack_headroom) {
+         remat_slack_headroom += agx_readonly_local_load_remat_halves(ctx);
+      }
       const bool reject_spilling =
          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;
       if (reject_spilling || (effective_demand > target &&
