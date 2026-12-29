@@ -112,6 +112,10 @@ main(void)
       VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
    };
    for (uint32_t f = 0; f < family_count; ++f) {
+      if (!(props[f].queueFamilyProperties.queueFlags &
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+             VK_QUEUE_TRANSFER_BIT)))
+         continue;
       EXPECT(prio[f].priorityCount == 3, "family %u: %u priorities", f,
              prio[f].priorityCount);
       for (uint32_t i = 0; i < 3 && i < prio[f].priorityCount; ++i)
