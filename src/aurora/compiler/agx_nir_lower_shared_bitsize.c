@@ -565,7 +565,8 @@ term_upper_bound(nir_shader *shader, struct hash_table **ranges, nir_scalar s,
             return UINT32_MAX;
          return MIN2(x * y + (z << k), UINT32_MAX);
       }
-      case nir_op_ior: {
+      case nir_op_ior:
+      case nir_op_ixor: {
          const uint64_t a =
             term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
          const uint64_t b =
@@ -1309,6 +1310,40 @@ fold_elem_offsets_impl(nir_function_impl *impl, unsigned max_byte_offset,
             members[m++] = j;
          }
          if (m < 2)
+            continue;
+
+         /* If every member in this same-block cluster is already proven
+          * non-wrapping with e_hi == 0 (its full constant offset fits in
+          * max_byte_offset), let the zero-anchor pass below fold the entire
+          * constant into LDTG/STTG.base instead of inventing a per-block
+          * non-zero anchor addend that fragments register liveness across
+          * blocks. Preserve the cluster when every access with these terms
+          * already shares a single canonical scaled-add (imad) offset. */
+         bool all_zero_hi = true;
+         bool single_free_imad = (arr[members[0]].count == 1 &&
+                                  arr[members[0]].terms[0].scale > 1);
+         for (unsigned k = 0; k < m; ++k) {
+            const struct elem_candidate *cand = &arr[members[k]];
+            if (!cand->bounded || !cand->split_ok || cand->e_hi != 0) {
+               all_zero_hi = false;
+               break;
+            }
+            if (single_free_imad &&
+                (rel[k] != 0 ||
+                 !expr_matches_canonical(cand->sum, cand->terms, cand->count,
+                                         (uint16_t)cand->elements)))
+               single_free_imad = false;
+         }
+         if (all_zero_hi && single_free_imad) {
+            for (unsigned j = 0; j < num_cands; ++j) {
+               if (same_terms(&arr[i], &arr[j]) &&
+                   arr[j].elements != arr[i].elements) {
+                  single_free_imad = false;
+                  break;
+               }
+            }
+         }
+         if (all_zero_hi && !single_free_imad)
             continue;
 
          /* Insertion sort by relative offset ascending. */
