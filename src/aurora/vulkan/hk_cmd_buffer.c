@@ -12687,11 +12687,11 @@ hk_m5_mesh_program_desc(const struct hk_device *dev, const struct hk_shader *s,
    };
 }
 
-uint64_t
-hk_upload_native_mesh_object_program_ptr(struct hk_cmd_buffer *cmd,
-                                         struct hk_shader *s,
-                                         struct hk_linked_shader *linked,
-                                         uint64_t ptr_va)
+static uint64_t
+hk_upload_native_mesh_object_program_ptr_ex(struct hk_cmd_buffer *cmd,
+                                            struct hk_shader *s,
+                                            struct hk_linked_shader *linked,
+                                            uint64_t ptr_va, bool cache_result)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!s || !linked || !ptr_va || !agx_chip_gen1_mesh(dev->dev.chip) ||
@@ -12717,8 +12717,11 @@ hk_upload_native_mesh_object_program_ptr(struct hk_cmd_buffer *cmd,
          if (rc == 2)
             fast_ranges[1] = cached->loader_ranges[1];
          if (likely(hk_ioto_gfx_loader_fits(cached->loader, fast_ranges))) {
-            const uint64_t published = hk_ioto_gfx_loader_publish(
-               cmd, linked, cached, cached->loader, fast_ranges, rc);
+            const uint64_t published =
+               cache_result
+                  ? hk_ioto_gfx_loader_publish(cmd, linked, cached,
+                                               cached->loader, fast_ranges, rc)
+                  : hk_ioto_gfx_loader_emit(cmd, cached->loader, fast_ranges);
             if (likely(published)) {
                cmd->used_gfx = true;
                cmd->g17p_gfx_caches_used = true;
@@ -12762,6 +12765,224 @@ refused:
 }
 
 uint64_t
+hk_upload_native_mesh_object_program_ptr(struct hk_cmd_buffer *cmd,
+                                         struct hk_shader *s,
+                                         struct hk_linked_shader *linked,
+                                         uint64_t ptr_va)
+{
+   return hk_upload_native_mesh_object_program_ptr_ex(cmd, s, linked, ptr_va,
+                                                      true);
+}
+
+/* Batch-emit continuation launches 1..launches-1 for a G17P native mesh draw
+ * directly from Launch 0's warm mesh/object loaders in one contiguous Ioto
+ * reservation, patching only the per-launch index and object-pointer relocs
+ * without scanning or demoting g17p_ioto[0]/[2] MRU/history. Returns false to
+ * fall back to the general per-launch path when preconditions do not hold. */
+bool
+hk_upload_native_mesh_continuations(
+   struct hk_cmd_buffer *cmd, struct hk_shader *hw_vs,
+   struct hk_linked_shader *linked_hw_vs, struct hk_shader *object,
+   struct hk_linked_shader *linked_object, uint32_t launches,
+   uint64_t obj_ptrs_gpu, uint64_t *mesh_progs_out, uint64_t *obj_progs_out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   if (!agx_chip_gen1_mesh(dev->dev.chip) || launches <= 1 ||
+       launches > HK_MESH_LAUNCHES_MAX || !obj_ptrs_gpu || !hw_vs ||
+       !linked_hw_vs || !object || !linked_object ||
+       hw_vs->info.stage != MESA_SHADER_MESH ||
+       hw_vs->info.agx3_gen1_fragment_rq || hw_vs->info.agx3_root_uniform < 4 ||
+       !dev->rodata.mesh_launch_indices)
+      return false;
+
+   const struct hk_graphics_ioto_cache_entry *m_cached = &gfx->g17p_ioto[0];
+   const struct hk_graphics_ioto_cache_entry *o_cached = &gfx->g17p_ioto[2];
+   const struct hk_ioto_gfx_loader *ml = m_cached->loader;
+   const struct hk_ioto_gfx_loader *ol = o_cached->loader;
+   if (!ml || m_cached->loader_linked != linked_hw_vs || ml->s != hw_vs ||
+       !m_cached->loader_program || !ml->length || ml->length > 512 ||
+       m_cached->loader_range_count != ml->range_count ||
+       ml->range_count > HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+      return false;
+   if (!ol || o_cached->loader_linked != linked_object || ol->s != object ||
+       !o_cached->loader_program || !ol->length || ol->length > 512 ||
+       o_cached->loader_range_count != ol->range_count ||
+       (ol->range_count != 1 && ol->range_count != 2))
+      return false;
+   const uint16_t *o_starts = hk_ioto_gfx_loader_range_starts(ol);
+   const uint16_t *o_sizes = hk_ioto_gfx_loader_range_sizes(ol);
+   if (o_starts[0] != 0 || o_sizes[0] != 4)
+      return false;
+
+   const uint32_t tail_count = launches - 1u;
+   const uint64_t launch_base = dev->rodata.mesh_launch_indices;
+   const uint64_t launch_first = launch_base + 4u;
+   const uint64_t launch_last = launch_base + 4u * tail_count;
+   if (unlikely((uint32_t)launch_last < (uint32_t)launch_first))
+      return false;
+
+   const uint64_t ptr_last =
+      obj_ptrs_gpu + (uint64_t)(tail_count - 1u) * sizeof(uint64_t);
+   if (unlikely((uint32_t)ptr_last < (uint32_t)obj_ptrs_gpu))
+      return false;
+
+   const uint16_t launch_start_halfs = hw_vs->info.agx3_root_uniform - 4u;
+   const uint16_t *m_starts = hk_ioto_gfx_loader_range_starts(ml);
+   const uint16_t *m_sizes = hk_ioto_gfx_loader_range_sizes(ml);
+   unsigned mesh_launch_idx = ml->range_count;
+   struct agx3_ioto_uniform_range m_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   for (unsigned i = 0; i < ml->range_count; ++i) {
+      m_ranges[i] = (struct agx3_ioto_uniform_range){
+         .start_halfs = m_starts[i],
+         .size_halfs = m_sizes[i],
+         .address = m_cached->loader_ranges[i].address,
+      };
+      if (m_starts[i] == launch_start_halfs && m_sizes[i] == 2u &&
+          m_ranges[i].address == launch_base)
+         mesh_launch_idx = i;
+   }
+   if (mesh_launch_idx == ml->range_count)
+      return false;
+
+   m_ranges[mesh_launch_idx].address = launch_first;
+   if (unlikely(!hk_ioto_gfx_loader_fits(ml, m_ranges)))
+      return false;
+   m_ranges[mesh_launch_idx].address = launch_last;
+   if (unlikely(!hk_ioto_gfx_loader_fits(ml, m_ranges)))
+      return false;
+
+   struct agx3_ioto_uniform_range o_ranges[2];
+   o_ranges[0] = (struct agx3_ioto_uniform_range){
+      .start_halfs = 0,
+      .size_halfs = 4,
+      .address = obj_ptrs_gpu,
+   };
+   if (ol->range_count == 2)
+      o_ranges[1] = o_cached->loader_ranges[1];
+   if (unlikely(!hk_ioto_gfx_loader_fits(ol, o_ranges)))
+      return false;
+   o_ranges[0].address = ptr_last;
+   if (unlikely(!hk_ioto_gfx_loader_fits(ol, o_ranges)))
+      return false;
+
+   const struct hk_ioto_patch_reloc *m_relocs = hk_ioto_gfx_loader_relocs(ml);
+   uint8_t m_launch_relocs[8];
+   unsigned m_launch_reloc_count = 0;
+   for (unsigned r = 0; r < ml->reloc_count; ++r) {
+      if (m_relocs[r].range == mesh_launch_idx) {
+         if (unlikely(m_launch_reloc_count >= ARRAY_SIZE(m_launch_relocs)))
+            return false;
+         m_launch_relocs[m_launch_reloc_count++] = (uint8_t)r;
+      }
+   }
+
+   const struct hk_ioto_patch_reloc *o_relocs = hk_ioto_gfx_loader_relocs(ol);
+   uint8_t o_ptr_relocs[8];
+   unsigned o_ptr_reloc_count = 0;
+   for (unsigned r = 0; r < ol->reloc_count; ++r) {
+      if (o_relocs[r].range == 0) {
+         if (unlikely(o_ptr_reloc_count >= ARRAY_SIZE(o_ptr_relocs)))
+            return false;
+         o_ptr_relocs[o_ptr_reloc_count++] = (uint8_t)r;
+      }
+   }
+   if (unlikely(!m_launch_reloc_count || !o_ptr_reloc_count))
+      return false;
+
+   uint8_t mesh_base[512];
+   m_ranges[mesh_launch_idx].address = launch_first;
+   hk_copy_small_inline(mesh_base, hk_ioto_gfx_loader_bytes(ml), ml->length);
+   hk_ioto_gfx_loader_apply(ml, m_ranges, mesh_base);
+
+   uint8_t obj_base[512];
+   o_ranges[0].address = obj_ptrs_gpu;
+   hk_copy_small_inline(obj_base, hk_ioto_gfx_loader_bytes(ol), ol->length);
+   hk_ioto_gfx_loader_apply(ol, o_ranges, obj_base);
+
+   const uint32_t m_len = ml->length;
+   const uint32_t o_len = ol->length;
+   const uint32_t m_stride = ALIGN_POT(m_len, HK_IOTO_PROGRAM_ALIGNMENT);
+   const uint32_t o_stride = ALIGN_POT(o_len, HK_IOTO_PROGRAM_ALIGNMENT);
+   const uint32_t total_len =
+      (tail_count - 1u) * (m_stride + o_stride) + m_stride + o_len;
+
+   struct hk_ioto_arena *arena = &cmd->ioto;
+   const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1u;
+   uint8_t *dst = NULL;
+   uint64_t va = 0;
+   struct hk_ioto_reservation resv;
+   bool slow = false;
+
+   if (likely(arena->map && arena->cursor <= arena->capacity &&
+              arena->cursor <= UINT32_MAX - mask)) {
+      const uint32_t offset = (arena->cursor + mask) & ~mask;
+      if (likely(offset <= arena->capacity &&
+                 total_len <= arena->capacity - offset)) {
+         dst = arena->map + offset;
+         va = arena->base + offset;
+         arena->cursor = offset + total_len;
+         arena->programs += 2u * tail_count;
+         arena->program_bytes += (uint64_t)tail_count * (m_len + o_len);
+         if (unlikely(!hk_g17p_cached_cmd_memory(&dev->dev)))
+            agx_bo_assert_range(arena->bo, offset, total_len);
+      }
+   }
+
+   if (unlikely(!dst)) {
+      if (!hk_cmd_reserve_ioto_program_slow(cmd, total_len,
+                                            "G17P mesh continuations", &resv))
+         return false;
+      dst = resv.map;
+      va = resv.va;
+      slow = true;
+   }
+
+   for (uint32_t i = 0; i < tail_count; ++i) {
+      hk_copy_small_inline(dst, mesh_base, m_len);
+      if (i > 0) {
+         const uint64_t launch_addr = launch_base + 4u * (i + 1u);
+         for (unsigned k = 0; k < m_launch_reloc_count; ++k) {
+            const struct hk_ioto_patch_reloc *rel = &m_relocs[m_launch_relocs[k]];
+            hk_ioto_patch_reloc_apply(dst, rel->offset, rel->short_mask,
+                                      rel->dest[0], rel->dest[1],
+                                      launch_addr + rel->delta);
+         }
+      }
+      mesh_progs_out[i] = va;
+      dst += m_stride;
+      va += m_stride;
+
+      hk_copy_small_inline(dst, obj_base, o_len);
+      if (i > 0) {
+         const uint64_t ptr_addr =
+            obj_ptrs_gpu + (uint64_t)i * sizeof(uint64_t);
+         for (unsigned k = 0; k < o_ptr_reloc_count; ++k) {
+            const struct hk_ioto_patch_reloc *rel = &o_relocs[o_ptr_relocs[k]];
+            hk_ioto_patch_reloc_apply(dst, rel->offset, rel->short_mask,
+                                      rel->dest[0], rel->dest[1],
+                                      ptr_addr + rel->delta);
+         }
+      }
+      obj_progs_out[i] = va;
+      dst += o_stride;
+      va += o_stride;
+   }
+
+   if (unlikely(slow)) {
+      if (!hk_cmd_publish_ioto_program(cmd, &resv, total_len))
+         return false;
+      arena->programs += 2u * tail_count - 1u;
+      arena->program_bytes = arena->program_bytes - total_len +
+                             (uint64_t)tail_count * (m_len + o_len);
+   }
+
+   cmd->used_gfx = true;
+   cmd->g17p_gfx_caches_used = true;
+   return true;
+}
+
+uint64_t
 hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                               struct hk_linked_shader *linked, bool object,
                               bool task)
@@ -12785,18 +13006,22 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          cmd->state.gfx.mesh.object_params ?: cmd->state.gfx.mesh.grid;
       if (!grid)
          goto refused;
+      const bool one_shot = cmd->state.gfx.mesh.object_params_one_shot;
       uint64_t ptr_va;
-      if (cmd->state.gfx.mesh.last_object_ptr_va &&
+      if (!one_shot && cmd->state.gfx.mesh.last_object_ptr_va &&
           cmd->state.gfx.mesh.last_object_ptr_src == grid) {
          ptr_va = cmd->state.gfx.mesh.last_object_ptr_va;
       } else {
          ptr_va = hk_pool_upload(cmd, &grid, sizeof(grid), 8);
          if (!ptr_va)
             return 0;
-         cmd->state.gfx.mesh.last_object_ptr_src = grid;
-         cmd->state.gfx.mesh.last_object_ptr_va = ptr_va;
+         if (!one_shot) {
+            cmd->state.gfx.mesh.last_object_ptr_src = grid;
+            cmd->state.gfx.mesh.last_object_ptr_va = ptr_va;
+         }
       }
-      return hk_upload_native_mesh_object_program_ptr(cmd, s, linked, ptr_va);
+      return hk_upload_native_mesh_object_program_ptr_ex(cmd, s, linked, ptr_va,
+                                                         !one_shot);
    }
 
    if (gen1_mesh && !object && s->info.stage == MESA_SHADER_MESH &&
