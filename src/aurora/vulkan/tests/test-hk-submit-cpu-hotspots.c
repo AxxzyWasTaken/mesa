@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "../hk_cmd_draw.c"
+#include "util/blob.h"
 
 #define CHECK(cond)                                                            \
    do {                                                                        \
@@ -913,6 +914,10 @@ static void
 check_pass_merge_buf_reads_invariants(const struct hk_cs *cs)
 {
    CHECK(cs->pass_merge_buf_read_count <= HK_PASS_MERGE_BUF_READS_MAX);
+   if (cs->pass_merge_buf_read_count > 0) {
+      CHECK(cs->pass_merge_buf_last_idx < cs->pass_merge_buf_read_count);
+      CHECK(cs->pass_merge_buf_prev_idx < cs->pass_merge_buf_read_count);
+   }
    for (unsigned i = 0; i < cs->pass_merge_buf_read_count; ++i) {
       CHECK(cs->pass_merge_buf_reads[i].lo < cs->pass_merge_buf_reads[i].hi);
       if (i > 0)
@@ -1211,6 +1216,732 @@ test_copy_small_inline_simd(void)
    printf("PASS test_copy_small_inline_simd\n");
 }
 
+static struct hk_descriptor_set_layout *
+make_test_layout(struct hk_device *dev, VkDescriptorSetLayoutCreateFlags flags,
+                 const VkDescriptorSetLayoutBinding *bindings, uint32_t count,
+                 const VkDescriptorBindingFlags *bflags)
+{
+   VkDescriptorSetLayoutBindingFlagsCreateInfo bfci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = count,
+      .pBindingFlags = bflags,
+   };
+   VkDescriptorSetLayoutCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = bflags ? &bfci : NULL,
+      .flags = flags,
+      .bindingCount = count,
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout lh = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &ci, NULL,
+                                      &lh) == VK_SUCCESS);
+   return hk_descriptor_set_layout_from_handle(lh);
+}
+
+static void
+init_test_buffer(struct hk_device *dev, struct hk_buffer *buf, uint64_t addr,
+                 uint64_t size)
+{
+   memset(buf, 0, sizeof(*buf));
+   vk_object_base_init(&dev->vk, &buf->vk.base, VK_OBJECT_TYPE_BUFFER);
+   buf->vk.device_address = addr;
+   buf->vk.size = size;
+}
+
+static void
+test_pass_merge_buf_reads_fast_and_adversarial(void)
+{
+   /* 1. Sorted interval table invariants: reverse/random insertion, touching
+    *    left/right, multi-interval bridging merge, saturation at 64, and
+    *    boundary addresses (0, UINT64_MAX, empty/inverted). */
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+
+   /* Degenerate lo >= hi ignored without modifying table. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x2000, 0x2000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x3000, 0x2000));
+   CHECK(cs.pass_merge_buf_read_count == 0);
+
+   /* Reverse insertion maintains strict ascending order. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x5000, 0x6000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x3000, 0x4000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1000, 0x2000));
+   CHECK(cs.pass_merge_buf_read_count == 3);
+   check_pass_merge_buf_reads_invariants(&cs);
+
+   /* Touching left and right extend in place. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0800, 0x1000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x2000, 0x2400));
+   CHECK(cs.pass_merge_buf_read_count == 3);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0x0800 &&
+         cs.pass_merge_buf_reads[0].hi == 0x2400);
+   check_pass_merge_buf_reads_invariants(&cs);
+
+   /* Insert 2 more ranges and bridge across 3 existing intervals at once. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x7000, 0x8000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x9000, 0xa000));
+   CHECK(cs.pass_merge_buf_read_count == 5);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x2300, 0x7100));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0x0800 &&
+         cs.pass_merge_buf_reads[0].hi == 0x8000);
+   CHECK(cs.pass_merge_buf_reads[1].lo == 0x9000 &&
+         cs.pass_merge_buf_reads[1].hi == 0xa000);
+   check_pass_merge_buf_reads_invariants(&cs);
+
+   /* Boundary addresses: lo == 0 and hi == UINT64_MAX. */
+   memset(&cs, 0, sizeof(cs));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0, 0x100));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, UINT64_MAX - 0x100, UINT64_MAX));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x100, 0x200));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, UINT64_MAX - 0x200,
+                                     UINT64_MAX - 0x100));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0 &&
+         cs.pass_merge_buf_reads[0].hi == 0x200);
+   CHECK(cs.pass_merge_buf_reads[1].lo == UINT64_MAX - 0x200 &&
+         cs.pass_merge_buf_reads[1].hi == UINT64_MAX);
+   check_pass_merge_buf_reads_invariants(&cs);
+
+   /* Saturation at 64 disjoint intervals: containment and touching merges still
+    * succeed at count==64, while a 65th disjoint interval fails cleanly. */
+   memset(&cs, 0, sizeof(cs));
+   for (unsigned i = 0; i < 64; ++i) {
+      const uint64_t lo = UINT64_C(0x100000) + (uint64_t)(63 - i) * 0x4000;
+      CHECK(hk_pass_merge_buf_reads_add(&cs, lo, lo + 0x1000));
+   }
+   CHECK(cs.pass_merge_buf_read_count == 64);
+   check_pass_merge_buf_reads_invariants(&cs);
+   /* Containment at full table succeeds. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, UINT64_C(0x100200),
+                                     UINT64_C(0x100800)));
+   CHECK(cs.pass_merge_buf_read_count == 64);
+   /* Bridging merge at full table reduces count to 63, allowing a new disjoint
+    * insert afterwards. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, UINT64_C(0x101000),
+                                     UINT64_C(0x104000)));
+   CHECK(cs.pass_merge_buf_read_count == 63);
+   check_pass_merge_buf_reads_invariants(&cs);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, UINT64_C(0x900000),
+                                     UINT64_C(0x901000)));
+   CHECK(cs.pass_merge_buf_read_count == 64);
+   check_pass_merge_buf_reads_invariants(&cs);
+   /* 65th disjoint interval overflows cleanly and latches unsafe. */
+   CHECK(!hk_pass_merge_buf_reads_add(&cs, UINT64_C(0x920000),
+                                      UINT64_C(0x921000)));
+   CHECK(cs.pass_merge_buf_read_count == 64);
+   CHECK(cs.pass_merge_buf_reads_unsafe);
+
+   /* Exhaustive 12-byte bitmap-union equivalence over all 4,096 initial subsets
+    * and all 66 non-empty [lo, hi) intervals (270,336 transitions), plus
+    * branchless binary-search boundary checks for every count in 9..64. */
+   for (unsigned mask = 0; mask < (1u << 12); ++mask) {
+      struct hk_cs base_cs;
+      memset(&base_cs, 0, sizeof(base_cs));
+      unsigned pos = 0;
+      while (pos < 12) {
+         if (!(mask & (1u << pos))) {
+            pos++;
+            continue;
+         }
+         unsigned end = pos + 1;
+         while (end < 12 && (mask & (1u << end)))
+            end++;
+         base_cs.pass_merge_buf_reads[base_cs.pass_merge_buf_read_count].lo =
+            pos + 1;
+         base_cs.pass_merge_buf_reads[base_cs.pass_merge_buf_read_count].hi =
+            end + 1;
+         base_cs.pass_merge_buf_read_count++;
+         pos = end;
+      }
+      for (unsigned lo = 0; lo < 12; ++lo) {
+         for (unsigned hi = lo + 1; hi <= 12; ++hi) {
+            struct hk_cs cur = base_cs;
+            CHECK(hk_pass_merge_buf_reads_add(&cur, lo + 1, hi + 1));
+            check_pass_merge_buf_reads_invariants(&cur);
+            unsigned got_mask = 0;
+            for (unsigned i = 0; i < cur.pass_merge_buf_read_count; ++i) {
+               for (uint64_t b = cur.pass_merge_buf_reads[i].lo;
+                    b < cur.pass_merge_buf_reads[i].hi; ++b)
+                  got_mask |= 1u << (b - 1);
+            }
+            const unsigned want_mask =
+               mask | (((1u << (hi - lo)) - 1u) << lo);
+            CHECK(got_mask == want_mask);
+         }
+      }
+   }
+
+   for (unsigned n = 9; n <= 64; ++n) {
+      struct hk_cs base_cs;
+      memset(&base_cs, 0, sizeof(base_cs));
+      for (unsigned i = 0; i < n; ++i) {
+         base_cs.pass_merge_buf_reads[i].lo = (uint64_t)(i * 6 + 3);
+         base_cs.pass_merge_buf_reads[i].hi = (uint64_t)(i * 6 + 5);
+      }
+      base_cs.pass_merge_buf_read_count = (uint8_t)n;
+      for (unsigned i = 0; i < n; ++i) {
+         /* Containment hit at every slot i. */
+         struct hk_cs cur = base_cs;
+         CHECK(hk_pass_merge_buf_reads_add(&cur, i * 6 + 3, i * 6 + 5));
+         CHECK(cur.pass_merge_buf_read_count == n);
+         /* Disjoint gap strictly before slot i (and not touching slot i-1). */
+         cur = base_cs;
+         const bool ok =
+            hk_pass_merge_buf_reads_add(&cur, i * 6 + 1, i * 6 + 2);
+         if (n < 64) {
+            CHECK(ok && cur.pass_merge_buf_read_count == n + 1 &&
+                  cur.pass_merge_buf_reads[i].lo == i * 6 + 1 &&
+                  cur.pass_merge_buf_reads[i].hi == i * 6 + 2);
+            check_pass_merge_buf_reads_invariants(&cur);
+         } else {
+            CHECK(!ok && cur.pass_merge_buf_reads_unsafe);
+         }
+         /* Adjacent right-extension of slot i (even at capacity n == 64). */
+         cur = base_cs;
+         CHECK(hk_pass_merge_buf_reads_add(&cur, i * 6 + 5, i * 6 + 6));
+         CHECK(cur.pass_merge_buf_read_count == n &&
+               cur.pass_merge_buf_reads[i].lo == i * 6 + 3 &&
+               cur.pass_merge_buf_reads[i].hi == i * 6 + 6);
+         check_pass_merge_buf_reads_invariants(&cur);
+      }
+   }
+
+   /* 2. End-to-end hk_note_pass_merge_buf_reads_slow() parity & edge cases. */
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+   VkDevice dev = hk_device_to_handle(&f.dev);
+
+   /* Minimal non-NULL graphics shaders that don't use BDA/push constants. */
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 1));
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 1));
+   CHECK(vs_api && fs_api);
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   vs_api->variant_flags_valid = true;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variant_flags_valid = true;
+   f.cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   f.cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   f.cmd.vk.dynamic_graphics_state.ms.rasterization_samples =
+      VK_SAMPLE_COUNT_1_BIT;
+
+   /* Mock descriptor pool backing. */
+   const size_t pool_bytes = 256 * 1024;
+   uint8_t *pool_mem = calloc(1, pool_bytes);
+   CHECK(pool_mem);
+   struct agx_va pool_va = { .addr = UINT64_C(0x800000000), .size_B = pool_bytes };
+   struct agx_bo pool_bo = { .va = &pool_va, .size = pool_bytes };
+   VkDescriptorPool pool_h = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorPool(
+            dev,
+            &(VkDescriptorPoolCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+               .maxSets = 0,
+            },
+            NULL, &pool_h) == VK_SUCCESS);
+   struct hk_descriptor_pool *pool = hk_descriptor_pool_from_handle(pool_h);
+   pool->bo = &pool_bo;
+   pool->mapped_ptr = pool_mem;
+
+   /* 2a. Texture-only layout -> instant skip (pass_merge_gfx_buf_count == 0). */
+   VkDescriptorSetLayoutBinding b_tex[2] = {
+      { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 4, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+      { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 2, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+   };
+   struct hk_descriptor_set_layout *l_tex =
+      make_test_layout(&f.dev, 0, b_tex, 2, NULL);
+   CHECK(l_tex->pass_merge_gfx_buf_ready && !l_tex->pass_merge_gfx_buf_unsafe &&
+         l_tex->pass_merge_gfx_static_buf_binding_mask == 0 &&
+         l_tex->pass_merge_gfx_buf_count == 0);
+
+   /* 2b. Layout summary: 2 UBOs + 1 SSBO array[2] + 1 CS-only UBO + 2 dyn UBOs. */
+   VkDescriptorSetLayoutBinding b_trk[4] = {
+      { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 2, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+      { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .descriptorCount = 2, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+      { .binding = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+      { .binding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .descriptorCount = 2, .stageFlags = VK_SHADER_STAGE_VERTEX_BIT },
+   };
+   struct hk_descriptor_set_layout *l_trk =
+      make_test_layout(&f.dev, 0, b_trk, 4, NULL);
+   CHECK(l_trk->pass_merge_gfx_buf_ready && !l_trk->pass_merge_gfx_buf_unsafe &&
+         l_trk->pass_merge_gfx_static_buf_count == 4 &&
+         l_trk->pass_merge_gfx_static_buf_binding_mask == 0x3ull &&
+         l_trk->pass_merge_gfx_buf_count == 6 &&
+         l_trk->pass_merge_gfx_dynbuf_mask == 0x3ull &&
+         l_trk->pass_merge_gfx_dynbuf_end == 2);
+
+   /* Deserialized layout round-trip preserves pass_merge_gfx_buf_* summary. */
+   struct blob blob;
+   blob_init(&blob);
+   CHECK(hk_descriptor_set_layout_serialize(&blob, l_trk));
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   struct hk_descriptor_set_layout *l_trk_copy =
+      hk_descriptor_set_layout_deserialize(&f.dev, &reader);
+   CHECK(l_trk_copy != NULL);
+   CHECK(l_trk_copy->pass_merge_gfx_buf_ready == l_trk->pass_merge_gfx_buf_ready &&
+         l_trk_copy->pass_merge_gfx_buf_unsafe == l_trk->pass_merge_gfx_buf_unsafe &&
+         l_trk_copy->pass_merge_gfx_buf_count == l_trk->pass_merge_gfx_buf_count &&
+         l_trk_copy->pass_merge_gfx_static_buf_count ==
+            l_trk->pass_merge_gfx_static_buf_count &&
+         l_trk_copy->pass_merge_gfx_static_buf_binding_mask ==
+            l_trk->pass_merge_gfx_static_buf_binding_mask &&
+         l_trk_copy->pass_merge_gfx_dynbuf_mask ==
+            l_trk->pass_merge_gfx_dynbuf_mask &&
+         l_trk_copy->pass_merge_gfx_dynbuf_end ==
+            l_trk->pass_merge_gfx_dynbuf_end);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_trk_copy->vk);
+   blob_finish(&blob);
+
+   /* Allocate sets from l_tex and l_trk (x2 for copy testing). */
+   VkDescriptorSetLayout lh_tex = hk_descriptor_set_layout_to_handle(l_tex);
+   VkDescriptorSetLayout lh_trk = hk_descriptor_set_layout_to_handle(l_trk);
+   VkDescriptorSet ds_tex_h, ds_a_h, ds_b_h;
+   CHECK(hk_AllocateDescriptorSets(
+            dev,
+            &(VkDescriptorSetAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = pool_h, .descriptorSetCount = 1,
+               .pSetLayouts = &lh_tex,
+            },
+            &ds_tex_h) == VK_SUCCESS);
+   CHECK(hk_AllocateDescriptorSets(
+            dev,
+            &(VkDescriptorSetAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = pool_h, .descriptorSetCount = 1,
+               .pSetLayouts = &lh_trk,
+            },
+            &ds_a_h) == VK_SUCCESS);
+   CHECK(hk_AllocateDescriptorSets(
+            dev,
+            &(VkDescriptorSetAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = pool_h, .descriptorSetCount = 1,
+               .pSetLayouts = &lh_trk,
+            },
+            &ds_b_h) == VK_SUCCESS);
+
+   struct hk_descriptor_set *ds_tex = hk_descriptor_set_from_handle(ds_tex_h);
+   struct hk_descriptor_set *ds_a = hk_descriptor_set_from_handle(ds_a_h);
+   struct hk_descriptor_set *ds_b = hk_descriptor_set_from_handle(ds_b_h);
+
+   /* Buffers including a >4GiB SSBO (tests size64) and dynamic buffers. */
+   struct hk_buffer bufs[6];
+   init_test_buffer(&f.dev, &bufs[0], UINT64_C(0x1000000), 0x1000);
+   init_test_buffer(&f.dev, &bufs[1], UINT64_C(0x2000000), 0x2000);
+   init_test_buffer(&f.dev, &bufs[2], UINT64_C(0x3000000),
+                    UINT64_C(0x100002000)); /* > 4 GiB */
+   init_test_buffer(&f.dev, &bufs[3], UINT64_C(0x500000000), 0x4000);
+   init_test_buffer(&f.dev, &bufs[4], UINT64_C(0x600000000), 0x8000);
+   init_test_buffer(&f.dev, &bufs[5], UINT64_C(0x700000000), 0x3000);
+
+   VkDescriptorBufferInfo bi_ubo[2] = {
+      { .buffer = hk_buffer_to_handle(&bufs[0]), .offset = 0x100, .range = 0x400 },
+      { .buffer = hk_buffer_to_handle(&bufs[1]), .offset = 0, .range = 0x1000 },
+   };
+   VkDescriptorBufferInfo bi_ssbo[2] = {
+      { .buffer = hk_buffer_to_handle(&bufs[2]), .offset = 0, .range = VK_WHOLE_SIZE },
+      { .buffer = hk_buffer_to_handle(&bufs[3]), .offset = 0x200, .range = 0x800 },
+   };
+   VkDescriptorBufferInfo bi_dyn[2] = {
+      { .buffer = hk_buffer_to_handle(&bufs[4]), .offset = 0x100, .range = 0x400 },
+      { .buffer = hk_buffer_to_handle(&bufs[5]), .offset = 0, .range = 0x1000 },
+   };
+   VkWriteDescriptorSet writes[3] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds_a_h, .dstBinding = 0, .dstArrayElement = 0,
+        .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = bi_ubo },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds_a_h, .dstBinding = 1, .dstArrayElement = 0,
+        .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = bi_ssbo },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds_a_h, .dstBinding = 3, .dstArrayElement = 0,
+        .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+        .pBufferInfo = bi_dyn },
+   };
+   hk_UpdateDescriptorSets(dev, 3, writes, 0, NULL);
+
+   /* Compare layout-summary fast path vs unready fallback with shifted
+    * dynamic offsets (set 0 = l_tex, set 1 = ds_a at dyn_offset_start=3). */
+   struct hk_cs cs_fast, cs_slow;
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&cs_slow, 0, sizeof(cs_slow));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = ds_tex;
+   f.cmd.state.gfx.descriptors.sets[1] = ds_a;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+   f.cmd.state.gfx.descriptors.dynbuf_valid_mask = BITFIELD_BIT(1);
+   f.cmd.state.gfx.descriptors.dynamic_buffer_end = 5;
+   f.cmd.state.gfx.descriptors.root.set_dynamic_buffer_start[0] = 0;
+   f.cmd.state.gfx.descriptors.root.set_dynamic_buffer_start[1] = 3;
+   f.cmd.state.gfx.descriptors.root.dynamic_buffers[3] =
+      (struct hk_buffer_address){
+         .base_addr = ds_a->dynamic_buffers[0].base_addr + 0x200,
+         .size = ds_a->dynamic_buffers[0].size,
+      };
+   f.cmd.state.gfx.descriptors.root.dynamic_buffer_sizes[3] =
+      ds_a->dynamic_buffers[0].size;
+   f.cmd.state.gfx.descriptors.root.dynamic_buffers[4] =
+      (struct hk_buffer_address){
+         .base_addr = ds_a->dynamic_buffers[1].base_addr + 0x400,
+         .size = ds_a->dynamic_buffers[1].size,
+      };
+   f.cmd.state.gfx.descriptors.root.dynamic_buffer_sizes[4] =
+      ds_a->dynamic_buffers[1].size;
+
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(!cs_fast.pass_merge_buf_reads_unsafe);
+   CHECK(cs_fast.pass_merge_buf_read_count == 6);
+   check_pass_merge_buf_reads_invariants(&cs_fast);
+
+   l_trk->pass_merge_gfx_buf_ready = false;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_slow, false);
+   l_trk->pass_merge_gfx_buf_ready = true;
+   CHECK(!cs_slow.pass_merge_buf_reads_unsafe);
+   CHECK(cs_fast.pass_merge_buf_read_count == cs_slow.pass_merge_buf_read_count);
+   CHECK(memcmp(cs_fast.pass_merge_buf_reads, cs_slow.pass_merge_buf_reads,
+                cs_fast.pass_merge_buf_read_count *
+                   sizeof(cs_fast.pass_merge_buf_reads[0])) == 0);
+   /* Verify 64-bit SSBO range (>4 GiB) and shifted dyn offset made it in. */
+   CHECK(cs_fast.pass_merge_buf_reads[2].lo == UINT64_C(0x3000000) &&
+         cs_fast.pass_merge_buf_reads[2].hi ==
+            UINT64_C(0x3000000) + UINT64_C(0x100002000));
+   CHECK(cs_fast.pass_merge_buf_reads[4].lo == UINT64_C(0x600000300) &&
+         cs_fast.pass_merge_buf_reads[4].hi == UINT64_C(0x600000700));
+
+   /* 2c. vkCopyDescriptorSets, NULL, template, sparse, wrap, and zero-page
+    *     handling preserve exact draw-scan results. */
+   VkCopyDescriptorSet cp[2] = {
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+        .srcSet = ds_a_h, .srcBinding = 0, .srcArrayElement = 0,
+        .dstSet = ds_b_h, .dstBinding = 0, .dstArrayElement = 0,
+        .descriptorCount = 2 },
+      { .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+        .srcSet = ds_a_h, .srcBinding = 1, .srcArrayElement = 0,
+        .dstSet = ds_b_h, .dstBinding = 1, .dstArrayElement = 0,
+        .descriptorCount = 2 },
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 2, cp);
+   VkCopyDescriptorSet self_cp = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = ds_b_h, .srcBinding = 0, .srcArrayElement = 0,
+      .dstSet = ds_b_h, .dstBinding = 0, .dstArrayElement = 1,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &self_cp);
+
+   /* Overwrite slot 0 with NULL buffer -> skipped cleanly by draw scan. */
+   VkDescriptorBufferInfo bi_null = { .buffer = VK_NULL_HANDLE, .offset = 0, .range = 0 };
+   hk_UpdateDescriptorSets(
+      dev, 1,
+      &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_b_h, .dstBinding = 0, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_null,
+      },
+      0, NULL);
+
+   /* Template update populates descriptor buffer cleanly. */
+   struct vk_descriptor_update_template *tpl =
+      calloc(1, sizeof(*tpl) + 2 * sizeof(tpl->entries[0]));
+   CHECK(tpl);
+   vk_object_base_init(&f.dev.vk, &tpl->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE);
+   tpl->entry_count = 2;
+   tpl->entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .binding = 0, .array_element = 0, .array_count = 2,
+      .offset = 0, .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   tpl->entries[1] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .binding = 1, .array_element = 0, .array_count = 2,
+      .offset = 2 * sizeof(VkDescriptorBufferInfo),
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   VkDescriptorBufferInfo tpl_bufs[4] = {
+      bi_ubo[0], bi_ubo[1], bi_ssbo[0], bi_ssbo[1],
+   };
+   hk_UpdateDescriptorSetWithTemplate(
+      dev, ds_b_h, vk_descriptor_update_template_to_handle(tpl), tpl_bufs);
+   vk_object_base_finish(&tpl->base);
+   free(tpl);
+
+   /* Sparse storage buffer and addr+size wrap fail closed; AGX_ZERO_PAGE_ADDRESS
+    * skips cleanly without marking unsafe. */
+   struct agx_va sparse_map_va = { .addr = UINT64_C(0x100000), .size_B = 0x10000 };
+   struct agx_bo sparse_map_bo = { .va = &sparse_map_va, .size = 0x10000 };
+   struct hk_buffer buf_sparse, buf_wrap, buf_zero;
+   init_test_buffer(&f.dev, &buf_sparse, UINT64_C(0x20000000), 0x1000);
+   buf_sparse.sparse_map = &sparse_map_bo;
+   init_test_buffer(&f.dev, &buf_wrap, UINT64_MAX - 0x100, 0x400);
+   init_test_buffer(&f.dev, &buf_zero, AGX_ZERO_PAGE_ADDRESS, 0x1000);
+
+   VkDescriptorBufferInfo bi_edge = {
+      .buffer = hk_buffer_to_handle(&buf_sparse), .offset = 0, .range = 0x1000,
+   };
+   hk_UpdateDescriptorSets(
+      dev, 1,
+      &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_b_h, .dstBinding = 1, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &bi_edge,
+      },
+      0, NULL);
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = ds_b;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(cs_fast.pass_merge_buf_reads_unsafe);
+
+   /* Clear slot 2 back to normal SSBO before checking wrap/zero on slot 0. */
+   hk_UpdateDescriptorSets(
+      dev, 1,
+      &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_b_h, .dstBinding = 1, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = &bi_ssbo[0],
+      },
+      0, NULL);
+
+   bi_edge.buffer = hk_buffer_to_handle(&buf_wrap);
+   bi_edge.range = 0x400;
+   hk_UpdateDescriptorSets(
+      dev, 1,
+      &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_b_h, .dstBinding = 0, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_edge,
+      },
+      0, NULL);
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(cs_fast.pass_merge_buf_reads_unsafe);
+
+   bi_edge.buffer = hk_buffer_to_handle(&buf_zero);
+   bi_edge.range = 0x1000;
+   hk_UpdateDescriptorSets(
+      dev, 1,
+      &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_b_h, .dstBinding = 0, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_edge,
+      },
+      0, NULL);
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   f.cmd.state.gfx.descriptors.dynbuf_valid_mask = BITFIELD_BIT(0);
+   f.cmd.state.gfx.descriptors.dynamic_buffer_end = 2;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(!cs_fast.pass_merge_buf_reads_unsafe &&
+         cs_fast.pass_merge_buf_read_count == 3);
+
+   /* AGX2 (G14G) layout summary matches unready fallback cleanly. */
+   f.pdev.dev.chip = AGX_CHIP_G14G;
+   f.dev.dev.chip = AGX_CHIP_G14G;
+   struct hk_descriptor_set_layout *l_agx2 =
+      make_test_layout(&f.dev, 0, b_trk, 3, NULL);
+   VkDescriptorSetLayout lh_agx2 = hk_descriptor_set_layout_to_handle(l_agx2);
+   VkDescriptorSet ds_agx2_h = VK_NULL_HANDLE;
+   CHECK(hk_AllocateDescriptorSets(
+            dev,
+            &(VkDescriptorSetAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = pool_h, .descriptorSetCount = 1,
+               .pSetLayouts = &lh_agx2,
+            },
+            &ds_agx2_h) == VK_SUCCESS);
+   struct hk_descriptor_set *ds_agx2 = hk_descriptor_set_from_handle(ds_agx2_h);
+   VkWriteDescriptorSet w_agx2[2] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds_agx2_h, .dstBinding = 0, .dstArrayElement = 0,
+        .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .pBufferInfo = bi_ubo },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = ds_agx2_h, .dstBinding = 1, .dstArrayElement = 0,
+        .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = bi_ssbo },
+   };
+   hk_UpdateDescriptorSets(dev, 2, w_agx2, 0, NULL);
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&cs_slow, 0, sizeof(cs_slow));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = ds_agx2;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   l_agx2->pass_merge_gfx_buf_ready = false;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_slow, false);
+   l_agx2->pass_merge_gfx_buf_ready = true;
+   CHECK(!cs_fast.pass_merge_buf_reads_unsafe &&
+         !cs_slow.pass_merge_buf_reads_unsafe &&
+         cs_fast.pass_merge_buf_read_count == 4 &&
+         cs_fast.pass_merge_buf_read_count == cs_slow.pass_merge_buf_read_count &&
+         memcmp(cs_fast.pass_merge_buf_reads, cs_slow.pass_merge_buf_reads,
+                4 * sizeof(cs_fast.pass_merge_buf_reads[0])) == 0);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_agx2->vk);
+   f.pdev.dev.chip = AGX_CHIP_G17P;
+   f.dev.dev.chip = AGX_CHIP_G17P;
+
+   /* 2d. Contrasting >8 static UBO layout (12 UBOs) scans all bindings. */
+   VkDescriptorSetLayoutBinding b_12[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      b_12[i] = (VkDescriptorSetLayoutBinding){
+         .binding = i, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+   }
+   struct hk_descriptor_set_layout *l_12 =
+      make_test_layout(&f.dev, 0, b_12, 12, NULL);
+   CHECK(l_12->pass_merge_gfx_buf_ready && !l_12->pass_merge_gfx_buf_unsafe &&
+         l_12->pass_merge_gfx_static_buf_count == 12 &&
+         l_12->pass_merge_gfx_static_buf_binding_mask == 0xfffu);
+   VkDescriptorSetLayout lh_12 = hk_descriptor_set_layout_to_handle(l_12);
+   VkDescriptorSet ds_12_h;
+   CHECK(hk_AllocateDescriptorSets(
+            dev,
+            &(VkDescriptorSetAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = pool_h, .descriptorSetCount = 1,
+               .pSetLayouts = &lh_12,
+            },
+            &ds_12_h) == VK_SUCCESS);
+   struct hk_descriptor_set *ds_12 = hk_descriptor_set_from_handle(ds_12_h);
+   struct hk_buffer bufs12[12];
+   VkDescriptorBufferInfo bi12[12];
+   VkWriteDescriptorSet w12[12];
+   for (unsigned i = 0; i < 12; ++i) {
+      init_test_buffer(&f.dev, &bufs12[i], UINT64_C(0x10000000) + i * 0x4000,
+                       0x1000);
+      bi12[i] = (VkDescriptorBufferInfo){
+         .buffer = hk_buffer_to_handle(&bufs12[i]), .offset = 0, .range = 0x1000,
+      };
+      w12[i] = (VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_12_h, .dstBinding = i, .dstArrayElement = 0,
+         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi12[i],
+      };
+   }
+   hk_UpdateDescriptorSets(dev, 12, w12, 0, NULL);
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = ds_12;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(!cs_fast.pass_merge_buf_reads_unsafe &&
+         cs_fast.pass_merge_buf_read_count == 12);
+   check_pass_merge_buf_reads_invariants(&cs_fast);
+
+   /* 2e. Unsafe layout cases: UAB, VARIABLE_COUNT, texel buffer -> fail closed. */
+   const VkDescriptorBindingFlags uab_bf =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+   VkDescriptorSetLayoutBinding b_uab = {
+      .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct hk_descriptor_set_layout *l_uab = make_test_layout(
+      &f.dev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      &b_uab, 1, &uab_bf);
+   CHECK(l_uab->pass_merge_gfx_buf_ready && l_uab->pass_merge_gfx_buf_unsafe &&
+         l_uab->pass_merge_gfx_static_buf_binding_mask == 0);
+
+   VkDescriptorSetLayoutBinding b_tb = {
+      .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct hk_descriptor_set_layout *l_tb =
+      make_test_layout(&f.dev, 0, &b_tb, 1, NULL);
+   CHECK(l_tb->pass_merge_gfx_buf_ready && l_tb->pass_merge_gfx_buf_unsafe);
+
+   /* 2f. Synthetic zero-initialized layout (pass_merge_gfx_buf_ready == false)
+    *     takes fallback path and still records buffer range accurately. */
+   struct {
+      struct hk_descriptor_set_layout base;
+      struct hk_descriptor_set_binding_layout b[1];
+   } synth_layout;
+   memset(&synth_layout, 0, sizeof(synth_layout));
+   synth_layout.base.descriptor_generation =
+      agx_chip_descriptor_generation(AGX_CHIP_G17P);
+   synth_layout.base.binding_count = 1;
+   synth_layout.base.non_variable_descriptor_buffer_size =
+      sizeof(struct hk_buffer_address);
+   synth_layout.b[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_buffer_address),
+   };
+   struct hk_buffer_address raw_desc = {
+      .base_addr = UINT64_C(0x42000000), .size = 0x800,
+   };
+   struct hk_descriptor_set synth_set = {
+      .layout = &synth_layout.base,
+      .mapped_ptr = &raw_desc,
+      .size = sizeof(raw_desc),
+   };
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = &synth_set;
+   f.cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(!cs_fast.pass_merge_buf_reads_unsafe &&
+         cs_fast.pass_merge_buf_read_count == 1 &&
+         cs_fast.pass_merge_buf_reads[0].lo == UINT64_C(0x42000000) &&
+         cs_fast.pass_merge_buf_reads[0].hi == UINT64_C(0x42000800));
+
+   /* 2g. Cross-set descriptor budget (> HK_XFER_MAX_DESCRIPTORS) fails closed. */
+   VkDescriptorSetLayoutBinding b_big = {
+      .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 600, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct hk_descriptor_set_layout *l_big =
+      make_test_layout(&f.dev, 0, &b_big, 1, NULL);
+   CHECK(l_big->pass_merge_gfx_buf_ready && !l_big->pass_merge_gfx_buf_unsafe &&
+         l_big->pass_merge_gfx_buf_count == 600);
+   struct hk_descriptor_set big_s0 = { .layout = l_big };
+   struct hk_descriptor_set big_s1 = { .layout = l_big };
+   memset(&cs_fast, 0, sizeof(cs_fast));
+   memset(&f.cmd.state.gfx.descriptors, 0, sizeof(f.cmd.state.gfx.descriptors));
+   f.cmd.state.gfx.descriptors.sets[0] = &big_s0;
+   f.cmd.state.gfx.descriptors.sets[1] = &big_s1;
+   f.cmd.state.gfx.descriptors.bound_sets_mask =
+      BITFIELD_BIT(0) | BITFIELD_BIT(1);
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs_fast, false);
+   CHECK(cs_fast.pass_merge_buf_reads_unsafe);
+
+   pool->bo = NULL;
+   pool->mapped_ptr = NULL;
+   hk_DestroyDescriptorPool(dev, pool_h, NULL);
+   free(pool_mem);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_tex->vk);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_trk->vk);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_12->vk);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_uab->vk);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_tb->vk);
+   vk_descriptor_set_layout_unref(&f.dev.vk, &l_big->vk);
+   free(vs_api);
+   free(fs_api);
+   printf("PASS test_pass_merge_buf_reads_fast_and_adversarial\n");
+}
+
 int
 main(void)
 {
@@ -1223,5 +1954,6 @@ main(void)
    test_fast_link_l2_and_ordered_hazard_and_pass_merge();
    test_pass_merge_buf_reads_and_seen_sets();
    test_copy_small_inline_simd();
+   test_pass_merge_buf_reads_fast_and_adversarial();
    return 0;
 }

@@ -18,6 +18,10 @@ struct hk_physical_device;
 struct hk_sampler;
 struct vk_pipeline_layout;
 
+/* Max graphics buffer descriptors scanned per draw for pass-merge hoisting
+ * (matches HK_XFER_MAX_DESCRIPTORS in hk_cmd_draw.c). */
+#define HK_PASS_MERGE_MAX_BUF_DESCRIPTORS 1024
+
 struct hk_descriptor_set_binding_layout {
    /* The type of the descriptors in this binding */
    VkDescriptorType type;
@@ -112,6 +116,18 @@ struct hk_descriptor_set_layout {
     * standalone deferred FLOAT_OPAQUE_BLACK samplers). Combined deferred
     * samplers are checked per-write against view->is_rgba4. */
    uint8_t immutable_border_sampler_flags;
+
+   /* Precomputed graphics buffer-read summary for pass-merge copy hoisting
+    * (hk_note_pass_merge_buf_reads_slow()).
+    * pass_merge_gfx_buf_ready distinguishes real layouts from synthetic
+    * zero-initialized test layouts (which fall back to a binding walk). */
+   bool pass_merge_gfx_buf_ready;
+   bool pass_merge_gfx_buf_unsafe;
+   uint8_t pass_merge_gfx_dynbuf_end;
+   uint16_t pass_merge_gfx_buf_count;
+   uint16_t pass_merge_gfx_static_buf_count;
+   uint64_t pass_merge_gfx_static_buf_binding_mask;
+   uint64_t pass_merge_gfx_dynbuf_mask;
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */

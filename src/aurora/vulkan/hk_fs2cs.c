@@ -3115,11 +3115,15 @@ hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             reads->bloom = UINT64_MAX;
             return;
          }
+         /* Load view bloom (acquire) before gfx_att_img_count (acquire) to pair
+          * with hk_vs_img_accum_commit() / hk_copy_descriptor_sets(), which
+          * publish gfx_att_imgs/count before release-ORing gfx_img_view_bloom. */
+         const uint64_t bloom =
+            __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_ACQUIRE);
          const uint8_t count =
             __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
-         fs2cs_reads_add(
-            reads, __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED),
-            set->gfx_att_imgs, count, ARRAY_SIZE(set->gfx_att_imgs));
+         fs2cs_reads_add(reads, bloom, set->gfx_att_imgs, count,
+                         ARRAY_SIZE(set->gfx_att_imgs));
       }
    }
 }

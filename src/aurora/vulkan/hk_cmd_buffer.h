@@ -12704,7 +12704,7 @@ hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
        set->layout->has_uab_gfx_images ||
        __atomic_load_n(&set->gfx_img_view_unsafe, __ATOMIC_RELAXED))
       return true;
-   const uint64_t vb = __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_RELAXED);
+   const uint64_t vb = __atomic_load_n(&set->gfx_img_view_bloom, __ATOMIC_ACQUIRE);
    if ((vb & att_bloom) == 0)
       return false;
    const uint8_t sn = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);

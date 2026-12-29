@@ -18,6 +18,122 @@
 #include "util/cache_ops.h"
 #include "vk_pipeline_layout.h"
 
+static void
+hk_descriptor_set_layout_init_pass_merge_gfx_buf(
+   struct hk_descriptor_set_layout *layout)
+{
+   layout->pass_merge_gfx_buf_ready = true;
+   layout->pass_merge_gfx_buf_unsafe = false;
+   layout->pass_merge_gfx_dynbuf_end = 0;
+   layout->pass_merge_gfx_buf_count = 0;
+   layout->pass_merge_gfx_static_buf_count = 0;
+   layout->pass_merge_gfx_static_buf_binding_mask = 0;
+   layout->pass_merge_gfx_dynbuf_mask = 0;
+
+   if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation) &&
+       !hk_descriptor_generation_is_agx2(layout->descriptor_generation)) {
+      layout->pass_merge_gfx_buf_unsafe = true;
+      return;
+   }
+
+   static_assert(HK_MAX_DYNAMIC_BUFFERS <= 64,
+                 "pass_merge_gfx_dynbuf_mask requires <= 64 slots");
+   const VkDescriptorBindingFlags unsafe_flags =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+
+   uint32_t total_buf_count = 0;
+   uint32_t static_buf_count = 0;
+   uint64_t static_buf_binding_mask = 0;
+   bool static_mask_valid = true;
+   uint64_t dynbuf_mask = 0;
+   uint32_t dynbuf_end = 0;
+
+   for (uint32_t b = 0; b < layout->binding_count; ++b) {
+      const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
+      if (!(bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS))
+         continue;
+
+      switch (bl->type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         continue;
+
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+         if ((bl->flags & unsafe_flags) ||
+             bl->array_size >
+                HK_PASS_MERGE_MAX_BUF_DESCRIPTORS - total_buf_count) {
+            layout->pass_merge_gfx_buf_unsafe = true;
+            return;
+         }
+         total_buf_count += bl->array_size;
+         if (!bl->array_size)
+            continue;
+         const bool is_ssbo_64 =
+            bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+            bl->stride >= sizeof(struct hk_storage_buffer_address);
+         const size_t elem_sz = is_ssbo_64
+                                   ? sizeof(struct hk_storage_buffer_address)
+                                   : sizeof(struct hk_buffer_address);
+         if (bl->stride < elem_sz ||
+             bl->offset > layout->non_variable_descriptor_buffer_size ||
+             (uint64_t)(bl->array_size - 1) * bl->stride + elem_sz >
+                layout->non_variable_descriptor_buffer_size - bl->offset) {
+            layout->pass_merge_gfx_buf_unsafe = true;
+            return;
+         }
+         static_buf_count += bl->array_size;
+         if (b < 64)
+            static_buf_binding_mask |= BITFIELD64_BIT(b);
+         else
+            static_mask_valid = false;
+         break;
+      }
+
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+         if ((bl->flags & unsafe_flags) ||
+             bl->array_size >
+                HK_PASS_MERGE_MAX_BUF_DESCRIPTORS - total_buf_count) {
+            layout->pass_merge_gfx_buf_unsafe = true;
+            return;
+         }
+         total_buf_count += bl->array_size;
+         if (!bl->array_size)
+            continue;
+         const uint32_t end =
+            (uint32_t)bl->dynamic_buffer_index + bl->array_size;
+         if (end > HK_MAX_DYNAMIC_BUFFERS) {
+            layout->pass_merge_gfx_buf_unsafe = true;
+            return;
+         }
+         dynbuf_mask |= BITFIELD64_RANGE(bl->dynamic_buffer_index,
+                                         bl->array_size);
+         if (end > dynbuf_end)
+            dynbuf_end = end;
+         break;
+      }
+
+      default:
+         layout->pass_merge_gfx_buf_unsafe = true;
+         return;
+      }
+   }
+
+   layout->pass_merge_gfx_buf_count = (uint16_t)total_buf_count;
+   layout->pass_merge_gfx_static_buf_count = (uint16_t)static_buf_count;
+   layout->pass_merge_gfx_static_buf_binding_mask =
+      static_mask_valid ? static_buf_binding_mask : 0;
+   layout->pass_merge_gfx_dynbuf_mask = dynbuf_mask;
+   layout->pass_merge_gfx_dynbuf_end = (uint8_t)dynbuf_end;
+}
+
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
 {
@@ -781,6 +897,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->max_buffer_size = buffer_size + max_variable_size;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+   hk_descriptor_set_layout_init_pass_merge_gfx_buf(layout);
 
    if (unlikely(layout->has_minmax_immutable_sampler) &&
        (pCreateInfo->flags &
@@ -1252,6 +1369,7 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
          layout->has_compute_storage_backing = true;
    }
 
+   hk_descriptor_set_layout_init_pass_merge_gfx_buf(layout);
    hk_descriptor_set_layout_hash(layout);
    return layout;
 }

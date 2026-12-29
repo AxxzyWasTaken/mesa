@@ -252,8 +252,6 @@ struct hk_descriptor_set {
     * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs. */
    uint64_t uab_cs_img_bloom;
    uint64_t uab_cs_img_gen;
-   uint32_t uab_cs_img_writers;
-   bool uab_cs_img_unsafe;
 
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of
@@ -266,31 +264,15 @@ struct hk_descriptor_set {
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
    uint64_t gfx_img_alias_bloom;
+   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
+    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
+    * render attachments). */
+   uint64_t gfx_img_view_bloom;
    uint64_t cs_img_bloom;
    uint64_t cs_storage_img_bloom;
    uint64_t vs_img_alias_state;
    uint64_t gfx_img_alias_state;
    uint64_t cs_img_alias_state;
-   bool vs_img_unsafe;
-   bool gfx_img_unsafe;
-   bool gfx_img_alias_unsafe;
-   bool cs_img_unsafe;
-   bool cs_storage_img_unsafe;
-   /* Allocated element capacity of storage_backings for reuse across pool resets. */
-   uint32_t storage_backing_cap;
-   /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
-    * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
-    * render attachments). */
-   uint64_t gfx_img_view_bloom;
-   const struct vk_image *gfx_att_imgs[8];
-   uint8_t gfx_att_img_count;
-   bool gfx_img_view_unsafe;
-   /* True if the pool or layout permits update-after-bind / update-while-pending. */
-   bool update_after_bind;
-   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
-    * BO and cache maintenance ops are available, so descriptor writes evict
-    * written lines out of CPU L2 (dc civac) before GPU consumption. */
-   bool cpu_cached;
    /* Packed [start, end) byte span (start | ((uint64_t)end << 32)) of
     * CPU-cached set bytes zeroed or initialized with immutable samplers at
     * allocation time and deferred out of hk_AllocateDescriptorSets() so the
@@ -298,6 +280,29 @@ struct hk_descriptor_set {
     * dc civac pass (or vkCmdBindDescriptorSets() evicts them if never updated).
     * Zero when no deferred bytes remain. */
    uint64_t uncleaned_span;
+
+   /* Optional CPU provenance, for ordinary single-element storage bindings. */
+   struct hk_storage_backing *storage_backings;
+
+   uint64_t *dynamic_buffer_sizes;
+
+   /* Allocated element capacity of storage_backings for reuse across pool resets. */
+   uint32_t storage_backing_cap;
+   uint32_t uab_cs_img_writers;
+   bool uab_cs_img_unsafe;
+   bool vs_img_unsafe;
+   bool gfx_img_unsafe;
+   bool gfx_img_alias_unsafe;
+   bool gfx_img_view_unsafe;
+   bool cs_img_unsafe;
+   bool cs_storage_img_unsafe;
+   uint8_t gfx_att_img_count;
+   /* True if the pool or layout permits update-after-bind / update-while-pending. */
+   bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
@@ -313,10 +318,9 @@ struct hk_descriptor_set {
     * written, initialized, or copied into this set. */
    uint8_t border_sampler_flags;
 
-   /* Optional CPU provenance, for ordinary single-element storage bindings. */
-   struct hk_storage_backing *storage_backings;
-
-   uint64_t *dynamic_buffer_sizes;
+   /* Unzeroed tail on pool recycle: gfx_att_imgs[0..gfx_att_img_count) is
+    * guarded by gfx_att_img_count. */
+   const struct vk_image *gfx_att_imgs[8];
 
    struct hk_buffer_address dynamic_buffers[];
 };
