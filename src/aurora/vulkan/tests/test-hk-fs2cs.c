@@ -4964,24 +4964,29 @@ check_multidraw_and_multitri_deferral(void)
       }
    }
 
-   /* A blended quad on a tiny target stays a render on M5, and only there. One
-    * triangle, an opaque quad and a larger target are dispatches as before. A
-    * partial write mask reads the target like blending does. */
+   /* A blended quad on a tiny target stays a render on M5, and only there.
+    * G17P (Apple A18 Pro, M4 Pro, M4 Max) and earlier chips keep tiny blended
+    * and masked quads on fs2cs compute. One triangle, an opaque quad and a
+    * larger target (both sides of the 128x128 cutoff) are dispatches as
+    * before. A partial write mask reads the target like blending does. */
    static const struct {
       uint32_t w, h, count;
       bool blend, partial_mask, m5_render;
    } tiny[] = {
       {64, 64, 6, true, false, true},
       {128, 128, 6, true, false, true},
+      {256, 64, 6, true, false, true},
       {128, 128, 6, false, true, true},
       {128, 128, 9, true, false, true},
       {128, 129, 6, true, false, false},
+      {129, 128, 6, true, false, false},
       {256, 256, 6, true, false, false},
       {64, 64, 3, true, false, false},
       {128, 128, 6, false, false, false},
    };
    for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
       dev->dev.chip = chips[c];
+      const bool prefers_render = agx_chip_g17_m5(chips[c]);
       for (unsigned i = 0; i < ARRAY_SIZE(tiny); ++i) {
          const uint32_t w = tiny[i].w, h = tiny[i].h;
          img->vk.extent = (VkExtent3D){w, h, 1};
@@ -4992,15 +4997,617 @@ check_multidraw_and_multitri_deferral(void)
          dyn->cb.attachments[0].blend_enable = tiny[i].blend;
          dyn->cb.attachments[0].write_mask = tiny[i].partial_mask ? 0x7 : 0xf;
          cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
          cmd->state.fs2cs.draw_count = 0;
-         const bool deferred =
-            !tiny[i].m5_render || !agx_chip_g17_m5(chips[c]);
+         const bool deferred = !tiny[i].m5_render || !prefers_render;
          CHECK(hk_fs2cs_try_defer_draw(cmd, false, tiny[i].count, 1, 0, 0,
                                        0) == deferred);
-         /* A refused draw leaves nothing behind. */
+         /* A refused draw leaves nothing behind; non-M5 (including G17P) never
+          * marks tiny_blend_quad. */
          CHECK(cmd->state.fs2cs.pending == deferred);
+         CHECK(!cmd->state.fs2cs.tiny_blend_quad);
          CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
       }
+   }
+
+   /* Compute-sandwich guard for tiny blended quads on M5 (and explicit check
+    * that G17P keeps tiny blended/masked quads on fs2cs unconditionally):
+    * - On M5, open coalesceable CDM stream defers with tiny_blend_quad=true,
+    *   then hk_fs2cs_execute_pending() refuses when compute_follows is false.
+    * - On M5, pending subrect clear still refuses immediately even with open
+    *   CDM so clear_rect folds into background instead of deferring.
+    * - On M5, closed mergeable preceding CDM stream (e.g. layout-transition
+    *   metadata init right before the draw) also defers with
+    *   tiny_blend_quad=true, while non-mergeable CDM or VDM predecessors refuse
+    *   immediately.
+    * - On G17P, tiny blended/masked quads defer with tiny_blend_quad=false
+    *   regardless of predecessor stream (VDM, open CDM, closed CDM, or none)
+    *   and even with a pending subrect clear. */
+   {
+      struct hk_cs *prev_cs = calloc(1, sizeof(*prev_cs));
+      CHECK(prev_cs);
+      list_inithead(&cmd->control_streams);
+      list_addtail(&prev_cs->node, &cmd->control_streams);
+      list_addtail(&vdm_cs->node, &cmd->control_streams);
+
+      img->vk.extent = (VkExtent3D){64, 64, 1};
+      render->area = (VkRect2D){{0, 0}, {64, 64}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      dyn->cb.attachments[0].blend_enable = true;
+      dyn->cb.attachments[0].write_mask = 0xf;
+
+      /* G17P: never enters tiny_blend_quad guard; always defers on fs2cs. */
+      dev->dev.chip = AGX_CHIP_G17P;
+      for (unsigned mask_mode = 0; mask_mode < 2; ++mask_mode) {
+         dyn->cb.attachments[0].blend_enable = (mask_mode == 0);
+         dyn->cb.attachments[0].write_mask = (mask_mode == 0) ? 0xf : 0x7;
+
+         /* Preceding VDM render stream still defers without tiny_blend_quad. */
+         memset(prev_cs, 0, sizeof(*prev_cs));
+         list_inithead(&cmd->control_streams);
+         list_addtail(&prev_cs->node, &cmd->control_streams);
+         list_addtail(&vdm_cs->node, &cmd->control_streams);
+         prev_cs->type = HK_CS_VDM;
+         prev_cs->stats.cmds = 1;
+         cmd->current_cs.cs = NULL;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.pending_clear = false;
+         cmd->state.fs2cs.draw_count = 0;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && !cmd->state.fs2cs.tiny_blend_quad);
+
+         /* Open CDM stream also defers without tiny_blend_quad. */
+         prev_cs->type = HK_CS_CDM;
+         prev_cs->sync.kind = HK_SYNC_COMPUTE;
+         cmd->current_cs.cs = prev_cs;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && !cmd->state.fs2cs.tiny_blend_quad);
+
+         /* Pending subrect clear also fuses into fs2cs on G17P. */
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+         cmd->state.fs2cs.pending_clear = true;
+         cmd->state.fs2cs.pending_clear_from_begin_rendering = false;
+         cmd->state.fs2cs.pending_clear_x0 = 0;
+         cmd->state.fs2cs.pending_clear_y0 = 0;
+         cmd->state.fs2cs.pending_clear_x1 = 32;
+         cmd->state.fs2cs.pending_clear_y1 = 32;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && !cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending_clear = false;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+      }
+
+      dyn->cb.attachments[0].blend_enable = true;
+      dyn->cb.attachments[0].write_mask = 0xf;
+      const enum agx_chip guard_chips[] = {
+         AGX_CHIP_G17G,
+         AGX_CHIP_G17C,
+         AGX_CHIP_G17S,
+      };
+      for (unsigned c = 0; c < ARRAY_SIZE(guard_chips); ++c) {
+         dev->dev.chip = guard_chips[c];
+
+         /* Open coalesceable CDM stream -> defers with tiny_blend_quad=true. */
+         memset(prev_cs, 0, sizeof(*prev_cs));
+         list_inithead(&cmd->control_streams);
+         list_addtail(&prev_cs->node, &cmd->control_streams);
+         list_addtail(&vdm_cs->node, &cmd->control_streams);
+         prev_cs->type = HK_CS_CDM;
+         prev_cs->sync.kind = HK_SYNC_COMPUTE;
+         prev_cs->stats.cmds = 1;
+         cmd->current_cs.cs = prev_cs;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.pending_clear = false;
+         cmd->state.fs2cs.draw_count = 0;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending);
+         CHECK(cmd->state.fs2cs.tiny_blend_quad);
+
+         /* Without a following compute dispatch, execute_pending refuses early. */
+         cmd->state.fs2cs.compute_follows = false;
+         CHECK(!hk_fs2cs_execute_pending(cmd));
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         /* Pending subrect clear refuses immediately even with open CDM. */
+         cmd->state.fs2cs.pending_clear = true;
+         cmd->state.fs2cs.pending_clear_from_begin_rendering = false;
+         cmd->state.fs2cs.pending_clear_x0 = 0;
+         cmd->state.fs2cs.pending_clear_y0 = 0;
+         cmd->state.fs2cs.pending_clear_x1 = 32;
+         cmd->state.fs2cs.pending_clear_y1 = 32;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(!cmd->state.fs2cs.pending);
+         cmd->state.fs2cs.pending_clear = false;
+
+         /* Closed non-transition HK_SYNC_XFER refuses; brl_transition defers. */
+         cmd->current_cs.cs = NULL;
+         prev_cs->sync.kind = HK_SYNC_XFER;
+         prev_cs->sync.brl_transition = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(!cmd->state.fs2cs.pending);
+
+         prev_cs->sync.brl_transition = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         /* Closed mergeable HK_SYNC_COMPUTE stream defers. */
+         prev_cs->sync.brl_transition = false;
+         prev_cs->sync.kind = HK_SYNC_COMPUTE;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         /* Non-mergeable closed CDM (barrier split / no_merge / empty / batch
+          * cap / dual start timestamp / over attachment limit) refuses. */
+         prev_cs->cdm_barrier_split = true;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         prev_cs->cdm_barrier_split = false;
+         prev_cs->g17p_storage_no_merge = true;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         prev_cs->g17p_storage_no_merge = false;
+         prev_cs->stats.cmds = HK_FS2CS_MAX_COALESCED_BATCH;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         prev_cs->stats.cmds = 0;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         prev_cs->stats.cmds = 1;
+         prev_cs->timestamp.start.handle = 1;
+         vdm_cs->timestamp.start.handle = 2;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         prev_cs->timestamp.start.handle = 0;
+         vdm_cs->timestamp.start.handle = 0;
+
+         /* Pending lead timestamp / stamp copies / pending start timestamp
+          * inject a carrier CDM stream in hk_cmd_buffer_get_cs(cmd, true),
+          * breaking adjacency with closed prev_cs. */
+         cmd->sync.lead_ts.handle = 1;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->sync.lead_ts.handle = 0;
+
+         cmd->sync.stamp_copy_count = 1;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->sync.stamp_copy_count = 0;
+
+         cmd->sync.lead_ts_vdm = vdm_cs;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->sync.lead_ts_vdm = NULL;
+
+         cmd->sync.pending_start_ts.handle = 1;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->sync.pending_start_ts.handle = 0;
+
+         /* Direct sync-delay guard checks for closed-CDM merge (vdm->prior,
+          * dep_ta alignment with COMPUTE_TA_BARRIERS, internal sync dep,
+          * pending graphics req waiting on prev_cs, and another VDM waiting on
+          * prev_cs vs skipping vdm_cs itself). */
+         cmd->sync.in_pass = true;
+         vdm_cs->type = HK_CS_VDM;
+         prev_cs->sync.seq = 1;
+         vdm_cs->sync.seq = 2;
+         memset(&vdm_cs->sync.dep, 0, sizeof(vdm_cs->sync.dep));
+         memset(&vdm_cs->sync.dep_ta, 0, sizeof(vdm_cs->sync.dep_ta));
+         memset(&cmd->sync.req, 0, sizeof(cmd->sync.req));
+         memset(&cmd->sync.pass_req, 0, sizeof(cmd->sync.pass_req));
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = prev_cs;
+         CHECK(hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+
+         /* Uncovered prior VDM dependency blocks merge when !next_waits_on_cs,
+          * and is permitted when vdm_cs already waits on prev_cs. */
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = NULL;
+         vdm_cs->sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         CHECK(!hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = prev_cs;
+         CHECK(hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         /* dep_ta[CDM] waiting on prev_cs also establishes next_waits_on_cs. */
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = NULL;
+         vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut = prev_cs;
+         CHECK(hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut = NULL;
+         vdm_cs->sync.dep[HK_SYNC_VDM].prior = 0;
+
+         /* With COMPUTE_TA_BARRIERS active, prev_cs->sync.dep_cdm_vdm_ta only
+          * covers TA completion, whereas hk_sync_replace_render_ex() promotes
+          * from->sync.dep_ta[VDM] into full dep[VDM]. Ensure the merge guard
+          * rejects when prev_cs lacks full dep[VDM] coverage, and that
+          * hk_sync_replace_render_ex() propagates from->sync.dep_ta intact. */
+         {
+            const uint64_t saved_features = dev->dev.params.features;
+            dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
+            struct hk_cs *earlier_vdm = calloc(1, sizeof(*earlier_vdm));
+            struct hk_cs *rep_cs = calloc(1, sizeof(*rep_cs));
+            CHECK(earlier_vdm && rep_cs);
+            earlier_vdm->type = HK_CS_VDM;
+            earlier_vdm->sync.seq = 1;
+            prev_cs->sync.seq = 2;
+            vdm_cs->sync.seq = 3;
+            list_inithead(&cmd->control_streams);
+            list_addtail(&earlier_vdm->node, &cmd->control_streams);
+            list_addtail(&prev_cs->node, &cmd->control_streams);
+            list_addtail(&vdm_cs->node, &cmd->control_streams);
+
+            prev_cs->sync.dep[HK_SYNC_VDM].cut = NULL;
+            prev_cs->sync.dep_cdm_vdm_ta.cut = earlier_vdm;
+            vdm_cs->sync.dep[HK_SYNC_VDM].cut = NULL;
+            vdm_cs->sync.dep_ta[HK_SYNC_VDM].cut = earlier_vdm;
+            CHECK(!hk_sync_can_merge_fs2cs_prev_cdm_ex(
+               cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+
+            prev_cs->sync.dep[HK_SYNC_VDM].cut = earlier_vdm;
+            CHECK(hk_sync_can_merge_fs2cs_prev_cdm_ex(
+               cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+
+            /* Verify hk_sync_replace_render_ex() propagates from->sync.dep_ta
+             * (both cuts and prior bits) onto the replacement CDM stream. */
+            rep_cs->type = HK_CS_CDM;
+            rep_cs->sync.kind = HK_SYNC_GFX;
+            rep_cs->sync.seq = 4;
+            vdm_cs->sync.dep_ta[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+            vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut = prev_cs;
+            vdm_cs->sync.dep_ta[HK_SYNC_CDM].prior = HK_SYNC_COMPUTE;
+            const struct list_head *before_rep = cmd->control_streams.prev;
+            list_addtail(&rep_cs->node, &cmd->control_streams);
+            hk_sync_replace_render_ex(cmd, vdm_cs, before_rep, 0, 0);
+            CHECK(rep_cs->sync.dep[HK_SYNC_VDM].cut == earlier_vdm);
+            CHECK((rep_cs->sync.dep[HK_SYNC_VDM].prior & HK_SYNC_GFX_MEM) != 0);
+            CHECK(rep_cs->sync.dep[HK_SYNC_CDM].cut == prev_cs);
+            CHECK((rep_cs->sync.dep[HK_SYNC_CDM].prior & HK_SYNC_COMPUTE) != 0);
+
+            /* Restore control_streams and sync fields for subsequent checks. */
+            list_del(&rep_cs->node);
+            list_del(&earlier_vdm->node);
+            free(rep_cs);
+            free(earlier_vdm);
+            prev_cs->sync.dep[HK_SYNC_VDM].cut = NULL;
+            prev_cs->sync.dep_cdm_vdm_ta.cut = NULL;
+            memset(&vdm_cs->sync.dep, 0, sizeof(vdm_cs->sync.dep));
+            memset(&vdm_cs->sync.dep_ta, 0, sizeof(vdm_cs->sync.dep_ta));
+            prev_cs->sync.seq = 1;
+            vdm_cs->sync.seq = 2;
+            dev->dev.params.features = saved_features;
+         }
+
+         /* Active internal sync dependency is included in merge check. */
+         cmd->sync.internal_active = true;
+         cmd->sync.internal[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         CHECK(!hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         cmd->sync.internal[HK_SYNC_VDM].prior = 0;
+         cmd->sync.internal_active = false;
+
+         /* Pending graphics req waiting on prev_cs blocks merge when
+          * !next_waits_on_cs, and is permitted when vdm_cs waits on prev_cs. */
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = NULL;
+         cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut = prev_cs;
+         CHECK(!hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = prev_cs;
+         CHECK(hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         cmd->sync.req_vtx_indirect[HK_SYNC_CDM].cut = NULL;
+
+         /* Another VDM stream waiting on prev_cs blocks merge unconditionally. */
+         struct hk_cs *other_vdm = calloc(1, sizeof(*other_vdm));
+         CHECK(other_vdm != NULL);
+         other_vdm->type = HK_CS_VDM;
+         other_vdm->sync.seq = 3;
+         other_vdm->sync.dep[HK_SYNC_CDM].cut = prev_cs;
+         list_addtail(&other_vdm->node, &cmd->control_streams);
+         CHECK(!hk_sync_can_merge_fs2cs_prev_cdm_ex(
+            cmd, vdm_cs, prev_cs, HK_SYNC_GFX, 0, 0, false));
+         list_del(&other_vdm->node);
+         free(other_vdm);
+         vdm_cs->sync.dep[HK_SYNC_CDM].cut = NULL;
+
+         /* Preceding VDM render stream refuses immediately. */
+         prev_cs->type = HK_CS_VDM;
+         prev_cs->stats.cmds = 1;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+
+         /* Multidraw (draw_idx > 0) M5 guard checks:
+          * - Standalone opaque Draw 0 + tiny blended/masked Draw 1 stays on
+          *   fs2cs (matching upstream single-draw tiny-quad scope, without
+          *   marking tiny_blend_quad or triggering mid-pass Draw 0 replay).
+          * - Open/closed CDM sandwich with tiny blended Draw 0 + Draw 1 keeps
+          *   tiny_blend_quad=true, and trailing (!compute_follows) refuses at
+          *   execute_pending.
+          * - Capacity boundary HK_FS2CS_MAX_COALESCED_BATCH - 1 refuses at
+          *   Draw 1 (no late replay) when Draw 0 set tiny_blend_quad (both
+          *   blended + opaque and blended + blended), while MAX_COALESCED_BATCH
+          *   - 2 defers both; opaque Draw 0 + blended Draw 1 defers normally.
+          * - Pending subrect clear refuses tiny blended Draw 0 and also guards
+          *   Draw 1 when tiny_blend_quad is already set.
+          * - Non-adjacent open CDM refuses tiny blended Draw 0 (and guards
+          *   Draw 1 when tiny_blend_quad is set), while opaque Draw 0 + tiny
+          *   blended Draw 1 stays deferred on fs2cs. */
+         dyn->cb.attachments[0].blend_enable = false;
+         dyn->cb.attachments[0].write_mask = 0xf;
+         cmd->current_cs.cs = NULL;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.pending && !cmd->state.fs2cs.tiny_blend_quad &&
+               cmd->state.fs2cs.multidraw_eligible);
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.draw_count == 2 &&
+               !cmd->state.fs2cs.tiny_blend_quad);
+         dyn->cb.attachments[0].blend_enable = false;
+         dyn->cb.attachments[0].write_mask = 0x7;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.draw_count == 3 &&
+               !cmd->state.fs2cs.tiny_blend_quad);
+         dyn->cb.attachments[0].write_mask = 0xf;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         for (unsigned closed = 0; closed < 2; ++closed) {
+            memset(prev_cs, 0, sizeof(*prev_cs));
+            list_inithead(&cmd->control_streams);
+            list_addtail(&prev_cs->node, &cmd->control_streams);
+            list_addtail(&vdm_cs->node, &cmd->control_streams);
+            prev_cs->type = HK_CS_CDM;
+            prev_cs->sync.kind = HK_SYNC_COMPUTE;
+            prev_cs->stats.cmds = 1;
+            cmd->current_cs.cs = closed ? NULL : prev_cs;
+
+            /* Tiny blended Draw 0 + opaque Draw 1 keeps tiny_blend_quad=true;
+             * trailing (!compute_follows) refuses at execute_pending. */
+            dyn->cb.attachments[0].blend_enable = true;
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.tiny_blend_quad);
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 2 &&
+                  cmd->state.fs2cs.tiny_blend_quad);
+            cmd->state.fs2cs.compute_follows = false;
+            CHECK(!hk_fs2cs_execute_pending(cmd));
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+
+            /* Opaque Draw 0 + tiny blended Draw 1 defers without setting
+             * tiny_blend_quad. */
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 2 &&
+                  !cmd->state.fs2cs.tiny_blend_quad);
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+
+            /* Boundary MAX_COALESCED_BATCH - 1: Draw 1 refuses immediately when
+             * Draw 0 set tiny_blend_quad (both blended -> opaque and blended ->
+             * blended), while opaque -> blended defers normally. */
+            prev_cs->stats.cmds = HK_FS2CS_MAX_COALESCED_BATCH - 1;
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 2 &&
+                  !cmd->state.fs2cs.tiny_blend_quad);
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.tiny_blend_quad);
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 1 &&
+                  cmd->state.fs2cs.tiny_blend_quad);
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+
+            /* Boundary MAX_COALESCED_BATCH - 2: both orders fit 2 draws. */
+            prev_cs->stats.cmds = HK_FS2CS_MAX_COALESCED_BATCH - 2;
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 2 &&
+                  !cmd->state.fs2cs.tiny_blend_quad);
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+
+            dyn->cb.attachments[0].blend_enable = true;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            dyn->cb.attachments[0].blend_enable = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+            CHECK(cmd->state.fs2cs.draw_count == 2 &&
+                  cmd->state.fs2cs.tiny_blend_quad);
+            cmd->state.fs2cs.pending = false;
+            cmd->state.fs2cs.tiny_blend_quad = false;
+            cmd->state.fs2cs.draw_count = 0;
+         }
+
+         /* Pending subrect clear refuses tiny blended Draw 0 (and guards Draw 1
+          * if tiny_blend_quad is already set), while opaque Draw 0 + tiny
+          * blended Draw 1 defers normally. */
+         prev_cs->stats.cmds = 1;
+         cmd->current_cs.cs = prev_cs;
+         cmd->state.fs2cs.pending_clear = true;
+         cmd->state.fs2cs.pending_clear_from_begin_rendering = false;
+         cmd->state.fs2cs.pending_clear_x0 = 0;
+         cmd->state.fs2cs.pending_clear_y0 = 0;
+         cmd->state.fs2cs.pending_clear_x1 = 32;
+         cmd->state.fs2cs.pending_clear_y1 = 32;
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         dyn->cb.attachments[0].blend_enable = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.draw_count == 2 &&
+               !cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending_clear = false;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         /* Defensive draw_idx > 0 guard: deferred tiny blended Draw 0 refuses
+          * Draw 1 if pending_clear is set. */
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending_clear = true;
+         dyn->cb.attachments[0].blend_enable = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->state.fs2cs.pending_clear = false;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         /* Non-adjacent open CDM refuses tiny blended Draw 0 (and Draw 1 when
+          * tiny_blend_quad is already set), while opaque Draw 0 + tiny blended
+          * Draw 1 defers normally. */
+         struct hk_cs *mid_cs = calloc(1, sizeof(*mid_cs));
+         CHECK(mid_cs != NULL);
+         mid_cs->type = HK_CS_VDM;
+         list_inithead(&cmd->control_streams);
+         list_addtail(&prev_cs->node, &cmd->control_streams);
+         list_addtail(&mid_cs->node, &cmd->control_streams);
+         list_addtail(&vdm_cs->node, &cmd->control_streams);
+         cmd->current_cs.cs = prev_cs;
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         dyn->cb.attachments[0].blend_enable = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.draw_count == 2 &&
+               !cmd->state.fs2cs.tiny_blend_quad);
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+
+         list_del(&mid_cs->node);
+         dyn->cb.attachments[0].blend_enable = true;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         CHECK(cmd->state.fs2cs.tiny_blend_quad);
+         list_add(&mid_cs->node, &prev_cs->node);
+         dyn->cb.attachments[0].blend_enable = false;
+         CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.tiny_blend_quad = false;
+         cmd->state.fs2cs.draw_count = 0;
+         list_del(&mid_cs->node);
+         free(mid_cs);
+         dyn->cb.attachments[0].blend_enable = true;
+      }
+
+      /* Attachment-hint headroom & AGX3D launch capacity checks for
+       * hk_fs2cs_prev_mergeable_cdm() on chips where
+       * agx_chip_uses_attachment_hints() is true (G17P, G18G). */
+      const enum agx_chip att_hint_chips[] = {
+         AGX_CHIP_G17P,
+         AGX_CHIP_G18G,
+      };
+      for (unsigned c = 0; c < ARRAY_SIZE(att_hint_chips); ++c) {
+         dev->dev.chip = att_hint_chips[c];
+         CHECK(agx_chip_uses_attachment_hints(dev->dev.chip));
+         const uint32_t saved_max_att = dev->dev.params.max_attachments;
+         dev->dev.params.max_attachments = 2;
+
+         memset(prev_cs, 0, sizeof(*prev_cs));
+         list_inithead(&cmd->control_streams);
+         list_addtail(&prev_cs->node, &cmd->control_streams);
+         list_addtail(&vdm_cs->node, &cmd->control_streams);
+         prev_cs->type = HK_CS_CDM;
+         prev_cs->sync.kind = HK_SYNC_COMPUTE;
+         prev_cs->stats.cmds = 1;
+         cmd->current_cs.cs = NULL;
+
+         prev_cs->compute_attachments.count = 2;
+         prev_cs->compute_attachments.list[0] =
+            (struct drm_asahi_attachment){.pointer = 0x1000, .size = 0x1000};
+         prev_cs->compute_attachments.list[1] =
+            (struct drm_asahi_attachment){.pointer = 0x3000, .size = 0x1000};
+
+         /* Distinct color RT span exceeds att_limit -> refuses. */
+         img->planes[0].addr = 0x5000;
+         img->planes[0].layout.size_B = 0x1000;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+
+         /* Matching existing color RT span fits within att_limit -> accepts. */
+         img->planes[0].addr = 0x1000;
+         CHECK(hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false) == prev_cs);
+
+         /* Stencil span pushing distinct count over att_limit -> refuses. */
+         struct hk_image *simg = calloc(1, sizeof(*simg));
+         struct hk_image_view *siview = calloc(1, sizeof(*siview));
+         CHECK(simg && siview);
+         simg->vk.format = VK_FORMAT_S8_UINT;
+         simg->planes[0].addr = 0x7000;
+         simg->planes[0].layout.size_B = 0x1000;
+         siview->vk.image = &simg->vk;
+         render->stencil_att.iview = siview;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, true));
+         simg->planes[0].addr = 0x3000;
+         CHECK(hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, true) == prev_cs);
+         render->stencil_att.iview = NULL;
+         free(siview);
+         free(simg);
+
+         /* Unknown (addr == 0) RT reserves 1 slot against att_limit. */
+         img->planes[0].addr = 0;
+         img->planes[0].layout.size_B = 0;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         prev_cs->compute_attachments.count = 1;
+         CHECK(hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false) == prev_cs);
+
+         /* Overflowed attachment set refuses even when count < att_limit. */
+         prev_cs->compute_attachments.overflowed = true;
+         CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false));
+         prev_cs->compute_attachments.overflowed = false;
+
+         /* G18G launch budget boundary accounts for draw_count. */
+         if (agx_chip_is_agx3d(dev->dev.chip)) {
+            prev_cs->stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
+            CHECK(hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 1, false) ==
+                  prev_cs);
+            CHECK(!hk_fs2cs_prev_mergeable_cdm(cmd, vdm_cs, 2, false));
+         }
+
+         prev_cs->compute_attachments.count = 0;
+         dev->dev.params.max_attachments = saved_max_att;
+      }
+
+      cmd->current_cs.cs = NULL;
+      free(prev_cs);
    }
 
    free(cmd->state.fs2cs.multidraw);

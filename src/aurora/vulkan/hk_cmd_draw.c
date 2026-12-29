@@ -1582,11 +1582,32 @@ hk_g17p_bg_eot_dev_insert(struct hk_g17p_bg_eot_dev_cache *dc,
    return e;
 }
 
+/* The part of an attachment that a background program clears instead of
+ * loading (agx_bg_eot_key::clear_rect), as its uniforms hold it. */
+struct hk_bg_clear_rect {
+   VkClearColorValue color;
+   uint32_t x, y, width, height;
+};
+static_assert(sizeof(struct hk_bg_clear_rect) ==
+                 2 * (AGX_BG_CLEAR_RECT_PUSH_HALFS -
+                      AGX_BG_CLEAR_RECT_COLOR_HALF) &&
+              offsetof(struct hk_bg_clear_rect, x) ==
+                 2 * (AGX_BG_CLEAR_RECT_HALF - AGX_BG_CLEAR_RECT_COLOR_HALF),
+              "uniform layout");
+static_assert(AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS ==
+                 AGX_BG_CLEAR_RECT_PUSH_HALFS &&
+              AGX3_G17P_RT0_CLEAR_RECT_START_HALFS ==
+                 AGX_BG_CLEAR_RECT_COLOR_HALF,
+              "G17P clear-rect uniform ABI");
+
+/* clear_rect: NULL, or what a single-target key->clear_rect program clears. */
 static struct hk_bg_eot
 hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
                      struct agx_bg_eot_key *key,
                      const VkRenderingInfo *info, bool store,
-                     bool partial_render, struct hk_g17p_bg_eot_dev_cache *dc,
+                     bool partial_render,
+                     const struct hk_bg_clear_rect *clear_rect,
+                     struct hk_g17p_bg_eot_dev_cache *dc,
                      bool *in_device)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -1599,6 +1620,10 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
    if (agx_tilebuffer_spills(&key->tib) ||
        mrt == AGX_G17P_MRT_MIXED ||
        !hk_g17p_bg_eot_ops_uniform(key)) {
+      if (clear_rect) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return (struct hk_bg_eot){0};
+      }
       return hk_build_g17p_mixed_bg_eot(cmd, key, info, store, partial_render,
                                         dc, in_device);
    }
@@ -1801,6 +1826,17 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
          : wboit_mrt && dual_mrt_active
             ? AGX3_G17P_WBOIT_MRT_CLEAR_PUSH_HALFS
             : AGX3_G17P_RT0_CLEAR_PUSH_HALFS;
+   key->clear_rect = clear_rect != NULL;
+   if (clear_rect) {
+      if (store || op != AGX_BG_LOAD || active_count != 1 ||
+          dual_mrt_active || multi_mrt_active || key->tib.nr_samples != 1 ||
+          key->tib.layered || key->raw32_load_mask ||
+          agx_tilebuffer_offset_B(&key->tib, 0)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return (struct hk_bg_eot){0};
+      }
+      key->reserved_preamble = AGX_BG_CLEAR_RECT_PUSH_HALFS;
+   }
 
    key->store_and_resolve &= store && op == AGX_EOT_STORE &&
                              attachment_count == 1 && !dual_mrt_active &&
@@ -1818,8 +1854,9 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       (store || (op == AGX_BG_EOT_NONE
                     ? shader->info.push_count == 0 && !shader->info.uses_txf
                  : agx3_g17p_rt0_bg_shader_resources_match(
-                      op == AGX_BG_CLEAR ? AGX3_G17P_RT0_BG_CLEAR
-                                         : AGX3_G17P_RT0_BG_RELOAD,
+                      clear_rect           ? AGX3_G17P_RT0_BG_CLEAR_RECT
+                      : op == AGX_BG_CLEAR ? AGX3_G17P_RT0_BG_CLEAR
+                                           : AGX3_G17P_RT0_BG_RELOAD,
                       shader->info.push_count, shader->info.uses_txf)));
    if (!hk_g17p_bg_eot_shader_supported(shader) || !shader_resources_match) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
@@ -1850,6 +1887,9 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
             ? AGX_IOTO_G17P_WBOIT_MRT_CLEAR_PROGRAM_SIZE
             : AGX_IOTO_G17P_RT0_CLEAR_PROGRAM_SIZE;
       program_label = "G17P RT0 clear Ioto program";
+   } else if (clear_rect) {
+      program_capacity = AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE;
+      program_label = "G17P RT0 clear-rect Ioto program";
    } else {
       program_capacity = AGX_IOTO_G17P_RT0_RELOAD_PROGRAM_MAX_SIZE;
       program_label = "G17P RT0 reload Ioto program";
@@ -2121,9 +2161,11 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
          .nr_gprs = shader->info.nr_gprs,
          .staging_halfs = shader->info.agx3_staging_halfs,
          .clear_push_halfs = shader->info.push_count,
+         .clear_start_halfs = clear_rect ? AGX_BG_CLEAR_RECT_COLOR_HALF : 0,
          .staging_known = shader->info.agx3_staging_known,
-         .op = op == AGX_BG_CLEAR ? AGX3_G17P_RT0_BG_CLEAR
-                                  : AGX3_G17P_RT0_BG_RELOAD,
+         .op = clear_rect           ? AGX3_G17P_RT0_BG_CLEAR_RECT
+               : op == AGX_BG_CLEAR ? AGX3_G17P_RT0_BG_CLEAR
+                                    : AGX3_G17P_RT0_BG_RELOAD,
          .imageblock = {
             .sample_size_B = key->tib.sample_size_B,
             .nr_samples = key->tib.nr_samples,
@@ -2189,11 +2231,18 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
             return (struct hk_bg_eot){0};
          desc.texture_pointer_va = table;
          desc.sampler_pointer_va = table + sizeof(uint64_t);
+         if (clear_rect) {
+            desc.clear_value_va = hk_g17p_bg_eot_upload(
+               cmd, dc, clear_rect, sizeof(*clear_rect), 16);
+            if (!desc.clear_value_va)
+               return (struct hk_bg_eot){0};
+         }
       }
 
       struct agx3_g17p_rt0_bg_program program;
       if (!agx3_g17p_rt0_bg_program_generate(dev->dev.chip, &desc,
-                                             &program)) {
+                                             &program) ||
+          program.length > program_capacity) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return (struct hk_bg_eot){0};
       }
@@ -2207,6 +2256,8 @@ hk_build_g17p_bg_eot(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (!dc)
+      hk_cmd_buffer_retain_bo(cmd, shader->bo);
    const uint64_t published =
       hk_g17p_bg_eot_publish(cmd, dc, &program_reservation,
                              program_length);
@@ -3442,19 +3493,6 @@ unsupported:
    return (struct hk_bg_eot){0};
 }
 
-/* The part of an attachment that a background program clears instead of
- * loading (agx_bg_eot_key::clear_rect), as its uniforms hold it. */
-struct hk_bg_clear_rect {
-   VkClearColorValue color;
-   uint32_t x, y, width, height;
-};
-static_assert(sizeof(struct hk_bg_clear_rect) ==
-                 2 * (AGX_BG_CLEAR_RECT_PUSH_HALFS -
-                      AGX_BG_CLEAR_RECT_COLOR_HALF) &&
-              offsetof(struct hk_bg_clear_rect, x) ==
-                 2 * (AGX_BG_CLEAR_RECT_HALF - AGX_BG_CLEAR_RECT_COLOR_HALF),
-              "uniform layout");
-
 /* clear_rect: NULL, or what a single-target key->clear_rect program clears. */
 static struct hk_bg_eot
 hk_build_m5_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
@@ -4090,7 +4128,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                   ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                        NULL, dc, &in_device)
                   : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
-                                         dc, &in_device);
+                                         NULL, dc, &in_device);
                const bool built_direct_resolve =
                   render->g17p_direct_color_resolve;
                render->g17p_direct_color_resolve =
@@ -4125,7 +4163,7 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
             ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
                                  NULL, NULL, NULL)
             : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
-                                   NULL, NULL);
+                                   NULL, NULL, NULL);
       if (cache && program.usc && !vk_command_buffer_has_error(&cmd->vk)) {
          cache->program[variant] = program;
          cache->valid_variants |= BITFIELD_BIT(variant);
@@ -12632,6 +12670,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    assert(!cmd->state.fs2cs.end_held);
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.tiny_blend_quad = false;
    cmd->state.fs2cs.pending_clear = false;
    cmd->state.fs2cs.draw_count = 0;
    cmd->state.fs2cs.multidraw_eligible = false;
@@ -16685,7 +16724,7 @@ hk_fold_clear_rect_disabled(void)
 }
 
 /* Clear a rectangle of a small target in the background program of its pass,
- * just before the first draw of the pass, on M5.
+ * just before the first draw of the pass, on G17P and M5.
  *
  * hk_try_fold_clear_attachments() handles a clear of the whole target. This is
  * for a pass that keeps the pixels around the rectangle: its background still
@@ -16701,7 +16740,7 @@ hk_try_fold_clear_rect(struct hk_cmd_buffer *cmd, const VkClearAttachment *clear
                        const VkClearRect *clear_rect)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!agx_chip_g17_m5(dev->dev.chip) ||
+   if (!(agx_chip_g17_m5(dev->dev.chip) || dev->dev.chip == AGX_CHIP_G17P) ||
        unlikely(hk_fold_clear_rect_disabled()))
       return false;
 
@@ -16786,8 +16825,11 @@ hk_try_fold_clear_rect(struct hk_cmd_buffer *cmd, const VkClearAttachment *clear
    memset(&key, 0, sizeof(key));
    key.tib = render->tilebuffer;
    key.op[0] = AGX_BG_LOAD;
-   struct hk_bg_eot bg_main = hk_build_m5_bg_eot(
-      cmd, &key, &bg_info, false, false, &bg_rect, NULL, NULL);
+   struct hk_bg_eot bg_main = agx_chip_hal300_path(dev->dev.chip)
+      ? hk_build_m5_bg_eot(cmd, &key, &bg_info, false, false, &bg_rect, NULL,
+                           NULL)
+      : hk_build_g17p_bg_eot(cmd, &key, &bg_info, false, false, &bg_rect, NULL,
+                             NULL);
    if (vk_command_buffer_has_error(&cmd->vk) || !bg_main.usc) {
       /* There was no error before, and a drawn clear needs no such program. */
       if (cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT)
@@ -16808,10 +16850,12 @@ hk_try_fold_clear_rect(struct hk_cmd_buffer *cmd, const VkClearAttachment *clear
    cs->cr.bg.main = bg_main;
    cs->bg_clear_rect = true;
    cs->cclear = NULL;
-   cs->tile_resources.primary_bytes =
-      MAX2(cs->tile_resources.primary_bytes, bg_main.primary_storage_B);
-   cs->tile_resources.secondary_bytes =
-      MAX2(cs->tile_resources.secondary_bytes, bg_main.staging_storage_B);
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      cs->tile_resources.primary_bytes =
+         MAX2(cs->tile_resources.primary_bytes, bg_main.primary_storage_B);
+      cs->tile_resources.secondary_bytes =
+         MAX2(cs->tile_resources.secondary_bytes, bg_main.staging_storage_B);
+   }
 
    /* A tile of the rectangle that no draw touches has to be stored too. */
    render->empty_tiles_other = true;

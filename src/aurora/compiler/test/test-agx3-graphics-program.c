@@ -1425,6 +1425,48 @@ main(void)
    CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg,
                                             &bg_program));
 
+   /* Single-target clear-rect background: texture/sampler pointers at halves
+    * 0..7 and colour + rectangle at halves 8..23. */
+   uint64_t clear_rect_spec = 0;
+   CHECK(agx3_g17p_rt0_bg_resource_spec(
+      AGX_CHIP_G17P, AGX3_G17P_RT0_BG_CLEAR_RECT, &clear_rect_spec));
+   CHECK(clear_rect_spec == reload_spec);
+   CHECK(!agx3_g17p_rt0_bg_resource_spec(
+      AGX_CHIP_G17S, AGX3_G17P_RT0_BG_CLEAR_RECT, &clear_rect_spec));
+   CHECK(agx3_g17p_rt0_bg_shader_resources_match(
+      AGX3_G17P_RT0_BG_CLEAR_RECT, AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS, true));
+   CHECK(!agx3_g17p_rt0_bg_shader_resources_match(
+      AGX3_G17P_RT0_BG_CLEAR_RECT, AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS, false));
+   CHECK(!agx3_g17p_rt0_bg_shader_resources_match(
+      AGX3_G17P_RT0_BG_CLEAR_RECT, AGX3_G17P_RGBA8_MRT_CLEAR_PUSH_HALFS, true));
+   CHECK(!agx3_g17p_rt0_bg_shader_resources_match(
+      AGX3_G17P_RT0_BG_CLEAR_RECT, 0, true));
+
+   bg.op = AGX3_G17P_RT0_BG_CLEAR_RECT;
+   bg.texture_pointer_va = UINT64_C(0x4000020000);
+   bg.sampler_pointer_va = UINT64_C(0x4000020008);
+   bg.clear_value_va = UINT64_C(0x4000010000);
+   bg.clear_push_halfs = AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS;
+   bg.clear_start_halfs = AGX3_G17P_RT0_CLEAR_RECT_START_HALFS;
+   CHECK(agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+   CHECK(bg_program.length > 0 &&
+         bg_program.length <= AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE);
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17S, &bg, &bg_program));
+   bg.clear_start_halfs = 12;
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+   bg.clear_start_halfs = AGX3_G17P_RT0_CLEAR_RECT_START_HALFS;
+   bg.clear_push_halfs = AGX3_G17P_RGBA8_MRT_CLEAR_PUSH_HALFS;
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+   bg.clear_push_halfs = AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS;
+   bg.clear_value_va = 0;
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+   bg.clear_value_va = UINT64_C(0x4000010000);
+   bg.sampler_pointer_va = 0;
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+   bg.sampler_pointer_va = UINT64_C(0x4000020008);
+   bg.texture_pointer_va = 0;
+   CHECK(!agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &bg, &bg_program));
+
    struct agx3_g17p_rt0_eot_program_desc eot = {
       .program_va = UINT64_C(0x10000300000),
       .shader_va = UINT64_C(0x100004003c0),

@@ -8921,7 +8921,12 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
          break;
    }
    take_skip_fallback(cmd, first, from);
-   hk_sync_stream_wait(first, from->sync.dep);
+   struct hk_sync_dep merged[HK_SYNC_NUM_SQ] = {0};
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      dep_max(&merged[sq], &from->sync.dep[sq]);
+      dep_max(&merged[sq], &from->sync.dep_ta[sq]);
+   }
+   hk_sync_stream_wait(first, merged);
    if (st->pass_tile_first == from)
       st->pass_tile_first = first;
    if (st->pass_tile_last == from)
@@ -9088,6 +9093,108 @@ hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
    return hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, from, cs, read_bloom,
                                               cdm_ro_stages, false,
                                               overlaps_cs_out);
+}
+
+bool
+hk_sync_can_merge_fs2cs_prev_cdm_ex(struct hk_cmd_buffer *cmd,
+                                    const struct hk_cs *from,
+                                    const struct hk_cs *cs,
+                                    uint16_t stream_kinds, uint64_t read_bloom,
+                                    uint8_t cdm_ro_stages, bool reads_stencil)
+{
+   if (!hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, from, cs, read_bloom,
+                                            cdm_ro_stages, reads_stencil, NULL))
+      return false;
+
+   /* Verify the extra conditions hk_sync_merge_delays(cmd, cs, cdm_cs) will
+    * enforce when hk_cmd_buffer_merge_control_streams() tries to fuse the
+    * replacement CDM stream into cs.  Be strictly conservative about whether
+    * the replacement stream will depend on cs (true only when
+    * hk_sync_replace_render_ex() / hk_cmd_buffer_get_cs() is guaranteed to
+    * record a wait on cs). */
+   const struct hk_sync_state *st = &cmd->sync;
+   bool cdm_ro_blocked = false;
+   bool cdm_ro_overlaps_cs = false;
+   cdm_ro_img_reuse_check(cmd, cs, read_bloom, cdm_ro_stages, &cdm_ro_blocked,
+                          &cdm_ro_overlaps_cs);
+   if (cdm_ro_blocked)
+      return false;
+
+   struct hk_sync_dep merged_dep[HK_SYNC_NUM_SQ];
+   req_for_kinds(cmd, stream_kinds, merged_dep);
+   const bool stamp_or_qreset =
+      (stream_kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET)) != 0;
+   if (stamp_or_qreset)
+      dep_max(&merged_dep[HK_SYNC_VDM], &st->req_cdm_vdm_ta);
+   if (st->internal_active) {
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+         dep_max(&merged_dep[sq], &st->internal[sq]);
+   }
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      dep_max(&merged_dep[sq], &from->sync.dep[sq]);
+      dep_max(&merged_dep[sq], &from->sync.dep_ta[sq]);
+   }
+   struct hk_cs *tile_vdm =
+      hk_sync_later(st->pass_tile_wait[HK_SYNC_VDM],
+                    st->pass_tile_wait_frag[HK_SYNC_VDM]);
+   tile_vdm = hk_sync_later(tile_vdm, st->pass_att_wait);
+   tile_vdm = hk_sync_later(tile_vdm, from->sync.att_barrier_fallback);
+   if (tile_vdm) {
+      const struct hk_sync_dep v = {.cut = tile_vdm};
+      dep_max(&merged_dep[HK_SYNC_VDM], &v);
+   }
+   struct hk_cs *tile_cdm =
+      hk_sync_later(st->pass_tile_wait[HK_SYNC_CDM],
+                    st->pass_tile_wait_frag[HK_SYNC_CDM]);
+   if (tile_cdm) {
+      const struct hk_sync_dep c = {.cut = tile_cdm};
+      dep_max(&merged_dep[HK_SYNC_CDM], &c);
+   }
+
+   const bool next_waits_on_cs =
+      merged_dep[HK_SYNC_CDM].cut == cs || cdm_ro_overlaps_cs;
+   if (cdm_raise_delays_work(cmd, cs, &merged_dep[HK_SYNC_VDM],
+                             next_waits_on_cs) ||
+       (!stamp_or_qreset && (stream_kinds & HK_SYNC_COMPUTE) &&
+        cdm_ta_raise_delays_work(cmd, cs, &st->req_cdm_vdm_ta,
+                                 next_waits_on_cs)))
+      return false;
+
+   /* Mirror cdm_waited_by_render(cmd, cs, next_waits_on_cs), skipping `from`
+    * itself since FS2CS is replacing and removing that VDM stream. */
+   if (cs->stats.cmds && cdm_overlap_split_enabled(cmd)) {
+      list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+         if (it->type != HK_CS_VDM || it == from)
+            continue;
+         if (it->sync.dep[HK_SYNC_CDM].cut == cs ||
+             it->sync.dep_ta[HK_SYNC_CDM].cut == cs)
+            return false;
+      }
+
+      if (!next_waits_on_cs) {
+         const uint16_t gfx_kinds =
+            HK_SYNC_GFX | HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG |
+            HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB | HK_SYNC_GFX_VTX_UBO;
+         u_foreach_bit(k, gfx_kinds) {
+            if (st->req[k][HK_SYNC_CDM].cut == cs ||
+                (st->in_pass && st->pass_req[k][HK_SYNC_CDM].cut == cs))
+               return false;
+         }
+         if (st->req_vtx_indirect[HK_SYNC_CDM].cut == cs ||
+             (st->in_pass && st->pass_req_vtx_indirect[HK_SYNC_CDM].cut == cs))
+            return false;
+         for (unsigned i = 0; i < st->def_buf_barrier_count; ++i) {
+            if (st->def_buf_barriers[i].dep[HK_SYNC_CDM].cut == cs)
+               return false;
+         }
+         for (unsigned i = 0; i < st->cdm_ro_img_barrier_count; ++i) {
+            if (st->cdm_ro_img_barriers[i].cdm_cut == cs)
+               return false;
+         }
+      }
+   }
+
+   return true;
 }
 
 void

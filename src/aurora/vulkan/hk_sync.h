@@ -2375,6 +2375,13 @@ bool hk_sync_can_reuse_fs2cs_cs_bloom_ex(const struct hk_cmd_buffer *cmd,
                                          uint8_t cdm_ro_stages,
                                          bool reads_stencil,
                                          bool *overlaps_cs_out);
+bool hk_sync_can_merge_fs2cs_prev_cdm_ex(struct hk_cmd_buffer *cmd,
+                                         const struct hk_cs *from,
+                                         const struct hk_cs *cs,
+                                         uint16_t stream_kinds,
+                                         uint64_t read_bloom,
+                                         uint8_t cdm_ro_stages,
+                                         bool reads_stencil);
 bool hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
                                       const struct hk_cs *from,
                                       const struct hk_cs *cs,

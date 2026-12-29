@@ -2677,7 +2677,9 @@ test_g18g_rgba16f_nan_preserving_reload_and_zero_mask(void)
 static int
 test_m5_clear_rect_background(void)
 {
-   const enum agx_chip chips[] = {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+   };
    const enum pipe_format formats[] = {
       PIPE_FORMAT_R8G8B8A8_UNORM,    PIPE_FORMAT_R8G8B8A8_SRGB,
       PIPE_FORMAT_B8G8R8A8_UNORM,    PIPE_FORMAT_B8G8R8A8_SRGB,
@@ -2698,6 +2700,36 @@ test_m5_clear_rect_background(void)
                !part.info.scratch_size && !part.info.has_preamble &&
                !part.info.rodata.size_16 && part.info.uses_txf &&
                part.info.push_count == AGX_BG_CLEAR_RECT_PUSH_HALFS);
+         if (chips[c] == AGX_CHIP_G17P) {
+            CHECK(agx3_g17p_rt0_bg_shader_resources_match(
+               AGX3_G17P_RT0_BG_CLEAR_RECT, part.info.push_count,
+               part.info.uses_txf));
+            const struct agx3_g17p_rt0_bg_program_desc desc = {
+               .program_va = UINT64_C(0x10000100000),
+               .shader_va = UINT64_C(0x100002003c0) + part.info.main_offset,
+               .clear_value_va = UINT64_C(0x4000010000),
+               .texture_pointer_va = UINT64_C(0x4000020000),
+               .sampler_pointer_va = UINT64_C(0x4000020008),
+               .shader_binary_size = part.info.binary_size,
+               .scratch_size = part.info.scratch_size,
+               .nr_gprs = part.info.nr_gprs,
+               .staging_halfs = part.info.agx3_staging_halfs,
+               .clear_push_halfs = part.info.push_count,
+               .clear_start_halfs = AGX_BG_CLEAR_RECT_COLOR_HALF,
+               .staging_known = part.info.agx3_staging_known,
+               .op = AGX3_G17P_RT0_BG_CLEAR_RECT,
+               .imageblock = {
+                  .sample_size_B = bg.tib.sample_size_B,
+                  .nr_samples = bg.tib.nr_samples,
+                  .tile_size_px = bg.tib.tile_size,
+               },
+            };
+            struct agx3_g17p_rt0_bg_program prog = {0};
+            CHECK(agx3_g17p_rt0_bg_program_generate(AGX_CHIP_G17P, &desc,
+                                                    &prog));
+            CHECK(prog.length > 0 &&
+                  prog.length <= AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE);
+         }
          /* Without the rectangle it is the plain load, another program. */
          struct agx_bg_eot_key load = bg;
          load.clear_rect = false;

@@ -270,6 +270,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # M5 tiny blended quad refusal (with compute-sandwich coalescing guard),
+  # G17P tiny blended quad fs2cs retention, and G17P / M5 partial clear-rect
+  # GPU0/Ioto background folding.
+  foreach chip : ['g16g', 'g17p', 'g17s']
+    test(
+      'hk-' + chip + '-g17p-fs2cs',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_g17p_fs2cs_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The scissor of a draw in a viewport with an edge between two pixels.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
                   'g18g']

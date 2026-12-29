@@ -883,7 +883,10 @@ check_clear_rect_fold(enum agx_chip chip, VkFormat format)
       /* Only the first background changes. Those of a partial render and of a
        * continuation reload what the tiles stored. */
       CHECK(f.cs->cr.bg.main.usc && f.cs->cr.bg.main.usc != old_usc);
+      if (chip == AGX_CHIP_G17P)
+         CHECK(f.cs->cr.bg.main.rsrc_spec != 0);
       CHECK(render->cr.bg.main.usc == f.cs->cr.bg.main.usc);
+      CHECK(render->cr.bg.main.rsrc_spec == f.cs->cr.bg.main.rsrc_spec);
       CHECK(render->cr.bg.partial.usc == 0x2220000 &&
             f.cs->cr.bg.partial.usc == 0x2220000);
 
@@ -925,32 +928,44 @@ check_clear_rect_fold(enum agx_chip chip, VkFormat format)
    }
 }
 
-/* The rectangle is cut to the target. */
+/* The rectangle is cut to the target, including negative offsets and overflow. */
 static void
-check_clear_rect_clamp(void)
+check_clear_rect_clamp(enum agx_chip chip)
 {
-   struct clear_fold_fixture f;
-   fixture_init(&f, AGX_CHIP_G17S, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
-                VK_FORMAT_UNDEFINED, true);
-   const VkClearRect rect = {.rect = {{40, 50}, {UINT32_MAX, 100}},
-                             .layerCount = 1};
-   CHECK(hk_try_fold_clear_rect(f.cmd, &rect_clear, &rect));
-   const struct clear_rect_uniforms want = {
-      .color = {0.25f, 0.5f, 0.75f, 1.0f},
-      .rect = {40, 50, 24, 14},
+   static const struct {
+      VkRect2D in;
+      uint32_t want_rect[4];
+   } cases[] = {
+      {{{40, 50}, {UINT32_MAX, 100}}, {40, 50, 24, 14}},
+      {{{-8, -12}, {24, 30}}, {0, 0, 16, 18}},
+      {{{-4, 10}, {200, 100}}, {0, 10, 64, 54}},
+      {{{INT32_MIN, -100}, {UINT32_MAX, UINT32_MAX}}, {0, 0, 64, 64}},
    };
-   CHECK(uploaded(&f, &want));
-   fixture_destroy(&f);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct clear_fold_fixture f;
+      fixture_init(&f, chip, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
+                   VK_FORMAT_UNDEFINED, true);
+      const VkClearRect rect = {.rect = cases[i].in, .layerCount = 1};
+      CHECK(hk_try_fold_clear_rect(f.cmd, &rect_clear, &rect));
+      const struct clear_rect_uniforms want = {
+         .color = {0.25f, 0.5f, 0.75f, 1.0f},
+         .rect = {cases[i].want_rect[0], cases[i].want_rect[1],
+                  cases[i].want_rect[2], cases[i].want_rect[3]},
+      };
+      CHECK(uploaded(&f, &want));
+      fixture_destroy(&f);
+   }
 }
 
 /* Everything else leaves the pass as it was, for a drawn clear. */
 static void
-check_clear_rect_refusals(void)
+check_clear_rect_refusals(enum agx_chip base_chip)
 {
-   for (unsigned tc = 0; tc < 37; ++tc) {
-      const enum agx_chip chip = tc == 0   ? AGX_CHIP_G17P
+   for (unsigned tc = 0; tc < 40; ++tc) {
+      const enum agx_chip chip = tc == 0   ? AGX_CHIP_G16G
                                  : tc == 1 ? AGX_CHIP_G15S
-                                           : AGX_CHIP_G17S;
+                                           : base_chip;
       const VkFormat format =
          tc == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_SRGB;
       struct clear_fold_fixture f;
@@ -997,6 +1012,9 @@ check_clear_rect_refusals(void)
       case 34: rect.baseArrayLayer = 1; break;
       case 35: rect.rect.offset.x = 64; break;
       case 36: att.colorAttachment = 1; break;
+      case 37: rect.rect = (VkRect2D){{-20, -10}, {16, 10}}; break;
+      case 38: rect.rect = (VkRect2D){{-10, 0}, {10, 16}}; break;
+      case 39: rect.rect = (VkRect2D){{0, -16}, {16, 16}}; break;
       default: abort();
       }
 
@@ -1016,7 +1034,7 @@ check_clear_rect_refusals(void)
 
    /* A clear that begins the pass is a load op, not one of the pass. */
    struct clear_fold_fixture f;
-   fixture_init(&f, AGX_CHIP_G17S, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
+   fixture_init(&f, base_chip, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
                 VK_FORMAT_UNDEFINED, true);
    f.cmd->state.fs2cs.pending_clear = true;
    f.cmd->state.fs2cs.pending_clear_from_begin_rendering = true;
@@ -1042,11 +1060,19 @@ main(void)
    check_positive_secondary_contents();
    check_negative_fail_closed();
    check_subrect_clear_deferral();
+   check_clear_rect_fold(AGX_CHIP_G17P, VK_FORMAT_R8G8B8A8_SRGB);
+   check_clear_rect_fold(AGX_CHIP_G17P, VK_FORMAT_R8G8B8A8_UNORM);
+   check_clear_rect_fold(AGX_CHIP_G17P, VK_FORMAT_B8G8R8A8_UNORM);
+   check_clear_rect_fold(AGX_CHIP_G17P, VK_FORMAT_B8G8R8A8_SRGB);
+   check_clear_rect_fold(AGX_CHIP_G17P, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
    check_clear_rect_fold(AGX_CHIP_G17S, VK_FORMAT_R8G8B8A8_SRGB);
    check_clear_rect_fold(AGX_CHIP_G17S, VK_FORMAT_R8G8B8A8_UNORM);
+   check_clear_rect_fold(AGX_CHIP_G17S, VK_FORMAT_B8G8R8A8_SRGB);
    check_clear_rect_fold(AGX_CHIP_G17C, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-   check_clear_rect_clamp();
-   check_clear_rect_refusals();
+   check_clear_rect_clamp(AGX_CHIP_G17P);
+   check_clear_rect_clamp(AGX_CHIP_G17S);
+   check_clear_rect_refusals(AGX_CHIP_G17P);
+   check_clear_rect_refusals(AGX_CHIP_G17S);
    glsl_type_singleton_decref();
    puts("hk_clear_attachments_fold: all positive and fail-closed checks passed");
    return 0;

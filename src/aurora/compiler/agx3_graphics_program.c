@@ -1113,6 +1113,7 @@ agx3_g17p_rt0_bg_resource_spec(enum agx_chip chip,
    case AGX3_G17P_RT0_BG_CLEAR:
    case AGX3_G17P_RT0_BG_RELOAD:
    case AGX3_G17P_RT0_BG_CLEAR_RELOAD:
+   case AGX3_G17P_RT0_BG_CLEAR_RECT:
       pass_mask = (UINT64_C(1) << 17) - 1;
       break;
    case AGX3_G17P_RT0_BG_NONE:
@@ -1160,6 +1161,8 @@ agx3_g17p_rt0_bg_shader_resources_match(enum agx3_g17p_rt0_bg_op op,
               push_count == AGX3_G17P_QUAD_CLEAR_PUSH_HALFS ||
               agx3_g17p_wide_mrt_clear_push_halfs(push_count)) &&
              uses_txf;
+   case AGX3_G17P_RT0_BG_CLEAR_RECT:
+      return push_count == AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS && uses_txf;
    default:
       return false;
    }
@@ -1243,6 +1246,32 @@ agx3_g17p_rt0_bg_program_generate(
       };
       range_count = 3;
       break;
+   case AGX3_G17P_RT0_BG_CLEAR_RECT:
+      /* Texture and sampler pointers occupy halves 0..7; the clear colour
+       * and rectangle follow immediately at halves 8..23. */
+      if (!desc->clear_value_va || !desc->texture_pointer_va ||
+          !desc->sampler_pointer_va ||
+          desc->clear_push_halfs != AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS ||
+          desc->clear_start_halfs != AGX3_G17P_RT0_CLEAR_RECT_START_HALFS)
+         return false;
+      ranges[0] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 0,
+         .size_halfs = 4,
+         .address = desc->texture_pointer_va,
+      };
+      ranges[1] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 4,
+         .size_halfs = 4,
+         .address = desc->sampler_pointer_va,
+      };
+      ranges[2] = (struct agx3_ioto_uniform_range){
+         .start_halfs = AGX3_G17P_RT0_CLEAR_RECT_START_HALFS,
+         .size_halfs = AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS -
+                       AGX3_G17P_RT0_CLEAR_RECT_START_HALFS,
+         .address = desc->clear_value_va,
+      };
+      range_count = 3;
+      break;
    default:
       return false;
    }
@@ -1306,7 +1335,9 @@ agx3_g17p_rt0_bg_program_generate(
                ? AGX_IOTO_G17P_RGBA8_MRT_CLEAR_PROGRAM_SIZE
             : desc->clear_push_halfs == AGX3_G17P_WBOIT_MRT_CLEAR_PUSH_HALFS
                ? AGX_IOTO_G17P_WBOIT_MRT_CLEAR_PROGRAM_SIZE
-               : AGX_IOTO_G17P_RT0_CLEAR_PROGRAM_SIZE)))
+               : AGX_IOTO_G17P_RT0_CLEAR_PROGRAM_SIZE)) ||
+       (desc->op == AGX3_G17P_RT0_BG_CLEAR_RECT &&
+        written > AGX_IOTO_G17P_CLEAR_RELOAD_PROGRAM_MAX_SIZE))
       return false;
 
    staged.length = (uint16_t)written;

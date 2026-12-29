@@ -107,8 +107,10 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
 /* A blended quad on a tiny target has almost nothing to shade, so what counts is
  * the fixed time of a step. On M5 a chain of such steps, each reading what the
  * step before it wrote, takes about 15 us per step as dispatches with a flush
- * between them, at 64x64 and at 128x128 alike, and 9 to 12 us as renders. The
- * limit is the largest target that was measured. */
+ * between them, at 64x64 and at 128x128 alike, and 9 to 12 us as renders. On
+ * G17P (Apple A18 Pro, M4 Pro, M4 Max) compute dispatches remain 3x-9x faster
+ * than renders, so G17P stays on fs2cs compute. The limit is the largest target
+ * that was measured. */
 #define HK_FS2CS_TINY_BLEND_QUAD_MAX_PIXELS (128u * 128u)
 
 /* Whether a draw is faster as a render although a dispatch can do it. */
@@ -409,6 +411,13 @@ struct hk_fs2cs_pending {
    bool merge_follows;
    bool stream_follows;
    bool compute_follows;
+   /* Deferred Draw 0 matched hk_fs2cs_tiny_blend_quad_prefers_render() while a
+    * coalesceable compute stream was already open or a mergeable closed
+    * compute stream immediately preceded the render pass: keep it on compute
+    * only if it coalesces/merges with that stream and compute immediately
+    * follows, so we neither break a C->Q->C compute stream nor drag a trailing
+    * UI chain onto compute. */
+   bool tiny_blend_quad;
    /* The subpass that ended, if it was one of a render pass object. */
    struct vk_render_pass *held_render_pass;
    uint32_t held_subpass_idx;
@@ -842,6 +851,10 @@ bool hk_fs2cs_try_defer_clear(struct hk_cmd_buffer *cmd,
 bool hk_fs2cs_try_defer_begin_clear(struct hk_cmd_buffer *cmd,
                                     const VkClearAttachment *att,
                                     const VkClearRect *rect);
+struct hk_cs *hk_fs2cs_prev_mergeable_cdm(struct hk_cmd_buffer *cmd,
+                                          const struct hk_cs *vdm_cs,
+                                          uint32_t draw_count,
+                                          bool uses_stencil);
 bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t count, uint32_t instance_count,
                              uint32_t first, int32_t vertex_offset,

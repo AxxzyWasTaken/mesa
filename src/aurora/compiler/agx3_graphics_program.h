@@ -234,9 +234,13 @@ enum agx3_g17p_rt0_bg_op {
    AGX3_G17P_RT0_BG_NONE,
    /* Reload the leading targets and clear the rest. */
    AGX3_G17P_RT0_BG_CLEAR_RELOAD,
+   /* Reload a single target outside a rectangle and clear inside it. */
+   AGX3_G17P_RT0_BG_CLEAR_RECT,
 };
 
 #define AGX3_G17P_RT0_CLEAR_PUSH_HALFS 12u
+#define AGX3_G17P_RT0_CLEAR_RECT_START_HALFS 8u
+#define AGX3_G17P_RT0_CLEAR_RECT_PUSH_HALFS 24u
 #define AGX3_G17P_WBOIT_MRT_CLEAR_PUSH_HALFS 14u
 #define AGX3_G17P_R11G11B10_MRT_CLEAR_PUSH_HALFS 18u
 #define AGX3_G17P_RGBA8_MRT_CLEAR_PUSH_HALFS 20u
