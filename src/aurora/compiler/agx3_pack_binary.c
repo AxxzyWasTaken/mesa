@@ -8170,7 +8170,9 @@ agx3_translate_static_spill(const agx_instr *I, bool is_store, uint8_t slot,
  * keeps its cell live whenever another reload of any of its halves comes
  * later in the linearized program, or when it sits in a loop, whose next
  * iteration may read the cell again. Later stores are not taken as ending
- * the lifetime: on another path the value may still be read.
+ * the lifetime: on another path the value may still be read. Loads at computed
+ * offsets do not say which cell they read, so they keep every cell of the
+ * program's own scratch live. They cannot reach the spill slots above it.
  */
 static bool *
 agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
@@ -8208,11 +8210,15 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
    }
 
    uint32_t halves = 0;
+   bool indirect = false;
    for (unsigned i = 0; i < count; ++i) {
       const agx_instr *I = ordered[i];
-      if (I->op == AGX_OPCODE_STACK_LOAD &&
-          I->src[0].type == AGX_INDEX_IMMEDIATE)
+      if (I->op != AGX_OPCODE_STACK_LOAD)
+         continue;
+      if (I->src[0].type == AGX_INDEX_IMMEDIATE)
          halves = MAX2(halves, (I->src[0].value >> 1) + 2);
+      else
+         indirect = true;
    }
 
    BITSET_WORD *read_later =
@@ -8255,7 +8261,8 @@ agx3_static_reload_rereads(agx_context *ctx, agx_instr **ordered,
             reread |= BITSET_TEST(read_later, h);
             BITSET_SET(read_later, h);
          }
-         live[k] = reread;
+         /* An indirect load may read any cell below the spill slots. */
+         live[k] = reread || (indirect && first < ctx->spill_base_B / 2);
       }
    }
    assert(k == 0);

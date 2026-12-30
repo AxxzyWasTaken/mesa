@@ -6528,6 +6528,59 @@ TEST_F(AGX3PackBinary, StaticSpillReloadKeepsARereadCellLive)
    EXPECT_EQ(got, want);
 }
 
+TEST_F(AGX3PackBinary, StaticReloadKeepsCellsLiveForIndirectLoads)
+{
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
+   uint8_t bytes[AGX3_STATIC_SPILL_MAX_LENGTH], length = 0;
+
+   /* Byte 32 belongs to the program's own scratch, byte 64 to a spill slot. */
+   for (unsigned offset : {32u, 64u}) {
+      for (bool indirect : {false, true}) {
+         SCOPED_TRACE(offset);
+         SCOPED_TRACE(indirect);
+         agx_builder *b = builder(enc);
+         b->shader->spill_base_B = 64;
+         b->shader->scratch_size_B = 68;
+         agx_stack_store(b, agx_register(0, AGX_SIZE_32),
+                         agx_immediate(offset), AGX_FORMAT_I32, 1);
+         agx_stack_load_to(b, agx_register(2, AGX_SIZE_32),
+                           agx_immediate(offset), AGX_FORMAT_I32, 1);
+         if (indirect) {
+            agx_stack_load_to(b, agx_register(4, AGX_SIZE_32),
+                              agx_register(6, AGX_SIZE_32), AGX_FORMAT_I32, 1);
+         }
+         agx_stop(b);
+         const std::vector<uint8_t> got = pack(b);
+
+         /* The computed offset may be 32, so the reload before it must not
+          * end the lifetime of that cell. It cannot be 64. */
+         std::vector<uint8_t> want;
+         const struct agx3_static_spill_store_desc store = {
+            .tps_half = (uint16_t)(offset / 2), .src = 0,
+            .width = AGX3_MEM_W32, .slot = 1,
+         };
+         ASSERT_TRUE(
+            agx3_static_spill_encode_store(enc, &store, bytes, &length));
+         append(want, bytes, length);
+         const struct agx3_static_spill_load_desc load = {
+            .dest = 2,
+            .tps_half = (uint16_t)(offset / 2),
+            .width = AGX3_MEM_W32,
+            .slot = 2,
+            .slot_mirror = 2,
+            .wait_mask = 1,
+            .tps_live = indirect && offset == 32,
+         };
+         ASSERT_TRUE(agx3_static_spill_encode_load(enc, &load, bytes, &length));
+         append(want, bytes, length);
+
+         ASSERT_GE(got.size(), want.size());
+         EXPECT_EQ(std::vector<uint8_t>(got.begin(), got.begin() + want.size()),
+                   want);
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, VertexWithoutVaryingsIsABareEnd)
 {
    /* applegpu_g17p compiles `vertex void f(uint vid [[vertex_id]]) {}` to
