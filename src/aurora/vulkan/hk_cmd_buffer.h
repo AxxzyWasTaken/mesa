@@ -6767,16 +6767,30 @@ struct hk_copy_region {
    uint32_t size, wg_start;
 };
 
+struct hk_copy_interval {
+   uint64_t lo, hi;
+};
+
 /* The batch's regions and workgroups, and the bounds of the bytes they read
  * and write for the conflict check. overlap is set if the regions are those of
- * buffer copies the application recorded (hk_xfer_overlap_begin()). */
+ * buffer copies the application recorded (hk_xfer_overlap_begin()).
+ * dst_interval_count tracks the sorted, coalesced dst intervals stored
+ * immediately after cmd->copy_regions[HK_COPY_BATCH_REGIONS]. */
 struct hk_copy_batch {
    bool overlap;
    uint32_t count;
    uint32_t groups;
+   uint32_t dst_interval_count;
    uint64_t src_lo, src_hi;
    uint64_t dst_lo, dst_hi;
 };
+
+bool hk_copy_batch_fits(const struct hk_cmd_buffer *cmd,
+                        const struct hk_copy_batch *batch, uint64_t src,
+                        uint64_t dst, uint64_t size);
+void hk_copy_batch_append_unchecked(struct hk_cmd_buffer *cmd,
+                                    struct hk_copy_batch *batch, uint64_t src,
+                                    uint64_t dst, uint64_t size);
 
 /* The bytes a buffer copy, fill or update reads and writes. A range whose ends
  * are equal is empty. */

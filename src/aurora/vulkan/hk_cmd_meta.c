@@ -8732,9 +8732,87 @@ hk_ranges_overlap(uint64_t a, uint64_t b, uint64_t size_a, uint64_t size_b)
    return a < b + size_b && b < a + size_a;
 }
 
-/* A region whose bytes overlap the batch's bounds is checked against each
- * queued region while the batch holds at most this many; past it the
- * region starts a new batch, keeping the check's cost per region bounded. */
+/* Sorted, coalesced [lo, hi) dst intervals for the currently open copy batch
+ * live immediately after the region table in the same allocation so no extra
+ * pointer or teardown site is needed. */
+static inline struct hk_copy_interval *
+hk_copy_batch_dst_intervals(const struct hk_cmd_buffer *cmd)
+{
+   static_assert(sizeof(struct hk_copy_region) %
+                    alignof(struct hk_copy_interval) == 0,
+                 "hk_copy_interval must be aligned after hk_copy_region");
+   return (struct hk_copy_interval *)(cmd->copy_regions + HK_COPY_BATCH_REGIONS);
+}
+
+static inline bool
+hk_copy_intervals_overlap(const struct hk_copy_interval *ivs, uint32_t count,
+                          uint64_t lo, uint64_t hi)
+{
+   uint32_t l = 0, r = count;
+   while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1);
+      if (ivs[mid].hi <= lo)
+         l = mid + 1;
+      else
+         r = mid;
+   }
+   return l < count && ivs[l].lo < hi;
+}
+
+/* Insert [lo, hi) known to be disjoint from every interval in ivs[0..*count-1],
+ * keeping ivs sorted and coalescing touching neighbors. */
+static inline void
+hk_copy_intervals_insert_disjoint(struct hk_copy_interval *ivs,
+                                  uint32_t *count_io, uint64_t lo, uint64_t hi)
+{
+   uint32_t n = *count_io;
+   if (n > 0) {
+      if (lo == ivs[n - 1].hi) {
+         ivs[n - 1].hi = hi;
+         return;
+      }
+      if (lo > ivs[n - 1].hi) {
+         ivs[n] = (struct hk_copy_interval){.lo = lo, .hi = hi};
+         *count_io = n + 1;
+         return;
+      }
+   }
+
+   uint32_t l = 0, r = n;
+   while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1);
+      if (ivs[mid].hi <= lo)
+         l = mid + 1;
+      else
+         r = mid;
+   }
+
+   const bool merge_left = l > 0 && ivs[l - 1].hi == lo;
+   const bool merge_right = l < n && ivs[l].lo == hi;
+   if (merge_left && merge_right) {
+      ivs[l - 1].hi = ivs[l].hi;
+      if (l + 1 < n) {
+         memmove(&ivs[l], &ivs[l + 1],
+                 (n - l - 1) * sizeof(struct hk_copy_interval));
+      }
+      *count_io = n - 1;
+   } else if (merge_left) {
+      ivs[l - 1].hi = hi;
+   } else if (merge_right) {
+      ivs[l].lo = lo;
+   } else {
+      if (l < n) {
+         memmove(&ivs[l + 1], &ivs[l],
+                 (n - l) * sizeof(struct hk_copy_interval));
+      }
+      ivs[l] = (struct hk_copy_interval){.lo = lo, .hi = hi};
+      *count_io = n + 1;
+   }
+}
+
+/* A region whose dst overlaps the batch's src bounding box (WAR hazard) is
+ * checked against each queued src while the batch holds at most this many;
+ * past it the region starts a new batch, keeping WAR checks bounded. */
 #define HK_COPY_BATCH_SCAN 256
 
 /* The region writes bytes a queued region reads or writes, or reads bytes a
@@ -8744,12 +8822,24 @@ hk_copy_batch_conflicts(const struct hk_cmd_buffer *cmd,
                         const struct hk_copy_batch *batch, uint64_t src,
                         uint64_t dst, uint64_t size)
 {
-   if (!hk_ranges_overlap(dst, batch->dst_lo, size,
-                          batch->dst_hi - batch->dst_lo) &&
-       !hk_ranges_overlap(src, batch->dst_lo, size,
-                          batch->dst_hi - batch->dst_lo) &&
-       !hk_ranges_overlap(dst, batch->src_lo, size,
-                          batch->src_hi - batch->src_lo))
+   const uint64_t src_end = src + size;
+   const uint64_t dst_end = dst + size;
+   const bool dst_in_dst = dst < batch->dst_hi && batch->dst_lo < dst_end;
+   const bool src_in_dst = src < batch->dst_hi && batch->dst_lo < src_end;
+   const bool dst_in_src = dst < batch->src_hi && batch->src_lo < dst_end;
+
+   if (!dst_in_dst && !src_in_dst && !dst_in_src)
+      return false;
+
+   const struct hk_copy_interval *ivs = hk_copy_batch_dst_intervals(cmd);
+   if (dst_in_dst &&
+       hk_copy_intervals_overlap(ivs, batch->dst_interval_count, dst, dst_end))
+      return true;
+   if (src_in_dst &&
+       hk_copy_intervals_overlap(ivs, batch->dst_interval_count, src, src_end))
+      return true;
+
+   if (!dst_in_src)
       return false;
 
    if (batch->count > HK_COPY_BATCH_SCAN)
@@ -8757,9 +8847,7 @@ hk_copy_batch_conflicts(const struct hk_cmd_buffer *cmd,
 
    for (unsigned i = 0; i < batch->count; i++) {
       const struct hk_copy_region *q = &cmd->copy_regions[i];
-      if (hk_ranges_overlap(dst, q->dst, size, q->size) ||
-          hk_ranges_overlap(src, q->dst, size, q->size) ||
-          hk_ranges_overlap(dst, q->src, size, q->size))
+      if (hk_ranges_overlap(dst, q->src, size, q->size))
          return true;
    }
    return false;
@@ -8775,7 +8863,7 @@ hk_copy_groups(const struct hk_cmd_buffer *cmd, uint64_t size)
 /* The region can join the open batch: the table and the dispatch have room
  * and it does not conflict with a queued region, so overlapping regions keep
  * their order. */
-static bool
+bool
 hk_copy_batch_fits(const struct hk_cmd_buffer *cmd,
                    const struct hk_copy_batch *batch, uint64_t src,
                    uint64_t dst, uint64_t size)
@@ -8792,17 +8880,58 @@ hk_copy_batch_fits(const struct hk_cmd_buffer *cmd,
  * the shader's 32-bit offsets from wrapping. */
 #define HK_COPY_BATCH_MAX_SIZE (1u << 30)
 
-/* The batch region table, allocated with the first batched region. If the
- * allocation fails, callers copy each region on its own instead. */
+/* The batch region table and trailing dst-interval array, allocated with the
+ * first batched region. If the allocation fails, callers copy each region on
+ * its own instead. */
 static bool
 hk_copy_regions_alloc(struct hk_cmd_buffer *cmd)
 {
    if (likely(cmd->copy_regions))
       return true;
 
-   cmd->copy_regions =
-      malloc(HK_COPY_BATCH_REGIONS * sizeof(struct hk_copy_region));
+   cmd->copy_regions = malloc(
+      HK_COPY_BATCH_REGIONS *
+      (sizeof(struct hk_copy_region) + sizeof(struct hk_copy_interval)));
    return cmd->copy_regions != NULL;
+}
+
+/* Appends a region already verified to fit in `batch` via hk_copy_batch_fits()
+ * (or into an empty batch) with `cmd->copy_regions` allocated. */
+void
+hk_copy_batch_append_unchecked(struct hk_cmd_buffer *cmd,
+                               struct hk_copy_batch *batch, uint64_t src,
+                               uint64_t dst, uint64_t size)
+{
+   assert(size > 0 && size <= HK_COPY_BATCH_MAX_SIZE);
+   assert(cmd->copy_regions != NULL);
+   assert(batch->count < HK_COPY_BATCH_REGIONS);
+   const uint32_t i = batch->count++;
+   cmd->copy_regions[i] = (struct hk_copy_region){
+      .src = src,
+      .dst = dst,
+      .size = size,
+      .wg_start = batch->groups,
+   };
+   batch->groups += hk_copy_groups(cmd, size);
+   if (!i) {
+      batch->src_lo = src;
+      batch->src_hi = src + size;
+      batch->dst_lo = dst;
+      batch->dst_hi = dst + size;
+      hk_copy_batch_dst_intervals(cmd)[0] = (struct hk_copy_interval){
+         .lo = dst,
+         .hi = dst + size,
+      };
+      batch->dst_interval_count = 1;
+   } else {
+      batch->src_lo = MIN2(batch->src_lo, src);
+      batch->src_hi = MAX2(batch->src_hi, src + size);
+      batch->dst_lo = MIN2(batch->dst_lo, dst);
+      batch->dst_hi = MAX2(batch->dst_hi, dst + size);
+      hk_copy_intervals_insert_disjoint(hk_copy_batch_dst_intervals(cmd),
+                                        &batch->dst_interval_count, dst,
+                                        dst + size);
+   }
 }
 
 /* Queues one region, dispatching the open batch first when the region
@@ -8826,25 +8955,7 @@ hk_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
    if (!hk_copy_batch_fits(cmd, batch, src, dst, size))
       hk_copy_batch_flush(cmd, batch);
 
-   const uint32_t i = batch->count++;
-   cmd->copy_regions[i] = (struct hk_copy_region){
-      .src = src,
-      .dst = dst,
-      .size = size,
-      .wg_start = batch->groups,
-   };
-   batch->groups += hk_copy_groups(cmd, size);
-   if (!i) {
-      batch->src_lo = src;
-      batch->src_hi = src + size;
-      batch->dst_lo = dst;
-      batch->dst_hi = dst + size;
-   } else {
-      batch->src_lo = MIN2(batch->src_lo, src);
-      batch->src_hi = MAX2(batch->src_hi, src + size);
-      batch->dst_lo = MIN2(batch->dst_lo, dst);
-      batch->dst_hi = MAX2(batch->dst_hi, dst + size);
-   }
+   hk_copy_batch_append_unchecked(cmd, batch, src, dst, size);
 }
 
 struct hk_meta_sparse_copy_batch_key {
@@ -9156,25 +9267,7 @@ hk_sparse_copy_batch_add(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch,
    if (!hk_copy_batch_fits(cmd, batch, src, dst, size))
       hk_sparse_copy_batch_flush(cmd, batch, src_buffer);
 
-   const uint32_t i = batch->count++;
-   cmd->copy_regions[i] = (struct hk_copy_region){
-      .src = src,
-      .dst = dst,
-      .size = (uint32_t)size,
-      .wg_start = batch->groups,
-   };
-   batch->groups += hk_copy_groups(cmd, size);
-   if (!i) {
-      batch->src_lo = src;
-      batch->src_hi = src + size;
-      batch->dst_lo = dst;
-      batch->dst_hi = dst + size;
-   } else {
-      batch->src_lo = MIN2(batch->src_lo, src);
-      batch->src_hi = MAX2(batch->src_hi, src + size);
-      batch->dst_lo = MIN2(batch->dst_lo, dst);
-      batch->dst_hi = MAX2(batch->dst_hi, dst + size);
-   }
+   hk_copy_batch_append_unchecked(cmd, batch, src, dst, size);
 }
 
 static bool
@@ -18858,8 +18951,8 @@ hk_copy_pending_add(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
    if (track_qcopy_src)
       hk_copy_pending_note_qcopy_dst(p, src, size);
    /* An empty batch takes any region of at most HK_COPY_QUEUE_MAX_SIZE
-    * without dispatching. */
-   hk_copy_batch_add(cmd, &p->batch, src, dst, size);
+    * without dispatching, and hk_copy_batch_fits() was already checked above. */
+   hk_copy_batch_append_unchecked(cmd, &p->batch, src, dst, size);
 }
 
 /* Queue the copy instead of dispatching it, if it is one small region

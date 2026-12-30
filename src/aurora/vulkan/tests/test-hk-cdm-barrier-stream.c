@@ -14725,6 +14725,151 @@ test_agx2_copy_pending_and_hoist(void)
    fixture_fini(&f);
 }
 
+/* Verify hk_copy_batch_fits() / hk_copy_batch_append_unchecked():
+ * 1. Exact RAW (src-in-dst), WAW (dst-in-dst), and WAR (dst-in-src) conflict
+ *    detection, including inside >256-region batches.
+ * 2. Adjacent non-overlapping dst copies coalesce (left, right, bridge merge).
+ * 3. >256 (up to HK_COPY_BATCH_REGIONS = 1024) disjoint non-self-overlapping
+ *    copies pack into one batch without premature HK_COPY_BATCH_SCAN splits. */
+static void
+test_copy_batch_interval_conflicts_and_packing(void)
+{
+   struct fixture f;
+   struct hk_physical_device pdev = {0};
+   fixture_init(&f, AGX_CHIP_G17P, 17, 0);
+   pdev.vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.dev.vk.physical = &pdev.vk;
+   for (unsigned i = 0; i < ARRAY_SIZE(f.dev.meta.buffer_access.optimal_wg_size);
+        ++i)
+      f.dev.meta.buffer_access.optimal_wg_size[i] = 64;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   simple_mtx_init(&f.dev.image_va_binds_lock, mtx_plain);
+   list_inithead(&f.cmd.control_streams);
+
+   struct hk_device_memory mem = {0};
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+   rb_tree_init(&mem.image_va_binds);
+
+   struct hk_buffer src_buf = {0};
+   src_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   src_buf.vk.size = 1u << 22;
+   src_buf.vk.device_address = UINT64_C(0x10000000);
+   src_buf.storage_backing_handle = 1;
+   src_buf.va_bind_tracked = true;
+   src_buf.va_bind_mem = &mem;
+   src_buf.va_bind_lo = src_buf.vk.device_address;
+   src_buf.va_bind_hi = src_buf.vk.device_address + src_buf.vk.size;
+
+   struct hk_buffer dst_buf = {0};
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 1u << 22;
+   dst_buf.vk.device_address = UINT64_C(0x20000000);
+   dst_buf.storage_backing_handle = 2;
+   dst_buf.va_bind_tracked = true;
+   dst_buf.va_bind_mem = &mem;
+   dst_buf.va_bind_lo = dst_buf.vk.device_address;
+   dst_buf.va_bind_hi = dst_buf.vk.device_address + dst_buf.vk.size;
+
+   /* 1. Adjacent dst coalescing (right, left, and bridge merges) + WAW/RAW/WAR. */
+   struct hk_copy_batch b = {0};
+   const uint64_t src_base = src_buf.vk.device_address;
+   const uint64_t dst_base = dst_buf.vk.device_address;
+   /* Allocate region + interval backing table via one queued copy then reset. */
+   const VkBufferCopy2 seed_reg = {.srcOffset = 0, .dstOffset = 0, .size = 64};
+   const VkCopyBufferInfo2 seed_info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBuffer = hk_buffer_to_handle(&dst_buf),
+      .regionCount = 1,
+      .pRegions = &seed_reg,
+   };
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &seed_info);
+   assert(f.cmd.copy_regions != NULL);
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+
+   /* Insert [200, 300), [0, 100), [300, 400) -> 2 intervals [0,100), [200,400). */
+   assert(hk_copy_batch_fits(&f.cmd, &b, src_base + 0, dst_base + 200, 100));
+   hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + 0, dst_base + 200, 100);
+   assert(b.dst_interval_count == 1);
+
+   assert(hk_copy_batch_fits(&f.cmd, &b, src_base + 100, dst_base + 0, 100));
+   hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + 100, dst_base + 0, 100);
+   assert(b.dst_interval_count == 2);
+
+   assert(hk_copy_batch_fits(&f.cmd, &b, src_base + 200, dst_base + 300, 100));
+   hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + 200, dst_base + 300, 100);
+   assert(b.dst_interval_count == 2);
+
+   /* Bridge-merge [100, 200) joins both into a single interval [0, 400). */
+   assert(hk_copy_batch_fits(&f.cmd, &b, src_base + 300, dst_base + 100, 100));
+   hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + 300, dst_base + 100, 100);
+   assert(b.count == 4 && b.dst_interval_count == 1);
+
+   /* WAW: dst overlaps [0, 400) -> conflict. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 1000, dst_base + 399, 64));
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 1000, dst_base + 150, 16));
+   /* RAW: src overlaps [0, 400) -> conflict. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, dst_base + 250, dst_base + 800, 64));
+   /* WAR: dst overlaps queued src [0, 400) -> conflict. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 1000, src_base + 250, 64));
+   /* Disjoint from both src and dst -> fits. */
+   assert(hk_copy_batch_fits(&f.cmd, &b, src_base + 1000, dst_base + 400, 64));
+
+   /* 2. Pack >256 (512 non-contiguous out-of-order + 512 interleaved = 1024)
+    *    into a single batch without premature HK_COPY_BATCH_SCAN splits, while
+    *    still catching WAW/RAW against every single interval at count > 256. */
+   b = (struct hk_copy_batch){0};
+   /* Insert 512 disjoint 64 B regions spaced by 128 B in reversed order
+    * (worst case for bounding box: dst_lo..dst_hi covers everything on iter 2). */
+   for (unsigned i = 0; i < 512; ++i) {
+      const uint64_t off = (uint64_t)(511u - i) * 128u;
+      assert(hk_copy_batch_fits(&f.cmd, &b, src_base + off, dst_base + off, 64));
+      hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + off, dst_base + off, 64);
+   }
+   assert(b.count == 512 && b.dst_interval_count == 512);
+
+   /* Verify WAW and RAW still reject overlapping slices at count = 512. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 0x100000, dst_base + 256 * 128u + 32, 64));
+   assert(!hk_copy_batch_fits(&f.cmd, &b, dst_base + 17 * 128u + 16, dst_base + 0x100000, 32));
+   /* Verify WAR against src bounding box fails closed safely at count > 256. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 0x100000, src_base + 64, 64));
+
+   /* Fill the 512 interleaved 64 B gaps -> all 1024 pack into 1 batch and
+    * coalesce down to 1 single interval! */
+   for (unsigned i = 0; i < 512; ++i) {
+      const uint64_t off = (uint64_t)i * 128u + 64u;
+      assert(hk_copy_batch_fits(&f.cmd, &b, src_base + off, dst_base + off, 64));
+      hk_copy_batch_append_unchecked(&f.cmd, &b, src_base + off, dst_base + off, 64);
+   }
+   assert(b.count == HK_COPY_BATCH_REGIONS && b.dst_interval_count == 1);
+   /* At capacity (1024), a 1025th copy must not fit. */
+   assert(!hk_copy_batch_fits(&f.cmd, &b, src_base + 0x200000, dst_base + 0x200000, 64));
+
+   /* 3. End-to-end hk_CmdCopyBuffer2 queues 300 disjoint copies in one batch. */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   for (unsigned i = 0; i < 300; ++i) {
+      const uint64_t off = (uint64_t)(299u - i) * 128u;
+      const VkBufferCopy2 reg = {.srcOffset = off, .dstOffset = off, .size = 64};
+      const VkCopyBufferInfo2 ci = {
+         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+         .srcBuffer = hk_buffer_to_handle(&src_buf),
+         .dstBuffer = hk_buffer_to_handle(&dst_buf),
+         .regionCount = 1,
+         .pRegions = &reg,
+      };
+      hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &ci);
+   }
+   assert(f.cmd.copy_pending.batch.count == 300);
+   assert(f.cmd.copy_pending.batch.dst_interval_count == 300);
+
+   free(f.cmd.copy_regions);
+   f.cmd.copy_regions = NULL;
+   simple_mtx_destroy(&mem.shader_reach.lock);
+   simple_mtx_destroy(&f.dev.image_va_binds_lock);
+   fixture_fini(&f);
+}
+
 /* AGX2 (M1/M2): non-sparse VA-aliasing resources (capture-and-replay buffers,
  * imported fd/dma-buf memory, aliasing host imports) tracked in
  * dev->va_alias_resources must upgrade AGX2 CDM barriers to the full word
@@ -20754,6 +20899,7 @@ main(void)
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
    test_opt_img_alias_scoping_and_selective_sites();
+   test_copy_batch_interval_conflicts_and_packing();
    test_agx3_buffer_only_with_images_and_all_gfx_weak();
    test_agx2_va_alias_cdm_barrier_upgrade();
    test_ro_shadow_merge_and_selective_sites();
