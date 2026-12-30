@@ -631,3 +631,50 @@ bool hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
  * imageblock pixel stride in bytes (4, 8, or 16). */
 bool hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
                                            uint32_t *tile_stride_B_out);
+
+/* Proven AGX3B 32x32 compute imageblock + compressed PBE (imgwblk) destination
+ * encodings shared by compressed compute resolve and blit transfers. */
+enum hk_g17p_block_xfer_fmt {
+   HK_G17P_BLOCK_XFER_NONE = 0,
+   HK_G17P_BLOCK_XFER_U8NORM_1,
+   HK_G17P_BLOCK_XFER_S8NORM_1,
+   HK_G17P_BLOCK_XFER_SRGBA8_1,
+   HK_G17P_BLOCK_XFER_U8NORM_2,
+   HK_G17P_BLOCK_XFER_S8NORM_2,
+   HK_G17P_BLOCK_XFER_SRGBA8_2,
+   HK_G17P_BLOCK_XFER_U8NORM_4,
+   HK_G17P_BLOCK_XFER_S8NORM_4,
+   HK_G17P_BLOCK_XFER_SRGBA8_4,
+   HK_G17P_BLOCK_XFER_RGB10A2,
+   HK_G17P_BLOCK_XFER_RG11B10F,
+   HK_G17P_BLOCK_XFER_F16_1,
+   HK_G17P_BLOCK_XFER_F16_2,
+   HK_G17P_BLOCK_XFER_F16_4,
+   HK_G17P_BLOCK_XFER_F32_1,
+   HK_G17P_BLOCK_XFER_F32_2,
+   HK_G17P_BLOCK_XFER_F32_4,
+   HK_G17P_BLOCK_XFER_I8_1,
+   HK_G17P_BLOCK_XFER_I8_2,
+   HK_G17P_BLOCK_XFER_I8_4,
+   HK_G17P_BLOCK_XFER_I16_1,
+   HK_G17P_BLOCK_XFER_I16_2,
+   HK_G17P_BLOCK_XFER_I16_4,
+   HK_G17P_BLOCK_XFER_I32_1,
+   HK_G17P_BLOCK_XFER_I32_2,
+   HK_G17P_BLOCK_XFER_I32_4,
+};
+
+struct hk_g17p_block_xfer_format_desc {
+   enum hk_g17p_block_xfer_fmt fmt;
+   VkFormat pbe_view_format;
+   uint32_t tile_stride_B;
+   bool is_int;
+   bool is_sint;
+};
+
+/* Classify a destination VkFormat for AGX3B compute imageblock + imgwblk
+ * compressed resolve/blit writes. For sRGB formats, pbe_view_format strips
+ * sRGB (matching BG_EOT) while preserving channel order so the shader packs
+ * sRGB once via pack_format(SRGBA8) and the PBE handles any BGRA swizzle. */
+bool hk_g17p_block_xfer_format_info(VkFormat format,
+                                    struct hk_g17p_block_xfer_format_desc *out);

@@ -1470,3 +1470,203 @@ hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
       *tile_stride_B_out = stride_B;
    return stride_B != 0;
 }
+
+bool
+hk_g17p_block_xfer_format_info(VkFormat format,
+                               struct hk_g17p_block_xfer_format_desc *out)
+{
+   struct hk_g17p_block_xfer_format_desc desc = {
+      .fmt = HK_G17P_BLOCK_XFER_NONE,
+      .pbe_view_format = VK_FORMAT_UNDEFINED,
+      .tile_stride_B = 0,
+      .is_int = false,
+      .is_sint = false,
+   };
+
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8_SNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_1;
+      desc.pbe_view_format = VK_FORMAT_R8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_UNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_SNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_2;
+      desc.pbe_view_format = VK_FORMAT_R8G8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_R8G8B8A8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_B8G8R8A8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_RGB10A2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_RG11B10F;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16G16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      break;
+   case VK_FORMAT_R32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R32G32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      break;
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 16;
+      break;
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8_SINT;
+      break;
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8G8_SINT;
+      break;
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8G8B8A8_SINT ||
+                     format == VK_FORMAT_B8G8R8A8_SINT ||
+                     format == VK_FORMAT_A8B8G8R8_SINT_PACK32;
+      break;
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16_SINT;
+      break;
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16G16_SINT;
+      break;
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16G16B16A16_SINT;
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32_SINT;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32G32_SINT;
+      break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 16;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32G32B32A32_SINT;
+      break;
+   default:
+      break;
+   }
+
+   if (out)
+      *out = desc;
+   return desc.fmt != HK_G17P_BLOCK_XFER_NONE;
+}
