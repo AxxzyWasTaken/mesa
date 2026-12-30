@@ -89,6 +89,9 @@ struct agx_swtnl_render {
    uint64_t slots;
    bool psiz;
 
+   /* The enabled clip planes, whose distances are among those slots */
+   uint8_t clip_planes;
+
    /* With a layered framebuffer: the attribute after all of those holding
     * the last stage's gl_Layer, and its byte offset in the vertex; -1 when
     * the stage writes none (every primitive goes to layer 0). */
@@ -236,9 +239,13 @@ swtnl_destroy(struct vbuf_render *render)
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
  * the point size. The primitive ID and fog coordinate are 1-component
- * varyings carried in a vec4 attribute, and one component is passed on. */
+ * varyings carried in a vec4 attribute, and one component is passed on.
+ * The hardware clips with every clip distance that the shader declares, so it
+ * declares those up to the last one in clip_planes, and writes 0, which clips
+ * nothing, for the others among them. */
 static void *
-agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
+agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz,
+                         uint8_t clip_planes)
 {
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
@@ -250,9 +257,11 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
    if (nr_total > MIN3(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS, VERT_ATTRIB_EDGEFLAG))
       return NULL;
 
-   /* slots and psiz identify the layout; flat and linear the linkage */
-   const uint64_t key = _mesa_hash_data(&(uint64_t[]){slots, flat, linear, psiz},
-                                        4 * sizeof(uint64_t));
+   /* slots, psiz and clip_planes identify the layout; flat and linear the
+    * linkage */
+   const uint64_t key =
+      _mesa_hash_data(&(uint64_t[]){slots, flat, linear, psiz, clip_planes},
+                      5 * sizeof(uint64_t));
    if (!ctx->swtnl_vs)
       ctx->swtnl_vs = _mesa_hash_table_u64_create(NULL);
    if (!ctx->swtnl_vs)
@@ -266,6 +275,9 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
                                                   &agx_nir_options,
                                                   "G17G CPU vertex passthrough");
    gl_varying_slot order[PIPE_MAX_ATTRIBS];
+   const unsigned clip_distances = util_last_bit(clip_planes);
+   const unsigned disabled_planes =
+      BITFIELD_MASK(clip_distances) & ~clip_planes;
    unsigned nr = 0;
    order[nr++] = VARYING_SLOT_POS;
    u_foreach_bit64(slot, slots)
@@ -291,13 +303,19 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
       out->data.location = slot;
       out->data.driver_location = attrib;
 
-      nir_store_var(&b, out,
-                    nir_trim_vector(&b, nir_load_var(&b, in), out_comps),
-                    nir_component_mask(out_comps));
+      nir_def *value = nir_trim_vector(&b, nir_load_var(&b, in), out_comps);
+      if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1) {
+         const unsigned first = (slot - VARYING_SLOT_CLIP_DIST0) * 4;
+         u_foreach_bit(c, (disabled_planes >> first) & 0xf)
+            value =
+               nir_vector_insert_imm(&b, value, nir_imm_float(&b, 0.0f), c);
+      }
+      nir_store_var(&b, out, value, nir_component_mask(out_comps));
    }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    b.shader->info.next_stage = MESA_SHADER_FRAGMENT;
+   b.shader->info.clip_distance_array_size = clip_distances;
    b.shader->info.known_interpolation_qualifiers = true;
    b.shader->info.linear_varyings = linear & slots;
    b.shader->info.perspective_varyings = slots & ~flat & ~linear;
@@ -383,7 +401,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    if (nr_attribs > MIN2(PIPE_MAX_ATTRIBS, AGX_MAX_ATTRIBS))
       goto reset;
 
-   void *vs = agx_swtnl_passthrough_vs(ctx, r->slots, r->psiz);
+   void *vs = agx_swtnl_passthrough_vs(ctx, r->slots, r->psiz, r->clip_planes);
    if (!vs)
       goto reset;
 
@@ -796,6 +814,22 @@ swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
          raw[1] = raw[2] = 0;
          raw[3] = 1;
       }
+      return true;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(t->format);
+   if (desc->block.width > 1 || desc->block.height > 1) {
+      /* Compressed: decode the texel within its block. ETC2 and ASTC have no
+       * decoder here. */
+      util_format_fetch_rgba_func_ptr fetch =
+         util_format_fetch_rgba_func(t->format);
+      if (!fetch)
+         return false;
+      const uint8_t *block =
+         slice + (size_t)t->row_stride[lvl] * (y / desc->block.height) +
+         (size_t)(x / desc->block.width) * (desc->block.bits / 8);
+      fetch(raw, block, x % desc->block.width, y % desc->block.height);
       return true;
    }
 
@@ -2647,6 +2681,22 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
                     ~((uint64_t)sprite_coord_enable << VARYING_SLOT_TEX0);
 
    draw_prepare_shader_outputs(draw);
+
+   /* The GPU clips, so it needs the clip distances even if the fragment shader
+    * does not read them. Leave out disabled planes: the last stage need not
+    * write their distances, and keeps their values for transform feedback. */
+   struct agx_uncompiled_shader *last = gs ?: tes ?: vs;
+   r->clip_planes = ctx->rast->base.clip_plane_enable &
+                    BITFIELD_MASK(last->info.clip_distance_size);
+   if (draw_find_shader_output(draw, TGSI_SEMANTIC_CLIPDIST, 0) < 0)
+      r->clip_planes &= 0xf0;
+   if (draw_find_shader_output(draw, TGSI_SEMANTIC_CLIPDIST, 1) < 0)
+      r->clip_planes &= 0x0f;
+   if (r->clip_planes)
+      slots |= VARYING_BIT_CLIP_DIST0;
+   if (r->clip_planes & 0xf0)
+      slots |= VARYING_BIT_CLIP_DIST1;
+
    if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
       /* The GPU would count the primitives these stages output. A geometry
        * shader writes the ID itself; after tessellation it is the index of the
@@ -2915,7 +2965,6 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    const unsigned num_targets =
       MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
-   struct agx_uncompiled_shader *last = gs ?: tes ?: vs;
    for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
       struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
       if (!tgt)

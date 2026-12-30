@@ -3524,7 +3524,18 @@ static void
 exec_load_membuf(struct tgsi_exec_machine *mach,
                  const struct tgsi_full_instruction *inst)
 {
-   uint32_t unit = fetch_sampler_unit(mach, inst, 0);
+   uint32_t unit;
+   if (inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+       inst->Src[0].Register.Dimension) {
+      /* CONST[buffer][0]: the buffer is the dimension, and is dynamically
+       * uniform like any other unit.
+       */
+      union tgsi_exec_channel index, index2D;
+      get_index_registers(mach, &inst->Src[0], &index, &index2D);
+      unit = mach->ExecMask ? index2D.u[ffs(mach->ExecMask) - 1] : 0;
+   } else {
+      unit = fetch_sampler_unit(mach, inst, 0);
+   }
 
    uint32_t size;
    const char *ptr;

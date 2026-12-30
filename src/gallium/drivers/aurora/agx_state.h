@@ -474,6 +474,7 @@ struct agx_uncompiled_shader {
       /* Samplers whose LOD bias the shader adds itself (nir_lower_tex's
        * sampler bias lowering), through a direct lod_bias query. */
       uint32_t lod_bias_samplers;
+      uint8_t clip_distance_size;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;
