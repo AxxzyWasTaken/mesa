@@ -37387,6 +37387,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       NIR_PRESSURE_HOIST_FANIN,
       NIR_PRESSURE_SINK_FANOUT_IFS,
       NIR_PRESSURE_SINK_LOOPS,
+      NIR_PRESSURE_SINK_FANOUT_LOOPS,
       NIR_PRESSURE_COUNT,
    };
    nir_shader *phi_loads_nir = NULL;
@@ -37396,6 +37397,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    nir_shader *hoist_nir = NULL;
    nir_shader *sink_fanout_if_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
+   nir_shader *sink_fanout_loop_nir = NULL;
    nir_shader *vtx_fallback_nir = NULL;
    struct agx_pre_ilp_snapshot vtx_fallback_snap = {0};
    bool vtx_fallback_spilling = false;
@@ -37406,7 +37408,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       nir_shader **owned[NIR_PRESSURE_COUNT] = {
          &phi_loads_nir,      &pack_phis_nir,    &lca_const_split_nir,
          &lca_nir,            &hoist_nir,        &sink_fanout_if_nir,
-         &sink_loop_nir,
+         &sink_loop_nir,      &sink_fanout_loop_nir,
       };
 
       for (unsigned pi = 0; pi < NIR_PRESSURE_COUNT; ++pi) {
@@ -37470,6 +37472,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_IFS) {
             if (impl->num_blocks < 5 || !agx_nir_has_loop(nir))
                continue;
+         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS) {
+            if (!is_spilling || !agx_nir_has_loop(nir))
+               continue;
          } else {
             /* Spilling AGX3C fragments with loops already have the outer
              * in-place aggressive_frag_sink retry in agx_compile_shader_nir().
@@ -37522,6 +37527,11 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_IFS) {
             changed =
                agx_nir_opt_sink_fanout_across_ifs(cand_nir, key->dev.encoding);
+            if (changed)
+               nir_opt_dce(cand_nir);
+         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS) {
+            changed =
+               agx_nir_opt_sink_fanout_into_loops(cand_nir, key->dev.encoding);
             if (changed)
                nir_opt_dce(cand_nir);
          } else {
@@ -37991,15 +38001,26 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
+               const bool fanout_loop_ok =
+                  pi != NIR_PRESSURE_SINK_FANOUT_LOOPS ||
+                  (info.device_loads <= out->device_loads &&
+                   info.shared_loads <= out->shared_loads &&
+                   info.stats.cf_drains <= out->stats.cf_drains &&
+                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                   agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
+                   agx_trial_loop_carriers(&info) <=
+                      agx_trial_loop_carriers(out));
                take =
                   (pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
+                  fanout_loop_ok &&
                   ((spill_better &&
                     (weighted_waits_ok ||
                      agx_trial_carriers(&info) <=
                         agx_trial_carriers(out) + carrier_slack) &&
                     (pi != NIR_PRESSURE_SINK_LOOPS ||
                      agx_frag_sink_retry_better(out, &info))) ||
-                   agx_same_spills_but_shorter(out, &info));
+                   (pi != NIR_PRESSURE_SINK_FANOUT_LOOPS &&
+                    agx_same_spills_but_shorter(out, &info)));
             } else {
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
@@ -40633,6 +40654,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(phi_snap.ctx);
    ralloc_free(phi_vary_nir);
    ralloc_free(snap.ctx);
+   ralloc_free(sink_fanout_loop_nir);
    ralloc_free(sink_loop_nir);
    ralloc_free(sink_fanout_if_nir);
    ralloc_free(hoist_nir);
