@@ -943,7 +943,9 @@ TEST(AGX3SubgroupShuffle, LateConstantDataCompiles)
 
       nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 16);
       nir_def *x = nir_load_subgroup_invocation(&b);
-      nir_def *lane = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *lane = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, nir_ishl_imm(&b, x, 2))),
+         .align_mul = 4);
       nir_def *shifted = nir_u2u32(
          &b, nir_ushr_imm(&b, nir_iand_imm(&b, nir_u2u64(&b, x), 1), 1));
       nir_def *sum = nir_iadd(&b, nir_shuffle(&b, shifted, lane), x);

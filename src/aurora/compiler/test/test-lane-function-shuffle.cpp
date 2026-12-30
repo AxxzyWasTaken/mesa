@@ -18,7 +18,8 @@ enum target_kind {
    IDENTITY,       /* l */
    XOR_4,          /* l ^ 4: not a quad operation, a native shuffle_xor */
    UNIFORM,        /* ufind_msb(ballot(true)) */
-   LOADED,         /* an index read from memory */
+   LOADED_UNIFORM, /* an index every lane reads from one address */
+   LOADED,         /* an index each lane reads from its own address */
    BROADCAST_LANE, /* read_invocation(loaded, l): a per-lane broadcast index */
    FIRST_OR_OWN,   /* ballot != 0 ? ufind_msb(ballot) : l (waterfall read) */
    LOADED_OR_OWN,  /* loaded != 0 ? loaded : l: one arm needs the quad reads */
@@ -33,6 +34,8 @@ shuffle_shader(target_kind kind)
    nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
    nir_def *data = nir_load_global(&b, 1, 32, addr);
    nir_def *l = nir_load_subgroup_invocation(&b);
+   nir_def *lane_addr =
+      nir_iadd(&b, addr, nir_u2u64(&b, nir_imul_imm(&b, l, 4)));
    nir_def *t;
    switch (kind) {
    case QUAD_PERM_B1:
@@ -55,11 +58,14 @@ shuffle_shader(target_kind kind)
       break;
    }
    case LOADED_OR_OWN: {
-      nir_def *x = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4));
+      nir_def *x = nir_load_global(&b, 1, 32, lane_addr);
       t = nir_bcsel(&b, nir_ine_imm(&b, x, 0), x, l);
       break;
    }
-   default: t = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4)); break;
+   case LOADED_UNIFORM:
+      t = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4));
+      break;
+   default: t = nir_load_global(&b, 1, 32, lane_addr); break;
    }
    nir_store_global(&b, nir_shuffle(&b, data, t), addr);
    return b.shader;
@@ -122,9 +128,11 @@ TEST(LaneFunctionShuffle, XorBecomesNativeShuffleXor)
 
 TEST(LaneFunctionShuffle, UniformIndexReadsOneInvocation)
 {
-   nir_shader *s = lowered(UNIFORM);
-   EXPECT_EQ(count(s, nir_intrinsic_read_invocation), 1u);
-   ralloc_free(s);
+   for (target_kind kind : {UNIFORM, LOADED_UNIFORM}) {
+      nir_shader *s = lowered(kind);
+      EXPECT_EQ(count(s, nir_intrinsic_read_invocation), 1u);
+      ralloc_free(s);
+   }
 }
 
 /* A select between indices that each take one operation selects between
