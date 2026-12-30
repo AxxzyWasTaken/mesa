@@ -14458,6 +14458,7 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
          break;
       case OPT_ALGEBRAIC:
          NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, agx_nir_fold_u8_roundtrip);
          break;
       case OPT_CONSTANT_FOLDING:
          NIR_PASS(progress, nir, nir_opt_constant_folding);
@@ -16676,6 +16677,9 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    /* Must precede agx_nir_lower_algebraic_late, which rewrites extract_u16
     * into u2u32(unpack_32_2x16_split_y) (the pass also matches that form). */
    NIR_PASS(late_progress, nir, agx_nir_fold_extract16_bfe);
+   /* Fold u2u32(u2u8(...)) round-trips introduced by late passes such as
+    * agx_nir_opt_narrow_u8_fadd_tree before shift/pack lowering. */
+   NIR_PASS(late_progress, nir, agx_nir_fold_u8_roundtrip);
    NIR_PASS(late_progress, nir, agx_nir_lower_algebraic_late);
    if ((agx3b || m5) && !nir->info.internal) {
       bool narrowed_int = false;
@@ -18887,6 +18891,23 @@ pre_preamble_resumed:
    }
    late_progress |= agx_lower_fminmax_with_fp_ctrl(nir, signed_zero_select,
                                                    agx2_late || agx3b || m5);
+
+   /* On AGX3C/G18G, fold packed 2x3-bit signed dequantization into a single
+    * 16-bit unsigned byte pair minus 4.0f before RTZ/FTZ lowering and before
+    * agx_nir_opt_narrow_u8_fadd_tree splits the pair into separate integer
+    * subtractions, allowing agx_opt_agx3_normflt_byte_pairs() to decode both
+    * lanes with one normflt. */
+   if (m5) {
+      bool packed_3bit = false;
+      NIR_PASS(packed_3bit, nir, agx_nir_fold_packed_3bit_signed);
+      if (packed_3bit) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
     * even on every generation, so shaders declaring RoundingModeRTZ(32) lower

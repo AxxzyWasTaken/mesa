@@ -956,6 +956,43 @@ fold_aligned_masks = [
      'b'),
 ]
 
+# nir_opt_algebraic folds u2u32(u2u8(a@32)) to extract_u8(a, 0) only when
+# !options->lower_extract_byte. Aurora sets lower_extract_byte = true, so
+# unsigned 8-bit downcast-upcast round-trips survive into AGX IR as dead
+# 16-bit masks and zero-extends unless folded to explicit masks here. Also
+# collapse 8->16->ushr->32 widening chains while preserving 16-bit shift-count
+# modulo-16 semantics.
+fold_u8_roundtrip = [
+    (('u2u32', ('u2u8', 'a@32')), ('iand', a, 0xff)),
+    (('u2u32', ('u2u8', 'a@16')), ('u2u32', ('iand', a, 0xff))),
+    (('iand', ('ushr', ('u2u16', 'a@8'), 'b@32'), 0xff),
+     ('ushr', ('u2u16', a), b)),
+    (('iand', ('u2u32', ('iand', 'a@16', '#c')), '#d'),
+     ('iand', ('u2u32', a), ('iand', ('u2u32', c), d))),
+    (('u2u32', ('ushr', ('u2u16', 'a@8'), 'b@32')),
+     ('ushr', ('u2u32', a), ('iand', b, 15))),
+]
+
+# Packed 2x3-bit signed dequantization:
+#   q_lo in [0, 3], q_hi_inv = ((hb & 1) ^ 1) << 2 in {0, 4}
+#   float(q_lo) - float(q_hi_inv) == float(q_lo | ((hb & 1) << 2)) - 4.0f
+# Bit-exact (including signed zero) for all 3-bit signed values in [-4, 3].
+# Merging both fields into one 16-bit byte pair lets AGX3C/G18G unpack both
+# lanes with a single normflt (U8NORM) and fold the -4.0 bias into a shared
+# scale FMA.
+_hi_inv_3bit = ('ishl', ('ixor', ('iand', 'b@32', 0x101), 0x101), 2)
+_packed16_3bit = ('u2u16', ('ior', ('iand', a, 0x303),
+                                   ('ishl', ('iand', b, 0x101), 2)))
+
+fold_packed_3bit_signed = [
+    (('fadd', ('u2f32', ('u2u8', ('iand', 'a@32', 0x303))),
+              ('fneg', ('u2f32', ('u2u8', _hi_inv_3bit)))),
+     ('fadd', ('u2f32', ('u2u8', _packed16_3bit)), -4.0)),
+    (('fadd', ('u2f32', ('u2u8', ('ushr', ('iand', 'a@32', 0x303), 8))),
+              ('fneg', ('u2f32', ('u2u8', ('ushr', _hi_inv_3bit, 8))))),
+     ('fadd', ('u2f32', ('ushr', _packed16_3bit, 8)), -4.0)),
+]
+
 m5_narrow_to_float = [
     (('i2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@8')), ('u2f32', a)),
@@ -1262,6 +1299,10 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       fold_byte_to_float).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_ubyte_to_float",
                                       fold_ubyte_to_float).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u8_roundtrip",
+                                      fold_u8_roundtrip).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_packed_3bit_signed",
+                                      fold_packed_3bit_signed).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_d3d_float_to_int",
                                       fold_d3d_float_to_int).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_opt_u8_absdiff",
