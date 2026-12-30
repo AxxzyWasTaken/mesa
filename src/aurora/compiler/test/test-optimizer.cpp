@@ -602,6 +602,42 @@ TEST_F(Optimizer, AGX3FoldsConstantNotAndImad)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+/* AGX3's integer multiply-add takes one constant factor. The second one stays
+ * in its register: the packer refuses `imad d, #255, #32, r`. */
+TEST_F(Optimizer, AGX3ImadKeepsASecondConstantFactorInARegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
+
+      agx_index a = agx_mov_imm(actual, 32, 255);
+      agx_index b = agx_mov_imm(actual, 32, 32);
+      agx_index out = agx_temp(actual->shader, AGX_SIZE_32);
+      agx_imad_to(actual, out, a, b, wx, 0);
+      agx_unit_test(actual, out);
+
+      (void)agx_temp(expected->shader, AGX_SIZE_32);
+      b = agx_temp(expected->shader, AGX_SIZE_32);
+      out = agx_temp(expected->shader, AGX_SIZE_32);
+      if (enc == AGX_ISA_ENCODING_AGX2)
+         b = agx_immediate(32);
+      else
+         agx_mov_imm_to(expected, b, 32);
+      agx_imad_to(expected, out, agx_immediate(255), b, wx, 0);
+      agx_unit_test(expected, out);
+
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 /* AGX3's bit reverse has no immediate form, so its constant stays put. */
 TEST_F(Optimizer, AGX3BitReverseKeepsAConstantInARegister)
 {

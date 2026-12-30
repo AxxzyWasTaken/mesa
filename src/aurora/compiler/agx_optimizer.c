@@ -1472,6 +1472,15 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
+      /* No AGX3 encoding has an imad of two immediate factors either. A late
+       * pass can leave two constants by proving which arm a select takes:
+       * `(x < 16 ? 255 : z) * 32 + w` inside `if (x < 8)`. Keep the second
+       * one in its register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_IMAD && s < 2 &&
+          I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
+         continue;
+
       /* G17P's arithmetic shift right takes its shifted VALUE in a register.
        * Only the count (source 1) has an immediate form -- `sra` is what
        * `metal-nt -arch applegpu_g17p` emits for `(-7) >> x`, and it first
