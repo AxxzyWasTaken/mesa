@@ -120,6 +120,12 @@ main(void)
    /* AURORA_* and BRL_* codegen-affecting env vars must perturb the cache key,
     * while runtime-only BRL_FRAME_ANATOMY must not. */
    unsetenv("AURORA_MESA_DEBUG");
+   unsetenv("ASAHI_MESA_DEBUG");
+   unsetenv("ASAHI_MESA_DEBUG_EXTRA");
+   unsetenv("HK_FRAME_ANATOMY");
+   unsetenv("HK_FRAME_ANATOMY_EVERY");
+   unsetenv("HK_FRAME_ANATOMY_TS");
+   unsetenv("HK_FRAME_ANATOMY_DUMP");
    unsetenv("BRL_PERFTEST");
    unsetenv("BRL_FRAME_ANATOMY");
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
@@ -133,6 +139,33 @@ main(void)
    setenv("AURORA_MESA_DEBUG", "nocompress", 1);
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("AURORA_MESA_DEBUG");
+   CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Only the exact runtime-only debug setting is omitted from the env
+    * hash. Mixed settings and strings with other names stay distinct. */
+   setenv("ASAHI_MESA_DEBUG", "hktrace", 1);
+   setenv("HK_FRAME_ANATOMY", "/tmp/fa.log", 1);
+   setenv("HK_FRAME_ANATOMY_TS", "edges", 1);
+   setenv("HK_FRAME_ANATOMY_EVERY", "199", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("HK_FRAME_ANATOMY_DUMP", "/tmp/fa-dump", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("HK_FRAME_ANATOMY_DUMP");
+   unsetenv("HK_FRAME_ANATOMY");
+   unsetenv("HK_FRAME_ANATOMY_TS");
+   unsetenv("HK_FRAME_ANATOMY_EVERY");
+   unsetenv("ASAHI_MESA_DEBUG");
+   setenv("AURORA_MESA_DEBUG", "hktrace", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   setenv("AURORA_MESA_DEBUG", "hktrace,nocompress", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("AURORA_MESA_DEBUG");
+   setenv("ASAHI_MESA_DEBUG", "nocompress,hktrace", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("ASAHI_MESA_DEBUG");
+   setenv("ASAHI_MESA_DEBUG_EXTRA", "hktrace", 1);
+   CHECK(hk_codegen_env_hash() != env_base);
+   unsetenv("ASAHI_MESA_DEBUG_EXTRA");
    CHECK(hk_codegen_env_hash() == env_base);
 
    /* Replay and draw must agree on the cache identity. Only the exact
@@ -206,6 +239,25 @@ main(void)
    static struct hk_instance instance;
    static struct hk_physical_device pdev;
    pdev.vk.instance = &instance.vk;
+
+   pdev.dev.debug = 0;
+   flags = hk_physical_device_compiler_flags(&pdev);
+   env = hk_codegen_env_hash();
+   const struct id no_trace_id = identity(&dev);
+   pdev.dev.debug = AGX_DBG_HKTRACE;
+   setenv("ASAHI_MESA_DEBUG", "hktrace", 1);
+   flags = hk_physical_device_compiler_flags(&pdev);
+   env = hk_codegen_env_hash();
+   CHECK(same(no_trace_id, identity(&dev)));
+   CHECK(pdev.dev.debug == AGX_DBG_HKTRACE);
+   pdev.dev.debug |= AGX_DBG_NOCOMPRESS;
+   setenv("ASAHI_MESA_DEBUG", "hktrace,nocompress", 1);
+   flags = hk_physical_device_compiler_flags(&pdev);
+   env = hk_codegen_env_hash();
+   CHECK(flags & AGX_DBG_NOCOMPRESS);
+   CHECK(both_differ(no_trace_id, identity(&dev)));
+   unsetenv("ASAHI_MESA_DEBUG");
+
    /* With every dev.debug bit set, the option must still add a bit of its
     * own: it cannot overlap dev.debug or hk_fs_structure_key_bits(). */
    pdev.dev.debug = UINT32_MAX;

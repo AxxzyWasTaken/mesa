@@ -2198,6 +2198,11 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
+      /* hktrace only logs queue packing and alias decisions. Keep mixed
+       * debug strings conservative: they may contain codegen flags. */
+      if (!strcmp(*e, "AURORA_MESA_DEBUG=hktrace") ||
+          !strcmp(*e, "ASAHI_MESA_DEBUG=hktrace"))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
