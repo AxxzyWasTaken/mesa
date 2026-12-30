@@ -1448,9 +1448,11 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
-      /* AGX3's bit reverse only reads a register. */
+      /* AGX3 unary integer ops read register sources only and have no
+       * immediate encoding; keep any unfolded constant in its register. */
       if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
-          I->op == AGX_OPCODE_BITREV)
+          (I->op == AGX_OPCODE_POPCOUNT || I->op == AGX_OPCODE_BITREV ||
+           I->op == AGX_OPCODE_FFS))
          continue;
 
       /* G17P's native subtraction takes two registers. Instruction selection
@@ -3799,6 +3801,44 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       free(uses);
 }
 
+/* Fold a constant popcount into a mov_imm before immediate inlining.
+ * AGX3 has no immediate encoding for popcount, and folding eliminates both the
+ * constant load and the unary op. A 16-bit source counts its low 16 bits
+ * without sign extension (matching uint(popcount(ushort))). Returns the move
+ * that replaces I, or NULL. */
+static agx_instr *
+agx_optimizer_fold_constant_popcount(agx_context *ctx, agx_instr **defs,
+                                     agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_POPCOUNT || I->nr_dests != 1 || I->nr_srcs != 1 ||
+       I->saturate || I->shift || I->dest[0].type != AGX_INDEX_NORMAL ||
+       agx_channels(I->dest[0]) != 1 || I->dest[0].size == AGX_SIZE_64)
+      return NULL;
+
+   const agx_index src = I->src[0];
+   if (src.abs || src.neg || src.memory || src.size == AGX_SIZE_64)
+      return NULL;
+
+   const unsigned src_bits = agx_size_align_16(src.size) * 16;
+   uint64_t val = 0;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      val = src.value & BITFIELD64_MASK(src_bits);
+   } else if (src.type == AGX_INDEX_NORMAL && agx_channels(src) == 1) {
+      const agx_instr *def = defs[src.value];
+      if (!def || def->op != AGX_OPCODE_MOV_IMM)
+         return NULL;
+      val = def->imm & BITFIELD64_MASK(src_bits);
+   } else {
+      return NULL;
+   }
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *mov =
+      agx_mov_imm_to(&b, I->dest[0], util_bitcount((uint32_t)val));
+   agx_remove_instruction(I);
+   return mov;
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
@@ -3830,6 +3870,14 @@ agx_optimizer_forward(agx_context *ctx)
       if (folded_int) {
          defs[folded_int->dest[0].value] = folded_int;
          continue;
+      }
+
+      if (I->op == AGX_OPCODE_POPCOUNT) {
+         agx_instr *folded = agx_optimizer_fold_constant_popcount(ctx, defs, I);
+         if (folded) {
+            defs[folded->dest[0].value] = folded;
+            continue;
+         }
       }
 
       /* Propagate fmov down */
