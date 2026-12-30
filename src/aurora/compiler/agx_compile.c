@@ -26155,6 +26155,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_opt_dedup_phis);
       AGX_PASS(ctx, agx_opt_cse);
       AGX_PASS(ctx, agx_opt_agx3_normflt_byte_pairs);
+      AGX_PASS(ctx, agx_opt_agx3_normflt_dot_scale);
 
       /* After DCE, use counts are right so we can run the optimizer. */
       AGX_PASS(ctx, agx_optimizer_backward);
