@@ -289,7 +289,7 @@ jobs:
                 -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
                 -Dglx=disabled -Degl=disabled -Dgbm=disabled \
                 -Dtools=drm-shim -Dbuild-tests=false
-              meson compile -C build-shim -j"$(nproc)" src/aurora/drm-shim/libasahi_noop_drm_shim.so
+              ninja -C build-shim -j"$(nproc)" src/aurora/drm-shim/libasahi_noop_drm_shim.so
             '
           mkdir -p "$RUNNER_TEMP/shim-cache"
           cp mesa-base/build-shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so \
