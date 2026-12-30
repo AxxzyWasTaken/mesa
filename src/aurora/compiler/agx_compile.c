@@ -25430,9 +25430,11 @@ agx_tier_or_spill_gate(const struct agx_shader_info *cur)
 }
 
 /* Subset of agx_pack_gate_allows() that depends only on values that are
- * monotonically final right after agx_ra() (max_reg and scratch_size), before
- * agx_lower_pseudo(), agx3_schedule_static_fills(), and
- * agx_opt_register_cache() (which can still remove redundant stack ops). */
+ * monotonically final right after agx_ra(): max_reg (and scratch_size on
+ * AGX2). On AGX3, agx_opt_dead_ra_stack_stores() runs after
+ * agx_opt_register_cache() and can drop dead RA stack stores and compact
+ * out->scratch_size down (potentially to 0), so scratch-based rejection on
+ * AGX3 is deferred until after compaction (agx_pack_gate_allows()). */
 static bool
 agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
                              const agx_context *ctx,
@@ -25445,13 +25447,18 @@ agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
    if (gate->max_gprs && nr_gprs > gate->max_gprs)
       return false;
 
+   const bool scratch_final =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2;
    const unsigned cand_scratch = out->scratch_size;
-   if (gate->require_zero_spills && cand_scratch > 0)
-      return false;
-   if (gate->require_no_more_spills && cand_scratch > gate->cur_scratch)
-      return false;
-   if (gate->require_no_more_total_spills && cand_scratch > gate->cur_scratch)
-      return false;
+   if (scratch_final) {
+      if (gate->require_zero_spills && cand_scratch > 0)
+         return false;
+      if (gate->require_no_more_spills && cand_scratch > gate->cur_scratch)
+         return false;
+      if (gate->require_no_more_total_spills &&
+          cand_scratch > gate->cur_scratch)
+         return false;
+   }
 
    if (gate->require_occ_or_spill_win) {
       const unsigned cand_threads =
@@ -25464,7 +25471,7 @@ agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
       }
       const unsigned cur_ops = gate->cur_spills + gate->cur_fills;
       if (cand_threads == gate->cur_threads && !cur_ops) {
-         if (cand_scratch > 0)
+         if (scratch_final && cand_scratch > 0)
             return false;
          if (gate->allow_same_occ_lower_gprs && nr_gprs < gate->cur_gprs)
             return true;
@@ -27075,6 +27082,21 @@ after_schedule:
          }
       }
       agx_compute_register_cache(ctx);
+   }
+
+   /* Now that agx_opt_register_cache() and agx_opt_dead_ra_stack_stores() have
+    * finalized both stack ops and compacted AGX3 scratch_size, reject doomed
+    * speculative trials before texture-publication lowering and post-RA passes. */
+   if (pack_gate && !impl->function->is_preamble &&
+       !agx_should_dump(nir, AGX_DBG_SHADERS) &&
+       !agx_pack_gate_allows(pack_gate, ctx, out)) {
+      pack_gate->rejected = true;
+      pack_gate->rejected_gprs = ctx->max_reg + 1;
+      if (hoist_max_dist_out)
+         *hoist_max_dist_out = ctx->m5_hoist_max_dist;
+      binary->size = initial_binary_size;
+      ralloc_free(ctx);
+      return false;
    }
 
    /* Expose native publication events after physical GPR allocation. Keep
