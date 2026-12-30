@@ -1282,11 +1282,178 @@ test_m5_mesh_upload(void)
    fixture_fini(&f);
 }
 
+static void
+test_g17p_mesh_launch_replay_and_object_ptr_fastpath(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   cmd->state.gfx.root = UINT64_C(0x60000000);
+   cmd->state.gfx.mesh.grid = UINT64_C(0x70000000);
+
+   /* First mesh launch records hk_ioto_launch[0] with MESH_LAUNCH source. */
+   cmd->state.gfx.mesh.launch = 0;
+   const uint64_t m0 = hk_upload_native_mesh_program(cmd, &f.mesh_s,
+                                                     &f.mesh_linked, false,
+                                                     false);
+   CHECK(m0 != 0);
+   const unsigned slot = hk_ioto_launch_slot_index(&f.mesh_linked, NULL);
+   CHECK(hk_ioto_launch_slot_valid(&cmd->state.gfx, 0, slot));
+   const struct hk_ioto_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
+   CHECK(launch->s == &f.mesh_s && launch->linked == &f.mesh_linked);
+   CHECK(launch->simple_sources);
+
+   /* Replaying launch 0 again hits MRU without advancing the Ioto arena. */
+   const uint32_t cursor_after_m0 = cmd->ioto.cursor;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m0);
+   CHECK(cmd->ioto.cursor == cursor_after_m0);
+
+   /* Continuations 1..3 replay via hk_ioto_launch with updated launch index
+    * addresses and match agx3_g17p_graphics_program_generate() byte-for-byte. */
+   for (uint32_t l = 1; l <= 3; ++l) {
+      cmd->state.gfx.mesh.launch = l;
+      const uint64_t ml = hk_upload_native_mesh_program(cmd, &f.mesh_s,
+                                                        &f.mesh_linked, false,
+                                                        false);
+      CHECK(ml != 0 && ml != m0);
+      CHECK(count_loaders(&f.mesh_linked) == 1);
+      const uint32_t len_l = cmd->ioto.cursor - (uint32_t)(ml - f.arena_va.addr);
+      const struct agx3_ioto_uniform_range expected_ranges[] = {
+         {.start_halfs = f.mesh_s.info.agx3_root_uniform - 4,
+          .size_halfs = 2,
+          .address = f.dev.rodata.mesh_launch_indices + 4u * l},
+         {.start_halfs = f.mesh_s.info.agx3_root_uniform,
+          .size_halfs = 4 * (1 + f.mesh_s.info.set_count),
+          .address = cmd->state.gfx.root},
+         {.start_halfs = f.mesh_s.b.info.rodata.base_uniform,
+          .size_halfs = f.mesh_s.b.info.rodata.size_16,
+          .address = f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
+      };
+      assert_matches_fresh(&f, ml, len_l, &f.mesh_s, &f.mesh_linked,
+                           expected_ranges, ARRAY_SIZE(expected_ranges), false,
+                           false);
+   }
+   /* Switching back to launch 0 hits the 32-slot Ioto history. Also verify
+    * the L1 history hit populates L2 prog_cache using the real ranges hash
+    * (have_hash = false), so clearing L1 still hits m0 in L2 prog_cache. */
+   cmd->state.gfx.g17p_ioto_prog_cache_gen[0]++;
+   cmd->state.gfx.mesh.launch = 0;
+   const uint32_t cursor_before_hist = cmd->ioto.cursor;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m0);
+   CHECK(cmd->ioto.cursor == cursor_before_hist);
+
+   struct hk_graphics_ioto_cache_entry *mesh_cached =
+      &cmd->state.gfx.g17p_ioto[0];
+   mesh_cached->loader_program = 0;
+   mesh_cached->history_count = 0;
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m0);
+   CHECK(cmd->ioto.cursor == cursor_before_hist);
+
+   /* Direct pre-uploaded object pointer fast path: same ptr hits MRU O(1),
+    * distinct ptrs emit distinct programs reusing the single cached loader. */
+   const uint64_t p0 = f.main_va.addr + 0x100;
+   const uint64_t p1 = f.main_va.addr + 0x108;
+   const uint64_t o0 = hk_upload_native_mesh_object_program_ptr(
+      cmd, &f.obj_s, &f.obj_linked, p0);
+   CHECK(o0 != 0);
+   const uint32_t cursor_after_o0 = cmd->ioto.cursor;
+   CHECK(hk_upload_native_mesh_object_program_ptr(
+            cmd, &f.obj_s, &f.obj_linked, p0) == o0);
+   CHECK(cmd->ioto.cursor == cursor_after_o0);
+   const uint64_t o1 = hk_upload_native_mesh_object_program_ptr(
+      cmd, &f.obj_s, &f.obj_linked, p1);
+   CHECK(o1 != 0 && o1 != o0);
+   CHECK(count_loaders(&f.obj_linked) == 1);
+
+   fixture_fini(&f);
+   printf("PASS test_g17p_mesh_launch_replay_and_object_ptr_fastpath\n");
+}
+
+static void
+test_g17p_mesh_simple_buffer_sources_replay(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   cmd->state.gfx.root = UINT64_C(0x60000000);
+   cmd->state.gfx.mesh.grid = UINT64_C(0x70000000);
+
+   /* Add a uniform-DMA-promoted dynamic root buffer (HK_IOTO_LAUNCH_ROOT_SET)
+    * alongside HK_IOTO_RANGE_SOURCE_MESH_LAUNCH so hk_ioto_launch_record()
+    * clears simple_sources while keeping simple_buffer_sources = true with
+    * buf_set_mask == 0. */
+   f.mesh_s.b.info.agx3_uniform_dma_count = 1;
+   f.mesh_s.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = f.mesh_s.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 16,
+      .dest = 32,
+      .halfs = 8,
+   };
+   cmd->state.gfx.descriptors.root.dynamic_buffers[0] =
+      (struct hk_buffer_address){
+         .base_addr = UINT64_C(0x80000000),
+         .size = 256,
+      };
+
+   cmd->state.gfx.mesh.launch = 0;
+   const uint64_t m0 = hk_upload_native_mesh_program(cmd, &f.mesh_s,
+                                                     &f.mesh_linked, false,
+                                                     false);
+   CHECK(m0 != 0);
+   const unsigned slot = hk_ioto_launch_slot_index(&f.mesh_linked, NULL);
+   CHECK(hk_ioto_launch_slot_valid(&cmd->state.gfx, 0, slot));
+   const struct hk_ioto_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
+   CHECK(!launch->simple_sources);
+   CHECK(launch->simple_buffer_sources);
+   CHECK(launch->buf_set_mask == 0);
+
+   /* Replay through simple_buffer_sources across launches and dynamic buffer
+    * updates, matching agx3_g17p_graphics_program_generate() byte-for-byte. */
+   for (uint32_t l = 1; l <= 2; ++l) {
+      cmd->state.gfx.mesh.launch = l;
+      const uint64_t dyn_base = UINT64_C(0x80000000) + (uint64_t)l * 0x1000u;
+      cmd->state.gfx.descriptors.root.dynamic_buffers[0].base_addr = dyn_base;
+      const uint64_t ml = hk_upload_native_mesh_program(cmd, &f.mesh_s,
+                                                        &f.mesh_linked, false,
+                                                        false);
+      CHECK(ml != 0 && ml != m0);
+      CHECK(count_loaders(&f.mesh_linked) == 1);
+      const uint32_t len_l = cmd->ioto.cursor - (uint32_t)(ml - f.arena_va.addr);
+      const struct agx3_ioto_uniform_range expected_ranges[] = {
+         {.start_halfs = f.mesh_s.info.agx3_root_uniform - 4,
+          .size_halfs = 2,
+          .address = f.dev.rodata.mesh_launch_indices + 4u * l},
+         {.start_halfs = f.mesh_s.info.agx3_root_uniform,
+          .size_halfs = 4 * (1 + f.mesh_s.info.set_count),
+          .address = cmd->state.gfx.root},
+         {.start_halfs = f.mesh_s.b.info.rodata.base_uniform,
+          .size_halfs = f.mesh_s.b.info.rodata.size_16,
+          .address = f.mesh_code_va.addr + f.mesh_s.b.info.rodata.offset},
+         {.start_halfs = 32,
+          .size_halfs = 8,
+          .address = dyn_base + 16},
+      };
+      assert_matches_fresh(&f, ml, len_l, &f.mesh_s, &f.mesh_linked,
+                           expected_ranges, ARRAY_SIZE(expected_ranges), false,
+                           false);
+   }
+
+   fixture_fini(&f);
+   printf("PASS test_g17p_mesh_simple_buffer_sources_replay\n");
+}
+
 int
 main(void)
 {
    test_m5_mesh_upload();
    test_mesh_and_object_loader_caching();
+   test_g17p_mesh_launch_replay_and_object_ptr_fastpath();
+   test_g17p_mesh_simple_buffer_sources_replay();
    test_g17p_mesh_object_nir_fastpath();
    test_vdm_mesh_state_elision();
    test_mesh_skip_marks_stream_linked_and_patch_bo();

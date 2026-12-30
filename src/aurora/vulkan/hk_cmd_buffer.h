@@ -2257,6 +2257,9 @@ enum hk_ioto_range_source {
    /* The element of a bound descriptor set that a push constant selects
     * (hk_g17p_dma_indexed_address()). */
    HK_IOTO_RANGE_SOURCE_INDEXED,
+   /* Per-launch index word (dev->rodata.mesh_launch_indices + 4 * launch) for
+    * native G17P mesh shaders. */
+   HK_IOTO_RANGE_SOURCE_MESH_LAUNCH,
    /* No replay recipe for this upload. */
    HK_IOTO_RANGE_SOURCE_UPLOADED,
 };
@@ -13520,6 +13523,9 @@ uint64_t hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,
                                       struct hk_linked_shader *linked, bool object,
                                       bool task);
+uint64_t hk_upload_native_mesh_object_program_ptr(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, uint64_t ptr_va);
 uint64_t hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
 

@@ -40690,14 +40690,19 @@ static bool
 hk_record_mesh_launch_continuation(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *hw_vs,
    struct hk_linked_shader *linked_hw_vs, struct hk_shader *object, bool task,
-   const struct agx_vdm_mesh_state_info *state_tpl,
+   uint64_t obj_ptr_va, const struct agx_vdm_mesh_state_info *state_tpl,
    const struct agx_vdm_mesh_dispatch_info *dispatch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t pipeline_program =
       hk_upload_native_mesh_program(cmd, hw_vs, linked_hw_vs, false, false);
-   const uint64_t object_program = hk_upload_native_mesh_program(
-      cmd, object, object->only_linked, true, task);
+   const uint64_t object_program =
+      obj_ptr_va
+         ? hk_upload_native_mesh_object_program_ptr(cmd, object,
+                                                    object->only_linked,
+                                                    obj_ptr_va)
+         : hk_upload_native_mesh_program(cmd, object, object->only_linked, true,
+                                         task);
    if (!pipeline_program || !object_program ||
        vk_command_buffer_has_error(&cmd->vk))
       return false;
@@ -40741,6 +40746,7 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
                                     uint32_t launches, uint64_t params_gpu,
                                     size_t params_stride)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    struct hk_linked_shader *linked_hw_vs =
@@ -40755,12 +40761,32 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
    const struct agx_vdm_mesh_dispatch_info dispatch =
       hk_g17p_mesh_dispatch_info(mesh_info);
 
+   /* Batch all continuation object_params pointers into one pool allocation
+    * instead of N-1 separate 8-byte hk_pool_upload() calls. */
+   uint64_t obj_ptrs_gpu = 0;
+   if (launches > 1 && agx_chip_gen1_mesh(dev->dev.chip) && !is_task) {
+      struct agx_ptr ptrs =
+         hk_pool_alloc(cmd, (size_t)(launches - 1) * sizeof(uint64_t), 8);
+      if (!ptrs.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
+      uint64_t *ptrs_cpu = ptrs.cpu;
+      for (uint32_t launch = 1; launch < launches; ++launch)
+         ptrs_cpu[launch - 1] = params_gpu + (uint64_t)launch * params_stride;
+      obj_ptrs_gpu = ptrs.gpu;
+   }
+
    for (uint32_t launch = 1; launch < launches; ++launch) {
       gfx->mesh.launch = launch;
       gfx->mesh.object_params = params_gpu + (uint64_t)launch * params_stride;
+      const uint64_t obj_ptr_va =
+         obj_ptrs_gpu
+            ? obj_ptrs_gpu + (uint64_t)(launch - 1) * sizeof(uint64_t)
+            : 0;
       if (!hk_record_mesh_launch_continuation(cmd, cs, hw_vs, linked_hw_vs,
-                                              object, is_task, &state_tpl,
-                                              &dispatch)) {
+                                              object, is_task, obj_ptr_va,
+                                              &state_tpl, &dispatch)) {
          gfx->mesh.launch = 0;
          return false;
       }
