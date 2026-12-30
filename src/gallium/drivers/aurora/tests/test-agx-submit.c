@@ -176,6 +176,20 @@ static struct {
    unsigned step_next;
 } g18_indirect_state;
 
+/* The last syncobj that the driver signalled itself */
+static uint32_t signalled_syncobj;
+
+int __real_drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count);
+int __wrap_drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count);
+
+int
+__wrap_drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count)
+{
+   if (count)
+      signalled_syncobj = handles[count - 1];
+   return __real_drmSyncobjSignal(fd, handles, count);
+}
+
 int __real_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                          int64_t timeout, unsigned flags, uint32_t *first);
 int __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
@@ -2406,6 +2420,8 @@ run_sibling_checks(struct pipe_screen *screen)
  * submission again; refused twice, it drops the batch, keeps ctx->any_faults
  * false so non-robust callers stay usable, and reports
  * PIPE_UNKNOWN_CONTEXT_RESET so robust callers know deferred work was lost.
+ * E2BIG, for a render beyond the GPU's limits, does the same without sending
+ * it again, whatever the bit.
  * Without the bit, or with another errno, the context faults with
  * PIPE_GUILTY_CONTEXT_RESET as before. */
 static struct {
@@ -2484,8 +2500,18 @@ refusal_case(struct pipe_screen *screen, bool feature, int error,
 
    struct drm_asahi_cmd_compute c = {0};
    struct drm_asahi_cmd_render r = {0};
-   agx_batch_submit(ctx, agx_get_batch(ctx), &c, &r);
+   struct agx_batch *batch = agx_get_batch(ctx);
+   const uint32_t batch_syncobj = batch->syncobj;
+   if (error == E2BIG)
+      batch->syncobj = 1003;
+   signalled_syncobj = 0;
+   agx_batch_submit(ctx, batch, &c, &r);
    CHECK(refusal.calls == expect_calls);
+   if (error == E2BIG) {
+      /* The kernel left an error fence there, which would fail a later wait. */
+      CHECK(signalled_syncobj == 1003);
+      batch->syncobj = batch_syncobj;
+   }
    if (expect_calls == 2)
       CHECK(refusal.sizes[1] == refusal.sizes[0] &&
             refusal.hashes[1] == refusal.hashes[0]);
@@ -2610,8 +2636,75 @@ refusal_drain_retry_case(struct pipe_screen *screen, int error)
    pctx->destroy(pctx);
 }
 
+/* Dropping a batch that exceeds the GPU's limits must wait for the earlier
+ * work first: the batch may have taken over as the writer of a resource that
+ * the earlier work still writes. */
 static void
-refusal_pending_case(struct pipe_screen *screen)
+refusal_drain_drop_case(struct pipe_screen *screen, bool coalesced)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   struct agx_batch *prior = agx_get_batch(ctx);
+   const uint32_t orig_prior_syncobj = prior->syncobj;
+   prior->syncobj = 1001;
+   struct agx_bo *probe =
+      agx_bo_create(dev, 0x4000, 0x4000, 0, "refusal drop probe");
+   CHECK(probe);
+   agx_batch_add_bo(prior, probe);
+   agx_bo_unreference(dev, probe);
+
+   memset(&refusal, 0, sizeof(refusal));
+   memset(&refusal_drain, 0, sizeof(refusal_drain));
+   refusal_drain.active = true;
+   refusal_drain.hold_prior = true;
+   refusal_drain.prior_syncobj = prior->syncobj;
+   refusal_drain.prior_batch = prior;
+   refusal_drain.prior_probe = probe;
+
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_submit(ctx, prior, NULL, &r);
+   CHECK(agx_batch_is_submitted(prior));
+
+   struct agx_batch *next = agx_get_batch(ctx);
+   CHECK(next != prior);
+   const uint32_t orig_next_syncobj = next->syncobj;
+   next->syncobj = 1002;
+   refusal_drain.unsent_syncobj = next->syncobj;
+
+   refusal.calls = 0;
+   refusal.refuse = 1;
+   refusal.error = E2BIG;
+   if (coalesced) {
+      agx_batch_queue_or_submit(ctx, next, NULL, &r);
+      agx_batch_queue_or_submit(ctx, agx_get_batch(ctx), NULL, &r);
+      CHECK(ctx->pending.batches.size > 0);
+      agx_submit_pending(ctx);
+   } else {
+      agx_batch_submit(ctx, next, NULL, &r);
+   }
+
+   CHECK(refusal.calls == 1);
+   CHECK(refusal_drain.drain_waits == 1);
+   CHECK(!refusal_drain.saw_unsent_wait);
+   CHECK(!agx_batch_is_submitted(prior));
+   CHECK(!agx_batch_is_submitted(next));
+   CHECK(!ctx->any_faults);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+
+   refusal_drain.active = false;
+   agx_sync_all(ctx, "refusal drop retirement");
+   prior->syncobj = orig_prior_syncobj;
+   next->syncobj = orig_next_syncobj;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_pending_case(struct pipe_screen *screen, int error,
+                     unsigned expect_calls)
 {
    struct agx_device *dev = agx_device(screen);
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
@@ -2626,19 +2719,24 @@ refusal_pending_case(struct pipe_screen *screen)
    memset(&refusal, 0, sizeof(refusal));
    refusal_resets = 0;
    refusal_last_reset = PIPE_NO_RESET;
-   refusal.refuse = 2;
-   refusal.error = ENOMEM;
+   refusal.refuse = expect_calls;
+   refusal.error = error;
 
    /* Queue two coalesced batches into ctx->pending and submit them together. */
    struct drm_asahi_cmd_render r = {0};
    struct agx_batch *b1 = agx_get_batch(ctx);
    agx_batch_queue_or_submit(ctx, b1, NULL, &r);
    struct agx_batch *b2 = agx_get_batch(ctx);
+   const uint32_t orig_syncobj = b2->syncobj;
+   b2->syncobj = 1003;
    agx_batch_queue_or_submit(ctx, b2, NULL, &r);
    CHECK(ctx->pending.batches.size > 0);
 
+   signalled_syncobj = 0;
    agx_submit_pending(ctx);
-   CHECK(refusal.calls == 2);
+   CHECK(refusal.calls == expect_calls);
+   CHECK(signalled_syncobj == 1003);
+   b2->syncobj = orig_syncobj;
    CHECK(!agx_batch_is_submitted(b1) && !agx_batch_is_submitted(b2));
    CHECK(!ctx->any_faults);
    CHECK(refusal_resets == 1);
@@ -2647,7 +2745,7 @@ refusal_pending_case(struct pipe_screen *screen)
 
    /* Subsequent work still submits if a non-robust caller continues. */
    agx_batch_submit(ctx, agx_get_batch(ctx), NULL, &r);
-   CHECK(refusal.calls == 3 && !ctx->any_faults);
+   CHECK(refusal.calls == expect_calls + 1 && !ctx->any_faults);
    CHECK(refusal_resets == 1);
 
    agx_sync_all(ctx, "refusal pending retirement");
@@ -2723,6 +2821,8 @@ run_refusal_checks(struct pipe_screen *screen)
    refusal_case(screen, false, ENOSPC, 1, 1, true, PIPE_GUILTY_CONTEXT_RESET);
    refusal_case(screen, true, EIO, 1, 1, true, PIPE_GUILTY_CONTEXT_RESET);
    refusal_case(screen, true, 524, 1, 1, false, PIPE_NO_RESET);
+   refusal_case(screen, true, E2BIG, 1, 1, false, PIPE_UNKNOWN_CONTEXT_RESET);
+   refusal_case(screen, false, E2BIG, 1, 1, false, PIPE_UNKNOWN_CONTEXT_RESET);
 
    /* G17 EINVAL refusal keeps PIPE_NO_RESET semantics intact. */
    if (agx_m5_render_resources(dev))
@@ -2734,7 +2834,13 @@ run_refusal_checks(struct pipe_screen *screen)
    refusal_drain_retry_case(screen, ENOSPC);
 
    /* Coalesced pending batches hitting repeated untouched ENOMEM. */
-   refusal_pending_case(screen);
+   refusal_pending_case(screen, ENOMEM, 2);
+
+   /* One of them needs more than the GPU's limits. */
+   refusal_pending_case(screen, E2BIG, 1);
+
+   refusal_drain_drop_case(screen, false);
+   refusal_drain_drop_case(screen, true);
 
    /* agx_batch_drop_alloc_failed() reports PIPE_UNKNOWN_CONTEXT_RESET without
     * poisoning ctx->any_faults or downgrading PIPE_GUILTY_CONTEXT_RESET. */

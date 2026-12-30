@@ -1177,7 +1177,8 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_submit_test = executable(
     'asahi-submit',
     files('tests/test-agx-submit.c'),
-    link_args : ['-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmIoctl', '-Wl,--wrap=poll'],
+    link_args : ['-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjSignal',
+                 '-Wl,--wrap=drmIoctl', '-Wl,--wrap=poll'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
