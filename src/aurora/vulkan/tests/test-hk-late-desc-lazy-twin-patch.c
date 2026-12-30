@@ -1762,7 +1762,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    f->cs.current = f->cs.start;
    f->cmd.current_cs.cs = &f->cs;
    f->cmd.g17p_cs_fast.valid = false;
-   f->cmd.g17p_cs_cache.valid = false;
+   hk_g17p_cs_cache_mru(&f->cmd)->valid = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.border_desc_buffer_used, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
@@ -1904,7 +1904,7 @@ test_unsignaled_external_wait_patching(void)
    f->cs.current = f->cs.start;
    f->cmd.current_cs.cs = &f->cs;
    f->cmd.g17p_cs_fast.valid = false;
-   f->cmd.g17p_cs_cache.valid = false;
+   hk_g17p_cs_cache_mru(&f->cmd)->valid = false;
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
 
    p_atomic_set(&q.drm.signalled_value, 4);

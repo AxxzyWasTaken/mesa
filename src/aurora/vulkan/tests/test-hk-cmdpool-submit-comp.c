@@ -2167,7 +2167,7 @@ test_secondary_exec_preserves_clear_and_cdm_state(void)
    cmd->state.cs.cdm_barrier_full_needed = false;
    cmd->state.cs.cdm_barrier_war_only = true;
    cmd->state.cs.cdm_stream_has_images = false;
-   cmd->g17p_cs_cache.valid = true;
+   hk_g17p_cs_cache_mru(cmd)->valid = true;
    cmd->g17p_cs_fast.valid = true;
 
    cmd->zclear.enabled = true;
@@ -2198,7 +2198,7 @@ test_secondary_exec_preserves_clear_and_cdm_state(void)
    assert(!cmd->state.cs.cdm_barrier_full_needed);
    assert(cmd->state.cs.cdm_barrier_war_only);
    assert(!cmd->state.cs.cdm_stream_has_images);
-   assert(!cmd->g17p_cs_cache.valid);
+   assert(!hk_g17p_cs_cache_mru(cmd)->valid);
    assert(!cmd->g17p_cs_fast.valid);
 
    /* Negative fail-closed: an invalid secondary CB that drops an active

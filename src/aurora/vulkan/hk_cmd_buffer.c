@@ -2102,6 +2102,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    free(cmd->copy_regions);
    free(cmd->state.fs2cs.multidraw);
    hk_gfx_free_caches(&cmd->state.gfx);
+   hk_g17p_cs_cache_free(cmd);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
    hk_as_build_pending_fini(&cmd->as_build_pending);
@@ -2442,8 +2443,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    }
    cmd->empty_bg_eot_cache.valid = false;
    if (cmd->g17p_cs_cache_used) {
-      cmd->g17p_cs_cache.valid = false;
-      cmd->g17p_cs_fast.valid = false;
+      hk_g17p_cs_cache_invalidate_all(cmd);
       cmd->g17p_cs_tex_cache.write_control_va = 0;
       cmd->g17p_cs_tex_cache.rw_control_va = 0;
       cmd->g17p_cs_tex_cache.pointers_va = 0;
@@ -2491,8 +2491,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    hk_cclear_reset(cmd);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
-   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_gfx_free_caches(&cmd->state.gfx);
+      hk_g17p_cs_cache_free(cmd);
+   }
    /* Nothing has been recorded since this reset. */
    cmd->g17p_pristine = true;
 }
@@ -2606,8 +2608,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       if (saved_dual_store.cs)
          cmd->state.pending_dual_store = saved_dual_store;
    }
-   cmd->g17p_cs_cache.valid = false;
-   cmd->g17p_cs_fast.valid = false;
+   hk_g17p_cs_cache_invalidate_all(cmd);
 
    /* Secondary command buffers are materialized by replaying their common
     * command queues into the primary through `disp`, so every replayed draw,
@@ -11078,12 +11079,12 @@ hk_ioto_cache_note_miss(struct hk_graphics_ioto_cache_entry *c)
 /* Publish l with the draw's range addresses, or a cached program when they
  * match an entry already emitted into cmd->ioto. */
 static uint64_t
-hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
-                           struct hk_linked_shader *linked,
-                           struct hk_graphics_ioto_cache_entry *cached,
-                           const struct hk_ioto_gfx_loader *l,
-                           const struct agx3_ioto_uniform_range *ranges,
-                           size_t range_count)
+hk_ioto_gfx_loader_publish_ex(struct hk_cmd_buffer *cmd,
+                              struct hk_linked_shader *linked,
+                              struct hk_graphics_ioto_cache_entry *cached,
+                              const struct hk_ioto_gfx_loader *l,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              size_t range_count, bool *cache_hit_out)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const int prog_stage = hk_ioto_prog_cache_stage(gfx, cached);
@@ -11108,6 +11109,8 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
       if (unlikely(capture_fs))
          hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                             cached->loader_program);
+      if (cache_hit_out)
+         *cache_hit_out = true;
       return cached->loader_program;
    }
 
@@ -11127,6 +11130,8 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
          if (unlikely(capture_fs))
             hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                                history_hit);
+         if (cache_hit_out)
+            *cache_hit_out = true;
          return history_hit;
       }
    }
@@ -11156,9 +11161,14 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
          if (unlikely(capture_fs))
             hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count,
                                                prog_hit);
+         if (cache_hit_out)
+            *cache_hit_out = true;
          return prog_hit;
       }
    }
+
+   if (cache_hit_out)
+      *cache_hit_out = false;
 
    const uint64_t published =
       ranges_layout_match
@@ -11195,6 +11205,18 @@ hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
    if (unlikely(capture_fs))
       hk_superset_capture_agx3_fs_ranges(cmd, ranges, range_count, published);
    return published;
+}
+
+static inline uint64_t
+hk_ioto_gfx_loader_publish(struct hk_cmd_buffer *cmd,
+                           struct hk_linked_shader *linked,
+                           struct hk_graphics_ioto_cache_entry *cached,
+                           const struct hk_ioto_gfx_loader *l,
+                           const struct agx3_ioto_uniform_range *ranges,
+                           size_t range_count)
+{
+   return hk_ioto_gfx_loader_publish_ex(cmd, linked, cached, l, ranges,
+                                        range_count, NULL);
 }
 
 /* The draw state that selects which ranges hk_g17p_graphics_uniform_ranges()
@@ -12380,16 +12402,20 @@ hk_ioto_publish_gfx_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       l = created;
    }
 
-   const uint64_t published =
-      hk_ioto_gfx_loader_publish(cmd, linked, cached, l, ranges, range_count);
+   bool cache_hit = false;
+   const uint64_t published = hk_ioto_gfx_loader_publish_ex(
+      cmd, linked, cached, l, ranges, range_count, &cache_hit);
    if (!published)
       return 0;
 
    /* The program names the linked executable, and promoted constants and the
-    * constant program live with the shader's code. */
-   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
-      hk_cmd_buffer_retain_bo(cmd, s->bo);
+    * constant program live with the shader's code. A cache hit in cached
+    * means an earlier publish in this command buffer already retained them. */
+   if (!cache_hit) {
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 != 0 || s->b.info.has_preamble)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
+   }
    return published;
 }
 
@@ -12609,16 +12635,19 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       l = created;
    }
 
-   const uint64_t published =
-      hk_ioto_gfx_loader_publish(cmd, linked, cached, l, ranges, range_count);
+   bool cache_hit = false;
+   const uint64_t published = hk_ioto_gfx_loader_publish_ex(
+      cmd, linked, cached, l, ranges, range_count, &cache_hit);
    if (!published)
       return 0;
 
    cmd->used_gfx = true;
    cmd->g17p_gfx_caches_used = true;
-   hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
-   if (s->b.info.rodata.size_16 != 0 || use_cprog)
-      hk_cmd_buffer_retain_bo(cmd, s->bo);
+   if (!cache_hit) {
+      hk_cmd_buffer_retain_bo(cmd, linked->b.bo);
+      if (s->b.info.rodata.size_16 != 0 || use_cprog)
+         hk_cmd_buffer_retain_bo(cmd, s->bo);
+   }
    return published;
 }
 

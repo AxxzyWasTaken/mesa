@@ -619,7 +619,7 @@ test_g17p_fast_direct_dispatch(void)
       .short_mask = 0,
    };
    fast->push_bypass_ready = true;
-   cmd->g17p_cs_cache.valid = true;
+   hk_g17p_cs_cache_mru(cmd)->valid = true;
 
    const uint32_t pc_vals[4] = { 0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u };
    memcpy(desc->root.push, pc_vals, sizeof(pc_vals));
@@ -633,7 +633,7 @@ test_g17p_fast_direct_dispatch(void)
    assert(cmd->ioto.cursor == 64 + 64);
    assert(fast->program_va == cmd->ioto.base + 64);
    assert(fast->root_generation == desc->generation);
-   assert(!cmd->g17p_cs_cache.valid);
+   assert(!hk_g17p_cs_cache_mru(cmd)->valid);
    assert(memcmp(main_map + 64, pc_vals, sizeof(pc_vals)) == 0);
    /* Verify the emitted Ioto LDIMM pair carries push_va = main.base + 64. */
    uint64_t lo_word = 0, hi_word = 0;

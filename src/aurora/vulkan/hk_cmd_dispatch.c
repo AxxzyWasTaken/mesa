@@ -752,6 +752,12 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
     * vkCmdExecuteCommands(): Vulkan invalidates bound pipeline and descriptor
     * state at secondary command buffer boundaries, not recorded stream
     * synchronization state. */
+   /* Invalidate cached compute launches before resetting cmd->state.cs so
+    * secondary replay entries cannot survive with a reset non_push_generation
+    * and match a later primary dispatch that reuses generation 1 with a
+    * different descriptor set. */
+   if (cmd->g17p_cs_cache_used)
+      hk_g17p_cs_cache_invalidate_all(cmd);
    if (!cmd->used_cs)
       return;
 
@@ -2867,6 +2873,77 @@ hk_g17p_build_compute_program_raw(
                               out);
 }
 
+static inline bool
+hk_g17p_cs_cache_matches(const struct hk_g17p_compute_launch_cache *c,
+                         const struct hk_shader *s,
+                         const struct hk_linked_shader *linked,
+                         uint8_t kind, uint64_t texture_pointers)
+{
+   return c->valid && c->s == s && c->linked == linked && c->kind == kind &&
+          c->texture_pointers == texture_pointers;
+}
+
+static inline void
+hk_g17p_cs_cache_promote(struct hk_cmd_buffer *cmd, const struct hk_shader *s,
+                         const struct hk_linked_shader *linked,
+                         uint8_t kind, uint64_t texture_pointers)
+{
+   if (hk_g17p_cs_cache_matches(hk_g17p_cs_cache_mru(cmd), s, linked, kind,
+                                texture_pointers))
+      return;
+   if (!cmd->g17p_cs_cache_extra)
+      return;
+   for (unsigned pos = 1; pos < HK_G17P_CS_CACHE_SLOTS; ++pos) {
+      const uint8_t slot = cmd->g17p_cs_order[pos];
+      if (!hk_g17p_cs_cache_matches(hk_g17p_cs_cache_slot(cmd, slot), s, linked,
+                                    kind, texture_pointers))
+         continue;
+      for (unsigned i = pos; i > 0; --i)
+         cmd->g17p_cs_order[i] = cmd->g17p_cs_order[i - 1];
+      cmd->g17p_cs_order[0] = slot;
+      return;
+   }
+}
+
+static inline struct hk_g17p_compute_launch_cache *
+hk_g17p_cs_cache_demote_mru(struct hk_cmd_buffer *cmd)
+{
+   hk_g17p_cs_cache_ensure_order(cmd);
+   struct hk_g17p_compute_launch_cache *mru = hk_g17p_cs_cache_mru(cmd);
+   if (!mru->valid)
+      return mru;
+   if (!cmd->g17p_cs_cache_extra) {
+      cmd->g17p_cs_cache_extra =
+         calloc(HK_G17P_CS_CACHE_SLOTS - 1u, sizeof(*cmd->g17p_cs_cache_extra));
+      if (unlikely(!cmd->g17p_cs_cache_extra))
+         return mru;
+   }
+   const uint8_t victim = cmd->g17p_cs_order[HK_G17P_CS_CACHE_SLOTS - 1u];
+   for (unsigned i = HK_G17P_CS_CACHE_SLOTS - 1u; i > 0; --i)
+      cmd->g17p_cs_order[i] = cmd->g17p_cs_order[i - 1];
+   cmd->g17p_cs_order[0] = victim;
+   return hk_g17p_cs_cache_slot(cmd, victim);
+}
+
+static inline void
+hk_g17p_cs_cache_invalidate_shader(struct hk_cmd_buffer *cmd,
+                                   const struct hk_shader *s,
+                                   const struct hk_linked_shader *linked)
+{
+   hk_g17p_cs_cache_mru(cmd)->valid = false;
+   if (cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
+       cmd->g17p_cs_cache.linked == linked)
+      cmd->g17p_cs_cache.valid = false;
+   if (cmd->g17p_cs_cache_extra) {
+      for (unsigned i = 0; i < HK_G17P_CS_CACHE_SLOTS - 1u; ++i) {
+         if (cmd->g17p_cs_cache_extra[i].valid &&
+             cmd->g17p_cs_cache_extra[i].s == s &&
+             cmd->g17p_cs_cache_extra[i].linked == linked)
+            cmd->g17p_cs_cache_extra[i].valid = false;
+      }
+   }
+}
+
 static bool
 hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               struct hk_shader *s,
@@ -2890,7 +2967,10 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !internal_graphics && !s->b.info.uses_ray_traversal &&
       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
       cmd->state.cs.descriptors.push_dirty == 0;
-   struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+   if (cache_eligible) {
+      hk_g17p_cs_cache_promote(cmd, s, linked, (uint8_t)kind, texture_pointers);
+   }
+   struct hk_g17p_compute_launch_cache *cache = hk_g17p_cs_cache_mru(cmd);
    const uint64_t np_gen = cmd->state.cs.descriptors.non_push_generation;
 
    const bool prev_same_shader =
@@ -3058,6 +3138,9 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (ok) {
       *range_count_out = range_count;
       if (cache_eligible && range_count <= HK_G17P_COMPUTE_MAX_RANGES) {
+         if (!hk_g17p_cs_cache_matches(cache, s, linked, (uint8_t)kind,
+                                       texture_pointers))
+            cache = hk_g17p_cs_cache_demote_mru(cmd);
          cache->valid = true;
          cache->has_non_fast_dma = range_meta.has_non_fast_dma;
          cache->kind = (uint8_t)kind;
@@ -7659,18 +7742,20 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        dev->rodata.indexed_heap_pointers != 0 &&
        texture_pointers == dev->rodata.indexed_heap_pointers);
 
+   const struct hk_g17p_compute_launch_cache *g18_mru =
+      hk_g17p_cs_cache_mru(cmd);
    if (g18 && !internal && g18_const_tex_ptrs && !cmd->rt_stack_replay_size &&
-       cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
-       cmd->g17p_cs_cache.linked == linked &&
-       cmd->g17p_cs_cache.texture_pointers == texture_pointers &&
-       cmd->g17p_cs_cache.non_push_generation ==
+       g18_mru->valid && g18_mru->s == s &&
+       g18_mru->linked == linked &&
+       g18_mru->texture_pointers == texture_pointers &&
+       g18_mru->non_push_generation ==
           cmd->state.cs.descriptors.non_push_generation &&
        cmd->state.cs.descriptors.push_dirty == 0) {
       g18_cs_cache = hk_g18_cs_cache_get(sizeof(*g18_cs_cache));
       if (g18_cs_cache && g18_cs_cache->instance_id == 0)
          g18_cs_cache->instance_id =
             p_atomic_inc_return(&hk_g18_cs_cache_instance_seq);
-      const struct hk_g17p_compute_launch_cache *fcache = &cmd->g17p_cs_cache;
+      const struct hk_g17p_compute_launch_cache *fcache = g18_mru;
       if (g18_cs_cache && fcache->loader == g18_cs_cache &&
           fcache->g18_cache_instance_id != 0 &&
           g18_cs_cache->instance_id == fcache->g18_cache_instance_id) {
@@ -8060,7 +8145,8 @@ hk_dispatch_g17g_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
       if (g18 && !internal && g18_const_tex_ptrs && g18_cache_gen != 0 &&
           cmd->state.cs.descriptors.push_dirty == 0) {
-         struct hk_g17p_compute_launch_cache *fcache = &cmd->g17p_cs_cache;
+         struct hk_g17p_compute_launch_cache *fcache =
+            hk_g17p_cs_cache_mru(cmd);
          fcache->valid = true;
          fcache->kind = (uint8_t)g18_cache_slot;
          fcache->range_count = (uint16_t)range_count;
@@ -11314,6 +11400,8 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
     * launch landed through hk_dispatch_g17p_native() with an elidable weak
     * trailing barrier and a valid g17p_cs_cache entry. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_g17p_compute_launch_cache *mru_cs_cache =
+      hk_g17p_cs_cache_mru(cmd);
    struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
    fast->valid = false;
    if (agx_chip_native_agx3(dev->dev.chip) &&
@@ -11333,12 +11421,12 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
        cs->app_dispatch_end == cs->current &&
        cs->weak_barrier_end == cs->current &&
        !cs->g18_dispatch_sealed &&
-       cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.s == s &&
-       cmd->g17p_cs_cache.linked == s->only_linked &&
-       cmd->g17p_cs_cache.kind == AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3 &&
-       cmd->g17p_cs_cache.non_push_generation == desc->non_push_generation &&
+       mru_cs_cache->valid && mru_cs_cache->s == s &&
+       mru_cs_cache->linked == s->only_linked &&
+       mru_cs_cache->kind == AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3 &&
+       mru_cs_cache->non_push_generation == desc->non_push_generation &&
        desc->push_dirty == 0) {
-      struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+      struct hk_g17p_compute_launch_cache *cache = mru_cs_cache;
       struct hk_linked_shader *linked = s->only_linked;
       const struct hk_g17p_loader *l =
          (const struct hk_g17p_loader *)cache->loader;
@@ -12017,7 +12105,7 @@ hk_agx3_fast_direct_dispatch_repatch_root(
                                      fast->set_reloc_count, desc);
          }
          fast->program_va = ioto_va;
-         cmd->g17p_cs_cache.valid = false;
+         hk_g17p_cs_cache_invalidate_shader(cmd, fast->s, fast->linked);
       }
       fast->root_generation = desc->generation;
       fast->non_push_generation = desc->non_push_generation;
@@ -12032,12 +12120,16 @@ hk_agx3_fast_direct_dispatch_repatch_root(
       return true;
    }
 
-   if (fast->root_patch_ready && cmd->g17p_cs_cache.valid &&
-       cmd->g17p_cs_cache.s == fast->s &&
-       cmd->g17p_cs_cache.linked == fast->linked &&
-       (!non_push_changed || (!cmd->g17p_cs_cache.has_non_fast_dma &&
-                              cmd->g17p_cs_cache.buffer_range_mask == 0))) {
-      struct hk_g17p_compute_launch_cache *cache = &cmd->g17p_cs_cache;
+   struct hk_g17p_compute_launch_cache *mru_cs_cache =
+      hk_g17p_cs_cache_mru(cmd);
+   if (fast->root_patch_ready && mru_cs_cache->valid &&
+       mru_cs_cache->s == fast->s &&
+       mru_cs_cache->linked == fast->linked &&
+       mru_cs_cache->kind == AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3 &&
+       mru_cs_cache->non_push_generation == fast->non_push_generation &&
+       (!non_push_changed || (!mru_cs_cache->has_non_fast_dma &&
+                              mru_cs_cache->buffer_range_mask == 0))) {
+      struct hk_g17p_compute_launch_cache *cache = mru_cs_cache;
       const struct hk_g17p_loader *l =
          (const struct hk_g17p_loader *)cache->loader;
       /* Validate set ranges, shared-leader independence, short relocations, and
@@ -12314,7 +12406,7 @@ hk_agx3_fast_direct_dispatch_repatch(struct hk_cmd_buffer *cmd,
       fast->program_va = ioto_va;
       fast->root_generation = desc->generation;
       fast->non_push_generation = desc->non_push_generation;
-      cmd->g17p_cs_cache.valid = false;
+      hk_g17p_cs_cache_invalidate_shader(cmd, fast->s, fast->linked);
       return true;
    }
 
@@ -12530,7 +12622,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
          fast->last_push_cpu = push_cpu;
          fast->program_va = ioto_va;
          fast->root_generation = desc->generation;
-         cmd->g17p_cs_cache.valid = false;
+         hk_g17p_cs_cache_invalidate_shader(cmd, fast->s, fast->linked);
       } else if (unlikely(!hk_agx3_fast_direct_dispatch_repatch(cmd, fast,
                                                                 desc))) {
          return false;
