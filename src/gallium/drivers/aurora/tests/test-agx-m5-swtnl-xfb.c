@@ -1902,6 +1902,95 @@ check_swtnl_tgsi_uniform_blocks(struct pipe_screen *screen)
    unsetenv("DRAW_USE_LLVM");
 }
 
+/* The interpreter must find a texel of a compressed texture inside its block,
+ * and read nothing (not crash) if the format has no decoder. */
+static void
+check_swtnl_tgsi_compressed(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+
+   /* Every texel of an 8x8 texture, one per vertex */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl compressed texel VS");
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_coord,
+      nir_vec2(&b, nir_iand_imm(&b, id, 7), nir_ushr_imm(&b, id, 3)));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   b.shader->info.num_textures = 1;
+   BITSET_SET(b.shader->info.textures_used, 0);
+   void *vs = create_vs_capture(tpipe, &b, &tex->def);
+
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_RGTC1_UNORM,
+      PIPE_FORMAT_ETC2_RGB8,
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = formats[f],
+         .width0 = 8,
+         .height0 = 8,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      CHECK(screen->is_format_supported(screen, templ.format, templ.target, 0,
+                                        0, templ.bind));
+      struct pipe_resource *rsrc = screen->resource_create(screen, &templ);
+      CHECK(rsrc);
+
+      /* RGTC1: two end points, then 3 bits per texel that choose between them.
+       * Block n is n * 40, but for one texel of 200 at (n, 3 - n). */
+      uint8_t blocks[4][8] = {0};
+      for (unsigned n = 0; n < 4; ++n) {
+         blocks[n][0] = n * 40;
+         blocks[n][1] = 200;
+         const uint64_t bits = 1ull << (3 * (4 * (3 - n) + n));
+         for (unsigned i = 0; i < 6; ++i)
+            blocks[n][2 + i] = bits >> (8 * i);
+      }
+      struct pipe_box box = {.width = 8, .height = 8, .depth = 1};
+      tpipe->texture_subdata(tpipe, rsrc, 0, PIPE_MAP_WRITE, &box, blocks,
+                             2 * sizeof(blocks[0]), sizeof(blocks));
+
+      struct pipe_sampler_view sv_tmpl;
+      u_sampler_view_default_template(&sv_tmpl, rsrc, rsrc->format);
+      struct pipe_sampler_view *sv =
+         tpipe->create_sampler_view(tpipe, rsrc, &sv_tmpl);
+      CHECK(sv);
+      tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+      float out[64][4];
+      run_tgsi_capture(tpipe, vs, ARRAY_SIZE(out), &out[0][0]);
+      for (unsigned i = 0; i < 64; ++i) {
+         const unsigned x = i & 7, y = i >> 3, n = (y / 4) * 2 + x / 4;
+         const bool odd = x % 4 == n && y % 4 == 3 - n;
+         const float expect =
+            formats[f] == PIPE_FORMAT_RGTC1_UNORM
+               ? (odd ? 200 : n * 40) / 255.0f : 0.0f;
+         CHECK(fabsf(out[i][0] - expect) < 0.001f);
+      }
+
+      tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&sv, NULL);
+      pipe_resource_reference(&rsrc, NULL);
+   }
+
+   tpipe->delete_vs_state(tpipe, vs);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2058,6 +2147,8 @@ main(int argc, char **argv)
          check_swtnl_tgsi_infinite_lod(screen);
       else if (!strcmp(argv[1], "--check-swtnl-tgsi-uniform-blocks"))
          check_swtnl_tgsi_uniform_blocks(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-compressed"))
+         check_swtnl_tgsi_compressed(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2387,6 +2478,9 @@ main(int argc, char **argv)
 
    /* Case 24: Non-LLVM TGSI reads of uniform blocks other than the first. */
    check_swtnl_tgsi_uniform_blocks(screen);
+
+   /* Case 25: Non-LLVM TGSI texel fetches from compressed textures. */
+   check_swtnl_tgsi_compressed(screen);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};

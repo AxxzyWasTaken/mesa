@@ -799,6 +799,22 @@ swtnl_fetch_raw_texel(const struct swtnl_texture *t, unsigned lvl,
       return true;
    }
 
+   const struct util_format_description *desc =
+      util_format_description(t->format);
+   if (desc->block.width > 1 || desc->block.height > 1) {
+      /* Compressed: decode the texel within its block. ETC2 and ASTC have no
+       * decoder here. */
+      util_format_fetch_rgba_func_ptr fetch =
+         util_format_fetch_rgba_func(t->format);
+      if (!fetch)
+         return false;
+      const uint8_t *block =
+         slice + (size_t)t->row_stride[lvl] * (y / desc->block.height) +
+         (size_t)(x / desc->block.width) * (desc->block.bits / 8);
+      fetch(raw, block, x % desc->block.width, y % desc->block.height);
+      return true;
+   }
+
    util_format_read_4(t->format, raw, 16, slice, t->row_stride[lvl],
                       x, y, 1, 1);
    return true;
