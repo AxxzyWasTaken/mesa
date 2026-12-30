@@ -11087,7 +11087,7 @@ hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
    const bool serialized =
       cs->current != cs->app_dispatch_end && !cs->pending_indirect.size;
    const bool cand_non_rq_mismatch =
-      !setup_only && cs->stats.cmds > 0 && serialized &&
+      !cmd->m5_rt_capture && !setup_only && cs->stats.cmds > 0 && serialized &&
       ((cand_rq && !cs->gen1_native_rq) ||
        (!uses_ray_traversal && cs_cand_rq));
    if (!profile_mismatch && !cand_non_rq_mismatch)

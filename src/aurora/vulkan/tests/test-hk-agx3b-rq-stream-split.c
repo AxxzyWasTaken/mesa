@@ -359,6 +359,16 @@ test_agx3b_rq_candidate_non_rq_serialized_split(void)
                                             false, false) == cs2);
    util_dynarray_clear(&cs2->pending_indirect);
 
+   /* Single-kick multi-raygen capture (cmd->m5_rt_capture != NULL) must never
+    * split the open candidate stream when capturing a non-traversal kernel. */
+   uint8_t dummy_capture[44] = {0};
+   f->cmd.m5_rt_capture = dummy_capture;
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
+                                            false, false) == cs2);
+   assert(list_length(&f->cmd.control_streams) == 2);
+   assert(cs2->gen1_native_rq && !cs2->gen1_native_rq_compact);
+   f->cmd.m5_rt_capture = NULL;
+
    /* Once serialized (no pending indirect, app_dispatch_end == NULL),
     * candidate -> non-RQ splits into a clean non-RQ stream. */
    struct hk_cs *cs3 = hk_cmd_buffer_agx3b_rq_profile_cs(
