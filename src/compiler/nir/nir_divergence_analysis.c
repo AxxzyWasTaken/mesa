@@ -183,8 +183,12 @@ load_may_tear(struct divergence_state *state, nir_intrinsic_instr *instr)
 {
    uint32_t access = nir_intrinsic_access(instr);
    bool atomic_volatile = access & (ACCESS_ATOMIC | ACCESS_VOLATILE);
+   if (access & ACCESS_NON_WRITEABLE)
+      return false;
+   if ((state->options & nir_divergence_uniform_atomic_volatile_load_tears) &&
+       atomic_volatile)
+      return true;
    return (state->options & nir_divergence_uniform_load_tears) &&
-          !(access & ACCESS_NON_WRITEABLE) &&
           (!state->shader->info.assume_no_data_races || atomic_volatile);
 }
 
@@ -750,10 +754,14 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_shared_nv:
    case nir_intrinsic_load_shader_indirect_data_intel:
       is_divergent = src_divergent(instr->src[0], state) ||
-                     (options & nir_divergence_uniform_load_tears);
+                     (options & nir_divergence_uniform_load_tears) ||
+                     ((options & nir_divergence_uniform_atomic_volatile_load_tears) &&
+                      nir_intrinsic_has_access(instr) &&
+                      load_may_tear(state, instr));
       break;
 
    case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_bounded:
    case nir_intrinsic_load_global_intel:
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_global_offset:
@@ -762,6 +770,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_predicated_agx:
    case nir_intrinsic_load_global_pan:
    case nir_intrinsic_load_etna:
+   case nir_intrinsic_load_task_payload:
    case nir_intrinsic_load_deref: {
       if (load_may_tear(state, instr)) {
          is_divergent = true;
@@ -898,7 +907,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_constant:
    case nir_intrinsic_load_sample_pos_from_id:
    case nir_intrinsic_load_kernel_input:
-   case nir_intrinsic_load_task_payload:
    case nir_intrinsic_load_buffer_amd:
    case nir_intrinsic_load_typed_buffer_amd:
    case nir_intrinsic_image_levels:
@@ -957,7 +965,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_heap_descriptor_deref:
    case nir_intrinsic_get_ubo_size:
    case nir_intrinsic_load_ssbo_address:
-   case nir_intrinsic_load_global_bounded:
    case nir_intrinsic_load_global_constant_bounded:
    case nir_intrinsic_load_global_constant_offset:
    case nir_intrinsic_load_reg:
