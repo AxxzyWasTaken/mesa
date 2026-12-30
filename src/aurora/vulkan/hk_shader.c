@@ -351,7 +351,8 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                  "hk_drirc_key_bits() starts at bit 32");
 
    /* This could be optimized but it doesn't matter. */
-   return pdev->dev.debug |
+   /* Keep hktrace enabled at runtime, but it has no shader ABI effect. */
+   return (pdev->dev.debug & ~AGX_DBG_HKTRACE) |
           hk_fs_structure_key_bits() |
           hk_drirc_key_bits(pdev);
 }
