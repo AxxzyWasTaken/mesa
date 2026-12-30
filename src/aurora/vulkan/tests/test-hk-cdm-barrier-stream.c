@@ -11418,7 +11418,7 @@ test_agx3_read_only_first_scope(void)
 
    /* 8. Two dies (G17D) also keep the 0x60000170 ordering record pinned on
     *    zero-write read-only dependencies (nothing to publish to either die),
-    *    while flushing 0x6000157c on any real write or unflushed_avail. */
+    *    while flushing 0x6000157c on compute image writes or unflushed_avail. */
    struct fixture f;
    read_only_fixture_init(&f, AGX_CHIP_G17D, 17, 8, false);
    f.cs.app_dispatch_end = f.cs.current;
@@ -11426,10 +11426,25 @@ test_agx3_read_only_first_scope(void)
                          read | write);
    assert(f.cs.stats.flushes == 0);
    assert(!f.cs.app_dispatch_end);
+   /* Image-writing compute launch (cdm_stream_has_images == true) MUST flush
+    * 0x6000157c on a global compute->compute memory barrier. */
    record_memory_barrier(&f, comp, write, comp, read);
-   /* Compute->compute without image barriers stays on G17D's scoped ordering
-    * record and sets unflushed_avail, so a following read-only barrier flushes
-    * 0x6000157c. */
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+   alias_copy_fixture_fini(&f);
+
+   /* Pure-buffer compute launch (!cdm_stream_has_images) stays on G17D's
+    * scoped ordering record and sets unflushed_avail, so a following read-only
+    * barrier flushes 0x6000157c. */
+   alias_copy_fixture_init(&f, AGX_CHIP_G17D, 17, 8, false);
+   f.cs.sync.kind = HK_SYNC_COMPUTE;
+   f.cs.sync.seq = 1;
+   f.cmd.sync.next_seq = 1;
+   f.cmd.sync.last[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_CDM] = &f.cs;
+   record_app_launch(&f, false);
+   assert(!f.cmd.state.cs.cdm_stream_has_images);
+   record_memory_barrier(&f, comp, write, comp, read);
    assert(f.cs.stats.flushes == 0 && f.cs.unflushed_avail);
    record_memory_barrier(&f, shaders | color, read | color_rw, shaders,
                          read | write);
@@ -20420,6 +20435,98 @@ test_g17d_safe_zero_write_and_stream_close_fast_paths(void)
          assert(f.cs.memory_flush_end == f.cs.current);
          assert(((const uint32_t *)f.cs.current)[-1] == g17d_strong);
          alias_copy_fixture_fini(&f);
+      }
+
+      /* 2d. Streams with pending PBE image writes (cdm_stream_has_images ==
+       *     true) MUST emit 0x6000157c on a global VkMemoryBarrier2
+       *     (imageMemoryBarrierCount == 0) for both link_weak_end (image-
+       *     writing single-kick vkCmdTraceRaysKHR) and weak_barrier_end
+       *     (image-writing compute dispatch) on G17D. */
+      {
+         G17D_INIT(f);
+         w = f.cs.current;
+         w[0] = g17d_strong;
+         w[1] = 0x60000960u;
+         w[2] = 0x20010000u;
+         w[3] = 0x00000000u;
+         f.cs.current = w + 4;
+         f.cs.stats.cmds = 1;
+         f.cs.link_weak_end = f.cs.current;
+         f.cs.rt_batch_count = 1;
+         hk_cdm_note_image_write(&f.cmd, &f.cs, true);
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         record_memory_barrier(&f, rt, sw, comp, sr);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.memory_flush_end == f.cs.current);
+         assert(((const uint32_t *)f.cs.current)[-1] == g17d_strong);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         alias_copy_fixture_fini(&f);
+
+         G17D_INIT(f);
+         G17D_LAUNCH(f, true, bloom_a);
+         const uint32_t *tail = (uint32_t *)f.cs.current - 1;
+         assert(f.cmd.state.cs.cdm_stream_has_images);
+         record_memory_barrier(&f, comp, sw, comp, sr);
+         assert(f.cs.stats.flushes == 1);
+         assert(f.cs.memory_flush_end == f.cs.current);
+         assert(*tail == g17d_strong);
+         assert(!f.cmd.state.cs.cdm_stream_has_images);
+         assert(!f.cmd.state.cs.cdm_stream_xfer_images_only);
+         alias_copy_fixture_fini(&f);
+
+         /* 2e. Pre-upload compute/RT PBE write followed by an unbarriered
+          *     upload + COPY->FRAG deferral MUST still emit 0x6000157c on a
+          *     global COMP/RT -> COPY memory barrier (cdm_stream_xfer_images_only
+          *     is false). */
+         for (unsigned is_rt = 0; is_rt < 2; ++is_rt) {
+            G17D_INIT(f);
+            if (is_rt) {
+               w = f.cs.current;
+               w[0] = g17d_strong;
+               w[1] = 0x60000960u;
+               w[2] = 0x20010000u;
+               w[3] = 0x00000000u;
+               f.cs.current = w + 4;
+               f.cs.stats.cmds = 1;
+               f.cs.link_weak_end = f.cs.current;
+               f.cs.rt_batch_count = 1;
+               hk_cdm_note_image_write(&f.cmd, &f.cs, true);
+            } else {
+               G17D_LAUNCH(f, true, bloom_a);
+            }
+            assert(f.cmd.state.cs.cdm_stream_has_images);
+            assert(!f.cmd.state.cs.cdm_stream_xfer_images_only);
+
+            /* Unbarriered upload into the same open CDM stream. */
+            f.cmd.state.xfer_upload_recording = true;
+            hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+            f.cmd.state.xfer_upload_recording = false;
+            w = f.cs.current;
+            w[0] = 0;
+            w[1] = g17d_weak;
+            f.cs.current = w + 2;
+            f.cs.weak_barrier_end = f.cs.current;
+            f.cs.link_weak_end = NULL;
+            f.cs.stats.cmds++;
+            hk_sync_note_xfer_write(&f.cmd, &f.cs);
+            assert(f.cmd.state.cs.cdm_stream_has_images);
+            assert(!f.cmd.state.cs.cdm_stream_xfer_images_only);
+
+            /* COPY -> FRAG defers transfer flush without flushing compute/RT. */
+            record_memory_barrier(&f, copy, tw, frag, sr);
+            assert(f.cs.stats.flushes == 0);
+            assert(f.cs.pending_xfer_visibility_flush);
+
+            /* Global COMP/RT -> COPY MUST flush 0x6000157c. */
+            tail = (uint32_t *)f.cs.current - 1;
+            record_memory_barrier(&f, is_rt ? rt : comp, sw, copy,
+                                  tr | tw);
+            assert(f.cs.stats.flushes == 1);
+            assert(f.cs.memory_flush_end == f.cs.current);
+            assert(*tail == g17d_strong);
+            assert(!f.cmd.state.cs.cdm_stream_has_images);
+            alias_copy_fixture_fini(&f);
+         }
       }
    }
 

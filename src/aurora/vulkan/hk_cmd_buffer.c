@@ -2348,6 +2348,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
       cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only = false;
       cmd->state.cs.cdm_dirty_img_bloom = 0;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
@@ -3898,6 +3899,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    cmd->state.cs.cdm_barrier_war_only = false;
    cmd->state.cs.cdm_stream_has_images = false;
    cmd->state.cs.cdm_stream_optimal_images_only = false;
+   cmd->state.cs.cdm_stream_xfer_images_only = false;
    cmd->state.cs.cdm_dirty_img_bloom = 0;
    cmd->state.cs.cdm_stream_has_as_build = false;
 
@@ -6433,6 +6435,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
               !chain_links && pDependencyInfo->imageMemoryBarrierCount == 0 &&
+              (!cmd->state.cs.cdm_stream_has_images ||
+               (cmd->state.cs.cdm_stream_xfer_images_only &&
+                cs->pending_xfer_visibility_flush &&
+                cs->current == cs->weak_barrier_end &&
+                !(dst_kinds & HK_SYNC_COMPUTE))) &&
               !hk_sync_xfer_pending(&cmd->sync) &&
               !hk_sync_dependency_has_host_access(pDependencyInfo) &&
               !hk_sync_dependency_has_cdm_fetch(pDependencyInfo) &&
@@ -6440,14 +6447,20 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                cs->current == cs->link_weak_end)) {
       /* Where every launch's ordering record has memory scope
        * (agx_cdm_ordering_memory_scope()), a dependency from compute to
-       * compute or transfer work with no image barrier keeps the preceding
-       * launch's record (including a single-kick trace's template record via
-       * link_weak_end, which is cleared whenever rt_batch_count > 1) in place
-       * of the strong flush; the next application dispatch may not drop it.
-       * Image barriers, transfer sources, chains from transfers that wait for
-       * a flush, and host access take the memory-scoped strong flush below. So
-       * do descriptor buffer and MEMORY_READ reads of compute work, as on the
-       * chips with weak ordering records
+       * compute or transfer work with no image barrier and no pending compute
+       * or RT image writes keeps the preceding launch's record (including a
+       * single-kick trace's template record via link_weak_end, which is
+       * cleared whenever rt_batch_count > 1) in place of the strong flush;
+       * the next application dispatch may not drop it. Streams with pending
+       * non-upload image writes (cdm_stream_has_images &&
+       * !cdm_stream_xfer_images_only), image barriers, transfer sources,
+       * chains from transfers that wait for a flush, and host access take the
+       * memory-scoped strong flush below. When cdm_stream_xfer_images_only and
+       * pending_xfer_visibility_flush are both set on weak_barrier_end with a
+       * non-compute destination and !chain_links, every pending image write in
+       * the stream came from deferred transfer uploads already tracked for
+       * stream close. Descriptor buffer and MEMORY_READ reads of compute work
+       * also take the strong flush, as on the chips with weak ordering records
        * (hk_dependency_is_compute_stream_ssbo_ex()): whether the scoped record
        * covers the fetch of descriptors that a dispatch wrote has not been
        * measured (mesa#3748). */
@@ -6630,6 +6643,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                  cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;
          cmd->state.cs.cdm_stream_optimal_images_only = false;
+         cmd->state.cs.cdm_stream_xfer_images_only = false;
          cmd->state.cs.cdm_dirty_img_bloom = 0;
          cmd->state.cs.cdm_stream_has_as_build = false;
       }

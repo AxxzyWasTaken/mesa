@@ -3754,6 +3754,11 @@ struct hk_compute_state {
     * Zero-initialized to false so manual test setups and unknown/meta/texel
     * image writers fail closed. */
    bool cdm_stream_optimal_images_only;
+   /* True alongside cdm_stream_has_images when every image-writing launch in
+    * the open CDM stream since the last strong flush was a transfer upload
+    * (xfer_upload_recording == true). Zero-initialized to false so manual
+    * test setups and non-upload compute/RT/meta image writers fail closed. */
+   bool cdm_stream_xfer_images_only;
    /* AGX3 CDM: bloom filter of optimal images written in the open compute
     * stream since the last strong visibility flush (hk_sync_image_bloom() of
     * every plane of each written image, or UINT64_MAX if unknown/unsafe/texel). */
@@ -8336,8 +8341,13 @@ hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
    if (!cmd->state.cs.cdm_stream_has_images) {
       cmd->state.cs.cdm_stream_has_images = true;
       cmd->state.cs.cdm_stream_optimal_images_only = !writes_texel_buffers;
-   } else if (writes_texel_buffers) {
-      cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only =
+         cmd->state.xfer_upload_recording;
+   } else {
+      if (writes_texel_buffers)
+         cmd->state.cs.cdm_stream_optimal_images_only = false;
+      if (!cmd->state.xfer_upload_recording)
+         cmd->state.cs.cdm_stream_xfer_images_only = false;
    }
    cmd->state.cs.cdm_dirty_img_bloom |=
       writes_texel_buffers ? UINT64_MAX
@@ -13887,6 +13897,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only = false;
       cmd->state.cs.cdm_dirty_img_bloom = 0;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }
