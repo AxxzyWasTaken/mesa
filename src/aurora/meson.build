@@ -787,6 +787,20 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     endforeach
   endif
 
+  # Lazy compilation of first_fan_variant on AGX3 and AGX2 invariance.
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-lazy-first-fan',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_lazy_first_fan_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
   # also when the barriers in between go through graphics stages, and also where
   # ordering records have memory scope (g17d).

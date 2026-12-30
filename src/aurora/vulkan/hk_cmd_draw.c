@@ -19890,6 +19890,22 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
          vk_command_buffer_set_error(&cmd->vk, result);
    }
 
+   /* A first-provoking-fan fragment form is compiled lazily on the first draw
+    * that actually rasterizes a first-provoking triangle fan. */
+   if (unlikely(gfx->first_fan) && IS_SHADER_DIRTY(FRAGMENT)) {
+      struct hk_shader *base_fs = hk_fs_variant(
+         fs_obj, cmd->vk.dynamic_graphics_state.ms.rasterization_samples);
+      if (base_fs && base_fs->info.fs.needs_first_fan_variant &&
+          !__atomic_load_n(&base_fs->first_fan_variant, __ATOMIC_ACQUIRE)) {
+         VkResult result =
+            hk_fs_build_first_fan_variant(hk_cmd_buffer_device(cmd), base_fs);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+      }
+   }
+
    struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
 
    /* Geometry shading overrides the restart index, reemit on rebind */
@@ -26863,13 +26879,13 @@ hk_provoking_selector(const struct vk_dynamic_graphics_state *dyn,
    return 0;
 }
 
-/* Whether the bound fragment shader object, or its feedback-loop twin, has a
+/* Whether the bound fragment shader object, or its feedback-loop twin, needs a
  * first-provoking-fan form. All its sample variants share variant 0's. */
 static bool
 hk_fs_obj_has_first_fan_variant(const struct hk_api_shader *obj)
 {
    return obj && obj->variants[0].compiled &&
-          obj->variants[0].first_fan_variant;
+          obj->variants[0].info.fs.needs_first_fan_variant;
 }
 
 /* Track whether the coming draw's provoking selector is 1, from the same
@@ -35693,6 +35709,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       return NULL;
 
    hk_flush_dirty_shaders(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return NULL;
 
    if (!cmd->in_meta && dev->g17p_storage_decomp.enabled) {
       if (unlikely(gfx->shaders_write_memory))
@@ -47388,8 +47406,13 @@ hk_patch_graphics_lazy_twin_site(struct hk_device *dev,
    if (!twin_fs || !twin_fs->compiled)
       return false;
    /* As hk_bound_fs() chose for the draw. */
-   if (site->fs.first_fan && twin_fs->first_fan_variant)
-      twin_fs = twin_fs->first_fan_variant;
+   if (site->fs.first_fan && twin_fs->info.fs.needs_first_fan_variant) {
+      if (hk_fs_build_first_fan_variant(dev, twin_fs) != VK_SUCCESS)
+         return false;
+      twin_fs = __atomic_load_n(&twin_fs->first_fan_variant, __ATOMIC_ACQUIRE);
+      if (!twin_fs)
+         return false;
+   }
 
    /* The twin can have more uniforms than the recorded shader, so those of the
     * epilog move behind them. */

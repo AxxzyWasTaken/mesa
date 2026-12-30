@@ -11369,9 +11369,14 @@ hk_bound_fs(struct hk_cmd_buffer *cmd)
    struct hk_shader *fs =
       hk_fs_variant(hk_bound_fs_obj(&cmd->state.gfx), dyn->ms.rasterization_samples);
    /* The main folds the coefficient select that only first-provoking
-    * triangle fans need; those draws take the form that keeps it. */
-   if (fs && fs->first_fan_variant && cmd->state.gfx.first_fan)
-      return fs->first_fan_variant;
+    * triangle fans need; those draws take the form that keeps it. Check
+    * gfx.first_fan first so non-fan draws avoid touching first_fan_variant. */
+   if (fs && cmd->state.gfx.first_fan) {
+      struct hk_shader *fan =
+         __atomic_load_n(&fs->first_fan_variant, __ATOMIC_ACQUIRE);
+      if (fan)
+         return fan;
+   }
    if (fs && fs->static_tests_variant && !fs->info.fs.has_input_attachments &&
        hk_fragment_main_tests_for_draw(
           dyn->ms.rasterization_samples, dyn->ms.alpha_to_coverage_enable,
@@ -11450,7 +11455,8 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
          return full;
       fs_size = fs->root_descriptor_size;
       /* Either form may draw from this root (0: the whole table). */
-      const struct hk_shader *fan = fs->first_fan_variant;
+      const struct hk_shader *fan =
+         __atomic_load_n(&fs->first_fan_variant, __ATOMIC_ACQUIRE);
       if (fan && fs_size)
          fs_size = fan->root_descriptor_size
                       ? MAX2(fs_size, fan->root_descriptor_size)

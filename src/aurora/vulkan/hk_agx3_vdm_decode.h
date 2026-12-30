@@ -97,9 +97,11 @@ extern "C" {
  * buffer metadata kinds (shifting RAW_LONG_* from 5 to 9).
  * 97 / 83 / 76 add img_read_sets_mask and img_write_sets_mask in
  * hk_shader_info. 98 / 84 / 77 add per-shader buffer set and set-0 SSBO
- * binding masks. */
-#define HK_AGX3_SHADER_BINARY_VERSION 98u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 84u
+ * binding masks.
+ * 99 / 85 on AGX3 and CLASSIC tag the first-provoking-fan fragment trailer to
+ * carry either a compiled form or its deferred source. */
+#define HK_AGX3_SHADER_BINARY_VERSION 99u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 85u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
