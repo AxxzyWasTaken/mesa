@@ -816,6 +816,304 @@ TEST(M5FoldOffsets, LoneByteKept)
    ralloc_free(b.shader);
 }
 
+/* On 2 GiB M5/G18G bindings (!full_u32_range), an ACCESS_IN_BOUNDS byte-indexed
+ * access at base + u2u64(X + c) (Case A) or base + u2u64((X + c) + Y) when
+ * every use of X + c is folded in the same block (Case B) folds +c into the
+ * native signed-index byte offset. Guarded against full_u32_range, missing
+ * ACCESS_IN_BOUNDS, non-positive or > INT16_MAX c, small iadd(ishl(x, 1..4), c)
+ * already fused by AGX3, physical pointers, and extra non-access uses. */
+TEST(M5FoldOffsets, InBoundsByteAddend)
+{
+   /* Case A: lone ACCESS_IN_BOUNDS load at X + 208 -> load_agx(base, X, +208, sext). */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-case-a");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(&b, 1, 16, buffer_address(&b, nir_iadd_imm(&b, x, 208)),
+                                   .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                   .align_mul = 2);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      nir_validate_shader(b.shader, "in-bounds byte case a");
+      nir_intrinsic_instr *load = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(load, nullptr);
+      EXPECT_EQ(load->src[1].ssa, x);
+      EXPECT_EQ(nir_intrinsic_base(load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 208u);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load));
+      ralloc_free(b.shader);
+   }
+
+   /* Case B: inner = X + 96 feeds (inner + y0), (inner + y1), and direct inner
+    * -> all three fold with +96 and inner becomes dead after DCE. */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-case-b");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *y0 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *y1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 32);
+      nir_def *inner = nir_iadd_imm(&b, x, 96);
+      nir_def *v0 = nir_load_global(&b, 1, 8, buffer_address(&b, nir_iadd(&b, inner, y0)),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *v1 = nir_load_global(&b, 1, 8, buffer_address(&b, nir_iadd(&b, inner, y1)),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *v2 = nir_load_global(&b, 1, 8, buffer_address(&b, inner),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *sum = nir_iadd(&b, nir_u2u32(&b, v0),
+                              nir_iadd(&b, nir_u2u32(&b, v1), nir_u2u32(&b, v2)));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_opt_cse);
+      nir_instr *inner_instr = nir_def_instr(inner);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "in-bounds byte case b");
+      unsigned agx_loads = 0;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_agx) {
+                  EXPECT_EQ(nir_intrinsic_base(intr) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 96u);
+                  EXPECT_TRUE(nir_intrinsic_sign_extend(intr));
+                  agx_loads++;
+               }
+            }
+            EXPECT_NE(instr, inner_instr);
+         }
+      }
+      EXPECT_EQ(agx_loads, 3u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 1: full_u32_range = true (4 GiB AGX3B) must refuse. */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-full-u32");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *v = nir_load_global(&b, 1, 8, buffer_address(&b, nir_iadd_imm(&b, x, 208)),
+                                   .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                   .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, true));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 2: negative or > INT16_MAX constant, or small iadd(ishl(x, 2), 2),
+    * or physical pointer must be refused. */
+   for (int tc = 0; tc < 4; ++tc) {
+      SCOPED_TRACE(tc);
+      nir_builder b = compute_shader("in-bounds-byte-neg");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *addr;
+      if (tc == 0)
+         addr = buffer_address(&b, nir_iadd_imm(&b, x, -4));
+      else if (tc == 1)
+         addr = buffer_address(&b, nir_iadd_imm(&b, x, 32768));
+      else if (tc == 2)
+         addr = buffer_address(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), 2));
+      else
+         addr = physical_address(&b, nir_iadd_imm(&b, x, 208));
+      nir_def *v = nir_load_global(&b, 1, 8, addr,
+                                   .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                   .align_mul = 1);
+      nir_store_global(&b, nir_u2u32(&b, v), buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 3: Case B with a shared u2u64(inner) feeding two accesses PLUS
+    * an unrelated ALU use of inner must NOT falsely treat inner as fully covered. */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-case-b-extra-use");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *inner = nir_iadd_imm(&b, x, 96);
+      nir_def *u64 = nir_u2u64(&b, inner);
+      nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *desc0 = nir_load_global_constant(
+         &b, 4, 32, set0,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *base0 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc0, 0),
+                                              nir_channel(&b, desc0, 1));
+      nir_def *set1 = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *desc1 = nir_load_global_constant(
+         &b, 4, 32, set1,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *base1 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc1, 0),
+                                              nir_channel(&b, desc1, 1));
+      nir_def *v0 = nir_load_global(&b, 1, 8, nir_iadd(&b, base0, u64),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *v1 = nir_load_global(&b, 1, 8, nir_iadd(&b, base1, u64),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *v2 = nir_load_global(&b, 1, 8, buffer_address(&b, nir_iadd(&b, inner, y)),
+                                    .access = (gl_access_qualifier)ACCESS_IN_BOUNDS,
+                                    .align_mul = 1);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1)),
+                              nir_iadd(&b, nir_u2u32(&b, v2), inner));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+      /* v0 and v1 can fold via Case A directly, but v2's Case B must NOT rewrite
+       * inner + y because inner still has a live ALU use in `sum`. */
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      bool v2_stayed_global = false;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global)
+               v2_stayed_global = true;
+         }
+      }
+      EXPECT_TRUE(v2_stayed_global);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Chained Case B groups in one block: an earlier rewritten load feeding a later
+ * group's `other` addend (indirect index) or binding descriptor `base` must
+ * re-read live SSA operands rather than referencing the removed load_global. */
+TEST(M5FoldOffsets, InBoundsByteAddendChainedCaseB)
+{
+   /* 1. Earlier Case B load produces the `other` addend of a later Case B load:
+    *      inner = iadd(x, 96)
+    *      a = load_global(base0 + u2u64(iadd(inner, y)))
+    *      r = load_global(base1 + u2u64(iadd(inner, a))) */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-case-b-chained-other");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *inner = nir_iadd_imm(&b, x, 96);
+
+      nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *desc0 = nir_load_global_constant(
+         &b, 4, 32, set0,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *base0 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc0, 0),
+                                              nir_channel(&b, desc0, 1));
+      nir_def *set1 = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *desc1 = nir_load_global_constant(
+         &b, 4, 32, set1,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *base1 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc1, 0),
+                                              nir_channel(&b, desc1, 1));
+
+      nir_def *a = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base0, nir_u2u64(&b, nir_iadd(&b, inner, y))),
+         .access = (gl_access_qualifier)ACCESS_IN_BOUNDS, .align_mul = 4);
+      nir_def *r = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base1, nir_u2u64(&b, nir_iadd(&b, inner, a))),
+         .access = (gl_access_qualifier)ACCESS_IN_BOUNDS, .align_mul = 4);
+      nir_store_global(&b, r, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+
+      nir_instr *inner_instr = nir_def_instr(inner);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      nir_validate_shader(b.shader, "in-bounds byte chained other before dce");
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "in-bounds byte chained other after dce");
+
+      nir_intrinsic_instr *load0 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      nir_intrinsic_instr *load1 = first_intrinsic(b.shader, nir_intrinsic_load_agx, 1);
+      ASSERT_NE(load0, nullptr);
+      ASSERT_NE(load1, nullptr);
+      EXPECT_EQ(first_intrinsic(b.shader, nir_intrinsic_load_agx, 2), nullptr);
+      EXPECT_EQ(nir_intrinsic_base(load0) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 96u);
+      EXPECT_EQ(nir_intrinsic_base(load1) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 96u);
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load0));
+      EXPECT_TRUE(nir_intrinsic_sign_extend(load1));
+
+      /* Second load's index must consume the rewritten load_agx `load0`. */
+      nir_alu_instr *idx1 = nir_def_as_alu(load1->src[1].ssa);
+      EXPECT_EQ(idx1->op, nir_op_iadd);
+      EXPECT_TRUE(idx1->src[0].src.ssa == &load0->def ||
+                  idx1->src[1].src.ssa == &load0->def);
+
+      bool inner_alive = false;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr == inner_instr)
+               inner_alive = true;
+         }
+      }
+      EXPECT_FALSE(inner_alive);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Earlier Case B descriptor load produces the binding `base` of a later
+    *    Case B load in the same block:
+    *      inner = iadd(x, 96)
+    *      desc1 = load_global_constant(table_base + u2u64(iadd(inner, y)))
+    *      base1 = pack_64_2x32_split(desc1.x, desc1.y)
+    *      r = load_global(base1 + u2u64(iadd(inner, z))) */
+   {
+      nir_builder b = compute_shader("in-bounds-byte-case-b-chained-base");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+      nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 32);
+      nir_def *inner = nir_iadd_imm(&b, x, 96);
+
+      nir_def *set0 = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *desc0 = nir_load_global_constant(
+         &b, 4, 32, set0,
+         .access = (gl_access_qualifier)(ACCESS_CAN_SPECULATE |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *table_base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc0, 0),
+                                                   nir_channel(&b, desc0, 1));
+      nir_def *desc1 = nir_load_global_constant(
+         &b, 4, 32, nir_iadd(&b, table_base, nir_u2u64(&b, nir_iadd(&b, inner, y))),
+         .access = (gl_access_qualifier)(ACCESS_IN_BOUNDS |
+                                         ACCESS_BUFFER_BINDING_AGX),
+         .align_mul = 16);
+      nir_def *base1 = nir_pack_64_2x32_split(&b, nir_channel(&b, desc1, 0),
+                                              nir_channel(&b, desc1, 1));
+      nir_def *r = nir_load_global(
+         &b, 1, 32, nir_iadd(&b, base1, nir_u2u64(&b, nir_iadd(&b, inner, z))),
+         .access = (gl_access_qualifier)ACCESS_IN_BOUNDS, .align_mul = 4);
+      nir_store_global(&b, r, buffer_address(&b, nir_imm_int(&b, 64)),
+                       .align_mul = 4);
+
+      nir_instr *inner_instr = nir_def_instr(inner);
+      EXPECT_TRUE(agx_nir_fold_m5_offsets_ex(b.shader, false, false));
+      nir_validate_shader(b.shader, "in-bounds byte chained base before dce");
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "in-bounds byte chained base after dce");
+
+      nir_intrinsic_instr *desc_load =
+         first_intrinsic(b.shader, nir_intrinsic_load_constant_agx, 0);
+      nir_intrinsic_instr *data_load =
+         first_intrinsic(b.shader, nir_intrinsic_load_agx, 0);
+      ASSERT_NE(desc_load, nullptr);
+      ASSERT_NE(data_load, nullptr);
+      EXPECT_EQ(nir_intrinsic_base(desc_load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 96u);
+      EXPECT_EQ(nir_intrinsic_base(data_load) >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT, 96u);
+      EXPECT_EQ(data_load->src[0].ssa, base1);
+
+      bool inner_alive = false;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr == inner_instr)
+               inner_alive = true;
+         }
+      }
+      EXPECT_FALSE(inner_alive);
+      ralloc_free(b.shader);
+   }
+}
+
 /* Byte siblings at a physical pointer plus X + c: X + c may wrap into another
  * allocation there, so the shared index X + c0 is not provably the same
  * address. Left alone. */
