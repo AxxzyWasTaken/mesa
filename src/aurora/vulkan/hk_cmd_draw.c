@@ -22538,6 +22538,7 @@ hk_fs_mono_job_cancelled(void *data)
 static void
 hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
 {
+   hk_device_bg_compile_apply_thread_placement();
    struct hk_fs_mono_job *job = data;
    struct hk_device *dev = job->dev;
    struct hk_shader *shader = job->shader;
