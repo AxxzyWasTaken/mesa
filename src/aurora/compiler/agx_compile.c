@@ -27854,6 +27854,67 @@ agx_normflt_scale_bounded(agx_index idx, agx_instr *const *def_instr,
    return false;
 }
 
+static bool
+agx_normflt_imm_factor_f32(agx_index idx, const bool *is_mov_imm,
+                           const uint64_t *mov_imm_val, unsigned nalloc,
+                           float *out_f)
+{
+   if (idx.type == AGX_INDEX_IMMEDIATE && idx.value <= UINT8_MAX) {
+      *out_f = agx_minifloat_decode(idx.value);
+      return true;
+   }
+   if (idx.type == AGX_INDEX_NORMAL && agx_channels(idx) == 1 &&
+       (idx.size == AGX_SIZE_32 || idx.size == AGX_SIZE_16) &&
+       idx.value < nalloc && is_mov_imm[idx.value]) {
+      *out_f = idx.size == AGX_SIZE_16
+                  ? _mesa_half_to_float((uint16_t)mov_imm_val[idx.value])
+                  : uif((uint32_t)mov_imm_val[idx.value]);
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_normflt_match_const_scale_consumer(const agx_instr *I,
+                                       agx_instr *const *const_scale_mul,
+                                       const bool *is_mov_imm,
+                                       const uint64_t *mov_imm_val,
+                                       unsigned nalloc, unsigned *out_x_slot,
+                                       unsigned *out_d_slot, float *out_prod)
+{
+   if ((I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_FMUL) ||
+       I->no_contraction || I->no_reassoc || I->round_toward_zero ||
+       I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       agx_channels(I->dest[0]) != 1 ||
+       (I->dest[0].size != AGX_SIZE_32 && I->dest[0].size != AGX_SIZE_16))
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index x = I->src[s];
+      const agx_index d = I->src[1 - s];
+      if (x.type != AGX_INDEX_NORMAL || x.size != AGX_SIZE_32 ||
+          agx_channels(x) != 1 || x.value >= nalloc ||
+          !const_scale_mul[x.value])
+         continue;
+      if (I->op == AGX_OPCODE_FFMA && I->src[2].type == AGX_INDEX_NORMAL &&
+          I->src[2].value == x.value)
+         continue;
+
+      float d_f = 0.0f;
+      if (!agx_normflt_imm_factor_f32(d, is_mov_imm, mov_imm_val, nalloc, &d_f))
+         continue;
+      const float prod = d_f * 255.0f;
+      if (!isfinite(prod))
+         continue;
+
+      *out_x_slot = s;
+      *out_d_slot = 1 - s;
+      *out_prod = prod;
+      return true;
+   }
+   return false;
+}
+
 /* Fold per-lane `fmul(normflt_u8_lane, 255.0f)` into a shared dequantization
  * scale `d` when at least two non-exact `ffma`/`fmul` consumers in the same
  * block multiply distinct normflt lanes by the same `d`:
@@ -27861,6 +27922,10 @@ agx_normflt_scale_bounded(agx_index idx, agx_instr *const *def_instr,
  *   d255 = fmul(d, 255.0f)
  *   ffma(d, fmul(u_i, 255.0f), c_i) -> ffma(d255, u_i, c_i)
  *   fmul(d, fmul(u_i, 255.0f))      -> fmul(d255, u_i)
+ *
+ * Also fold `fmul(normflt_u8_lane, 255.0f)` (single- or multi-use) directly
+ * into compile-time constant multipliers when every consumer of the scaled
+ * lane is a non-exact `ffma`/`fmul` with a finite `d * 255.0f` product.
  *
  * Overflow-safe when either every matched consumer narrows to f16 (where
  * |d| > 65504 already overflows f16) or `d` is provably bounded well below
@@ -27877,6 +27942,8 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
    uint64_t *mov_imm_val = rzalloc_array(memctx, uint64_t, nalloc);
    bool *is_normflt_lane = rzalloc_array(memctx, bool, nalloc);
    agx_instr **scale_mul = rzalloc_array(memctx, agx_instr *, nalloc);
+   agx_instr **const_scale_mul = rzalloc_array(memctx, agx_instr *, nalloc);
+   uint32_t *const_foldable_uses = rzalloc_array(memctx, uint32_t, nalloc);
    agx_index *scale_lane = rzalloc_array(memctx, agx_index, nalloc);
    agx_instr **bias_add = rzalloc_array(memctx, agx_instr *, nalloc);
    agx_block **bias_blk = rzalloc_array(memctx, agx_block *, nalloc);
@@ -27936,6 +28003,7 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
    }
 
    bool any_scale_mul = false;
+   bool any_const_scale_mul = false;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          if (I->op != AGX_OPCODE_FMUL || I->saturate || I->no_contraction ||
@@ -27944,7 +28012,7 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
              (I->dest[0].size != AGX_SIZE_32 &&
               I->dest[0].size != AGX_SIZE_16) ||
              agx_channels(I->dest[0]) != 1 || I->dest[0].value >= nalloc ||
-             uses[I->dest[0].value] != 1)
+             uses[I->dest[0].value] == 0)
             continue;
 
          for (unsigned s = 0; s < 2; ++s) {
@@ -27954,14 +28022,86 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
                 agx_channels(u) == 1 && !u.abs && !u.neg &&
                 u.value < nalloc && is_normflt_lane[u.value] &&
                 agx_normflt_is_scale_255(k, is_mov_imm, mov_imm_val, nalloc)) {
-               scale_mul[I->dest[0].value] = I;
-               scale_lane[I->dest[0].value] = u;
-               any_scale_mul = true;
+               const unsigned dst = I->dest[0].value;
+               scale_lane[dst] = u;
+               if (uses[dst] == 1) {
+                  scale_mul[dst] = I;
+                  any_scale_mul = true;
+               }
+               if (I->dest[0].size == AGX_SIZE_32) {
+                  const_scale_mul[dst] = I;
+                  any_const_scale_mul = true;
+               }
                break;
             }
          }
       }
    }
+   if (!any_scale_mul && !any_const_scale_mul) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   if (any_const_scale_mul) {
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block(block, I) {
+            unsigned x_slot = 0, d_slot = 0;
+            float imm_prod = 0.0f;
+            if (!agx_normflt_match_const_scale_consumer(
+                   I, const_scale_mul, is_mov_imm, mov_imm_val, nalloc,
+                   &x_slot, &d_slot, &imm_prod))
+               continue;
+            const_foldable_uses[I->src[x_slot].value]++;
+         }
+      }
+
+      bool any_folded = false;
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block_safe(block, C) {
+            unsigned x_slot = 0, d_slot = 0;
+            float imm_prod = 0.0f;
+            if (!agx_normflt_match_const_scale_consumer(
+                   C, const_scale_mul, is_mov_imm, mov_imm_val, nalloc,
+                   &x_slot, &d_slot, &imm_prod))
+               continue;
+            const unsigned v = C->src[x_slot].value;
+            if (const_foldable_uses[v] != uses[v])
+               continue;
+
+            agx_builder cb = agx_init_builder(ctx, agx_before_instr(C));
+            if (fabsf(imm_prod) == 1.0f) {
+               const agx_index d_src = C->src[d_slot];
+               const bool d_neg =
+                  d_src.abs ? d_src.neg : ((imm_prod < 0.0f) ^ d_src.neg);
+               agx_index lane = agx_replace_index(C->src[x_slot], scale_lane[v]);
+               if (d_neg)
+                  lane.neg = !lane.neg;
+               agx_instr *rep =
+                  C->op == AGX_OPCODE_FMUL
+                     ? agx_fadd_to(&cb, C->dest[0], lane, agx_negzero())
+                     : agx_fadd_to(&cb, C->dest[0], lane, C->src[2]);
+               rep->saturate = C->saturate;
+               agx_remove_instruction(C);
+            } else {
+               agx_index d255 = agx_mov_imm(&cb, 32, fui(imm_prod));
+               C->src[d_slot] = agx_replace_index(C->src[d_slot], d255);
+               C->src[x_slot] = agx_replace_index(C->src[x_slot], scale_lane[v]);
+            }
+            any_folded = true;
+         }
+      }
+
+      if (any_folded) {
+         for (unsigned v = 0; v < nalloc; ++v) {
+            if (const_scale_mul[v] && const_foldable_uses[v] == uses[v]) {
+               agx_remove_instruction(const_scale_mul[v]);
+               const_scale_mul[v] = NULL;
+               scale_mul[v] = NULL;
+            }
+         }
+      }
+   }
+
    if (!any_scale_mul) {
       ralloc_free(memctx);
       return;
