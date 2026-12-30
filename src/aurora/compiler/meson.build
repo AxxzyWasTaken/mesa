@@ -30,6 +30,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_run_length_threshold.c',
   'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_hoist_if_loads.c',
+  'agx_nir_opt_cse_guarded_ifs.c',
   'agx_nir_opt_readonly_array_copies.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
@@ -1779,6 +1780,21 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  test(
+    'agx_cse_guarded_ifs',
+    executable(
+      'agx_cse_guarded_ifs_test',
+      files('test/test-cse-guarded-ifs.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],

@@ -42716,11 +42716,22 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       /* Addresses are lowered by now, so that whole chains match. */
       bool hoisted_if_loads = false;
       NIR_PASS(hoisted_if_loads, nir, agx_nir_opt_hoist_if_loads);
+      bool cse_guarded_ifs = false;
+      NIR_PASS(cse_guarded_ifs, nir, agx_nir_opt_cse_guarded_ifs);
       bool sunk_phi_bcsel = false;
       NIR_PASS(sunk_phi_bcsel, nir, agx_nir_opt_sink_phi_bcsel);
-      if (hoisted_if_alu || hoisted_if_loads || sunk_phi_bcsel) {
+      if (hoisted_if_alu || hoisted_if_loads || cse_guarded_ifs ||
+          sunk_phi_bcsel) {
+         if (cse_guarded_ifs) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_dead_cf);
+            NIR_PASS(_, nir, agx_nir_reassoc_const_offsets);
+            NIR_PASS(_, nir, agx_nir_opt_hoist_sibling_if_alu);
+         }
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         if (cse_guarded_ifs)
+            NIR_PASS(_, nir, nir_opt_dead_cf);
          if (hoisted_if_loads)
             NIR_PASS(_, nir, agx_nir_shrink_memory_loads_ex, is_agx3, false);
          if (sunk_phi_bcsel) {
