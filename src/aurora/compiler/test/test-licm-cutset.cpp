@@ -1208,3 +1208,71 @@ TEST(LicmCutset, PerLoopLicmHoistsFastLoopWhenFallbackExceedsTier)
    EXPECT_EQ(count_loop_alu(slow_loop, nir_op_imul), 6u);
    ralloc_free(b.shader);
 }
+
+/* On low-pressure loops comfortably inside the max-occupancy tier
+ * (loop_base_demand <= 72 halves), small high-ROI pure integer chains inside
+ * conditional loop blocks (e.g. deferred_light shadow-map clamping + stride
+ * multiply) hoist to the loop preheader while staying inside occ_max. */
+TEST(LicmCutset, HoistsLowPressureConditionalZeroSfuIntegerChain)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "cond_low_int");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, lid, 0);
+   nir_def *y = nir_channel(&b, lid, 1);
+   nir_def *cond_src = nir_channel(&b, lid, 2);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *stride = nir_load_preamble(&b, 1, 32, .base = 18);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_def *idx = &i_phi->def;
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_def *acc = &acc_phi->def;
+
+   nir_push_if(&b, nir_uge_imm(&b, idx, 8));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_iadd(&b, cond_src, idx), 0));
+   nir_def *lim = nir_iadd_imm(&b, stride, -1);
+   nir_def *cy = nir_imin(&b, nir_imax(&b, y, zero), lim);
+   nir_def *row = nir_imul(&b, cy, stride);
+   nir_def *cx = nir_imin(&b, nir_imax(&b, x, zero), lim);
+   nir_def *tap = nir_iadd(&b, row, nir_imin(&b, nir_iadd(&b, x, idx), lim));
+   nir_def *then_acc = nir_iadd(&b, acc, nir_iadd(&b, tap, cx));
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *merged_acc = nir_if_phi(&b, then_acc, acc);
+
+   nir_def *i_next = nir_iadd_imm(&b, idx, 1);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_phi_instr_add_src(acc_phi, latch, merged_acc);
+   nir_instr_insert(nir_before_block(header), &i_phi->instr);
+   nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, acc, ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "cond_low_int pre");
+
+   EXPECT_TRUE(agx_nir_opt_licm_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                             128, false));
+   nir_validate_shader(b.shader, "cond_low_int post");
+
+   nir_loop *post_loop = find_first_loop(b.shader);
+   ASSERT_NE(post_loop, nullptr);
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_imul), 0u);
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_imax), 0u);
+   ralloc_free(b.shader);
+}

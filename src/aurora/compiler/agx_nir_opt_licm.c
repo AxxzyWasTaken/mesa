@@ -3094,7 +3094,8 @@ cutset_proposal_score(const struct cutset_metrics *m)
 }
 
 static bool
-cutset_is_eligible(const struct cutset_metrics *m)
+cutset_is_eligible(const struct cutset_metrics *m, unsigned loop_base_demand,
+                   unsigned initial_occ_max)
 {
    if (!m->has_escaping || m->non_mov_ops == 0)
       return false;
@@ -3109,12 +3110,23 @@ cutset_is_eligible(const struct cutset_metrics *m)
       }
       /* Conditional-block pure ALU cut-sets:
        * - With 0 SFUs, require strictly pressure-neutral (net_halves <= 0)
-       *   so speculative non-SFU ALU never pushes tight loops into spills
-       *   (e.g. TileLight2L Loop0).
+       *   on medium/high-pressure loops so speculative non-SFU ALU never
+       *   pushes tight loops into spills (e.g. TileLight2L Loop0).
+       *   On low-pressure loops comfortably inside the max-occupancy tier
+       *   (`loop_base_demand <= 72`, leaving >=32 halves of headroom below
+       *   the 104-half tier), allow small high-ROI pure ALU chains (e.g.
+       *   clamped shadow-map coordinate math) with at least 2 ops per escaping
+       *   scalar and <= 8 net halves.
        * - With >=1 SFU (e.g. HeavyMarch tan(cone_angle)), require >=12 ops or
        *   >=2 SFUs and a tight live-out budget (<=6 scalars / <=12 net halves). */
-      if (m->sfu_ops == 0)
-         return m->non_mov_ops >= 12 && m->net_halves <= 0;
+      if (m->sfu_ops == 0) {
+         if (m->non_mov_ops >= 12 && m->net_halves <= 0)
+            return true;
+         return initial_occ_max > 0 && loop_base_demand <= 72u &&
+                m->non_mov_ops >= 4 && m->escaping_scalars <= 4 &&
+                m->net_halves <= 8 &&
+                m->non_mov_ops >= m->escaping_scalars * 2u;
+      }
       if (m->non_mov_ops < 12 && m->sfu_ops < 2)
          return false;
       return m->escaping_scalars <= 6 && m->net_halves <= 12;
@@ -3345,20 +3357,45 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
       return false;
 
    nir_metadata_require(impl, nir_metadata_block_index |
-                                 nir_metadata_dominance);
+                                 nir_metadata_dominance |
+                                 nir_metadata_live_defs);
 
    nir_block *pre = nir_loop_predecessor_block(loop);
    nir_block *succ = nir_loop_successor_block(loop);
 
    void *mem_ctx = ralloc_context(NULL);
+   BITSET_DECLARE(stack_live, 4096);
+   BITSET_WORD *est_live =
+      impl->ssa_alloc <= 4096 ? stack_live
+                              : BITSET_RZALLOC(mem_ctx, impl->ssa_alloc);
    struct licm_estimate est = {
       .encoding = encoding,
       .halves = rzalloc_array(mem_ctx, uint8_t, impl->ssa_alloc),
       .mem_ctx = mem_ctx,
+      .live = est_live,
       .ssa_alloc = impl->ssa_alloc,
    };
    unsigned dummy_limit = 256u;
    scan_shader_ra_props(&est, impl, &dummy_limit);
+
+   unsigned loop_peak = 0;
+   struct util_dynarray tmp_instrs;
+   util_dynarray_init(&tmp_instrs, mem_ctx);
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      if (nir_block_is_unreachable(block))
+         continue;
+      util_dynarray_clear(&tmp_instrs);
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_phi)
+            util_dynarray_append(&tmp_instrs, instr);
+      }
+      unsigned pk = block_peak_instrs(
+         &est, block, &block->live_out, NULL, util_dynarray_begin(&tmp_instrs),
+         util_dynarray_num_elements(&tmp_instrs, nir_instr *));
+      loop_peak = MAX2(loop_peak, pk);
+   }
+   const unsigned initial_base_demand =
+      ALIGN_POT(loop_peak + est.reserve, est.align);
 
    struct util_dynarray cands, cands_is_cond;
    util_dynarray_init(&cands, mem_ctx);
@@ -3490,7 +3527,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
                       nr_cands, &pm, mem_ctx);
 
       struct cutset_proposal prop = {0};
-      if (cutset_is_eligible(&pm)) {
+      if (cutset_is_eligible(&pm, initial_base_demand, initial_occ_max)) {
          prop.in_set = pruned;
          prop.metrics = pm;
          /* Also prepare a tighter SFU-prefix fallback if this component has
@@ -3504,7 +3541,9 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
                   struct cutset_metrics sm;
                   cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
                                   sub, nr_cands, &sm, mem_ctx);
-                  if (cutset_is_eligible(&sm) && sm.net_halves < pm.net_halves) {
+                  if (cutset_is_eligible(&sm, initial_base_demand,
+                                         initial_occ_max) &&
+                      sm.net_halves < pm.net_halves) {
                      prop.fallback_set = sub;
                      prop.fallback_metrics = sm;
                      prop.has_fallback = true;
@@ -3525,7 +3564,8 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
                struct cutset_metrics sm;
                cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
                                sub, nr_cands, &sm, mem_ctx);
-               if (cutset_is_eligible(&sm)) {
+               if (cutset_is_eligible(&sm, initial_base_demand,
+                                      initial_occ_max)) {
                   if (!prop.in_set) {
                      prop.in_set = sub;
                      prop.metrics = sm;
@@ -3559,7 +3599,8 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
             struct cutset_metrics sm;
             cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond, sub,
                             nr_cands, &sm, mem_ctx);
-            if (sm.net_halves > 0 || !cutset_is_eligible(&sm))
+            if (sm.net_halves > 0 ||
+                !cutset_is_eligible(&sm, initial_base_demand, initial_occ_max))
                continue;
             if (!prop.in_set) {
                prop.in_set = sub;
@@ -3616,7 +3657,7 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
          struct cutset_metrics dm;
          cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond, dpruned,
                          nr_cands, &dm, mem_ctx);
-         if (cutset_is_eligible(&dm)) {
+         if (cutset_is_eligible(&dm, initial_base_demand, initial_occ_max)) {
             prop.in_set = dpruned;
             prop.metrics = dm;
             prop.require_peak_neutral = true;
@@ -3647,7 +3688,8 @@ hoist_high_roi_cutsets_loop(nir_function_impl *impl,
                struct cutset_metrics sm;
                cutset_evaluate(&est, loop, pre, carr, cand_idx, cand_is_cond,
                                sub, nr_cands, &sm, mem_ctx);
-               if (!cutset_is_eligible(&sm))
+               if (!cutset_is_eligible(&sm, initial_base_demand,
+                                       initial_occ_max))
                   continue;
                if (!prop.in_set) {
                   prop.in_set = sub;
