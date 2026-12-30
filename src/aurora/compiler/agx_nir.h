@@ -132,6 +132,8 @@ bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
 bool agx_nir_opt_factor_switch(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
+bool agx_nir_opt_cse_guarded_ifs(struct nir_shader *shader);
+bool agx_nir_opt_hoist_sibling_if_alu(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
 bool agx_nir_unflatten_wide_selects(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
