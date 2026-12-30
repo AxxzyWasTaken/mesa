@@ -2336,8 +2336,15 @@ agx_nir_match_gemm(nir_shader *shader, struct agx_gemm_match *result)
    if (!has_fence_pair)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_divergence |
-                              nir_metadata_dominance);
+   /* The tile belongs to the whole workgroup, so a base, stride or limit has to
+    * be the same in all of its subgroups: a value that is only uniform within a
+    * subgroup, such as one computed from local_invocation_id.y here, is not a
+    * match. */
+   nir_metadata_require(impl,
+                        nir_metadata_block_index | nir_metadata_dominance);
+   nir_divergence_analysis_impl(impl,
+                                shader->options->divergence_analysis_options |
+                                   nir_divergence_across_subgroups);
    nir_foreach_block(block, impl) {
       if (block->divergent)
          continue;
@@ -2365,6 +2372,7 @@ agx_nir_match_gemm(nir_shader *shader, struct agx_gemm_match *result)
          previous = ins;
       }
    }
+   nir_metadata_require(impl, nir_metadata_divergence);
    return false;
 }
 
