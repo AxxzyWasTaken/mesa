@@ -2352,11 +2352,33 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
          }
       }
 
+      const bool g18g_zext_srl =
+         ctx->key && agx_is_agx3d(&ctx->key->dev) &&
+         I->op == AGX_OPCODE_BFEIL && s == 1 &&
+         I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+         agx_channels(I->dest[0]) == 1 &&
+         I->nr_srcs == 3 && I->bfi_mask == 0 && I->imm == 0 &&
+         I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value == 0 &&
+         !I->src[0].abs && !I->src[0].neg && !I->src[0].memory &&
+         I->src[2].type == AGX_INDEX_NORMAL &&
+         I->src[2].size == AGX_SIZE_32 && !I->src[2].memory &&
+         !I->src[2].abs && !I->src[2].neg &&
+         (!defs[I->src[2].value] ||
+          defs[I->src[2].value]->op != AGX_OPCODE_MOV_IMM) &&
+         def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
+         !src.abs && !src.neg && !src.memory && agx_channels(src) == 1 &&
+         (def->src[0].type == AGX_INDEX_NORMAL ||
+          def->src[0].type == AGX_INDEX_REGISTER) &&
+         !def->src[0].memory && !def->src[0].abs && !def->src[0].neg &&
+         agx_channels(def->src[0]) == 1;
+
       /* Unshifted, non-saturating register+register iadd/isub with a normal
        * partner also takes sign-extended (plain) halves on AGX3B, and
        * non-negated shift 0..4 register+register iadd takes them on G18G,
        * which agx_lower_agx3_widening_int() then leaves to
-       * agx3_iadd_encode(). */
+       * agx3_iadd_encode(). On G18G, 32-bit register-count SRL (BFEIL with
+       * zero base, bfi_mask == 0, and a 32-bit register shift) natively
+       * zero-extends a 16-bit value source (agx3_alu_srl_reg, f24 = 1). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            agx_is_agx3d(&ctx->key->dev)) &&
@@ -2367,7 +2389,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
              (I->src[0].neg && I->src[1].neg))) ||
            I->op == AGX_OPCODE_IMAD ||
            I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL ||
-           I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+           I->op == AGX_OPCODE_BFI ||
+           (I->op == AGX_OPCODE_BFEIL && !g18g_zext_srl) ||
            (I->op == AGX_OPCODE_EXTR && s < 2) ||
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||

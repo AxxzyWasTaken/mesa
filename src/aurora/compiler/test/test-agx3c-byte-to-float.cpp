@@ -1808,4 +1808,259 @@ TEST(M5ByteToFloat, NormfltFoldImmediateScale255UnitAndNonUnit)
    }
 }
 
+/* Factoring `* 255.0f` out of closed `normflt_agx3` U8NORM SAD trees feeding
+ * `F_TO_U32`: folds per-leaf multiplies and unpaired `convert U8_TO_F` into
+ * normalized `[0, 1]` differences with a single `ffma(sum, 255.0f, 0.5f)` at
+ * the root, while refusing graphs with external leaf uses or `no_contraction`. */
+TEST(M5ByteToFloat, NormfltFoldSad255AndSafetyGates)
+{
+   enum Case {
+      CASE_FOLD = 0,
+      CASE_EXT_USE,
+      CASE_NO_CONTRACT,
+      CASE_ROOT_RTE,
+      CASE_ROOT_SAT,
+   };
+   for (unsigned tc = CASE_FOLD; tc <= CASE_ROOT_SAT; ++tc) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+
+      agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+      p0.channels_m1 = 1;
+      agx_normflt_agx3_to(b, p0, h0, AGX_FORMAT_U8NORM);
+      agx_index a[2];
+      agx_instr *sp0 = agx_split(b, 2, p0);
+      sp0->dest[0] = a[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp0->dest[1] = a[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+      p1.channels_m1 = 1;
+      agx_normflt_agx3_to(b, p1, h1, AGX_FORMAT_U8NORM);
+      agx_index c[2];
+      agx_instr *sp1 = agx_split(b, 2, p1);
+      sp1->dest[0] = c[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp1->dest[1] = c[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index s255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index a0 = agx_fmul(b, a[0], s255);
+      agx_index a1 = agx_fmul(b, a[1], s255);
+      agx_index c0 = agx_fmul(b, c[0], s255);
+      agx_index c1 = agx_fmul(b, c[1], s255);
+      agx_index odd = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, odd, agx_immediate(AGX_CONVERT_U8_TO_F), h2,
+                     AGX_ROUND_RTE);
+
+      agx_index d0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sub0 = agx_fadd_to(b, d0, a0, agx_neg(c0));
+      if (tc == CASE_NO_CONTRACT)
+         sub0->no_contraction = true;
+      agx_index d1 = agx_fadd(b, a1, agx_neg(c1));
+      agx_index d2 = agx_fadd(b, odd, agx_neg(c0));
+
+      agx_index s01 = agx_fadd(b, agx_abs(d0), agx_abs(d1));
+      agx_index sum = agx_fadd(b, s01, agx_abs(d2));
+      agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *root = agx_convert_to(
+         b, res, agx_immediate(AGX_CONVERT_F_TO_U32), sum,
+         tc == CASE_ROOT_RTE ? AGX_ROUND_RTE : AGX_ROUND_RTZ);
+      if (tc == CASE_ROOT_SAT)
+         root->saturate = true;
+      agx_unit_test(b, res);
+      if (tc == CASE_EXT_USE)
+         agx_unit_test(b, a0);
+
+      agx_validate(b->shader, "before normflt sad 255 fold");
+      agx_opt_agx3_normflt_fold_sad_255(b->shader);
+      agx_validate(b->shader, "after normflt sad 255 fold");
+
+      unsigned fmuls = 0, ffmas = 0, normflts = 0, u8_convs = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FMUL)
+            fmuls++;
+         else if (I->op == AGX_OPCODE_FFMA)
+            ffmas++;
+         else if (I->op == AGX_OPCODE_NORMFLT_AGX3)
+            normflts++;
+         else if (I->op == AGX_OPCODE_CONVERT &&
+                  I->src[0].value == AGX_CONVERT_U8_TO_F)
+            u8_convs++;
+      }
+
+      if (tc == CASE_FOLD) {
+         EXPECT_EQ(fmuls, 0u);
+         EXPECT_EQ(ffmas, 1u);
+         EXPECT_EQ(normflts, 3u);
+         EXPECT_EQ(u8_convs, 0u);
+      } else {
+         EXPECT_EQ(fmuls, 4u);
+         EXPECT_EQ(ffmas, 0u);
+         EXPECT_EQ(normflts, 2u);
+         EXPECT_EQ(u8_convs, 1u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* Regression test for SSA dominance on block_scale255: when the SAD leaves
+ * consume a 255.0f MOV_IMM defined in a dominating block and an unrelated
+ * MOV_IMM 255.0f appears in the same block AFTER the F_TO_U32 root, the pass
+ * must not reuse that later definition before the root. */
+TEST(M5ByteToFloat, NormfltFoldSad255DominanceLateScale)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block_add_successor(entry, body);
+
+   b->cursor = agx_after_block(entry);
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index s255_dom = agx_mov_imm(b, 32, fui(255.0f));
+
+   b->cursor = agx_after_block(body);
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   p0.channels_m1 = 1;
+   agx_normflt_agx3_to(b, p0, h0, AGX_FORMAT_U8NORM);
+   agx_index a[2];
+   agx_instr *sp0 = agx_split(b, 2, p0);
+   sp0->dest[0] = a[0] = agx_temp(b->shader, AGX_SIZE_32);
+   sp0->dest[1] = a[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   p1.channels_m1 = 1;
+   agx_normflt_agx3_to(b, p1, h1, AGX_FORMAT_U8NORM);
+   agx_index c[2];
+   agx_instr *sp1 = agx_split(b, 2, p1);
+   sp1->dest[0] = c[0] = agx_temp(b->shader, AGX_SIZE_32);
+   sp1->dest[1] = c[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index a0 = agx_fmul(b, a[0], s255_dom);
+   agx_index a1 = agx_fmul(b, a[1], s255_dom);
+   agx_index c0 = agx_fmul(b, c[0], s255_dom);
+   agx_index c1 = agx_fmul(b, c[1], s255_dom);
+   agx_index odd = agx_temp(b->shader, AGX_SIZE_32);
+   agx_convert_to(b, odd, agx_immediate(AGX_CONVERT_U8_TO_F), h2,
+                  AGX_ROUND_RTE);
+
+   agx_index d0 = agx_fadd(b, a0, agx_neg(c0));
+   agx_index d1 = agx_fadd(b, a1, agx_neg(c1));
+   agx_index d2 = agx_fadd(b, odd, agx_neg(c0));
+   agx_index s01 = agx_fadd(b, agx_abs(d0), agx_abs(d1));
+   agx_index sum = agx_fadd(b, s01, agx_abs(d2));
+   agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+   agx_convert_to(b, res, agx_immediate(AGX_CONVERT_F_TO_U32), sum,
+                  AGX_ROUND_RTZ);
+   agx_unit_test(b, res);
+
+   /* Unrelated 255.0f MOV_IMM placed AFTER the F_TO_U32 root in the same block. */
+   agx_index s255_late = agx_mov_imm(b, 32, fui(255.0f));
+   agx_unit_test(b, s255_late);
+
+   agx_validate(b->shader, "before normflt sad 255 dominance");
+   agx_opt_agx3_normflt_fold_sad_255(b->shader);
+   agx_validate(b->shader, "after normflt sad 255 dominance");
+
+   unsigned fmuls = 0, ffmas = 0, normflts = 0, u8_convs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_FMUL)
+         fmuls++;
+      else if (I->op == AGX_OPCODE_FFMA) {
+         EXPECT_NE(I->src[1].value, s255_late.value);
+         ffmas++;
+      } else if (I->op == AGX_OPCODE_NORMFLT_AGX3)
+         normflts++;
+      else if (I->op == AGX_OPCODE_CONVERT &&
+               I->src[0].value == AGX_CONVERT_U8_TO_F)
+         u8_convs++;
+   }
+
+   EXPECT_EQ(fmuls, 0u);
+   EXPECT_EQ(ffmas, 1u);
+   EXPECT_EQ(normflts, 3u);
+   EXPECT_EQ(u8_convs, 0u);
+   ralloc_free(mem);
+}
+
+/* agx_nir_fold_u2f_cmp eliminates u2f32/i2f32 comparisons when one operand is
+ * provably <= 2^24 - 1 (0xffffff), and leaves unbounded or >= 2^24 operands
+ * untouched because float32 rounding ceases to be strictly injective at 2^24. */
+TEST(M5ByteToFloat, FoldU2fCmpBoundedAndRejectsUnbounded)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "fold-u2f-cmp");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *y = nir_channel(&b, id, 1);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_def *fx = nir_u2f32(&b, x);
+   /* Positive cases (bounded <= 0xffffff) */
+   nir_def *p0 = nir_fge(&b, fx, nir_u2f32(&b, nir_iand_imm(&b, y, 0x3fu)));
+   nir_def *p1 = nir_flt(&b, fx, nir_u2f32(&b, nir_ushr_imm(&b, y, 8u)));
+   nir_def *p2 =
+      nir_feq(&b, fx, nir_u2f32(&b, nir_ubitfield_extract_imm(&b, y, 0, 24)));
+   nir_def *p3 = nir_fge(&b, fx, nir_i2f32(&b, nir_iand_imm(&b, y, 0xffffffu)));
+
+   /* Negative cases (may exceed 0xffffff) */
+   nir_def *n0 = nir_fge(&b, fx, nir_u2f32(&b, nir_iand_imm(&b, y, 0x1000000u)));
+   nir_def *n1 = nir_flt(&b, fx, nir_u2f32(&b, nir_ushr_imm(&b, y, 7u)));
+   nir_def *n2 = nir_feq(&b, fx, nir_u2f32(&b, y));
+
+   nir_def *pos = nir_iand(&b, nir_iand(&b, p0, p1), nir_iand(&b, p2, p3));
+   nir_def *neg = nir_ior(&b, nir_ior(&b, n0, n1), n2);
+   nir_store_global(&b, nir_b2i32(&b, nir_ior(&b, pos, neg)), ptr, .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_fold_u2f_cmp(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "fold-u2f-cmp");
+
+   unsigned fcmp = 0, icmp = 0, u2f = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         switch (nir_instr_as_alu(instr)->op) {
+         case nir_op_fge:
+         case nir_op_flt:
+         case nir_op_feq:
+         case nir_op_fneu:
+            fcmp++;
+            break;
+         case nir_op_uge:
+         case nir_op_ult:
+         case nir_op_ieq:
+         case nir_op_ine:
+            icmp++;
+            break;
+         case nir_op_u2f32:
+            u2f++;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   EXPECT_EQ(icmp, 4u);
+   EXPECT_EQ(fcmp, 3u);
+   EXPECT_EQ(u2f, 4u); /* fx + 3 negative RHS u2f32s */
+   ralloc_free(b.shader);
+}
+
 } // namespace

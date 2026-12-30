@@ -1223,16 +1223,23 @@ plan_remat_alu_tree(const struct spill_ctx *ctx, unsigned node, unsigned room,
    return true;
 }
 
-static bool
-is_remat_alu_tree(const struct spill_ctx *ctx, unsigned node)
+static uint8_t
+remat_alu_tree_len(const struct spill_ctx *ctx, unsigned node)
 {
    unsigned tree[AGX_REMAT_TREE_MAX_ALU];
    uint8_t len = 0;
    unsigned leaf_peak = 0;
    bool has_sr = false;
    return collect_remat_alu_tree_rec(ctx, node, tree, &len, &leaf_peak, &has_sr,
-                                     0) &&
-          len > 0;
+                                     0)
+             ? len
+             : 0;
+}
+
+static bool
+is_remat_alu_tree(const struct spill_ctx *ctx, unsigned node)
+{
+   return remat_alu_tree_len(ctx, node) > 0;
 }
 
 static bool
@@ -2031,12 +2038,20 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
    const uint8_t repeat_load = is_source_free_repeat_load(ctx, node, dist);
    if (ctx->allow_remat_only_repeat) {
       if (!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
-         if (dist > 0 && is_remat_alu_tree(ctx, node))
-            return 2;
+         /* Order remat-only eviction tiers monotonically by reload cost so
+          * occupancy-lifting retries evict 1-2 op ALU values before 3-op trees,
+          * 4-op trees / constant loads, and 5-6 op trees. */
+         const uint8_t tree_len = dist > 0 ? remat_alu_tree_len(ctx, node) : 0;
+         if (tree_len > 0 && tree_len <= 2)
+            return 4;
          if (is_safe_remat_only_repeat_alu(ctx, node) &&
              is_cheap_repeat_candidate(ctx, node, dist, use_entry_nu))
+            return 4;
+         if (tree_len == 3)
+            return 3;
+         if (tree_len == 4 || repeat_load >= 1)
             return 2;
-         if (repeat_load >= 1)
+         if (tree_len > 0)
             return 1;
       }
       return 0;

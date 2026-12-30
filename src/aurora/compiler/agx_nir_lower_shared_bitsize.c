@@ -1540,11 +1540,14 @@ known_zero_bits_u32(nir_scalar s, unsigned depth)
       return (known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) >> k) |
              high;
    }
+   case nir_op_ubfe:
    case nir_op_ubitfield_extract: {
       nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
       if (!nir_scalar_is_const(bits))
          return 0;
       uint32_t n = (uint32_t)nir_scalar_as_uint(bits);
+      if (nir_scalar_alu_op(s) == nir_op_ubfe)
+         n &= 31u;
       return n < 32u ? ~((1u << n) - 1u) : 0;
    }
    case nir_op_imul:
@@ -2290,11 +2293,14 @@ u32_upper_bound(nir_scalar s, unsigned depth)
       uint64_t shi = b2 << k;
       return phi <= maxv - shi ? phi + shi : maxv;
    }
+   case nir_op_ubfe:
    case nir_op_ubitfield_extract: {
       nir_scalar w = nir_scalar_chase_alu_src(s, 2);
       if (!nir_scalar_is_const(w))
          return maxv;
       unsigned nbits = (unsigned)nir_scalar_as_uint(w);
+      if (nir_scalar_alu_op(s) == nir_op_ubfe)
+         nbits &= 31u;
       if (nbits == 0)
          return 0;
       return nbits < bits ? ((1ull << nbits) - 1ull) : maxv;
@@ -2669,24 +2675,61 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             continue;
          if ((~known_zero_bits_u32(other, 5) & mask) != 0)
             continue;
-         if (!nir_scalar_is_alu(inner) ||
-             nir_scalar_alu_op(inner) != nir_op_ushr ||
-             inner.def->num_components != 1 ||
+         if (!nir_scalar_is_alu(inner) || inner.def->num_components != 1 ||
              !list_is_singular(&inner.def->uses))
             continue;
-         nir_scalar x = nir_scalar_chase_alu_src(inner, 0);
-         nir_scalar shift_s = nir_scalar_chase_alu_src(inner, 1);
+         nir_scalar shift_expr = inner;
+         unsigned pre_sh = 0;
+         if (nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar ks = nir_scalar_chase_alu_src(inner, 1);
+            if (!nir_scalar_is_const(ks))
+               continue;
+            pre_sh = (unsigned)(nir_scalar_as_uint(ks) & 31u);
+            shift_expr = nir_scalar_chase_alu_src(inner, 0);
+         } else {
+            nir_scalar ma, mb;
+            unsigned msh = 0;
+            if (is_imadshl_add_shift(inner, &ma, &mb, &msh) &&
+                nir_scalar_is_const(ma) && nir_scalar_as_uint(ma) == 0) {
+               pre_sh = msh;
+               shift_expr = mb;
+            }
+         }
+         if (pre_sh > tz || !nir_scalar_is_alu(shift_expr) ||
+             nir_scalar_alu_op(shift_expr) != nir_op_ushr ||
+             shift_expr.def->num_components != 1 ||
+             !list_is_singular(&shift_expr.def->uses))
+            continue;
+         const unsigned off_add = tz - pre_sh;
+         nir_scalar x = nir_scalar_chase_alu_src(shift_expr, 0);
+         nir_scalar shift_s = nir_scalar_chase_alu_src(shift_expr, 1);
          uint64_t s_hi = u32_upper_bound(shift_s, 8);
-         if (s_hi > 32u - (tz + w)) {
+         if (s_hi > 32u - (off_add + w)) {
             s_hi = MIN2(
                s_hi,
                (uint64_t)nir_unsigned_upper_bound(
                   b->shader, bitfield_slice_ranges(data, b->impl), shift_s));
          }
-         if (s_hi > 32u - (tz + w))
+         if (s_hi > 32u - (off_add + w))
             continue;
-         nir_def *off =
-            nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)tz);
+         nir_def *off;
+         if (off_add == 0) {
+            off = nir_mov_scalar(b, shift_s);
+         } else if (nir_scalar_is_alu(shift_s) &&
+                    nir_scalar_alu_op(shift_s) == nir_op_iadd) {
+            nir_scalar s0 = nir_scalar_chase_alu_src(shift_s, 0);
+            nir_scalar s1 = nir_scalar_chase_alu_src(shift_s, 1);
+            if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0))
+               off = nir_iadd_imm(b, nir_mov_scalar(b, s0),
+                                  (int)((uint32_t)nir_scalar_as_uint(s1) + off_add));
+            else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+               off = nir_iadd_imm(b, nir_mov_scalar(b, s1),
+                                  (int)((uint32_t)nir_scalar_as_uint(s0) + off_add));
+            else
+               off = nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)off_add);
+         } else {
+            off = nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)off_add);
+         }
          nir_def *ext = nir_ubitfield_extract(
             b, nir_mov_scalar(b, x), off, nir_imm_int(b, w));
          nir_def *rep = nir_imadshl_agx(

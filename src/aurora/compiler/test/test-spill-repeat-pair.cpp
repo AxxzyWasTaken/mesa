@@ -3655,3 +3655,67 @@ TEST_F(SpillRepeatPair, Agx3bComputeJoinsRepeatedPackedHalves)
    EXPECT_EQ(loads, 1u);
    ralloc_free(mem);
 }
+
+TEST_F(SpillRepeatPair, RematOnlyEvictsShortAluTreeBeforeDeepSrTree)
+{
+   /* In remat-only occupancy trials, evict a 1-op remat ALU value before a
+    * 4-op SR-rooted tree even when the deeper tree has a farther next use, so
+    * multi-instruction SR address trees do not crowd out 1-instruction ALU
+    * repeats and blow the trial instruction budget. */
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15G;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->occupancy_remat_cap = 112;
+
+   agx_index sr = agx_get_sr(b, 32, AGX_SR_THREAD_INDEX_IN_THREADGROUP);
+   agx_index b0 = agx_bfeil(b, agx_zero(), sr, agx_immediate(1), 0x1);
+   agx_index b1 = agx_bfeil(b, agx_zero(), sr, agx_immediate(5), 0x0);
+   agx_index s0 = agx_iadd(b, b0, b1, 1);
+   agx_index deep = agx_iadd(b, s0, agx_uniform(0, AGX_SIZE_32), 0);
+
+   agx_index cheap =
+      agx_fmul(b, agx_uniform(2, AGX_SIZE_32), agx_uniform(4, AGX_SIZE_32));
+
+   /* Use both once before the pressure peak so neither original def is dead. */
+   agx_unit_test(b, cheap);
+   agx_unit_test(b, deep);
+
+   /* Create pressure requiring exactly one 32-bit value (2 halves) to be
+    * evicted while both `cheap` (closer use) and `deep` (farther use) are live. */
+   agx_index live[6];
+   for (unsigned i = 0; i < 6; ++i)
+      live[i] = agx_dfdx(b, agx_uniform(6 + 2 * i, AGX_SIZE_32));
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_unit_test(b, cheap);
+   agx_unit_test(b, deep);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_spill(b->shader, 14 + MAX2(agx_reserved_registers(b->shader), 2u), true);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   unsigned get_srs = 0, fmuls = 0, stores = 0, fills = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_GET_SR)
+         get_srs++;
+      else if (I->op == AGX_OPCODE_FMUL)
+         fmuls++;
+      else if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+         stores++;
+      else if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+         fills++;
+   }
+   EXPECT_EQ(stores, 0u);
+   EXPECT_EQ(fills, 0u);
+   /* `cheap` (tier 4, 1 op) is evicted and repeated instead of `deep` (tier 2,
+    * 4-op SR tree), so `fmul` repeats while `get_sr` is never duplicated. */
+   EXPECT_EQ(get_srs, 1u);
+   EXPECT_EQ(fmuls, 2u);
+   ralloc_free(mem);
+}
