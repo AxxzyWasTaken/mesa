@@ -426,13 +426,13 @@ vk_get_bvh_build_pipeline_layout(struct vk_device *device, struct vk_meta_device
       device, meta, NULL, &push_constant_range, &key, sizeof(key), layout);
 }
 
-VkResult
-vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
-                              enum vk_meta_object_key_type type, const uint32_t *spv,
-                              uint32_t spv_size, unsigned push_constant_size,
-                              const struct vk_acceleration_structure_build_args *args,
-                              uint32_t flags, VkPipeline *pipeline,
-                              bool unaligned_dispatch)
+static VkResult
+vk_get_bvh_build_pipeline_spv_impl(struct vk_device *device, struct vk_meta_device *meta,
+                                   enum vk_meta_object_key_type type, const uint32_t *spv,
+                                   uint32_t spv_size, unsigned push_constant_size,
+                                   const struct vk_acceleration_structure_build_args *args,
+                                   uint32_t flags, VkPipeline *pipeline,
+                                   bool unaligned_dispatch, bool wait_prewarm)
 {
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_layout(device, meta, push_constant_size, &layout);
@@ -449,6 +449,15 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
    if (pipeline_from_cache != VK_NULL_HANDLE) {
       *pipeline = pipeline_from_cache;
       return VK_SUCCESS;
+   }
+
+   if (wait_prewarm && device->as_build_ops && device->as_build_ops->prewarm_wait) {
+      device->as_build_ops->prewarm_wait(device, type, flags);
+      pipeline_from_cache = vk_meta_lookup_pipeline(meta, &key, sizeof(key));
+      if (pipeline_from_cache != VK_NULL_HANDLE) {
+         *pipeline = pipeline_from_cache;
+         return VK_SUCCESS;
+      }
    }
 
    VkShaderModuleCreateInfo module_info = {
@@ -549,6 +558,129 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
 
    return vk_meta_create_compute_pipeline(device, meta, &pipeline_info,
                                           &key, sizeof(key), pipeline);
+}
+
+VkResult
+vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
+                              enum vk_meta_object_key_type type, const uint32_t *spv,
+                              uint32_t spv_size, unsigned push_constant_size,
+                              const struct vk_acceleration_structure_build_args *args,
+                              uint32_t flags, VkPipeline *pipeline,
+                              bool unaligned_dispatch)
+{
+   return vk_get_bvh_build_pipeline_spv_impl(device, meta, type, spv, spv_size,
+                                             push_constant_size, args, flags,
+                                             pipeline, unaligned_dispatch, true);
+}
+
+VkResult
+vk_prewarm_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
+                                  enum vk_meta_object_key_type type, const uint32_t *spv,
+                                  uint32_t spv_size, unsigned push_constant_size,
+                                  const struct vk_acceleration_structure_build_args *args,
+                                  uint32_t flags, bool unaligned_dispatch)
+{
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   return vk_get_bvh_build_pipeline_spv_impl(device, meta, type, spv, spv_size,
+                                             push_constant_size, args, flags,
+                                             &pipeline, unaligned_dispatch, false);
+}
+
+VkResult
+vk_prewarm_bvh_build_pipeline(struct vk_device *device, struct vk_meta_device *meta,
+                              enum vk_meta_object_key_type type,
+                              const struct vk_acceleration_structure_build_args *args,
+                              uint32_t flags)
+{
+   const uint32_t *spv = NULL;
+   size_t spv_size = 0;
+   unsigned push_constant_size = 0;
+   bool unaligned_dispatch = false;
+
+   switch (type) {
+   case VK_META_OBJECT_KEY_LEAF:
+      if (device->as_build_ops && device->as_build_ops->leaf_spirv_override) {
+         spv = device->as_build_ops->leaf_spirv_override;
+         spv_size = device->as_build_ops->leaf_spirv_override_size;
+      } else {
+         spv = leaf_spv;
+         spv_size = sizeof(leaf_spv);
+      }
+      push_constant_size = sizeof(struct leaf_args);
+      unaligned_dispatch = true;
+      break;
+   case VK_META_OBJECT_KEY_LEAF_MORTON:
+      if (device->as_build_ops && device->as_build_ops->leaf_morton_spirv_override) {
+         spv = device->as_build_ops->leaf_morton_spirv_override;
+         spv_size = device->as_build_ops->leaf_morton_spirv_override_size;
+      } else {
+         spv = leaf_morton32_spv;
+         spv_size = sizeof(leaf_morton32_spv);
+      }
+      push_constant_size = sizeof(struct leaf_morton_args);
+      break;
+   case VK_META_OBJECT_KEY_MORTON:
+      if (flags & VK_BUILD_FLAG_PACKED_64BIT_KEYS) {
+         spv = morton_packed64_spv;
+         spv_size = sizeof(morton_packed64_spv);
+      } else if (flags & VK_BUILD_FLAG_64BIT_KEYS) {
+         spv = morton64_spv;
+         spv_size = sizeof(morton64_spv);
+      } else {
+         spv = morton32_spv;
+         spv_size = sizeof(morton32_spv);
+      }
+      push_constant_size = sizeof(struct morton_sort_args);
+      break;
+   case VK_META_OBJECT_KEY_PAIR_TRIANGLES:
+      if (device->as_build_ops && device->as_build_ops->pair_triangles_spirv_override) {
+         spv = device->as_build_ops->pair_triangles_spirv_override;
+         spv_size = device->as_build_ops->pair_triangles_spirv_override_size;
+      } else {
+         spv = pair_triangles_spv;
+         spv_size = sizeof(pair_triangles_spv);
+      }
+      push_constant_size = sizeof(struct pair_triangles_args);
+      break;
+   case VK_META_OBJECT_KEY_ID_PREFIX_SCAN:
+      spv = id_prefix_sum_spv;
+      spv_size = sizeof(id_prefix_sum_spv);
+      push_constant_size = sizeof(struct id_prefix_sum_args);
+      break;
+   case VK_META_OBJECT_KEY_LBVH_MAIN:
+      spv = lbvh_main_spv;
+      spv_size = sizeof(lbvh_main_spv);
+      push_constant_size = sizeof(struct lbvh_main_args);
+      unaligned_dispatch = true;
+      break;
+   case VK_META_OBJECT_KEY_LBVH_GENERATE_IR:
+      spv = lbvh_generate_ir_spv;
+      spv_size = sizeof(lbvh_generate_ir_spv);
+      push_constant_size = sizeof(struct lbvh_generate_ir_args);
+      unaligned_dispatch = true;
+      break;
+   case VK_META_OBJECT_KEY_PLOC:
+      spv = ploc_spv;
+      spv_size = sizeof(ploc_spv);
+      push_constant_size = sizeof(struct ploc_args);
+      break;
+   case VK_META_OBJECT_KEY_HPLOC:
+      spv = hploc_spv;
+      spv_size = sizeof(hploc_spv);
+      push_constant_size = sizeof(struct hploc_args);
+      break;
+   case VK_META_OBJECT_KEY_HPLOC_SHUFFLE:
+      spv = hploc_shuffle_spv;
+      spv_size = sizeof(hploc_shuffle_spv);
+      push_constant_size = sizeof(struct hploc_args);
+      break;
+   default:
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   return vk_prewarm_bvh_build_pipeline_spv(device, meta, type, spv, spv_size,
+                                            push_constant_size, args, flags,
+                                            unaligned_dispatch);
 }
 
 static uint32_t

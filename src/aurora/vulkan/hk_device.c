@@ -2276,6 +2276,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (dev->rt_compile_queue_ok)
       hk_twin_prebuild_init(dev);
 
+   hk_bvh_prewarm_start(dev);
+
    return VK_SUCCESS;
 
 fail_null_fs:
@@ -2385,6 +2387,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          hk_host_qcopy_worker_finish(dev, queue);
       }
    }
+
+   /* Stop and drain BVH meta-pipeline pre-warming before tearing down
+    * background compile coordination, reopt, disk cache, and twin prebuild. */
+   hk_bvh_prewarm_finish(dev);
 
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */

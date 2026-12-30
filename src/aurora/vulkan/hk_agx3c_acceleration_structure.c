@@ -556,9 +556,10 @@ hk_m5_direct_refit_stage_to_nir(struct vk_device *device,
 }
 
 static VkResult
-get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
-                 uint32_t spv_size, unsigned push_constant_size,
-                 VkPipeline *pipeline, VkPipelineLayout *layout)
+get_pipeline_spv_impl(struct hk_device *dev, const char *name,
+                      const uint32_t *spv, uint32_t spv_size,
+                      unsigned push_constant_size, VkPipeline *pipeline,
+                      VkPipelineLayout *layout, bool wait_prewarm)
 {
    size_t key_size = strlen(name);
 
@@ -577,6 +578,15 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
    if (cached != VK_NULL_HANDLE) {
       *pipeline = cached;
       return VK_SUCCESS;
+   }
+
+   if (wait_prewarm) {
+      hk_bvh_prewarm_wait_name(dev, name);
+      cached = vk_meta_lookup_pipeline(&dev->meta, name, key_size);
+      if (cached != VK_NULL_HANDLE) {
+         *pipeline = cached;
+         return VK_SUCCESS;
+      }
    }
 
    const VkShaderModuleCreateInfo module_info = {
@@ -613,6 +623,26 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
                                             name, key_size, pipeline);
    ralloc_free(builtin.nir);
    return result;
+}
+
+static VkResult
+get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
+                 uint32_t spv_size, unsigned push_constant_size,
+                 VkPipeline *pipeline, VkPipelineLayout *layout)
+{
+   return get_pipeline_spv_impl(dev, name, spv, spv_size, push_constant_size,
+                                pipeline, layout, true);
+}
+
+VkResult
+hk_m5_bvh_prewarm_compile_spv(struct hk_device *dev, const char *name,
+                              const uint32_t *spv, uint32_t spv_size,
+                              unsigned push_constant_size)
+{
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   return get_pipeline_spv_impl(dev, name, spv, spv_size, push_constant_size,
+                                &pipeline, &layout, false);
 }
 
 static_assert(sizeof(struct hk_m5_static_envelope_task) == 16 &&
@@ -2629,17 +2659,25 @@ static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_b
    .dense_indirect_leaves = true,
    .leaf_morton_spirv_override = agx3c_leaf_morton_spv,
    .leaf_morton_spirv_override_size = sizeof(agx3c_leaf_morton_spv),
+   .prewarm_wait = hk_bvh_prewarm_wait_common,
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_as_size = hk_m5_get_as_size,
    .get_encode_scratch_size = hk_m5_encode_scratch_size,
    .encode = hk_encode_dispatch,
+   .prewarm_wait = hk_bvh_prewarm_wait_common,
 };
 
 
 /* ---------------------------------------------------------------- */
 /* vk_device hooks the common builder calls                          */
+
+struct hk_m5_bvh_write_args {
+   uint64_t dst;
+   uint32_t count;
+   uint32_t data[28];
+};
 
 static void
 hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
@@ -2648,11 +2686,7 @@ hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   struct {
-      uint64_t dst;
-      uint32_t count;
-      uint32_t data[28];
-   } args = {
+   struct hk_m5_bvh_write_args args = {
       .dst = addr,
       .count = DIV_ROUND_UP(size, 4),
    };
@@ -4555,4 +4589,95 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
                          table, count);
    cmd->state.as_build_recording = was_as_build;
    cmd->state.xfer_global_store_recording = was_xfer;
+}
+
+unsigned
+hk_m5_bvh_prewarm_specs(struct hk_device *dev, struct hk_bvh_prewarm_spec *out,
+                        unsigned cap)
+{
+   unsigned n = 0;
+#define ADD(...)                                                               \
+   do {                                                                        \
+      if (n < cap)                                                             \
+         out[n++] = (struct hk_bvh_prewarm_spec)__VA_ARGS__;                   \
+   } while (0)
+#define ADD_M5(pname, pspv, ppush)                                             \
+   ADD({.kind = HK_BVH_PREWARM_M5_SPV, .name = (pname), .spv = (pspv),        \
+        .spv_size = sizeof(pspv), .push_constant_size = (ppush)})
+#define ADD_COMMON(ctype, cflags)                                              \
+   ADD({.kind = HK_BVH_PREWARM_COMMON, .common_type = (ctype),                 \
+        .build_flags = (cflags)})
+#define ADD_COMMON_SPV(ctype, cflags, pspv, ppush, unaligned)                  \
+   ADD({.kind = HK_BVH_PREWARM_COMMON_SPV, .common_type = (ctype),             \
+        .build_flags = (cflags), .spv = (pspv), .spv_size = sizeof(pspv),      \
+        .push_constant_size = (ppush), .unaligned_dispatch = (unaligned)})
+
+   ADD_M5("hk-bvh-write", write_spv, sizeof(struct hk_m5_bvh_write_args));
+   if (!dev->m5_native_as) {
+      ADD_COMMON(VK_META_OBJECT_KEY_LEAF, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_MORTON, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_HPLOC, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_LBVH_MAIN, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_LBVH_GENERATE_IR, 0);
+      ADD_M5("hk-bvh-encode", encode_spv, sizeof(struct hk_encode_args));
+      return n;
+   }
+
+   /* Tier 1: initial BLAS/TLAS builds (32-bit BLAS + packed64/64-bit TLAS). */
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, 0, agx3_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, VK_BUILD_FLAG_ALWAYS_ACTIVE,
+                  agx3_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+   static const uint32_t key_flags[] = {
+      0,
+      VK_BUILD_FLAG_PACKED_64BIT_KEYS,
+      VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_PACKED_64BIT_MORTON17,
+      VK_BUILD_FLAG_64BIT_KEYS,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(key_flags); ++i) {
+      ADD_COMMON(VK_META_OBJECT_KEY_MORTON, key_flags[i]);
+      ADD_COMMON(VK_META_OBJECT_KEY_HPLOC, key_flags[i]);
+      if (dev->accel_struct_args.hploc_shuffle_max_leaves)
+         ADD_COMMON(VK_META_OBJECT_KEY_HPLOC_SHUFFLE, key_flags[i]);
+      ADD_COMMON(VK_META_OBJECT_KEY_LBVH_MAIN, key_flags[i]);
+   }
+   ADD_COMMON(VK_META_OBJECT_KEY_LBVH_GENERATE_IR, 0);
+
+   ADD_M5("hk-agx3-plan", agx3_plan_spv, sizeof(struct hk_agx3_plan_args));
+   ADD_M5("hk-agx3-plan-fused", agx3_plan_fused_spv,
+          sizeof(struct hk_agx3_plan_args));
+   ADD_M5("hk-agx3-plan-pairs", agx3_plan_pairs_spv,
+          sizeof(struct hk_agx3_plan_args));
+   ADD_M5("hk-agx3-node-encode", agx3_node_spv, sizeof(struct hk_agx3_leaf_args));
+   ADD_M5("hk-agx3-node-encode-pairs", agx3_node_pairs_spv,
+          sizeof(struct hk_agx3_leaf_args));
+   ADD_M5("hk-agx3-as-envelope", agx3_envelope_spv,
+          sizeof(struct hk_m5_envelope_args));
+
+   /* Tier 2: refit / update pipelines. */
+   ADD_M5("hk-agx3-refit", agx3_refit_spv, sizeof(struct hk_m5_refit_args));
+   ADD_M5("hk-agx3-refit-batched", agx3_refit_batched_spv,
+          sizeof(struct hk_m5_refit_batch_args));
+   ADD_M5("hk-agx3-node-encode-batched", agx3_node_batched_spv,
+          sizeof(struct hk_m5_leaf_batch_args));
+   ADD_M5("hk-agx3-direct-refit-grid", agx3_direct_refit_grid_spv,
+          sizeof(struct hk_m5_direct_refit_grid_args));
+   ADD_M5("hk-agx3-direct-refit", agx3_direct_refit_spv,
+          sizeof(struct hk_m5_direct_refit_args));
+   ADD_M5("hk-agx3-direct-refit-f32", agx3_direct_refit_f32_spv,
+          sizeof(struct hk_m5_direct_refit_args));
+   ADD_M5("hk-agx3-direct-refit-f16", agx3_direct_refit_f16_spv,
+          sizeof(struct hk_m5_direct_refit_args));
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF,
+                  VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_NO_HEADER_BOUNDS,
+                  agx3_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+
+#undef ADD_COMMON_SPV
+#undef ADD_COMMON
+#undef ADD_M5
+#undef ADD
+   return n;
 }
