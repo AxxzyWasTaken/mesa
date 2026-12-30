@@ -761,6 +761,8 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
    const bool cdm_stream_optimal_images_only =
       cmd->state.cs.cdm_stream_optimal_images_only;
+   const bool cdm_stream_xfer_images_only =
+      cmd->state.cs.cdm_stream_xfer_images_only;
    const uint64_t cdm_dirty_img_bloom = cmd->state.cs.cdm_dirty_img_bloom;
    const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
@@ -772,6 +774,7 @@ hk_cmd_invalidate_compute_state(struct hk_cmd_buffer *cmd)
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
    cmd->state.cs.cdm_stream_optimal_images_only = cdm_stream_optimal_images_only;
+   cmd->state.cs.cdm_stream_xfer_images_only = cdm_stream_xfer_images_only;
    cmd->state.cs.cdm_dirty_img_bloom = cdm_dirty_img_bloom;
    cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    for (unsigned i = 0; i < HK_MAX_SETS; i++) {
@@ -1095,11 +1098,13 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
          cs->query_copy_end = NULL;
          hk_cdm_forget_fs2cs_passes(cs);
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_optimal_images_only = false;
+            cs->cmd->state.cs.cdm_stream_xfer_images_only = false;
             cs->cmd->state.cs.cdm_dirty_img_bloom = 0;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
             cs->cmd->state.cs.cdm_barrier_pending = false;
@@ -1169,6 +1174,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             if (cs == cs->cmd->current_cs.cs) {
                cs->cmd->state.cs.cdm_stream_has_images = false;
                cs->cmd->state.cs.cdm_stream_optimal_images_only = false;
+               cs->cmd->state.cs.cdm_stream_xfer_images_only = false;
                cs->cmd->state.cs.cdm_dirty_img_bloom = 0;
                cs->cmd->state.cs.cdm_stream_has_as_build = false;
                cs->cmd->state.cs.cdm_barrier_pending = false;
@@ -1201,6 +1207,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
           (!memory_scope || cs->current == cs->memory_flush_end)) {
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
          cs->query_copy_end = NULL;
          if (!hk_cdm_visible_completion(dev) ||
              cs->current == cs->memory_flush_end)
@@ -1243,6 +1250,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_optimal_images_only = false;
+            cs->cmd->state.cs.cdm_stream_xfer_images_only = false;
             cs->cmd->state.cs.cdm_dirty_img_bloom = 0;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
          }
@@ -1277,6 +1285,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->weak_barrier_end = NULL;
          cs->app_dispatch_end = NULL;
          cs->overlap_precomp_end = NULL;
+         cs->rt_batch_end = NULL;
          cs->query_copy_end = NULL;
          if (!hk_cdm_visible_completion(dev) || memory_scope)
             cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
@@ -1321,6 +1330,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          if (cs == cs->cmd->current_cs.cs) {
             cs->cmd->state.cs.cdm_stream_has_images = false;
             cs->cmd->state.cs.cdm_stream_optimal_images_only = false;
+            cs->cmd->state.cs.cdm_stream_xfer_images_only = false;
             cs->cmd->state.cs.cdm_dirty_img_bloom = 0;
             cs->cmd->state.cs.cdm_stream_has_as_build = false;
          }
@@ -1336,6 +1346,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       cs->current = (uint32_t *)((uint8_t *)cs->current + sizeof(packed));
       cs->strong_flush_end = cs->current;
       cs->weak_barrier_end = NULL;
+      cs->rt_batch_end = NULL;
       cs->query_copy_end = NULL;
       if (!hk_cdm_visible_completion(dev) || memory_scope)
          cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
@@ -1380,6 +1391,7 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
       if (cs == cs->cmd->current_cs.cs) {
          cs->cmd->state.cs.cdm_stream_has_images = false;
          cs->cmd->state.cs.cdm_stream_optimal_images_only = false;
+         cs->cmd->state.cs.cdm_stream_xfer_images_only = false;
          cs->cmd->state.cs.cdm_dirty_img_bloom = 0;
          cs->cmd->state.cs.cdm_stream_has_as_build = false;
       }
@@ -1647,6 +1659,7 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only = false;
       cmd->state.cs.cdm_dirty_img_bloom = 0;
       cmd->state.cs.cdm_stream_has_as_build = false;
       if (cmd->state.cs.cdm_barrier_pending) {
@@ -1671,6 +1684,8 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cs->pending_indirect_vdm_flush || cs->pending_dgc_prep_flush ||
       pre_gfx_overlap_pending || pre_gfx_end_flush || cs->pending_att_flush;
    cs->pending_att_flush = false;
+   cs->rt_batch_end = NULL;
+   cs->rt_batch_count = 0;
    cs->pending_ssbo_barrier_end = NULL;
    cs->pending_ssbo_image_flush = false;
    cs->pending_image_write_flush = false;
@@ -1798,6 +1813,8 @@ hk_cdm_flush_deferred_att(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                           (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
+   cs->rt_batch_end = NULL;
+   cs->rt_batch_count = 0;
    if (hk_cdm_visibility_flush_needed(dev, cs, flush_mem)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, flush_mem);
@@ -1828,6 +1845,8 @@ hk_cdm_flush_deferred_gfx_vis(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
    cs->app_dispatch_end = NULL;
    cs->overlap_precomp_end = NULL;
+   cs->rt_batch_end = NULL;
+   cs->rt_batch_count = 0;
    if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, alias_scope);
@@ -3402,8 +3421,14 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * the G15 one above, or one that a later launch of the batch needed. Both
     * precede the launch in the stream, so its image writes, RO-shadow buffer
     * writes, or the acceleration structure it builds, still need a flush. */
-   if (writes_images)
+   if (writes_images) {
       hk_cdm_note_image_write(cmd, cs, writes_texel_buffers);
+      /* Queued indirect dispatches are never transfer uploads; fail closed even
+       * when a transfer upload flushes pending_indirect with
+       * xfer_upload_recording set. */
+      if (cs == cmd->current_cs.cs)
+         cmd->state.cs.cdm_stream_xfer_images_only = false;
+   }
    if (as_build && cs == cmd->current_cs.cs)
       cmd->state.cs.cdm_stream_has_as_build = true;
    if (may_write_ro_shadow_buf)
@@ -4641,6 +4666,7 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       if (cs == cmd->current_cs.cs) {
          cmd->state.cs.cdm_stream_has_images = false;
          cmd->state.cs.cdm_stream_optimal_images_only = false;
+         cmd->state.cs.cdm_stream_xfer_images_only = false;
          cmd->state.cs.cdm_dirty_img_bloom = 0;
          cmd->state.cs.cdm_stream_has_as_build = false;
       }
@@ -12901,6 +12927,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
       cmd->state.cs.cdm_barrier_war_only = false;
       cmd->state.cs.cdm_stream_has_images = true;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only = false;
       cmd->state.cs.cdm_dirty_img_bloom = UINT64_MAX;
    }
    dispatch(cmd, grid);
@@ -12924,6 +12951,8 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    const bool cdm_stream_has_images = cmd->state.cs.cdm_stream_has_images;
    const bool cdm_stream_optimal_images_only =
       cmd->state.cs.cdm_stream_optimal_images_only;
+   const bool cdm_stream_xfer_images_only =
+      cmd->state.cs.cdm_stream_xfer_images_only;
    const uint64_t cdm_dirty_img_bloom = cmd->state.cs.cdm_dirty_img_bloom;
    const bool cdm_stream_has_as_build = cmd->state.cs.cdm_stream_has_as_build;
    cmd->state.cs = saved;
@@ -12932,6 +12961,7 @@ hk_cmd_dispatch_rays(struct hk_cmd_buffer *cmd, struct hk_api_shader *shader,
    cmd->state.cs.cdm_barrier_war_only = cdm_barrier_war_only;
    cmd->state.cs.cdm_stream_has_images = cdm_stream_has_images;
    cmd->state.cs.cdm_stream_optimal_images_only = cdm_stream_optimal_images_only;
+   cmd->state.cs.cdm_stream_xfer_images_only = cdm_stream_xfer_images_only;
    cmd->state.cs.cdm_dirty_img_bloom = cdm_dirty_img_bloom;
    cmd->state.cs.cdm_stream_has_as_build = cdm_stream_has_as_build;
    cmd->g17p_cs_fast.valid = false;

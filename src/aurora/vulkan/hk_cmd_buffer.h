@@ -3754,6 +3754,11 @@ struct hk_compute_state {
     * Zero-initialized to false so manual test setups and unknown/meta/texel
     * image writers fail closed. */
    bool cdm_stream_optimal_images_only;
+   /* True alongside cdm_stream_has_images when every image-writing launch in
+    * the open CDM stream since the last strong flush was a transfer upload
+    * (xfer_upload_recording == true). Zero-initialized to false so manual
+    * test setups and non-upload compute/RT/meta image writers fail closed. */
+   bool cdm_stream_xfer_images_only;
    /* AGX3 CDM: bloom filter of optimal images written in the open compute
     * stream since the last strong visibility flush (hk_sync_image_bloom() of
     * every plane of each written image, or UINT64_MAX if unknown/unsafe/texel). */
@@ -4185,11 +4190,12 @@ struct hk_cs {
    uint32_t *link_template_tails;
    uint32_t link_template_count;
 
-   /* AGX3B CDM: retroactive coalescing state for consecutive unbarriered
+   /* AGX3B / M5 CDM: retroactive coalescing state for consecutive unbarriered
     * hk_trace_rays_single_kick() calls. Rewrites select1[strong]+Link1 +
-    * select2[strong]+Link2 into select1[weak]+select2[strong]+Link1+Link2 so
-    * back-to-back traces share one strong CDM barrier instead of draining and
-    * flushing between every raygen launch. */
+    * select2[strong]+Link2 (and on M5 the intervening 0x60000960) into
+    * select1[weak]+select2[strong]+[0x60000960]+Link1+Link2 so back-to-back
+    * traces share one strong CDM barrier instead of draining and flushing
+    * between every raygen launch. */
    void *rt_batch_end;
    uint32_t *rt_batch_links_start;
    uint32_t *rt_batch_tail;
@@ -4197,6 +4203,7 @@ struct hk_cs {
    uint8_t rt_batch_count;
    uint8_t rt_batch_rq_profile;
    bool rt_batch_writes_images;
+   bool rt_batch_memory_scope;
 
    /* AGX3 CDM: weak_barrier_end (or link_weak_end) kept in place for a pure
     * compute SSBO barrier. Upgraded to a strong flush if the immediately
@@ -8334,8 +8341,13 @@ hk_cdm_note_image_write_bloom(struct hk_cmd_buffer *cmd,
    if (!cmd->state.cs.cdm_stream_has_images) {
       cmd->state.cs.cdm_stream_has_images = true;
       cmd->state.cs.cdm_stream_optimal_images_only = !writes_texel_buffers;
-   } else if (writes_texel_buffers) {
-      cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only =
+         cmd->state.xfer_upload_recording;
+   } else {
+      if (writes_texel_buffers)
+         cmd->state.cs.cdm_stream_optimal_images_only = false;
+      if (!cmd->state.xfer_upload_recording)
+         cmd->state.cs.cdm_stream_xfer_images_only = false;
    }
    cmd->state.cs.cdm_dirty_img_bloom |=
       writes_texel_buffers ? UINT64_MAX
@@ -13885,6 +13897,7 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;
       cmd->state.cs.cdm_stream_optimal_images_only = false;
+      cmd->state.cs.cdm_stream_xfer_images_only = false;
       cmd->state.cs.cdm_dirty_img_bloom = 0;
       cmd->state.cs.cdm_stream_has_as_build = false;
    }

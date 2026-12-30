@@ -8,6 +8,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "libagx_shaders.h"
@@ -16,7 +17,7 @@
 static struct {
    struct agx_bo bo;
    struct agx_va va;
-} fake_bos[8];
+} fake_bos[16];
 static unsigned num_fake_bos;
 
 __typeof__(agx_bo_create) __wrap_agx_bo_create;
@@ -132,6 +133,13 @@ fixture_init(struct fixture *f)
 
    create_upload(f, &f->cmd->uploader.main);
    create_upload(f, &f->cmd->uploader.root);
+   struct agx_bo *streams = __wrap_agx_bo_create(
+      &f->dev.dev, HK_CMD_BO_SIZE, 256, AGX_BO_WRITEBACK, "test streams");
+   util_dynarray_append(&f->cmd->large_bos, streams);
+   f->cmd->uploader.streams = (struct hk_uploader){
+      .map = streams->_map, .base = streams->va->addr,
+      .capacity = streams->size, .cpu_cached = true,
+   };
    struct agx_bo *arena = __wrap_agx_bo_create(
       &f->dev.dev, HK_CMD_BO_SIZE, HK_IOTO_PROGRAM_ALIGNMENT,
       AGX_BO_EXEC | AGX_BO_LOW_VA, "test arena");
@@ -186,6 +194,19 @@ dispatch_delta_B(struct fixture *f, bool is_rt, uint32_t scratch_size,
 {
    return dispatch_grid_delta_B(f, agx_1d(1), is_rt, scratch_size,
                                 trace_rays_addr);
+}
+
+static void *
+fake_bo_map(uint64_t addr)
+{
+   for (unsigned i = 0; i < num_fake_bos; ++i) {
+      const uint64_t base = fake_bos[i].va.addr;
+      const uint64_t size = fake_bos[i].va.size_B;
+      if (addr >= base && addr < base + size)
+         return (uint8_t *)fake_bos[i].bo._map + (addr - base);
+   }
+   assert(!"fake_bo_map: address not found");
+   return NULL;
 }
 
 static unsigned
@@ -293,12 +314,14 @@ test_trace_rays_select_flush(void)
    assert(f.cs.stats.flushes == 3);
 
    /* Ray generation shaders that write images leave the stream marked. */
+   hk_CmdPipelineBarrier2(cb, &dep);
    kernels[1].shader->variants[0].info.writes_images = true;
    hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
    assert(cmd->state.cs.cdm_stream_has_images);
 
    /* Where every dependency takes memory scope, so does this flush, while the
     * returning Stream Link still leaves may_write_ro_shadow_buf set. */
+   hk_CmdPipelineBarrier2(cb, &dep);
    f.dev.may_alias_memory = true;
    start = f.cs.current;
    hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
@@ -310,6 +333,7 @@ test_trace_rays_select_flush(void)
 
    /* Likewise when a pending sparse transfer upgrades the flush before the
     * link to memory scope via hk_cdm_deferred_memory_scope(). */
+   hk_CmdPipelineBarrier2(cb, &dep);
    f.dev.may_alias_memory = false;
    f.cs.has_unflushed_sparse_xfer_dst = true;
    start = f.cs.current;
@@ -319,6 +343,295 @@ test_trace_rays_select_flush(void)
    assert(end[-3] == before_link && end[-4] == strong_memory);
    assert(!f.cs.has_unflushed_sparse_xfer_dst);
    assert(f.cs.may_write_ro_shadow_buf);
+
+   cmd->rt.pipeline = NULL;
+   for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k)
+      free(kernels[k].shader);
+   hk_sync_forget_stream(cmd, &f.cs);
+   list_del(&f.cs.node);
+   fixture_fini(&f);
+}
+
+/* Retroactive single-kick trace rays coalescing on M5 (single-die and dual-die
+ * G17D): 4 consecutive unbarriered traces emit select0[weak]..select3[strong]
+ * -> ONE 0x60000960 -> Link0..Link3, clear link_weak_end when rt_batch_count
+ * > 1, preserve memory scope and image-write tracking across the batch, and
+ * break cleanly on barriers, events, alias pins, and FULLCDMBARRIER. */
+static void
+test_trace_rays_single_kick_coalesce(enum agx_chip chip, bool alias_scope)
+{
+   struct fixture f = {0};
+   fixture_init(&f);
+   f.dev.dev.chip = chip;
+   if (chip == AGX_CHIP_G17D) {
+      f.dev.dev.params.num_clusters_total = 8;
+      f.dev.dev.params.num_dies = 2;
+      f.dev.may_alias_memory = true;
+   } else {
+      f.dev.dev.params.num_clusters_total = chip == AGX_CHIP_G17C ? 4 : 2;
+      f.dev.dev.params.num_dies = 1;
+      f.dev.may_alias_memory = alias_scope;
+   }
+   struct hk_cmd_buffer *cmd = f.cmd;
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   f.cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   list_addtail(&f.cs.node, &cmd->control_streams);
+   hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.cs, true);
+
+   struct agx_precompiled_shader select = {
+      .b.workgroup = {1, 1, 1},
+      .bo = f.linked.b.bo,
+      .ptr = f.linked.b.bo->va->addr,
+      .info = {.main_size = 256, .nr_gprs = 16, .agx3_staging_known = true},
+   };
+   f.dev.bg_eot.precomp[LIBAGX_TRACE_RAYS_SELECT_LAUNCH] = &select;
+
+   f.shader.b.info.uses_ray_traversal = true;
+   f.shader.b.info.ray_traversal_depth_nonzero = true;
+   f.shader.b.info.workgroup_size[0] = 8;
+   f.shader.b.info.workgroup_size[1] = 4;
+   f.shader.b.info.workgroup_size[2] = 1;
+   struct hk_rt_kernel kernels[2];
+   for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k) {
+      struct hk_api_shader *api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_COMPUTE, 0));
+      assert(api);
+      api->vk.stage = MESA_SHADER_COMPUTE;
+      api->variants[0] = f.shader;
+      kernels[k] =
+         (struct hk_rt_kernel){.shader = api, .raygen_handle_index = k + 1};
+   }
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = ARRAY_SIZE(kernels),
+      .kernels = kernels,
+   };
+   cmd->rt.pipeline = &pipeline;
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x4000,
+      .stride = 64,
+      .size = 64,
+   };
+   const bool multi_die = agx_cdm_ordering_memory_scope(&f.dev.dev);
+   assert(multi_die == (chip == AGX_CHIP_G17D));
+   const uint32_t weak_word = multi_die ? 0x60000170u : 0x60000160u;
+   const uint32_t strong_word =
+      (multi_die || alias_scope) ? 0x6000157cu : 0x60001560u;
+   const uint32_t before_link = 0x60000960u;
+   const unsigned launch_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const unsigned link_words = AGX3_CDM_STREAM_LINK_SIZE / 4;
+
+   /* 1. Four consecutive unbarriered traces coalesce into:
+    *    select0[weak] + select1[weak] + select2[weak] + select3[strong]
+    *    + 0x60000960 + Link0 + Link1 + Link2 + Link3. */
+   const uint32_t *base = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 640, 480, 1);
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.link_weak_end == f.cs.current);
+   assert(f.cs.stats.flushes == 1);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 320, 240, 1);
+   assert(f.cs.rt_batch_count == 2);
+   assert(f.cs.link_weak_end == NULL && f.cs.link_tail == NULL &&
+          f.cs.link_template_tails == NULL && f.cs.link_template_count == 0);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 160, 120, 1);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 80, 60, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+
+   assert(f.cs.rt_batch_count == 4);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.link_weak_end == NULL);
+   assert(f.cs.current == base + 4 * launch_words + 1 + 4 * link_words);
+   assert(base[launch_words - 1] == weak_word);
+   assert(base[2 * launch_words - 1] == weak_word);
+   assert(base[3 * launch_words - 1] == weak_word);
+   assert(base[4 * launch_words - 1] == strong_word);
+   assert(base[4 * launch_words] == before_link);
+   assert(count_words(base, f.cs.current, strong_word) == 1);
+   assert(count_words(base, f.cs.current, before_link) == 1);
+
+   uint64_t targets[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      struct agx3_cdm_stream_link_info link;
+      assert(agx3_cdm_stream_link_unpack(
+         chip, &base[4 * launch_words + 1 + i * link_words],
+         AGX3_CDM_STREAM_LINK_SIZE, &link));
+      assert(link.with_return);
+      targets[i] = link.target;
+      const uint32_t *slot = fake_bo_map(link.target);
+      assert(slot[0] == 0x60000000u && slot[12] == 0x80000000u);
+      for (unsigned j = 0; j < i; ++j)
+         assert(targets[i] != targets[j]);
+   }
+
+   /* 2. An intervening compute barrier after a multi-trace batch (link_weak_end
+    *    == NULL) emits an explicit strong flush, clears rt_batch, and starts a
+    *    fresh single-kick batch on the 5th trace. */
+   const VkMemoryBarrier2 ssbo_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const VkDependencyInfo ssbo_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ssbo_mb,
+   };
+   const uint32_t *bar_pos = f.cs.current;
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(f.cs.rt_batch_count == 0 && f.cs.rt_batch_end == NULL);
+   assert(f.cs.current == bar_pos + 1 && bar_pos[0] == strong_word);
+   assert(f.cs.stats.flushes == 2);
+
+   const uint32_t *fifth = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.link_weak_end == f.cs.current);
+   assert(f.cs.current == fifth + launch_words + 1 + link_words);
+   assert(fifth[launch_words - 1] == strong_word);
+   assert(fifth[launch_words] == before_link);
+
+   /* 3. With rt_batch_count == 1, link_weak_end lets G17D (and single-die M5
+    *    when unaliased) keep 0 flushes on SSBO compute -> compute barrier while
+    *    clearing rt_batch state so the next trace does not coalesce. */
+   const unsigned flushes_before = f.cs.stats.flushes;
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   assert(f.cs.rt_batch_count == 0 && f.cs.rt_batch_end == NULL);
+   if (multi_die || !alias_scope)
+      assert(f.cs.stats.flushes == flushes_before);
+   else
+      assert(f.cs.stats.flushes == flushes_before + 1);
+
+   /* 4. Image-writing trace coalesced with non-image-writing trace keeps
+    *    cdm_stream_has_images set. */
+   kernels[1].shader->variants[0].info.writes_images = true;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 1 && cmd->state.cs.cdm_stream_has_images);
+   kernels[1].shader->variants[0].info.writes_images = false;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 2 && cmd->state.cs.cdm_stream_has_images);
+
+   /* 5. vkCmdWaitEvents2 breaks coalescing without advancing cs->current. */
+   struct hk_event event = {.addr = 0x100000};
+   vk_object_base_init(&f.dev.vk, &event.base, VK_OBJECT_TYPE_EVENT);
+   const VkEvent ev_handle = hk_event_to_handle(&event);
+   const uint32_t *after_batch = f.cs.current;
+   hk_CmdWaitEvents2(cb, 1, &ev_handle, &ssbo_dep);
+   assert(f.cs.rt_batch_count == 0 && !f.cs.rt_batch_end);
+   const uint32_t *post_wait = f.cs.current;
+   assert(post_wait >= after_batch);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == post_wait + launch_words + 1 + link_words);
+
+   /* 6. alias_pin prevents rewinding a pinned batch tail. */
+   const uint32_t *pinned = f.cs.current;
+   f.cs.alias_pin = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == pinned + launch_words + 1 + link_words);
+
+   /* 7. On non-aliased single-die M5, if the first trace flushed a prior
+    *    has_unflushed_sparse_xfer_dst with 0x6000157c, coalescing a second
+    *    trace preserves 0x6000157c via rt_batch_memory_scope. */
+   if (!multi_die && !alias_scope) {
+      const VkMemoryBarrier2 full_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT,
+      };
+      const VkDependencyInfo full_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &full_mb,
+      };
+      hk_CmdPipelineBarrier2(cb, &full_dep);
+      assert(!f.cs.pending_ssbo_image_flush && !f.cs.pending_memory_read_flush);
+      f.cs.has_unflushed_sparse_xfer_dst = true;
+      const uint32_t *sp_base = f.cs.current;
+      hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+      assert(f.cs.rt_batch_count == 1 && !f.cs.has_unflushed_sparse_xfer_dst);
+      assert(f.cs.rt_batch_memory_scope);
+      hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+      assert(f.cs.rt_batch_count == 2);
+      assert(sp_base[launch_words - 1] == weak_word);
+      assert(sp_base[2 * launch_words - 1] == 0x6000157cu);
+      assert(sp_base[2 * launch_words] == before_link);
+   }
+
+   /* 8. FULLCDMBARRIER disables coalescing completely. */
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+   const uint32_t *full_base = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 0 && !f.cs.rt_batch_end);
+   assert(f.cs.current == full_base + 2 * (launch_words + 1 + link_words));
+   f.dev.perftest = 0;
+
+   /* 9. Single-die M5 dynamic alias pin: if a real COMPUTE -> FRAGMENT
+    *    barrier defers pending_gfx_visibility_flush, Trace 0 materializes it
+    *    in hk_cdm_visibility_flush() and pins link_tail in cmd->alias_sites
+    *    (alias_pin == links_start). Trace 0 must refuse to arm rt_batch_end
+    *    so Trace 1 never overwrites the pinned strong tail. */
+   if (!multi_die && !alias_scope) {
+      f.dev.host_alias.dynamic = true;
+      f.dev.host_alias.flush_word = 0x6000157cu;
+      hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+      /* Flush any pending SSBO barrier, then emit a real COMPUTE -> FRAGMENT
+       * barrier that defers pending_gfx_visibility_flush on the open CS. */
+      hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+      const VkMemoryBarrier2 c2f_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      };
+      const VkDependencyInfo c2f_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &c2f_mb,
+      };
+      hk_CmdPipelineBarrier2(cb, &c2f_dep);
+      assert(f.cs.pending_gfx_visibility_flush);
+      assert(!f.cs.pending_ssbo_barrier_end);
+      const uint32_t *pin_base = f.cs.current;
+      hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+      assert(!f.cs.pending_gfx_visibility_flush);
+      assert(f.cs.alias_pin == pin_base + launch_words);
+      assert(f.cs.rt_batch_count == 0 && !f.cs.rt_batch_end);
+      assert(pin_base[launch_words - 1] == strong_word);
+      hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+      assert(pin_base[launch_words - 1] == strong_word);
+      assert(f.cs.rt_batch_count == 1);
+      f.dev.host_alias.dynamic = false;
+      f.cs.alias_pin = NULL;
+   }
+
+   /* 10. Tight chunk headroom in [0x2050, 0x2807] (below 0x2000 +
+    *     HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH) must refuse
+    *     coalescing so Trace 0's strong tail is never downgraded before
+    *     Trace 1's select launch rolls over to a continuation chunk. */
+   hk_CmdPipelineBarrier2(cb, &ssbo_dep);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(f.cs.rt_batch_count == 1 && f.cs.rt_batch_tail && f.cs.rt_batch_links_start);
+   const uint32_t *tight_tail = f.cs.rt_batch_tail;
+   const uint32_t *tight_links = f.cs.rt_batch_links_start;
+   assert(*tight_tail == strong_word);
+   assert(*tight_links == before_link);
+   uint32_t *tight_end = (uint32_t *)((uint8_t *)f.cs.rt_batch_links_start + 0x2400u);
+   f.cs.end = tight_end;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(f.cs.stream_linked);
+   assert(*tight_tail == strong_word);
+   assert(*tight_links == before_link);
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.rt_batch_tail != tight_tail);
 
    cmd->rt.pipeline = NULL;
    for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k)
@@ -419,6 +732,10 @@ int
 main(void)
 {
    test_trace_rays_select_flush();
+   test_trace_rays_single_kick_coalesce(AGX_CHIP_G17S, false);
+   test_trace_rays_single_kick_coalesce(AGX_CHIP_G17S, true);
+   test_trace_rays_single_kick_coalesce(AGX_CHIP_G17C, false);
+   test_trace_rays_single_kick_coalesce(AGX_CHIP_G17D, true);
    test_trace_rays_indirect_setup_barriers(AGX_CHIP_G17S);
    test_trace_rays_indirect_setup_barriers(AGX_CHIP_G17D);
 
