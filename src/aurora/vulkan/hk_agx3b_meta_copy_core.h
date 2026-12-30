@@ -678,3 +678,23 @@ struct hk_g17p_block_xfer_format_desc {
  * sRGB once via pack_format(SRGBA8) and the PBE handles any BGRA swizzle. */
 bool hk_g17p_block_xfer_format_info(VkFormat format,
                                     struct hk_g17p_block_xfer_format_desc *out);
+
+struct hk_g17p_block_blit_region_plan {
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   float x_off;
+   float y_off;
+   float x_scale;
+   float y_scale;
+   bool exact_tile;
+};
+
+/* Validate and normalize one 2D/2D-array blit region for AGX3B 32x32 compute
+ * imageblock + imgwblk compressed blits. Computes normalized source UV scale
+ * and offset in double precision matching vk_meta_blit_resolve.c. */
+bool hk_g17p_block_blit_plan_region(
+   const VkImageBlit2 *region, uint32_t src_mip_w, uint32_t src_mip_h,
+   uint32_t dst_mip_w, uint32_t dst_mip_h,
+   struct hk_g17p_block_blit_region_plan *plan);

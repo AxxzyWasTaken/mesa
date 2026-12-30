@@ -1670,3 +1670,84 @@ hk_g17p_block_xfer_format_info(VkFormat format,
       *out = desc;
    return desc.fmt != HK_G17P_BLOCK_XFER_NONE;
 }
+
+bool
+hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                               uint32_t src_mip_h, uint32_t dst_mip_w,
+                               uint32_t dst_mip_h,
+                               struct hk_g17p_block_blit_region_plan *plan)
+{
+   if (!region || !plan || !src_mip_w || !src_mip_h || !dst_mip_w || !dst_mip_h)
+      return false;
+
+   if (region->srcOffsets[0].z != 0 || region->srcOffsets[1].z != 1 ||
+       region->dstOffsets[0].z != 0 || region->dstOffsets[1].z != 1)
+      return false;
+
+   if (region->srcOffsets[0].x < 0 || region->srcOffsets[1].x < 0 ||
+       region->srcOffsets[0].y < 0 || region->srcOffsets[1].y < 0 ||
+       region->dstOffsets[0].x < 0 || region->dstOffsets[1].x < 0 ||
+       region->dstOffsets[0].y < 0 || region->dstOffsets[1].y < 0)
+      return false;
+
+   uint32_t sx0 = (uint32_t)region->srcOffsets[0].x;
+   uint32_t sx1 = (uint32_t)region->srcOffsets[1].x;
+   uint32_t sy0 = (uint32_t)region->srcOffsets[0].y;
+   uint32_t sy1 = (uint32_t)region->srcOffsets[1].y;
+   uint32_t dx0 = (uint32_t)region->dstOffsets[0].x;
+   uint32_t dx1 = (uint32_t)region->dstOffsets[1].x;
+   uint32_t dy0 = (uint32_t)region->dstOffsets[0].y;
+   uint32_t dy1 = (uint32_t)region->dstOffsets[1].y;
+
+   if (sx0 > src_mip_w || sx1 > src_mip_w || sy0 > src_mip_h ||
+       sy1 > src_mip_h || dx0 > dst_mip_w || dx1 > dst_mip_w ||
+       dy0 > dst_mip_h || dy1 > dst_mip_h || sx0 == sx1 || sy0 == sy1 ||
+       dx0 == dx1 || dy0 == dy1)
+      return false;
+
+   if (dx0 > dx1) {
+      uint32_t tmp = dx0;
+      dx0 = dx1;
+      dx1 = tmp;
+      tmp = sx0;
+      sx0 = sx1;
+      sx1 = tmp;
+   }
+   if (dy0 > dy1) {
+      uint32_t tmp = dy0;
+      dy0 = dy1;
+      dy1 = tmp;
+      tmp = sy0;
+      sy0 = sy1;
+      sy1 = tmp;
+   }
+
+   const uint32_t width = dx1 - dx0;
+   const uint32_t height = dy1 - dy0;
+   if (!hk_g17p_block_upload_region_aligned(dst_mip_w, dst_mip_h, (int32_t)dx0,
+                                            (int32_t)dy0, width, height))
+      return false;
+
+   const double x_src_size = (double)sx1 - (double)sx0;
+   const double x_dst_size = (double)width;
+   const double x_scale = x_src_size / ((double)src_mip_w * x_dst_size);
+   const double x_off = (double)sx0 / (double)src_mip_w - (double)dx0 * x_scale;
+
+   const double y_src_size = (double)sy1 - (double)sy0;
+   const double y_dst_size = (double)height;
+   const double y_scale = y_src_size / ((double)src_mip_h * y_dst_size);
+   const double y_off = (double)sy0 / (double)src_mip_h - (double)dy0 * y_scale;
+
+   *plan = (struct hk_g17p_block_blit_region_plan){
+      .dst_x0 = dx0,
+      .dst_y0 = dy0,
+      .width = width,
+      .height = height,
+      .x_off = (float)x_off,
+      .y_off = (float)y_off,
+      .x_scale = (float)x_scale,
+      .y_scale = (float)y_scale,
+      .exact_tile = (width & 31u) == 0 && (height & 31u) == 0,
+   };
+   return true;
+}
