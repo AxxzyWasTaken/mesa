@@ -4185,11 +4185,12 @@ struct hk_cs {
    uint32_t *link_template_tails;
    uint32_t link_template_count;
 
-   /* AGX3B CDM: retroactive coalescing state for consecutive unbarriered
+   /* AGX3B / M5 CDM: retroactive coalescing state for consecutive unbarriered
     * hk_trace_rays_single_kick() calls. Rewrites select1[strong]+Link1 +
-    * select2[strong]+Link2 into select1[weak]+select2[strong]+Link1+Link2 so
-    * back-to-back traces share one strong CDM barrier instead of draining and
-    * flushing between every raygen launch. */
+    * select2[strong]+Link2 (and on M5 the intervening 0x60000960) into
+    * select1[weak]+select2[strong]+[0x60000960]+Link1+Link2 so back-to-back
+    * traces share one strong CDM barrier instead of draining and flushing
+    * between every raygen launch. */
    void *rt_batch_end;
    uint32_t *rt_batch_links_start;
    uint32_t *rt_batch_tail;
@@ -4197,6 +4198,7 @@ struct hk_cs {
    uint8_t rt_batch_count;
    uint8_t rt_batch_rq_profile;
    bool rt_batch_writes_images;
+   bool rt_batch_memory_scope;
 
    /* AGX3 CDM: weak_barrier_end (or link_weak_end) kept in place for a pure
     * compute SSBO barrier. Upgraded to a strong flush if the immediately

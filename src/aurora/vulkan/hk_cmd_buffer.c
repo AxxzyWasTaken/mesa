@@ -5744,6 +5744,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
       hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
       hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
+      if (cmd->current_cs.cs) {
+         cmd->current_cs.cs->rt_batch_end = NULL;
+         cmd->current_cs.cs->rt_batch_count = 0;
+      }
       return;
    }
 
