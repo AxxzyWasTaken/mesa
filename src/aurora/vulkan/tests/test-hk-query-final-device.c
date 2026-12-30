@@ -167,9 +167,31 @@ open_fds(void)
 {
    DIR *dir = opendir("/proc/self/fd");
    CHECK(dir);
+   const int dir_fd = dirfd(dir);
    unsigned count = 0;
-   while (readdir(dir))
+   struct dirent *ent;
+   while ((ent = readdir(dir))) {
+      if (ent->d_name[0] == '.')
+         continue;
+      char link[64];
+      char target[256];
+      snprintf(link, sizeof(link), "/proc/self/fd/%s", ent->d_name);
+      ssize_t n = readlink(link, target, sizeof(target) - 1);
+      if (n < 0) {
+         /* Transient fd closed concurrently by another thread. */
+         if (errno == ENOENT)
+            continue;
+         count++;
+         continue;
+      }
+      target[n] = '\0';
+      /* Ignore opendir()'s own fd and transient /proc/<pid>/.../status reads
+       * performed asynchronously by util_queue worker threads during startup
+       * (util_thread_has_no_seccomp()). */
+      if (atoi(ent->d_name) == dir_fd || strncmp(target, "/proc/", 6) == 0)
+         continue;
       count++;
+   }
    closedir(dir);
    return count;
 }
