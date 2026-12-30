@@ -37,6 +37,7 @@
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
+#include "hk_sampler.h"
 #include "hk_shader.h"
 #include "layout.h"
 #include "vk_alloc.h"
@@ -155,6 +156,9 @@ static unsigned view_create_count;
 static bool last_dispatch_in_xfer;
 static bool last_dispatch_in_meta;
 static bool compile_captured_shaders = true;
+static uint16_t last_compiled_gprs;
+static uint32_t last_compiled_main_size;
+static unsigned last_compiled_scratch_size;
 
 /* Scratch buffer for hk_pool_alloc() (odd mip axis tables). */
 static uint8_t fake_pool_mem[64 * 1024];
@@ -163,7 +167,9 @@ static uint8_t fake_pool_mem[64 * 1024];
  * vk_meta_create_compute_pipeline() can compile the NIR shader with the exact
  * binding layout. */
 static VkDescriptorSetLayoutBinding last_desc_bindings[4];
+static VkSampler last_desc_imm_samplers[4];
 static VkDescriptorSetLayoutCreateInfo last_desc_info;
+static struct hk_sampler fake_clamp_sampler;
 
 /* Simple cache of already-compiled keys so repeated dispatches reuse pipelines
  * while every distinct variant compiles once through hk_compile_shader(). */
@@ -292,6 +298,10 @@ __wrap_vk_meta_lookup_object(struct vk_meta_device *meta,
    (void)meta;
    if (obj_type == VK_OBJECT_TYPE_PIPELINE)
       return pipeline_key_seen(key_data, key_size) ? 1 : 0;
+   if (obj_type == VK_OBJECT_TYPE_SAMPLER) {
+      fake_clamp_sampler.vk.base.type = VK_OBJECT_TYPE_SAMPLER;
+      return (uint64_t)(uintptr_t)hk_sampler_to_handle(&fake_clamp_sampler);
+   }
    return 1;
 }
 
@@ -313,6 +323,15 @@ __wrap_vk_meta_get_pipeline_layout(
       if (desc_info->bindingCount && desc_info->pBindings) {
          memcpy(last_desc_bindings, desc_info->pBindings,
                 desc_info->bindingCount * sizeof(last_desc_bindings[0]));
+         for (uint32_t i = 0; i < desc_info->bindingCount; ++i) {
+            if (last_desc_bindings[i].pImmutableSamplers != NULL) {
+               CHECK(last_desc_bindings[i].descriptorCount == 1);
+               last_desc_imm_samplers[i] =
+                  last_desc_bindings[i].pImmutableSamplers[0];
+               last_desc_bindings[i].pImmutableSamplers =
+                  &last_desc_imm_samplers[i];
+            }
+         }
          last_desc_info.pBindings = last_desc_bindings;
       } else {
          last_desc_info.pBindings = NULL;
@@ -360,6 +379,9 @@ __wrap_vk_meta_create_compute_pipeline(
                                        &dev->vk.alloc, &api_shader);
       CHECK(res == VK_SUCCESS && api_shader != NULL);
       CHECK(api_shader->variants[0].compiled);
+      last_compiled_gprs = api_shader->variants[0].b.info.nr_gprs;
+      last_compiled_main_size = api_shader->variants[0].b.info.main_size;
+      last_compiled_scratch_size = api_shader->variants[0].b.info.scratch_size;
 
       vk_shader_destroy(&dev->vk, &api_shader->vk, &dev->vk.alloc);
       vk_descriptor_set_layout_unref(&dev->vk, vk_dsl);
@@ -1795,6 +1817,16 @@ test_g17p_block_xfer_compile_g17p(void)
 
    const unsigned shaders_before = compiled_meta_shaders;
 
+   /* Turn on every device-wide lazy texture-lowering trigger to verify that
+    * the block-copy, block-resolve, and block-blit meta shaders still avoid
+    * scaled-format, custom-border, minLod, minmax, and LOD-bias lowering bloat
+    * and compile with zero spills on AGX3B. */
+   env.pdev->scaled_sampling = true;
+   env.pdev->border_emulation = 1;
+   env.pdev->min_lod_emulation_mask = UINT32_MAX;
+   env.pdev->minmax_emulation = 1;
+   env.pdev->lod_bias_emulation = 1;
+
    /* 1. Compile all 9 AGX3B compressed block-copy destination modes (including
     *    3D->2D and exact/non-exact tile variants) through real hk_compile_shader. */
    static const struct {
@@ -1846,6 +1878,7 @@ test_g17p_block_xfer_compile_g17p(void)
       hk_CmdCopyImage2(hk_cmd_buffer_to_handle(env.cmd), &info);
       CHECK(env.cmd->vk.record_result == VK_SUCCESS);
       CHECK(vk_meta_copy_image_gfx_calls == 0 && compute_dispatches == 1);
+      CHECK(last_compiled_scratch_size == 0);
       destroy_image(dst);
       destroy_image(src);
    }
@@ -1936,34 +1969,40 @@ test_g17p_block_xfer_compile_g17p(void)
       hk_CmdResolveImage2(hk_cmd_buffer_to_handle(env.cmd), &info);
       CHECK(env.cmd->vk.record_result == VK_SUCCESS);
       CHECK(compute_dispatches == 1);
+      CHECK(last_compiled_scratch_size == 0);
+      if (resolve_cases[i].fmt == VK_FORMAT_R16G16B16A16_SFLOAT)
+         CHECK(last_compiled_main_size <= 1800);
       destroy_image(dst);
       destroy_image(src);
    }
 
    /* 3. Compile AGX3B compressed block-blit shaders across all non-int
-    *    imageblock destination format classes (exact + non-exact tile). */
+    *    imageblock destination format classes (exact + non-exact tile, plus
+    *    both LINEAR and NEAREST immutable-sampler layouts). */
    static const struct {
       VkFormat src_fmt;
       VkFormat dst_fmt;
       uint32_t sw, sh, dw, dh;
+      VkFilter filter;
    } blit_cases[] = {
-      {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, 128, 128, 192, 128},
-      {VK_FORMAT_R8_SNORM, VK_FORMAT_R8_SNORM, 128, 128, 192, 128},
-      {VK_FORMAT_R8_SRGB, VK_FORMAT_R8_SRGB, 128, 128, 192, 128},
-      {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, 128, 128, 192, 128},
-      {VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_SNORM, 128, 128, 192, 128},
-      {VK_FORMAT_R8G8_SRGB, VK_FORMAT_R8G8_SRGB, 128, 128, 192, 128},
-      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 128, 72, 192, 108},
-      {VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SNORM, 128, 128, 192, 128},
-      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B8G8R8A8_SRGB, 128, 72, 192, 108},
-      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 128, 128, 192, 128},
-      {VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 128, 72, 192, 108},
-      {VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_SFLOAT, 128, 128, 192, 128},
-      {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, 128, 128, 192, 128},
-      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 72, 192, 108},
-      {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, 128, 128, 192, 128},
-      {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, 128, 128, 192, 128},
-      {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 128, 128, 192, 128},
+      {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8_SNORM, VK_FORMAT_R8_SNORM, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8_SRGB, VK_FORMAT_R8_SRGB, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_SNORM, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8G8_SRGB, VK_FORMAT_R8G8_SRGB, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 128, 72, 192, 108, VK_FILTER_LINEAR},
+      {VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SNORM, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B8G8R8A8_SRGB, 128, 72, 192, 108, VK_FILTER_LINEAR},
+      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 128, 72, 192, 108, VK_FILTER_LINEAR},
+      {VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_SFLOAT, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 72, 192, 108, VK_FILTER_LINEAR},
+      {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 128, 128, 192, 128, VK_FILTER_LINEAR},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 72, 192, 108, VK_FILTER_NEAREST},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(blit_cases); ++i) {
       struct hk_image *src =
@@ -1993,13 +2032,21 @@ test_g17p_block_xfer_compile_g17p(void)
          .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
          .regionCount = 1,
          .pRegions = &region,
-         .filter = VK_FILTER_LINEAR,
+         .filter = blit_cases[i].filter,
       };
       reset_cmd(&env);
       reset_counters();
       hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &info);
       CHECK(env.cmd->vk.record_result == VK_SUCCESS);
       CHECK(vk_meta_blit_calls == 0 && compute_dispatches == 1);
+      CHECK(last_compiled_scratch_size == 0);
+      if (blit_cases[i].dst_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
+         CHECK(last_compiled_gprs <= 48);
+         CHECK(last_compiled_main_size <= 850);
+      } else if (blit_cases[i].dst_fmt == VK_FORMAT_R32G32B32A32_SFLOAT) {
+         CHECK(last_compiled_gprs <= 60);
+         CHECK(last_compiled_main_size <= 850);
+      }
       destroy_image(dst);
       destroy_image(src);
    }

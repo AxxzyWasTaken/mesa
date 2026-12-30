@@ -7017,6 +7017,24 @@ test_g17p_block_copy_image(void)
       assert(vk_meta_copy_image_gfx_calls == 1);
       assert(agx2_compute_dispatches == 0);
 
+      /* Self-copy across disjoint layers rejects VA-aliased images
+       * unconditionally, matching block-blit. */
+      dst.vk.array_layers = 2;
+      dst.planes[0].layout.depth_px = 2;
+      ail_make_miptree(&dst.planes[0].layout);
+      VkImageCopy2 disjoint_layer = disjoint[0];
+      disjoint_layer.srcSubresource.baseArrayLayer = 0;
+      disjoint_layer.dstSubresource.baseArrayLayer = 1;
+      info.pRegions = &disjoint_layer;
+      dst.has_va_alias = 1;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+      dst.has_va_alias = 0;
+
       vk_meta_device_finish(&dev->vk, &dev->meta);
       vk_object_base_finish(&cmd->vk.base);
       vk_object_base_finish(&pool->vk.base);
@@ -7607,7 +7625,10 @@ test_g17p_block_blit_image(void)
          assert(vk_meta_blit_calls == 0);
          assert(precomp_dispatches == 0);
          assert(agx2_compute_dispatches == pass_cases[i].layers);
-         assert(last_meta_key_equals("hk-g17p-block-blit-image-layout"));
+         assert(last_meta_key_equals(
+            pass_cases[i].filter == VK_FILTER_LINEAR
+               ? "hk-g17p-block-blit-image-layout-linear"
+               : "hk-g17p-block-blit-image-layout-nearest"));
          assert(last_dispatch_groups[0] ==
                 DIV_ROUND_UP(pass_cases[i].dw, 32u));
          assert(last_dispatch_groups[1] ==

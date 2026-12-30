@@ -28,6 +28,7 @@
 #include "hk_agx3b_meta_copy_core.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_nir_sampler_bias.h"
 #include "hk_pass_merge.h"
 #include "hk_physical_device.h"
 
@@ -6771,8 +6772,9 @@ build_g17p_block_resolve_image_shader(
             fetched[p][s] = nir_txf_ms(
                b, tcoord, nir_imm_int(b, s),
                .texture_deref = nir_build_deref_var(b, src_tex));
+            /* hk_g17p_block_xfer_format_info() excludes scaled formats. */
             nir_def_as_tex(fetched[p][s])->backend_flags =
-               AGX_TEXTURE_FLAG_NO_CLAMP;
+               AGX_TEXTURE_FLAG_NO_CLAMP | HK_TEXTURE_FLAG_NO_SCALED;
          }
          coords[p] = nir_u2u16(b, nir_vec2(b, lx, ly));
       }
@@ -7301,7 +7303,8 @@ struct hk_g17p_block_blit_image_key {
    enum hk_meta_object_key_type key_type;
    uint8_t fmt;
    uint8_t exact_tile;
-   uint16_t pad;
+   uint8_t filter_linear;
+   uint8_t pad;
 };
 static_assert(sizeof(struct hk_g17p_block_blit_image_key) == 8,
               "G17P block blit key must have no implicit padding");
@@ -7412,6 +7415,11 @@ build_g17p_block_blit_image_shader(
          texels[idx] =
             nir_tex(b, nir_vec2(b, u, v), .lod = lod0, .texture_deref = d,
                     .sampler_deref = d);
+         /* hk_g17p_block_blit_image_supported() rejects scaled formats,
+          * src_view is a single-level single-layer 2D view, and binding 0
+          * carries an immutable CLAMP_TO_EDGE sampler with zero LOD bias. */
+         nir_def_as_tex(texels[idx])->backend_flags =
+            AGX_TEXTURE_FLAG_NO_CLAMP | HK_TEXTURE_FLAG_NO_SCALED;
          coords[idx] = nir_u2u16(b, nir_vec2(b, lx, ly));
          ++idx;
       }
@@ -7470,7 +7478,7 @@ hk_g17p_block_blit_sampler(struct hk_device *dev, VkFilter filter,
 static VkResult
 hk_g17p_block_blit_image_pipeline(
    struct hk_device *dev, const struct hk_g17p_block_blit_image_key *key,
-   VkPipelineLayout *layout_out, VkPipeline *pipeline_out)
+   VkSampler sampler, VkPipelineLayout *layout_out, VkPipeline *pipeline_out)
 {
    const VkDescriptorSetLayoutBinding bindings[2] = {
       {
@@ -7478,6 +7486,7 @@ hk_g17p_block_blit_image_pipeline(
          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
          .descriptorCount = 1,
          .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pImmutableSamplers = &sampler,
       },
       {
          .binding = 1,
@@ -7496,11 +7505,19 @@ hk_g17p_block_blit_image_pipeline(
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .size = sizeof(struct hk_g17p_block_blit_image_push),
    };
-   static const char layout_key[] = "hk-g17p-block-blit-image-layout";
+   static const char layout_key_linear[] =
+      "hk-g17p-block-blit-image-layout-linear";
+   static const char layout_key_nearest[] =
+      "hk-g17p-block-blit-image-layout-nearest";
+   const char *layout_key =
+      key->filter_linear ? layout_key_linear : layout_key_nearest;
+   const size_t layout_key_size = key->filter_linear
+                                     ? sizeof(layout_key_linear)
+                                     : sizeof(layout_key_nearest);
 
    VkResult result = vk_meta_get_pipeline_layout(
-      &dev->vk, &dev->meta, &set_info, &push_range, layout_key,
-      sizeof(layout_key), layout_out);
+      &dev->vk, &dev->meta, &set_info, &push_range, layout_key, layout_key_size,
+      layout_out);
    if (unlikely(result != VK_SUCCESS))
       return result;
 
@@ -7757,10 +7774,12 @@ hk_g17p_block_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          .key_type = HK_META_OBJECT_KEY_G17P_BLOCK_BLIT_IMAGE,
          .fmt = (uint8_t)dst_desc.fmt,
          .exact_tile = plan.exact_tile ? 1u : 0u,
+         .filter_linear = info->filter == VK_FILTER_LINEAR ? 1u : 0u,
          .pad = 0,
       };
       VkPipeline pipeline;
-      result = hk_g17p_block_blit_image_pipeline(dev, &key, &layout, &pipeline);
+      result = hk_g17p_block_blit_image_pipeline(dev, &key, sampler, &layout,
+                                                 &pipeline);
       if (unlikely(result != VK_SUCCESS)) {
          vk_command_buffer_set_error(&cmd->vk, result);
          return;
@@ -7834,7 +7853,7 @@ hk_g17p_block_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          }
 
          const VkDescriptorImageInfo src_info = {
-            .sampler = sampler,
+            .sampler = VK_NULL_HANDLE,
             .imageLayout = info->srcImageLayout,
             .imageView = src_view,
          };
@@ -14248,13 +14267,12 @@ hk_g17p_block_copy_image_supported(const struct hk_device *dev,
        (src_layout->compressed &&
         ((src_base + src_layout->metadata_offset_B) & 0xfu) != 0) ||
        (dst_base & 0xfu) != 0 ||
-       ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0)
+       ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0 ||
+       __atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+       __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0)
       return false;
-   if (src != dst &&
-       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
-        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B, dst_base,
-                                  dst_layout->size_B)))
+   if (src != dst && hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
+                                               dst_base, dst_layout->size_B))
       return false;
 
    const uint32_t max_gx =

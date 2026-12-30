@@ -13529,6 +13529,8 @@ static bool
 lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    const struct hk_physical_device *pdev = data;
+   if (tex->backend_flags & HK_TEXTURE_FLAG_NO_SCALED)
+      return false;
    /* No scaled format is sampleable on this device, so no valid application
     * descriptor carries a nonzero kind and the conversion below is dead code
     * that every float sample would otherwise pay for (about 50 ALU
@@ -13645,6 +13647,17 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    }
    nir_def *result = nir_bcsel(b, nir_ine_imm(b, kind, 0), converted, value);
    nir_def_rewrite_uses_after(value, result);
+   return true;
+}
+
+static bool
+clear_no_scaled_flag_tex(UNUSED nir_builder *b, nir_tex_instr *tex,
+                         UNUSED void *data)
+{
+   if (!(tex->backend_flags & HK_TEXTURE_FLAG_NO_SCALED))
+      return false;
+
+   tex->backend_flags &= ~HK_TEXTURE_FLAG_NO_SCALED;
    return true;
 }
 
@@ -15480,6 +15493,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                                            : nir_metadata_control_flow,
                hk_device_physical(dev));
    }
+   NIR_PASS(_, nir, nir_shader_tex_pass, clear_no_scaled_flag_tex,
+            nir_metadata_all, NULL);
 
    /* Record texel-buffer reads/writes and non-buffer VkImage dimension masks
     * before agx_nir_lower_texture* lowers GLSL_SAMPLER_DIM_BUF into 2D
