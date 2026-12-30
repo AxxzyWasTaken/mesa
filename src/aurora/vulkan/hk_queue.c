@@ -2352,8 +2352,8 @@ hk_queue_select_fused_copy_vdms(
 struct hk_dead_clear_cand {
    unsigned prod_idx;
    const struct hk_dead_clear_info *dc;
-   uint16_t remaining_mask;
-   uint16_t plane_avail_mask;
+   uint64_t remaining_mask;
+   uint64_t plane_avail_mask;
    bool has_general;
    uint8_t plane_reach[HK_DEAD_CLEAR_MAX_PLANES];
    unsigned consumer_count;
@@ -2483,7 +2483,7 @@ hk_dead_clear_apply_sync_events(struct hk_dead_clear_cand *active,
             continue;
          }
          bool drop = false;
-         u_foreach_bit(pi, c->remaining_mask) {
+         u_foreach_bit64(pi, c->remaining_mask) {
             const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
             if (!p->general_layout)
                continue;
@@ -2494,9 +2494,9 @@ hk_dead_clear_apply_sync_events(struct hk_dead_clear_cand *active,
                p->kind == HK_DEAD_CLEAR_COLOR ? HK_CSYNC_EV_COLOR_AVAIL
                                               : HK_CSYNC_EV_DS_AVAIL;
             if (ev->flags & avail_bit)
-               c->plane_avail_mask |= BITFIELD_BIT(pi);
+               c->plane_avail_mask |= BITFIELD64_BIT(pi);
             if ((ev->flags & HK_CSYNC_EV_MEM_NON_ATT) &&
-                (c->plane_avail_mask & BITFIELD_BIT(pi))) {
+                (c->plane_avail_mask & BITFIELD64_BIT(pi))) {
                drop = true;
                break;
             }
@@ -2519,7 +2519,7 @@ hk_dead_clear_cancel_ranges(struct hk_dead_clear_cand *active,
    for (unsigned ci = *active_count; ci-- > 0;) {
       const struct hk_dead_clear_cand *c = &active[ci];
       bool hit = false;
-      u_foreach_bit(pi, c->remaining_mask) {
+      u_foreach_bit64(pi, c->remaining_mask) {
          const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
          if (!p->uab_layout_hidden) {
             if (hk_cclear_ranges_overlap(ranges + start, count, p->lo, p->hi,
@@ -2886,7 +2886,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   for (unsigned ci = active_count; ci-- > 0;) {
                      const struct hk_dead_clear_cand *c = &active[ci];
                      bool hit = false;
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         const struct hk_dead_clear_plane *p =
                            &c->dc->planes[pi];
                         if ((cs->compute_attachments.count > 0 &&
@@ -2948,7 +2948,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                   struct hk_dead_clear_cand *c = &active[ci];
                   if (cs->m5_shader_writes_memory && c->has_general) {
                      bool shader_waw = false;
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         const struct hk_dead_clear_plane *p =
                            &c->dc->planes[pi];
                         if (p->general_layout && p->storage_capable &&
@@ -2963,20 +2963,20 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                         continue;
                      }
                   }
-                  uint16_t consumed = 0;
+                  uint64_t consumed = 0;
                   if (consumer_ok) {
-                     u_foreach_bit(pi, c->remaining_mask) {
+                     u_foreach_bit64(pi, c->remaining_mask) {
                         if (hk_dead_clear_plane_matches_consumer(
                                cs, &zc, eff_w, eff_h, &c->dc->planes[pi]))
-                           consumed |= BITFIELD_BIT(pi);
+                           consumed |= BITFIELD64_BIT(pi);
                      }
                   }
 
-                  const uint16_t left_mask = c->remaining_mask & ~consumed;
+                  const uint64_t left_mask = c->remaining_mask & ~consumed;
                   /* Exact consumption does not consult att_bloom. Never
                    * carry an unmatched plane across a stale bloom. */
                   bool conflict = left_mask && alias_att_bloom_stale;
-                  u_foreach_bit(pi, consumed) {
+                  u_foreach_bit64(pi, consumed) {
                      const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
                      if (p->uab_layout_hidden &&
                          hk_dead_clear_consumer_vdm_may_pre_read_uab_plane(
@@ -2986,7 +2986,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                         break;
                      }
                   }
-                  u_foreach_bit(pi, left_mask) {
+                  u_foreach_bit64(pi, left_mask) {
                      const struct hk_dead_clear_plane *p = &c->dc->planes[pi];
                      if (hk_dead_clear_vdm_touches_plane(cs, has_frag_atts,
                                                          is_fused_prod, p) ||
@@ -3021,7 +3021,8 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
          }
 
          if (cs->dead_clear && !is_fused_prod && cs != uts_cs &&
-             !dead_clear_pet_mask[cur_idx] && hk_dead_clear_cs_eligible(cs)) {
+             !dead_clear_pet_mask[cur_idx] &&
+             hk_dead_clear_cs_eligible_ex(cs, true)) {
             const struct hk_dead_clear_info *dc = cs->dead_clear;
             const uint8_t dc_mark =
                MIN2(dc->att_only_expose_mark, cc->att_only_expose_count);
@@ -3068,8 +3069,7 @@ hk_queue_select_dead_clear_vdms(struct hk_device *dev,
                *cand = (struct hk_dead_clear_cand){
                   .prod_idx = cur_idx,
                   .dc = dc,
-                  .remaining_mask =
-                     (uint16_t)BITFIELD_MASK(dc->plane_count),
+                  .remaining_mask = BITFIELD64_MASK(dc->plane_count),
                   .plane_avail_mask = 0,
                   .has_general = false,
                   .consumer_count = 0,

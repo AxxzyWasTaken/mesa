@@ -11861,7 +11861,7 @@ hk_cs_has_query_access(const struct hk_cs *cs)
 }
 
 static inline bool
-hk_dead_clear_cs_eligible(const struct hk_cs *cs)
+hk_dead_clear_cs_eligible_ex(const struct hk_cs *cs, bool allow_multilayer)
 {
    if (!cs || cs->type != HK_CS_VDM || cs->stats.cmds != 0 ||
        cs->bg_clear_rect || cs->stats.calls || cs->query_access ||
@@ -11869,7 +11869,10 @@ hk_dead_clear_cs_eligible(const struct hk_cs *cs)
        cs->timestamp.end.event ||
        !cs->g17p_pass_begins || !cs->g17p_pass_ends ||
        cs->m5_continued_pass || cs->has_conditional_render ||
-       cs->tib.nr_samples > 1 || cs->cr.layers != 1 ||
+       cs->tib.nr_samples > 1 ||
+       (allow_multilayer
+           ? (cs->cr.layers == 0 || cs->cr.layers > HK_DEAD_CLEAR_MAX_PLANES)
+           : cs->cr.layers != 1) ||
        !cs->area_origin_zero || !cs->cr.whole_attachments)
       return false;
    if (cs->timestamp.start.handle || cs->timestamp.end.handle ||
@@ -11892,6 +11895,12 @@ hk_dead_clear_cs_eligible(const struct hk_cs *cs)
        cs->alias_sites || cs->sparse_sites)
       return false;
    return true;
+}
+
+static inline bool
+hk_dead_clear_cs_eligible(const struct hk_cs *cs)
+{
+   return hk_dead_clear_cs_eligible_ex(cs, false);
 }
 
 static inline void

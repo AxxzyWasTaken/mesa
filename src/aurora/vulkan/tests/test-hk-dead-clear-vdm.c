@@ -703,21 +703,28 @@ test_sync_strip_transitive_cdm_ta_split_and_fused_compose(void)
           q->recent_vdm_att[0].att_bloom == 0);
 }
 
+union test_dead_clear_storage {
+   struct hk_dead_clear_info dc;
+   uint8_t raw[offsetof(struct hk_dead_clear_info, planes) +
+               HK_DEAD_CLEAR_MAX_PLANES * sizeof(struct hk_dead_clear_plane)];
+};
+
 static struct hk_dead_clear_info *
-make_dead_clear_info(struct hk_dead_clear_info *storage,
+make_dead_clear_info(union test_dead_clear_storage *storage,
                      const struct hk_cmd_buffer *cmd,
                      const struct hk_cs *cs,
                      const struct hk_dead_clear_plane *planes,
                      unsigned count)
 {
-   memset(storage, 0, sizeof(*storage));
-   storage->plane_count = count;
-   storage->att_only_expose_mark = cs->att_only_expose_mark;
-   storage->att_only_expose_gen = cs->att_only_expose_gen;
-   storage->zclear_unknown_gen = cs->zclear_unknown_gen;
-   memcpy(storage->planes, planes, count * sizeof(planes[0]));
+   assert(count <= HK_DEAD_CLEAR_MAX_PLANES);
+   memset(&storage->dc, 0, sizeof(storage->dc));
+   storage->dc.plane_count = count;
+   storage->dc.att_only_expose_mark = cs->att_only_expose_mark;
+   storage->dc.att_only_expose_gen = cs->att_only_expose_gen;
+   storage->dc.zclear_unknown_gen = cs->zclear_unknown_gen;
+   memcpy(storage->dc.planes, planes, count * sizeof(planes[0]));
    (void)cmd;
-   return storage;
+   return &storage->dc;
 }
 
 static void
@@ -804,7 +811,7 @@ test_select_multi_rt_split_consumers_and_post_barrier(void)
 
       struct hk_cmd_buffer cb0, cb1, cb2;
       struct hk_cs prod_cs, consA_cs, comp_cs, consB_cs;
-      struct hk_dead_clear_info dc_storage;
+      union test_dead_clear_storage dc_storage;
       struct hk_cclear_pass passA, passB;
       struct hk_bg_eot progsA[2], progsB[2];
 
@@ -966,7 +973,7 @@ test_select_cubemap_color_depth_stencil(void)
 
    struct hk_cmd_buffer cb0, cb1;
    struct hk_cs prod_cs, cons_cs;
-   struct hk_dead_clear_info dc_storage;
+   union test_dead_clear_storage dc_storage;
    struct hk_cclear_pass pass;
    struct hk_bg_eot progs[2];
 
@@ -1111,7 +1118,7 @@ test_select_negative_hazards(void)
 
       struct hk_cmd_buffer cb0, cb_mid, cb1;
       struct hk_cs prod_cs, mid_cs, cons_cs;
-      struct hk_dead_clear_info dc_storage;
+      union test_dead_clear_storage dc_storage;
       struct hk_cclear_pass pass;
       struct hk_bg_eot progs[2];
 
@@ -1344,7 +1351,7 @@ test_select_negative_hazards(void)
 
       struct hk_cmd_buffer cb0, cb_ev, cb1;
       struct hk_cs prod_cs, cons_cs;
-      struct hk_dead_clear_info dc_storage;
+      union test_dead_clear_storage dc_storage;
       struct hk_cclear_pass pass;
       struct hk_bg_eot progs[2];
 
@@ -1467,7 +1474,7 @@ test_select_z16_rounding_and_subrect_z_elided(void)
 
    struct hk_cmd_buffer cb0, cb1;
    struct hk_cs prod_cs, cons_cs;
-   struct hk_dead_clear_info dc_storage;
+   union test_dead_clear_storage dc_storage;
 
    init_cmd(&cb0, &dev);
    init_vdm_cs(&cb0, &prod_cs, 1, HK_SYNC_GFX, w, h);
@@ -1621,7 +1628,7 @@ test_select_normal_cdm_incomplete_and_exposure_filters(void)
       for (unsigned mode = 0; mode < 5; ++mode) {
          struct hk_cmd_buffer cb0, cb_mid, cb1;
          struct hk_cs prod_cs, mid_cs, cons_cs;
-         struct hk_dead_clear_info dc_storage;
+         union test_dead_clear_storage dc_storage;
          struct hk_cclear_pass pass;
          struct hk_bg_eot progs[2];
 
@@ -1786,7 +1793,7 @@ test_select_normal_cdm_incomplete_and_exposure_filters(void)
       for (unsigned mode = 0; mode < 3; ++mode) {
          struct hk_cmd_buffer cb;
          struct hk_cs prod_cs, pre_cs, cons_cs;
-         struct hk_dead_clear_info dc_storage;
+         union test_dead_clear_storage dc_storage;
 
          init_cmd(&cb, &dev);
          init_vdm_cs(&cb, &prod_cs, 1, HK_SYNC_GFX, W, H);
@@ -1978,7 +1985,7 @@ test_general_cdm_unknown_and_waw_hazards(void)
 
       struct hk_cmd_buffer cb95, cb96, cb_mid, cb100;
       struct hk_cs cs95, cs96, cs_cdm, cs99, cs_i3, cs100;
-      struct hk_dead_clear_info dc_storage;
+      union test_dead_clear_storage dc_storage;
       struct hk_cclear_pass pass96, pass100;
       struct hk_bg_eot progs96[2], progs100[2];
 
@@ -2347,7 +2354,7 @@ test_select_uab_layout_hidden_dead_clear(void)
 
       struct hk_cmd_buffer cb;
       struct hk_cs prod_cs, comp_cs, comp_extra_cs, mid_vdm_cs, cons_cs;
-      struct hk_dead_clear_info dc_storage;
+      union test_dead_clear_storage dc_storage;
       struct hk_cclear_pass pass_cons;
       struct hk_bg_eot progs_cons[3];
 
@@ -2597,6 +2604,543 @@ test_select_uab_layout_hidden_dead_clear(void)
    }
 }
 
+static void
+init_z16_array_image(struct hk_image *img, struct hk_device_memory *mem,
+                     uint64_t bo_off, uint32_t w, uint32_t h, uint32_t layers,
+                     bool compressed)
+{
+   memset(img, 0, sizeof(*img));
+   const uint64_t z_stride = UINT64_C(0x2000000);
+   const uint64_t z_meta_off = compressed ? (uint64_t)layers * z_stride : 0;
+   const uint64_t z_meta_stride = compressed ? UINT64_C(0x40000) : 0;
+   const uint64_t z_size = compressed
+                              ? z_meta_off + (uint64_t)layers * z_meta_stride
+                              : (uint64_t)layers * z_stride;
+
+   img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img->vk.image_type = VK_IMAGE_TYPE_2D;
+   img->vk.format = VK_FORMAT_D16_UNORM;
+   img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img->vk.extent = (VkExtent3D){w, h, 1};
+   img->vk.mip_levels = 1;
+   img->vk.array_layers = layers;
+   img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img->vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   img->vk.usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   img->plane_count = 1;
+   img->va_bind_tracked = true;
+   img->has_va_alias = 0;
+
+   img->planes[0].mem = mem;
+   img->planes[0].addr = mem->bo->va->addr + bo_off;
+   img->planes[0].bo_offset_B = bo_off;
+   img->planes[0].layout = (struct ail_layout){
+      .width_px = w,
+      .height_px = h,
+      .depth_px = layers,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .format = PIPE_FORMAT_Z16_UNORM,
+      .tiling = AIL_TILING_TWIDDLED,
+      .compressed = compressed,
+      .layer_stride_B = z_stride,
+      .metadata_offset_B = z_meta_off,
+      .compression_layer_stride_B = z_meta_stride,
+      .level_offsets_B = {0, z_stride},
+      .level_offsets_compressed_B = {0, z_meta_stride},
+      .size_B = z_size,
+   };
+}
+
+static void
+init_z16_layer_view(struct hk_image_view *view, struct hk_image *img,
+                    uint32_t base_layer, uint32_t layer_count)
+{
+   memset(view, 0, sizeof(*view));
+   view->vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   view->vk.image = &img->vk;
+   view->vk.format = VK_FORMAT_D16_UNORM;
+   view->vk.view_type =
+      layer_count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+   view->vk.extent = img->vk.extent;
+   view->vk.base_mip_level = 0;
+   view->vk.level_count = 1;
+   view->vk.base_array_layer = base_layer;
+   view->vk.layer_count = layer_count;
+}
+
+static void
+setup_z16_cascade_consumer(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           struct hk_image *zimg, struct hk_image_view *view,
+                           uint32_t layer, uint32_t w, uint32_t h,
+                           bool load_op_load, bool store_op_store,
+                           uint32_t seq)
+{
+   init_z16_layer_view(view, zimg, layer, 1);
+   VkRenderingAttachmentInfo datt = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp =
+         load_op_load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = store_op_store ? VK_ATTACHMENT_STORE_OP_STORE
+                                : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .clearValue.depthStencil = {.depth = 1.0f, .stencil = 0},
+   };
+   VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {w, h}},
+      .layerCount = 1,
+      .pDepthAttachment = &datt,
+   };
+   hk_zclear_begin_rendering(cmd, &ri);
+
+   init_vdm_cs(cmd, cs, seq, HK_SYNC_GFX, w, h);
+   cs->stats.cmds = 67 + layer * 20;
+   cs->g17p_primitive_bound = 1024;
+   cs->zclear = cmd->zclear.pending;
+   if (hk_zclear_pass_has_use(&cs->zclear))
+      cmd->zclear.has_passes = true;
+
+   struct hk_zclear_layer zl;
+   assert(hk_zclear_describe_layer(zimg, 0, layer, &zl));
+   cs->cr.depth.buffer = zl.data.lo;
+   cs->cr.depth.meta = zl.meta.lo;
+   add_vdm_att(cs, zl.data.lo, zl.data.hi);
+   add_vdm_att(cs, zl.meta.lo, zl.meta.hi);
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = load_op_load;
+      cfg.z_store = store_op_store;
+   }
+   cmd->zclear.pass_depth--;
+}
+
+static void
+test_select_multilayer_z16_shadow_cascades(void)
+{
+   /* Test across M5 Max (G17S) and multi-die M5 Ultra (G17D):
+    * 4096x4096x4 compressed Z16 shadow-map clear VDM followed by four
+    * single-layer 4096x4096x1 LOAD_OP_LOAD cascades (both cross-CB with
+    * intervening pre-gfx CDM / empty CBs and intra-CB), plus partial
+    * consumption, intervening hazards, per-layer post-consume transitions,
+    * non-zero base_array_layer, and 64-plane uint64_t bitmask bounds. */
+   const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G17D};
+   const uint32_t SW = 4096u, SH = 4096u;
+   const VkClearDepthStencilValue ds_one = {.depth = 1.0f, .stencil = 0};
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct hk_device dev;
+      init_dev(&dev, chips[ci], DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      struct hk_device_memory mem;
+      struct agx_bo bo;
+      struct agx_va va;
+      init_mem(&mem, &bo, &va, UINT64_C(0x100000000), UINT64_C(0x100000000));
+
+      struct hk_image zimg;
+      init_z16_array_image(&zimg, &mem, 0, SW, SH, 4, true);
+
+      struct hk_dead_clear_plane planes[4];
+      for (unsigned l = 0; l < 4; ++l) {
+         assert(hk_dead_clear_plane_init_zs(
+            &dev, &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, l, &ds_one, 0, false,
+            &planes[l]));
+         assert(planes[l].layer == l);
+         assert(planes[l].value.zs_word == 0xffffu);
+      }
+
+      /* 1. Cross-CB Cyberpunk shape:
+       *    cb0: 4096x4096x4 Z16 draws=0 clear VDM
+       *    cb1: empty barrier-only CB (attachment-only)
+       *    cb2..cb5: 4 cascades (with intervening pre_gfx CDM in cb2, cb3) +
+       *              post-cascade SHADER_READ_ONLY_OPTIMAL barrier at end of cb5. */
+      {
+         struct hk_cmd_buffer cbs[6];
+         for (unsigned i = 0; i < 6; ++i)
+            init_cmd(&cbs[i], &dev);
+
+         struct hk_cs cs_clear, cs_pre0, cs_pre1, cs_casc[4];
+         struct hk_image_view views[4];
+         union test_dead_clear_storage dc_storage;
+
+         init_vdm_cs(&cbs[0], &cs_clear, 1, HK_SYNC_GFX, SW, SH);
+         cs_clear.cr.layers = 4;
+         cs_clear.cr.process_empty_tiles = true;
+         cs_clear.cr.depth.buffer = planes[0].lo;
+         cs_clear.cr.depth.meta = planes[0].meta_lo;
+         agx_pack(&cs_clear.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_store = true;
+         }
+         for (unsigned l = 0; l < 4; ++l) {
+            add_vdm_att(&cs_clear, planes[l].lo, planes[l].hi);
+            add_vdm_att(&cs_clear, planes[l].meta_lo, planes[l].meta_hi);
+         }
+         assert(hk_dead_clear_cs_eligible_ex(&cs_clear, true));
+         assert(!hk_dead_clear_cs_eligible(&cs_clear));
+         cs_clear.dead_clear =
+            make_dead_clear_info(&dc_storage, &cbs[0], &cs_clear, planes, 4);
+         cbs[0].cclear.dead_clears = cs_clear.dead_clear;
+         hk_zclear_note_clear_aspect_sync(
+            &cbs[0], &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 4, &ds_one, false,
+            true, 0, false, 0, false);
+
+         /* cb1: attachment-only barrier between clear and cascades. */
+         VkImageMemoryBarrier2 att_bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+            .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .image = hk_image_to_handle(&zimg),
+            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 4},
+         };
+         VkDependencyInfo att_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &att_bar,
+         };
+         hk_cclear_note_barrier(&cbs[1], &att_dep);
+
+         /* cb2..cb5: cascades 0..3; cb2 and cb3 also have a pre-gfx CDM. */
+         init_cdm_cs(&cbs[2], &cs_pre0, 1, HK_SYNC_COMPUTE);
+         cs_pre0.stats.cmds = 1;
+         setup_z16_cascade_consumer(&cbs[2], &cs_casc[0], &zimg, &views[0], 0,
+                                    SW, SH, true, true, 2);
+
+         init_cdm_cs(&cbs[3], &cs_pre1, 1, HK_SYNC_COMPUTE);
+         cs_pre1.stats.cmds = 1;
+         setup_z16_cascade_consumer(&cbs[3], &cs_casc[1], &zimg, &views[1], 1,
+                                    SW, SH, true, true, 2);
+
+         setup_z16_cascade_consumer(&cbs[4], &cs_casc[2], &zimg, &views[2], 2,
+                                    SW, SH, true, true, 1);
+         setup_z16_cascade_consumer(&cbs[5], &cs_casc[3], &zimg, &views[3], 3,
+                                    SW, SH, true, true, 1);
+
+         /* Post-cascade barrier to SHADER_READ_ONLY_OPTIMAL at end of cb5. */
+         VkImageMemoryBarrier2 post_bar = att_bar;
+         post_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         post_bar.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+         post_bar.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+         VkDependencyInfo post_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &post_bar,
+         };
+         hk_cclear_note_barrier(&cbs[5], &post_dep);
+
+         struct vk_command_buffer *vk_cbs[6];
+         for (unsigned i = 0; i < 6; ++i)
+            vk_cbs[i] = &cbs[i].vk;
+         hk_zclear_resolve(&dev, vk_cbs, 6, true);
+         for (unsigned l = 0; l < 4; ++l) {
+            assert(hk_zclear_stream_starts_depth(&cs_casc[l]));
+            assert(cs_casc[l].zclear.depth.value == 0xffffu);
+         }
+
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 6,
+            .command_buffers = vk_cbs,
+         };
+         /* Streams: [0]=clear, [1]=pre0, [2]=casc0, [3]=pre1, [4]=casc1,
+          *          [5]=casc2, [6]=casc3. */
+         bool strip[7] = {0}, pet[7] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 7, strip, pet);
+         assert(n == 1);
+         assert(strip[0] && !strip[1] && !strip[2] && !strip[3] && !strip[4] &&
+                !strip[5] && !strip[6]);
+         assert(!pet[0] && !pet[1] && pet[2] && !pet[3] && pet[4] && pet[5] &&
+                pet[6]);
+      }
+
+      /* 2. Intra-CB: 4-layer clear + 4 cascades in ONE command buffer. */
+      {
+         struct hk_cmd_buffer cb;
+         init_cmd(&cb, &dev);
+         struct hk_cs cs_clear, cs_casc[4];
+         struct hk_image_view views[4];
+         union test_dead_clear_storage dc_storage;
+
+         init_vdm_cs(&cb, &cs_clear, 1, HK_SYNC_GFX, SW, SH);
+         cs_clear.cr.layers = 4;
+         cs_clear.cr.process_empty_tiles = true;
+         cs_clear.cr.depth.buffer = planes[0].lo;
+         cs_clear.cr.depth.meta = planes[0].meta_lo;
+         agx_pack(&cs_clear.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_store = true;
+         }
+         for (unsigned l = 0; l < 4; ++l) {
+            add_vdm_att(&cs_clear, planes[l].lo, planes[l].hi);
+            add_vdm_att(&cs_clear, planes[l].meta_lo, planes[l].meta_hi);
+         }
+         cs_clear.dead_clear =
+            make_dead_clear_info(&dc_storage, &cb, &cs_clear, planes, 4);
+         cb.cclear.dead_clears = cs_clear.dead_clear;
+         hk_zclear_note_clear_aspect_sync(
+            &cb, &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 4, &ds_one, false, true,
+            0, false, 0, false);
+
+         for (unsigned l = 0; l < 4; ++l) {
+            setup_z16_cascade_consumer(&cb, &cs_casc[l], &zimg, &views[l], l,
+                                       SW, SH, true, true, 2 + l);
+         }
+
+         struct vk_command_buffer *vk_cbs[1] = {&cb.vk};
+         hk_zclear_resolve(&dev, vk_cbs, 1, true);
+         for (unsigned l = 0; l < 4; ++l) {
+            assert(hk_zclear_stream_starts_depth(&cs_casc[l]));
+            assert(cs_casc[l].zclear.depth.value == 0xffffu);
+         }
+
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 1,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         assert(n == 1);
+         assert(strip[0] && !pet[0]);
+         for (unsigned l = 0; l < 4; ++l)
+            assert(!strip[1 + l] && pet[1 + l]);
+      }
+
+      /* 3. Negative hazards: partial consumption (3 of 4 layers), intervening
+       *    shader-read barrier on unconsumed layer 2, intervening transfer/copy,
+       *    mismatched clear value, partial renderArea, STORE_OP_DONT_CARE. */
+      enum neg_case {
+         NEG_PARTIAL_3_OF_4,
+         NEG_SHADER_READ_BARRIER_L2,
+         NEG_TRANSFER_COPY,
+         NEG_VALUE_MISMATCH_L2,
+         NEG_PARTIAL_AREA_L1,
+         NEG_DONT_CARE_L1,
+         NEG_COUNT,
+      };
+      for (unsigned nc = 0; nc < NEG_COUNT; ++nc) {
+         struct hk_cmd_buffer cbs[5];
+         for (unsigned i = 0; i < 5; ++i)
+            init_cmd(&cbs[i], &dev);
+
+         struct hk_cs cs_clear, cs_casc[4];
+         struct hk_image_view views[4];
+         union test_dead_clear_storage dc_storage;
+
+         init_vdm_cs(&cbs[0], &cs_clear, 1, HK_SYNC_GFX, SW, SH);
+         cs_clear.cr.layers = 4;
+         cs_clear.cr.process_empty_tiles = true;
+         cs_clear.cr.depth.buffer = planes[0].lo;
+         cs_clear.cr.depth.meta = planes[0].meta_lo;
+         agx_pack(&cs_clear.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_store = true;
+         }
+         for (unsigned l = 0; l < 4; ++l) {
+            add_vdm_att(&cs_clear, planes[l].lo, planes[l].hi);
+            add_vdm_att(&cs_clear, planes[l].meta_lo, planes[l].meta_hi);
+         }
+         cs_clear.dead_clear =
+            make_dead_clear_info(&dc_storage, &cbs[0], &cs_clear, planes, 4);
+         cbs[0].cclear.dead_clears = cs_clear.dead_clear;
+         hk_zclear_note_clear_aspect_sync(
+            &cbs[0], &zimg, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 4, &ds_one, false,
+            true, 0, false, 0, false);
+
+         const unsigned n_casc = (nc == NEG_PARTIAL_3_OF_4) ? 3u : 4u;
+         for (unsigned l = 0; l < n_casc; ++l) {
+            if (nc == NEG_SHADER_READ_BARRIER_L2 && l == 2) {
+               VkImageMemoryBarrier2 ro_bar = {
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                  .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                  .srcAccessMask =
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                  .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                  .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                  .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  .image = hk_image_to_handle(&zimg),
+                  .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 2, 1},
+               };
+               VkDependencyInfo dep = {
+                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                  .imageMemoryBarrierCount = 1,
+                  .pImageMemoryBarriers = &ro_bar,
+               };
+               hk_cclear_note_barrier(&cbs[1 + l], &dep);
+            }
+            if (nc == NEG_TRANSFER_COPY && l == 2)
+               hk_cclear_note_image_non_att_use(&cbs[1 + l], &zimg);
+
+            const bool store = !(nc == NEG_DONT_CARE_L1 && l == 1);
+            setup_z16_cascade_consumer(&cbs[1 + l], &cs_casc[l], &zimg,
+                                       &views[l], l, SW, SH, true, store, 1);
+            if (nc == NEG_PARTIAL_AREA_L1 && l == 1)
+               cs_casc[l].area_x1 = SW / 2;
+         }
+
+         struct vk_command_buffer *vk_cbs[5];
+         for (unsigned i = 0; i < 1 + n_casc; ++i)
+            vk_cbs[i] = &cbs[i].vk;
+         hk_zclear_resolve(&dev, vk_cbs, 1 + n_casc, true);
+         if (nc == NEG_VALUE_MISMATCH_L2)
+            cs_casc[2].zclear.depth.value = 0u;
+
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 1 + n_casc,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 1 + n_casc, strip,
+            pet);
+         assert(n == 0);
+         for (unsigned s = 0; s < 1 + n_casc; ++s)
+            assert(!strip[s] && !pet[s]);
+      }
+
+      /* 4. Non-zero base_array_layer ([2..6) of a 6-layer array) with
+       *    per-layer ATT->READ barrier on layer 2 AFTER layer 2 is consumed
+       *    (layers 3..5 remain untouched -> still strips!). */
+      {
+         struct hk_image z6;
+         init_z16_array_image(&z6, &mem, 0, 1024, 1024, 6, true);
+         struct hk_dead_clear_plane p4[4];
+         for (unsigned i = 0; i < 4; ++i) {
+            assert(hk_dead_clear_plane_init_zs(
+               &dev, &z6, VK_IMAGE_ASPECT_DEPTH_BIT, 2 + i, &ds_one, 0, false,
+               &p4[i]));
+         }
+
+         struct hk_cmd_buffer cbs[5];
+         for (unsigned i = 0; i < 5; ++i)
+            init_cmd(&cbs[i], &dev);
+         struct hk_cs cs_clear, cs_casc[4];
+         struct hk_image_view views[4];
+         union test_dead_clear_storage dc_storage;
+
+         init_vdm_cs(&cbs[0], &cs_clear, 1, HK_SYNC_GFX, 1024, 1024);
+         cs_clear.cr.layers = 4;
+         cs_clear.cr.process_empty_tiles = true;
+         cs_clear.cr.depth.buffer = p4[0].lo;
+         cs_clear.cr.depth.meta = p4[0].meta_lo;
+         agx_pack(&cs_clear.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_store = true;
+         }
+         for (unsigned i = 0; i < 4; ++i) {
+            add_vdm_att(&cs_clear, p4[i].lo, p4[i].hi);
+            add_vdm_att(&cs_clear, p4[i].meta_lo, p4[i].meta_hi);
+         }
+         cs_clear.dead_clear =
+            make_dead_clear_info(&dc_storage, &cbs[0], &cs_clear, p4, 4);
+         cbs[0].cclear.dead_clears = cs_clear.dead_clear;
+         hk_zclear_note_clear_aspect_sync(
+            &cbs[0], &z6, VK_IMAGE_ASPECT_DEPTH_BIT, 2, 4, &ds_one, false, true,
+            0, false, 0, false);
+
+         setup_z16_cascade_consumer(&cbs[1], &cs_casc[0], &z6, &views[0], 2,
+                                    1024, 1024, true, true, 1);
+         /* Transition ONLY layer 2 to SHADER_READ_ONLY_OPTIMAL AFTER cb1
+          * consumed it: layers 3..5 are disjoint so candidate stays alive. */
+         VkImageMemoryBarrier2 l2_ro = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .image = hk_image_to_handle(&z6),
+            .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 2, 1},
+         };
+         VkDependencyInfo l2_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &l2_ro,
+         };
+         hk_cclear_note_barrier(&cbs[1], &l2_dep);
+
+         for (unsigned i = 1; i < 4; ++i) {
+            setup_z16_cascade_consumer(&cbs[1 + i], &cs_casc[i], &z6, &views[i],
+                                       2 + i, 1024, 1024, true, true, 1);
+         }
+
+         struct vk_command_buffer *vk_cbs[5];
+         for (unsigned i = 0; i < 5; ++i)
+            vk_cbs[i] = &cbs[i].vk;
+         hk_zclear_resolve(&dev, vk_cbs, 5, true);
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 5,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         assert(n == 1 && strip[0] && pet[1] && pet[2] && pet[3] && pet[4]);
+      }
+
+      /* 5. 64-plane uint64_t bitmask boundary (bit 63) + 65-layer refusal. */
+      {
+         struct hk_device_memory mem64;
+         struct agx_bo bo64;
+         struct agx_va va64;
+         init_mem(&mem64, &bo64, &va64, UINT64_C(0x200000000),
+                  UINT64_C(0x100000000));
+         struct hk_image z64;
+         init_z16_array_image(&z64, &mem64, 0, 256, 256, 64, false);
+         z64.planes[0].layout.layer_stride_B = UINT64_C(0x100000);
+         z64.planes[0].layout.size_B = 64 * UINT64_C(0x100000);
+         z64.planes[0].layout.level_offsets_B[1] = UINT64_C(0x100000);
+
+         struct hk_dead_clear_plane p64[64];
+         for (unsigned l = 0; l < 64; ++l) {
+            assert(hk_dead_clear_plane_init_zs(
+               &dev, &z64, VK_IMAGE_ASPECT_DEPTH_BIT, l, &ds_one, 0, false,
+               &p64[l]));
+         }
+
+         struct hk_cmd_buffer cb;
+         init_cmd(&cb, &dev);
+         struct hk_cs cs_clear, cs_cons[64];
+         struct hk_image_view views[64];
+         union test_dead_clear_storage dc_storage;
+
+         init_vdm_cs(&cb, &cs_clear, 1, HK_SYNC_GFX, 256, 256);
+         cs_clear.cr.layers = 65;
+         assert(!hk_dead_clear_cs_eligible_ex(&cs_clear, true));
+         cs_clear.cr.layers = 64;
+         assert(hk_dead_clear_cs_eligible_ex(&cs_clear, true));
+         cs_clear.cr.process_empty_tiles = true;
+         cs_clear.cr.depth.buffer = p64[0].lo;
+         agx_pack(&cs_clear.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_store = true;
+         }
+         cs_clear.dead_clear =
+            make_dead_clear_info(&dc_storage, &cb, &cs_clear, p64, 64);
+         cb.cclear.dead_clears = cs_clear.dead_clear;
+
+         for (unsigned l = 0; l < 64; ++l) {
+            setup_z16_cascade_consumer(&cb, &cs_cons[l], &z64, &views[l], l,
+                                       256, 256, false, true, 2 + l);
+         }
+
+         struct vk_command_buffer *vk_cbs[1] = {&cb.vk};
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 1,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[65] = {0}, pet[65] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 65, strip, pet);
+         assert(n == 1 && strip[0]);
+         for (unsigned l = 0; l < 64; ++l)
+            assert(!strip[1 + l] && pet[1 + l]);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -2610,6 +3154,7 @@ main(void)
    test_select_normal_cdm_incomplete_and_exposure_filters();
    test_general_cdm_unknown_and_waw_hazards();
    test_select_uab_layout_hidden_dead_clear();
+   test_select_multilayer_z16_shadow_cascades();
    printf("test-hk-dead-clear-vdm: PASS\n");
    return 0;
 }

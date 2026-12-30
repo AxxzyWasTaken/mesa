@@ -26,6 +26,8 @@ static_assert(HK_CCLEAR_ATTACHMENTS <= HK_MAX_RTS,
               "HK_CCLEAR_ATTACHMENTS must fit in HK_MAX_RTS");
 static_assert(HK_DEAD_CLEAR_MAX_PLANES >= HK_MAX_RTS + 2,
               "HK_DEAD_CLEAR_MAX_PLANES must hold HK_MAX_RTS + depth + stencil");
+static_assert(HK_DEAD_CLEAR_MAX_PLANES <= 64,
+              "HK_DEAD_CLEAR_MAX_PLANES must fit in uint64_t bitmasks");
 
 bool
 hk_cclear_texel_value(enum pipe_format format, const VkClearColorValue *clear,
@@ -1028,12 +1030,21 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
 }
 
 struct hk_dead_clear_info *
-hk_dead_clear_add(struct hk_cmd_buffer *cmd)
+hk_dead_clear_alloc(struct hk_cmd_buffer *cmd, unsigned plane_count)
 {
-   struct hk_dead_clear_info *dc =
-      vk_zalloc(&cmd->vk.pool->alloc, sizeof(*dc),
-                alignof(struct hk_dead_clear_info),
-                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (plane_count == 0 || plane_count > HK_DEAD_CLEAR_MAX_PLANES)
+      return NULL;
+   const size_t size = offsetof(struct hk_dead_clear_info, planes) +
+                       plane_count * sizeof(struct hk_dead_clear_plane);
+   return vk_zalloc(&cmd->vk.pool->alloc, size,
+                    alignof(struct hk_dead_clear_info),
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+}
+
+struct hk_dead_clear_info *
+hk_dead_clear_add(struct hk_cmd_buffer *cmd, unsigned plane_count)
+{
+   struct hk_dead_clear_info *dc = hk_dead_clear_alloc(cmd, plane_count);
    if (!dc)
       return NULL;
    dc->next = cmd->cclear.dead_clears;
