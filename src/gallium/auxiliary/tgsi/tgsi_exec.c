@@ -1925,11 +1925,13 @@ enum tex_modifier {
 };
 
 /*
- * Fetch all 3 (for s,t,r coords) texel offsets, put them into int array.
+ * Fetch all 3 (for s,t,r coords) texel offsets of one of the quad's elements,
+ * put them into int array. Only gathers may have different ones per element.
  */
 static void
 fetch_texel_offsets(struct tgsi_exec_machine *mach,
                     const struct tgsi_full_instruction *inst,
+                    unsigned elem,
                     int8_t offsets[3])
 {
    if (inst->Texture.NumOffsets == 1) {
@@ -1942,9 +1944,9 @@ fetch_texel_offsets(struct tgsi_exec_machine *mach,
                              inst->TexOffsets[0].SwizzleY, &index, &ZeroVec, &offset[1]);
       fetch_src_file_channel(mach, inst->TexOffsets[0].File,
                              inst->TexOffsets[0].SwizzleZ, &index, &ZeroVec, &offset[2]);
-     offsets[0] = offset[0].i[0];
-     offsets[1] = offset[1].i[0];
-     offsets[2] = offset[2].i[0];
+     offsets[0] = offset[0].i[elem];
+     offsets[1] = offset[1].i[elem];
+     offsets[2] = offset[2].i[elem];
    } else {
      assert(inst->Texture.NumOffsets == 0);
      offsets[0] = offsets[1] = offsets[2] = 0;
@@ -2033,7 +2035,7 @@ exec_tex(struct tgsi_exec_machine *mach,
 
    unit = fetch_sampler_unit(mach, inst, sampler);
    /* always fetch all 3 offsets, overkill but keeps code simple */
-   fetch_texel_offsets(mach, inst, offsets);
+   fetch_texel_offsets(mach, inst, 0, offsets);
 
    assert(modifier != TEX_MODIFIER_LEVEL_ZERO);
    assert(inst->Texture.Texture != TGSI_TEXTURE_BUFFER);
@@ -2102,10 +2104,31 @@ exec_tex(struct tgsi_exec_machine *mach,
       args[shadow_ref] = &r[shadow_ref];
    }
 
-   fetch_texel(mach->Sampler, unit, unit,
-         args[0], args[1], args[2], args[3], args[4],
-         NULL, offsets, control,
-         &r[0], &r[1], &r[2], &r[3]);     /* R, G, B, A */
+   if (modifier == TEX_MODIFIER_GATHER && inst->Texture.NumOffsets == 1 &&
+       inst->TexOffsets[0].File != TGSI_FILE_IMMEDIATE) {
+      /* The sampler takes one offset for the quad, so gather once per element.
+       * args points into r. */
+      union tgsi_exec_channel rgba[TGSI_NUM_CHANNELS] = {0};
+      for (unsigned elem = 0; elem < TGSI_QUAD_SIZE; elem++) {
+         if (!(mach->ExecMask & (1 << elem)))
+            continue;
+
+         union tgsi_exec_channel quad[TGSI_NUM_CHANNELS];
+         fetch_texel_offsets(mach, inst, elem, offsets);
+         fetch_texel(mach->Sampler, unit, unit,
+               args[0], args[1], args[2], args[3], args[4],
+               NULL, offsets, control,
+               &quad[0], &quad[1], &quad[2], &quad[3]);
+         for (chan = 0; chan < TGSI_NUM_CHANNELS; chan++)
+            rgba[chan].u[elem] = quad[chan].u[elem];
+      }
+      memcpy(r, rgba, sizeof(rgba));
+   } else {
+      fetch_texel(mach->Sampler, unit, unit,
+            args[0], args[1], args[2], args[3], args[4],
+            NULL, offsets, control,
+            &r[0], &r[1], &r[2], &r[3]);     /* R, G, B, A */
+   }
 
 #if 0
    debug_printf("fetch r: %g %g %g %g\n",
@@ -2183,7 +2206,7 @@ exec_txd(struct tgsi_exec_machine *mach,
 
    unit = fetch_sampler_unit(mach, inst, 3);
    /* always fetch all 3 offsets, overkill but keeps code simple */
-   fetch_texel_offsets(mach, inst, offsets);
+   fetch_texel_offsets(mach, inst, 0, offsets);
 
    switch (inst->Texture.Texture) {
    case TGSI_TEXTURE_1D:
@@ -2293,7 +2316,7 @@ exec_txf(struct tgsi_exec_machine *mach,
 
    unit = fetch_sampler_unit(mach, inst, 1);
    /* always fetch all 3 offsets, overkill but keeps code simple */
-   fetch_texel_offsets(mach, inst, offsets);
+   fetch_texel_offsets(mach, inst, 0, offsets);
 
    IFETCH(&r[3], 0, TGSI_CHAN_W);
 
@@ -2409,7 +2432,7 @@ exec_sample(struct tgsi_exec_machine *mach,
    int8_t offsets[3];
 
    /* always fetch all 3 offsets, overkill but keeps code simple */
-   fetch_texel_offsets(mach, inst, offsets);
+   fetch_texel_offsets(mach, inst, 0, offsets);
 
    assert(modifier != TEX_MODIFIER_PROJECTED);
 
@@ -2541,7 +2564,7 @@ exec_sample_d(struct tgsi_exec_machine *mach,
    int8_t offsets[3];
 
    /* always fetch all 3 offsets, overkill but keeps code simple */
-   fetch_texel_offsets(mach, inst, offsets);
+   fetch_texel_offsets(mach, inst, 0, offsets);
 
    FETCH(&r[0], 0, TGSI_CHAN_X);
 
