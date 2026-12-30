@@ -19045,6 +19045,7 @@ pre_preamble_resumed:
    const enum agx_keep_u8 keep_u8 = m5      ? AGX_KEEP_U8_ALL
                                     : agx3b ? AGX_KEEP_U8_CHEAP
                                             : AGX_KEEP_U8_NONE;
+   NIR_PASS(late_progress, nir, agx_nir_fold_u2f_cmp);
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8);
 
    /* Reduce multi-channel finite checks into zero-product FMA chains. All

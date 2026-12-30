@@ -1246,6 +1246,57 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
 }
 
 static bool
+agx_is_u24_bounded(UNUSED const nir_search_state *state,
+                   const nir_alu_instr *instr, unsigned src,
+                   unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; ++i) {
+      nir_scalar s = nir_scalar_chase_movs(
+         nir_scalar_resolved(instr->src[src].src.ssa, swizzle[i]));
+      if (nir_scalar_is_const(s)) {
+         if (nir_scalar_as_uint(s) > 0xffffffu)
+            return false;
+         continue;
+      }
+      if (!nir_scalar_is_alu(s))
+         return false;
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_u2u32: {
+         nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+         if (inner.def->bit_size > 16)
+            return false;
+         break;
+      }
+      case nir_op_iand: {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         bool ok =
+            (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) <= 0xffffffu) ||
+            (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0xffffffu);
+         if (!ok)
+            return false;
+         break;
+      }
+      case nir_op_ushr: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh) || (nir_scalar_as_uint(sh) & 31u) < 8u)
+            return false;
+         break;
+      }
+      case nir_op_ubitfield_extract: {
+         nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+         if (!nir_scalar_is_const(bits) || nir_scalar_as_uint(bits) > 24u)
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
 agx_is_finite_float_const(UNUSED const nir_search_state *state,
                           const nir_alu_instr *instr, unsigned src,
                           unsigned num_components, const uint8_t *swizzle)
@@ -1303,6 +1354,8 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       fold_u8_roundtrip).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_packed_3bit_signed",
                                       fold_packed_3bit_signed).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u2f_cmp",
+                                      fold_u2f_cmp).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_d3d_float_to_int",
                                       fold_d3d_float_to_int).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_opt_u8_absdiff",
@@ -1349,6 +1402,37 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       opt_ffma_offset_cancel +
                                       fold_signed_pow2_idiv).render())
 
+
+# Comparing u2f32(a) against u2f32(b) or i2f32(b) when b is provably an
+# unsigned integer <= 2^24 - 1 (0xffffff) is bit-for-bit identical to comparing
+# the underlying 32-bit unsigned integers directly, eliminating int-to-float
+# conversions before agx_nir_lower_bitfield_u2f() expands u2f32(bitfield).
+fold_u2f_cmp = [
+    (('fge', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+    (('fge', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+]
 
 if __name__ == '__main__':
     main()

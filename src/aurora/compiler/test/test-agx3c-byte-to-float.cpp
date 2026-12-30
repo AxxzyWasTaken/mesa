@@ -1997,4 +1997,70 @@ TEST(M5ByteToFloat, NormfltFoldSad255DominanceLateScale)
    ralloc_free(mem);
 }
 
+/* agx_nir_fold_u2f_cmp eliminates u2f32/i2f32 comparisons when one operand is
+ * provably <= 2^24 - 1 (0xffffff), and leaves unbounded or >= 2^24 operands
+ * untouched because float32 rounding ceases to be strictly injective at 2^24. */
+TEST(M5ByteToFloat, FoldU2fCmpBoundedAndRejectsUnbounded)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "fold-u2f-cmp");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *y = nir_channel(&b, id, 1);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_def *fx = nir_u2f32(&b, x);
+   /* Positive cases (bounded <= 0xffffff) */
+   nir_def *p0 = nir_fge(&b, fx, nir_u2f32(&b, nir_iand_imm(&b, y, 0x3fu)));
+   nir_def *p1 = nir_flt(&b, fx, nir_u2f32(&b, nir_ushr_imm(&b, y, 8u)));
+   nir_def *p2 =
+      nir_feq(&b, fx, nir_u2f32(&b, nir_ubitfield_extract_imm(&b, y, 0, 24)));
+   nir_def *p3 = nir_fge(&b, fx, nir_i2f32(&b, nir_iand_imm(&b, y, 0xffffffu)));
+
+   /* Negative cases (may exceed 0xffffff) */
+   nir_def *n0 = nir_fge(&b, fx, nir_u2f32(&b, nir_iand_imm(&b, y, 0x1000000u)));
+   nir_def *n1 = nir_flt(&b, fx, nir_u2f32(&b, nir_ushr_imm(&b, y, 7u)));
+   nir_def *n2 = nir_feq(&b, fx, nir_u2f32(&b, y));
+
+   nir_def *pos = nir_iand(&b, nir_iand(&b, p0, p1), nir_iand(&b, p2, p3));
+   nir_def *neg = nir_ior(&b, nir_ior(&b, n0, n1), n2);
+   nir_store_global(&b, nir_b2i32(&b, nir_ior(&b, pos, neg)), ptr, .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_fold_u2f_cmp(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "fold-u2f-cmp");
+
+   unsigned fcmp = 0, icmp = 0, u2f = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         switch (nir_instr_as_alu(instr)->op) {
+         case nir_op_fge:
+         case nir_op_flt:
+         case nir_op_feq:
+         case nir_op_fneu:
+            fcmp++;
+            break;
+         case nir_op_uge:
+         case nir_op_ult:
+         case nir_op_ieq:
+         case nir_op_ine:
+            icmp++;
+            break;
+         case nir_op_u2f32:
+            u2f++;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   EXPECT_EQ(icmp, 4u);
+   EXPECT_EQ(fcmp, 3u);
+   EXPECT_EQ(u2f, 4u); /* fx + 3 negative RHS u2f32s */
+   ralloc_free(b.shader);
+}
+
 } // namespace
