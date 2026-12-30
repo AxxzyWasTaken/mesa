@@ -2654,6 +2654,7 @@ void agx_lower_agx3_half_converts(agx_context *ctx);
 bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_opt_fold_shared_bias_scale(agx_context *ctx);
+void agx_opt_agx3_normflt_fold_sad_255(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_sign_moves(agx_context *ctx);

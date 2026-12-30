@@ -26160,6 +26160,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       AGX_PASS(ctx, agx_optimizer_backward);
       AGX_PASS(ctx, agx_optimizer_forward);
       AGX_PASS(ctx, agx_opt_fold_shared_bias_scale);
+      AGX_PASS(ctx, agx_opt_agx3_normflt_fold_sad_255);
       AGX_PASS(ctx, agx_opt_sink_cold_cmp);
       AGX_PASS(ctx, agx_opt_pack_bool_or_branch);
       AGX_PASS(ctx, agx_opt_compact_constants);
@@ -28315,6 +28316,365 @@ agx_opt_agx3_normflt_fold_scale_255(agx_context *ctx)
    }
 
    ralloc_free(memctx);
+}
+
+/* Factor per-byte `* 255.0f` scaling out of closed `normflt_agx3` U8NORM
+ * sum-of-absolute-differences (SAD) trees that terminate in `F_TO_U32`:
+ *
+ *   sum_i |255 * u_i - 255 * v_i|  ->  f2u32(ffma(sum_i |u_i - v_i|, 255, 0.5))
+ *
+ * For IEEE-754 float32 U8NORM values `u_i = round_even(b_i / 255.0)`, each
+ * `|u_i - v_i|` differs from `|a_i - b_i| / 255` by at most `4.5e-8`, so for
+ * up to 32 summed terms `|255 * S - true_int_sum| < 0.01 << 0.5` and
+ * `f2u32(ffma(S, 255.0f, 0.5f))` recovers the exact integer sum bit-for-bit.
+ * Any unpaired `convert U8_TO_F` leaf participating solely in the matched SAD
+ * tree is converted to single-lane `normflt_agx3` (U8NORM) at zero net
+ * instruction cost so all leaves share the normalized `[0, 1]` scale. */
+void
+agx_opt_agx3_normflt_fold_sad_255(agx_context *ctx)
+{
+   const bool normflt_ok =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   if (!normflt_ok || ctx->is_preamble)
+      return;
+
+   bool any_cand_block = false;
+   agx_foreach_block(ctx, block) {
+      bool blk_normflt = false;
+      bool blk_f2u32 = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
+             I->format == AGX_FORMAT_U8NORM && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].size == AGX_SIZE_32) {
+            blk_normflt = true;
+         } else if (I->op == AGX_OPCODE_CONVERT && I->nr_srcs == 2 &&
+                    I->src[0].type == AGX_INDEX_IMMEDIATE &&
+                    I->src[0].value == AGX_CONVERT_F_TO_U32) {
+            blk_f2u32 = true;
+         }
+         if (blk_normflt && blk_f2u32) {
+            any_cand_block = true;
+            break;
+         }
+      }
+      if (any_cand_block)
+         break;
+   }
+   if (!any_cand_block)
+      return;
+
+   void *memctx = ralloc_context(NULL);
+   const unsigned nalloc = MAX2(ctx->alloc, 1u);
+   agx_instr **def_instr = rzalloc_array(memctx, agx_instr *, nalloc);
+   uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
+   bool *is_mov_imm = rzalloc_array(memctx, bool, nalloc);
+   uint64_t *mov_imm_val = rzalloc_array(memctx, uint64_t, nalloc);
+   bool *is_normflt_lane = rzalloc_array(memctx, bool, nalloc);
+
+   /* Count live uses without mutating the IR: agx_optimizer_forward leaves
+    * folded pure fneg/fabs moves (`fadd(x, #-0.0)`) dead until the next DCE.
+    * Seed loop back-edge phi uses first, then walk blocks in reverse so uses
+    * from dead single-dest pure instructions are ignored. */
+   agx_foreach_block(ctx, block) {
+      agx_foreach_phi_in_block(block, I) {
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].value < nalloc)
+               uses[I->src[s].value]++;
+         }
+      }
+   }
+   agx_foreach_block_rev(ctx, block) {
+      agx_foreach_instr_in_block_rev(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].value < nalloc) {
+            def_instr[I->dest[0].value] = I;
+            if (I->op == AGX_OPCODE_MOV_IMM) {
+               is_mov_imm[I->dest[0].value] = true;
+               mov_imm_val[I->dest[0].value] = I->imm;
+            }
+            if (agx_opcodes_info[I->op].can_eliminate &&
+                uses[I->dest[0].value] == 0)
+               continue;
+         }
+         agx_foreach_ssa_src(I, s) {
+            if (I->src[s].value < nalloc)
+               uses[I->src[s].value]++;
+         }
+      }
+   }
+
+   bool any_lane = false;
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_SPLIT || I->nr_srcs != 1 ||
+             I->src[0].type != AGX_INDEX_NORMAL ||
+             I->src[0].value >= nalloc)
+            continue;
+         agx_instr *nf = def_instr[I->src[0].value];
+         if (!nf || nf->op != AGX_OPCODE_NORMFLT_AGX3 ||
+             nf->format != AGX_FORMAT_U8NORM || nf->nr_dests != 1 ||
+             nf->dest[0].size != AGX_SIZE_32)
+            continue;
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_NORMAL &&
+                I->dest[d].size == AGX_SIZE_32 &&
+                agx_channels(I->dest[d]) == 1 &&
+                I->dest[d].value < nalloc) {
+               is_normflt_lane[I->dest[d].value] = true;
+               any_lane = true;
+            }
+         }
+      }
+   }
+   if (!any_lane) {
+      ralloc_free(memctx);
+      return;
+   }
+
+   enum sad_kind : uint8_t {
+      SAD_NONE = 0,
+      SAD_LEAF_MUL255,
+      SAD_LEAF_U8CONV,
+      SAD_DIFF,
+      SAD_SUM,
+   };
+
+   uint8_t *kind = rzalloc_array(memctx, uint8_t, nalloc);
+   uint8_t *terms = rzalloc_array(memctx, uint8_t, nalloc);
+   agx_index *leaf_lane = rzalloc_array(memctx, agx_index, nalloc);
+   uint32_t *good_uses = rzalloc_array(memctx, uint32_t, nalloc);
+   struct util_dynarray blk_nodes, blk_roots;
+   util_dynarray_init(&blk_nodes, memctx);
+   util_dynarray_init(&blk_roots, memctx);
+
+   bool did_rewrite = false;
+   agx_foreach_block(ctx, block) {
+      util_dynarray_clear(&blk_nodes);
+      util_dynarray_clear(&blk_roots);
+      agx_index block_scale255 = agx_null();
+
+      agx_foreach_instr_in_block(block, I) {
+         if (agx_is_null(block_scale255) &&
+             util_dynarray_num_elements(&blk_roots, agx_instr *) == 0 &&
+             I->op == AGX_OPCODE_MOV_IMM && I->nr_dests == 1 &&
+             I->dest[0].type == AGX_INDEX_NORMAL &&
+             I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1 &&
+             uif((uint32_t)I->imm) == 255.0f) {
+            block_scale255 = I->dest[0];
+            continue;
+         }
+
+         if (I->op == AGX_OPCODE_CONVERT && I->nr_dests == 1 &&
+             I->nr_srcs == 2 && I->src[0].type == AGX_INDEX_IMMEDIATE) {
+            if (I->src[0].value == AGX_CONVERT_F_TO_U32 && !I->saturate &&
+                I->round == AGX_ROUND_RTZ &&
+                I->src[1].type == AGX_INDEX_NORMAL &&
+                I->src[1].size == AGX_SIZE_32 &&
+                agx_channels(I->src[1]) == 1 && !I->src[1].neg &&
+                I->src[1].value < nalloc &&
+                kind[I->src[1].value] == SAD_SUM) {
+               util_dynarray_append(&blk_roots, I);
+               continue;
+            }
+            if (I->src[0].value == AGX_CONVERT_U8_TO_F && !I->saturate &&
+                !I->round_toward_zero &&
+                I->dest[0].type == AGX_INDEX_NORMAL &&
+                I->dest[0].size == AGX_SIZE_32 &&
+                agx_channels(I->dest[0]) == 1 &&
+                I->dest[0].value < nalloc && uses[I->dest[0].value] > 0 &&
+                I->src[1].type == AGX_INDEX_NORMAL &&
+                I->src[1].size == AGX_SIZE_16 &&
+                agx_channels(I->src[1]) == 1 && !I->src[1].abs &&
+                !I->src[1].neg && !I->src[1].memory) {
+               kind[I->dest[0].value] = SAD_LEAF_U8CONV;
+               util_dynarray_append(&blk_nodes, I);
+               continue;
+            }
+         }
+
+         if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+             I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
+             I->dest[0].value >= nalloc || uses[I->dest[0].value] == 0)
+            continue;
+         if (I->saturate || I->no_contraction || I->no_reassoc ||
+             I->round_toward_zero)
+            continue;
+
+         const unsigned dst = I->dest[0].value;
+         if (I->op == AGX_OPCODE_FMUL && I->nr_srcs == 2) {
+            for (unsigned s = 0; s < 2; ++s) {
+               const agx_index u = I->src[s];
+               const agx_index k = I->src[1 - s];
+               if (u.type == AGX_INDEX_NORMAL && u.size == AGX_SIZE_32 &&
+                   agx_channels(u) == 1 && !u.abs && !u.neg &&
+                   u.value < nalloc && is_normflt_lane[u.value] &&
+                   agx_normflt_is_scale_255(k, is_mov_imm, mov_imm_val,
+                                            nalloc)) {
+                  kind[dst] = SAD_LEAF_MUL255;
+                  leaf_lane[dst] = u;
+                  util_dynarray_append(&blk_nodes, I);
+                  break;
+               }
+            }
+         } else if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
+            const agx_index s0 = I->src[0];
+            const agx_index s1 = I->src[1];
+            if (s0.type != AGX_INDEX_NORMAL || s1.type != AGX_INDEX_NORMAL ||
+                s0.size != AGX_SIZE_32 || s1.size != AGX_SIZE_32 ||
+                agx_channels(s0) != 1 || agx_channels(s1) != 1 ||
+                s0.value >= nalloc || s1.value >= nalloc)
+               continue;
+            const uint8_t k0 = kind[s0.value];
+            const uint8_t k1 = kind[s1.value];
+            if ((k0 == SAD_LEAF_MUL255 || k0 == SAD_LEAF_U8CONV) &&
+                (k1 == SAD_LEAF_MUL255 || k1 == SAD_LEAF_U8CONV) &&
+                !s0.abs && !s1.abs && s0.neg != s1.neg) {
+               kind[dst] = SAD_DIFF;
+               terms[dst] = 1;
+               util_dynarray_append(&blk_nodes, I);
+            } else {
+               const bool ok0 =
+                  (k0 == SAD_DIFF && s0.abs && !s0.neg) ||
+                  (k0 == SAD_SUM && !s0.neg);
+               const bool ok1 =
+                  (k1 == SAD_DIFF && s1.abs && !s1.neg) ||
+                  (k1 == SAD_SUM && !s1.neg);
+               if (ok0 && ok1 &&
+                   (unsigned)terms[s0.value] + (unsigned)terms[s1.value] <=
+                      32u) {
+                  kind[dst] = SAD_SUM;
+                  terms[dst] = terms[s0.value] + terms[s1.value];
+                  util_dynarray_append(&blk_nodes, I);
+               }
+            }
+         }
+      }
+
+      const unsigned nr_nodes =
+         util_dynarray_num_elements(&blk_nodes, agx_instr *);
+      const unsigned nr_cand_roots =
+         util_dynarray_num_elements(&blk_roots, agx_instr *);
+      if (nr_cand_roots == 0 || nr_nodes == 0) {
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+            kind[(*it)->dest[0].value] = SAD_NONE;
+            terms[(*it)->dest[0].value] = 0;
+         }
+         continue;
+      }
+
+      /* Fixed-point prune: every retained leaf, diff, and sum must have 100%
+       * of its global uses accounted for by retained internal nodes or roots
+       * in this block, and all of its inputs retained. */
+      bool changed;
+      do {
+         changed = false;
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it)
+            good_uses[(*it)->dest[0].value] = 0;
+
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+            agx_instr *I = *it;
+            const unsigned dst = I->dest[0].value;
+            const uint8_t k = kind[dst];
+            if (k != SAD_DIFF && k != SAD_SUM)
+               continue;
+            const unsigned v0 = I->src[0].value;
+            const unsigned v1 = I->src[1].value;
+            if (kind[v0] == SAD_NONE || kind[v1] == SAD_NONE) {
+               kind[dst] = SAD_NONE;
+               changed = true;
+               continue;
+            }
+            good_uses[v0]++;
+            good_uses[v1]++;
+         }
+         util_dynarray_foreach(&blk_roots, agx_instr *, it) {
+            agx_instr *R = *it;
+            const unsigned v = R->src[1].value;
+            if (kind[v] == SAD_SUM)
+               good_uses[v]++;
+         }
+
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+            const unsigned dst = (*it)->dest[0].value;
+            if (kind[dst] != SAD_NONE && good_uses[dst] != uses[dst]) {
+               kind[dst] = SAD_NONE;
+               changed = true;
+            }
+         }
+      } while (changed);
+
+      unsigned nr_mul255 = 0;
+      unsigned nr_roots = 0;
+      agx_instr *first_root = NULL;
+      util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+         if (kind[(*it)->dest[0].value] == SAD_LEAF_MUL255)
+            nr_mul255++;
+      }
+      util_dynarray_foreach(&blk_roots, agx_instr *, it) {
+         if (kind[(*it)->src[1].value] == SAD_SUM) {
+            if (!first_root)
+               first_root = *it;
+            nr_roots++;
+         }
+      }
+
+      if (nr_roots > 0 && nr_mul255 > nr_roots) {
+         agx_builder rb = agx_init_builder(ctx, agx_before_instr(first_root));
+         agx_index s255 = !agx_is_null(block_scale255)
+                             ? block_scale255
+                             : agx_mov_imm(&rb, 32, fui(255.0f));
+
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+            agx_instr *I = *it;
+            const unsigned dst = I->dest[0].value;
+            if (kind[dst] == SAD_DIFF) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  const unsigned sv = I->src[s].value;
+                  if (kind[sv] == SAD_LEAF_MUL255)
+                     I->src[s] = agx_replace_index(I->src[s], leaf_lane[sv]);
+               }
+            }
+         }
+
+         util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+            agx_instr *I = *it;
+            const unsigned dst = I->dest[0].value;
+            if (kind[dst] == SAD_LEAF_U8CONV) {
+               agx_builder lb = agx_init_builder(ctx, agx_before_instr(I));
+               agx_instr *nf = agx_normflt_agx3_to(&lb, I->dest[0], I->src[1],
+                                                   AGX_FORMAT_U8NORM);
+               nf->mask = 0;
+               agx_remove_instruction(I);
+            }
+         }
+
+         util_dynarray_foreach(&blk_roots, agx_instr *, it) {
+            agx_instr *R = *it;
+            if (kind[R->src[1].value] != SAD_SUM)
+               continue;
+            agx_builder cb = agx_init_builder(ctx, agx_before_instr(R));
+            agx_index scaled = agx_temp(ctx, AGX_SIZE_32);
+            agx_ffma_to(&cb, scaled, R->src[1], s255, agx_immediate_f(0.5f));
+            R->src[1] = scaled;
+         }
+
+         did_rewrite = true;
+      }
+
+      util_dynarray_foreach(&blk_nodes, agx_instr *, it) {
+         kind[(*it)->dest[0].value] = SAD_NONE;
+         terms[(*it)->dest[0].value] = 0;
+      }
+   }
+
+   ralloc_free(memctx);
+
+   if (did_rewrite)
+      agx_dce(ctx, false);
 }
 
 /* Fold shared-scale biased multiplies `(x_i + bias) * d -> ffma(x_i, d, d * bias)`
