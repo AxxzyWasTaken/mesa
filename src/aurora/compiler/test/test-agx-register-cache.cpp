@@ -1774,6 +1774,29 @@ TEST(RegisterCache, PostRaDeadCopiesPreserveTrialAllowance)
    cand_bloated.stats.native = 579;
    cand_bloated.postra_dead_copies_removed = 4;
    EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand_bloated));
+
+   /* When base_instrs falls just below a multiple of 32 (543 -> 543/32 = 16)
+    * while base_native stays above it (557 -> 557/32 = 17), a higher-occupancy
+    * trial that already fits within the native hardware budget (+17 -> 574)
+    * must not be rejected by a stricter AIR-only floor-division cliff (+16). */
+   struct agx_shader_info base_543 = {};
+   base_543.nr_gprs = 126;
+   base_543.stats.instrs = 543;
+   base_543.stats.native = 557;
+
+   struct agx_shader_info cand_560 = {};
+   cand_560.nr_gprs = 112;
+   cand_560.stats.instrs = 560;
+   cand_560.stats.native = 574;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base_543, &cand_560));
+
+   struct agx_shader_info over_air_543 = cand_560;
+   over_air_543.stats.instrs = 561;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base_543, &over_air_543));
+
+   struct agx_shader_info over_nat_543 = cand_560;
+   over_nat_543.stats.native = 575;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base_543, &over_nat_543));
 }
 
 TEST(RegisterCache, PostRaDeadCopiesForwardIntoMemoryAndAcrossFills)
