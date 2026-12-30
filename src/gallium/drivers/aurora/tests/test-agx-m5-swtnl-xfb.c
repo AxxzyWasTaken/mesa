@@ -1751,6 +1751,157 @@ check_swtnl_tgsi_null_guards(struct pipe_screen *screen)
    unsetenv("DRAW_USE_LLVM");
 }
 
+/* Run a vertex shader without inputs on the interpreter, one point per vertex,
+ * and read back its position output, which it captures. */
+static void
+run_tgsi_capture(struct pipe_context *tpipe, void *vs, unsigned count,
+                 float *out)
+{
+   struct agx_context *tctx = agx_context(tpipe);
+   const unsigned size = count * 4 * sizeof(float);
+   void *fs = create_fs_const(tpipe);
+   struct pipe_vertex_element ve = {0};
+   void *velems = tpipe->create_vertex_elements_state(tpipe, 0, &ve);
+   struct pipe_rasterizer_state rast = {
+      .rasterizer_discard = true,
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .clip_halfz = true,
+   };
+   void *rast_state = tpipe->create_rasterizer_state(tpipe, &rast);
+   CHECK(velems && rast_state);
+   tpipe->bind_vs_state(tpipe, vs);
+   tpipe->bind_fs_state(tpipe, fs);
+   tpipe->bind_vertex_elements_state(tpipe, velems);
+   tpipe->bind_rasterizer_state(tpipe, rast_state);
+
+   struct pipe_resource *xfb = pipe_buffer_create(
+      tpipe->screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, size);
+   CHECK(xfb);
+   memset(out, 0, size);
+   pipe_buffer_write(tpipe, xfb, 0, size, out);
+   struct pipe_stream_output_target *so =
+      tpipe->create_stream_output_target(tpipe, xfb, 0, size);
+   CHECK(so);
+   uint32_t off = 0;
+   tpipe->set_stream_output_targets(tpipe, 1, &so, &off, MESA_PRIM_POINTS);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_POINTS,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = count};
+   agx_swtnl_draw(tctx, &info, &range);
+   CHECK(tctx->swtnl_draw != NULL && tctx->swtnl_draw->llvm == NULL);
+   tpipe->flush(tpipe, NULL, 0);
+   pipe_buffer_read(tpipe, xfb, 0, size, out);
+
+   tpipe->set_stream_output_targets(tpipe, 0, NULL, NULL, MESA_PRIM_POINTS);
+   pipe_so_target_reference(&so, NULL);
+   pipe_resource_reference(&xfb, NULL);
+   tpipe->bind_vertex_elements_state(tpipe, NULL);
+   tpipe->bind_rasterizer_state(tpipe, NULL);
+   tpipe->bind_vs_state(tpipe, NULL);
+   tpipe->bind_fs_state(tpipe, NULL);
+   tpipe->delete_vertex_elements_state(tpipe, velems);
+   tpipe->delete_rasterizer_state(tpipe, rast_state);
+   tpipe->delete_fs_state(tpipe, fs);
+}
+
+/* Finish a vertex shader that captures value as its position. */
+static void *
+create_vs_capture(struct pipe_context *pipe, nir_builder *b, nir_def *value)
+{
+   nir_variable *out_pos = nir_variable_create(
+      b->shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.explicit_xfb_buffer = 1;
+   out_pos->data.xfb.stride = 16;
+   out_pos->data.explicit_offset = 1;
+   nir_store_var(b, out_pos, value, 0xf);
+
+   nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));
+   nir_shader_gather_xfb_info(b->shader);
+   b->shader->info.has_transform_feedback_varyings = true;
+   b->shader->info.xfb_stride[0] = 4;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b->shader,
+      .stream_output = {
+         .num_outputs = 1,
+         .stride = {4, 0, 0, 0},
+         .output = {{.num_components = 4}},
+      },
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static nir_def *
+load_ubo_word(nir_builder *b, nir_def *buffer, unsigned offset)
+{
+   return nir_load_ubo(b, 1, 32, buffer, nir_imm_int(b, offset),
+                       .align_mul = 16, .align_offset = offset & 15,
+                       .range = offset + 4);
+}
+
+/* The interpreter must read the uniform block that the shader names, by a
+ * constant or by an index of its own, not always block 0. */
+static void
+check_swtnl_tgsi_uniform_blocks(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl uniform blocks VS");
+   b.shader->info.num_ubos = 4;
+   nir_def *selected = load_ubo_word(&b, nir_imm_int(&b, 1), 0);
+   nir_def *value = nir_vec4(
+      &b, load_ubo_word(&b, nir_imm_int(&b, 0), 4),
+      load_ubo_word(&b, nir_imm_int(&b, 1), 4),
+      load_ubo_word(&b, nir_imm_int(&b, 3), 20), load_ubo_word(&b, selected, 4));
+   void *vs = create_vs_capture(tpipe, &b, value);
+
+   /* Word 0 of each block: the block that the last component selects */
+   float blocks[4][8];
+   for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned w = 0; w < 8; ++w)
+         blocks[i][w] = 10.0f * i + w;
+      const uint32_t select = 2;
+      memcpy(&blocks[i][0], &select, sizeof(select));
+      struct pipe_resource *buf = pipe_buffer_create(
+         screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
+         sizeof(blocks[i]));
+      CHECK(buf);
+      pipe_buffer_write(tpipe, buf, 0, sizeof(blocks[i]), blocks[i]);
+      const struct pipe_constant_buffer cb = {
+         .buffer = buf,
+         .buffer_size = sizeof(blocks[i]),
+      };
+      tpipe->set_constant_buffer(tpipe, MESA_SHADER_VERTEX, i, &cb);
+      pipe_resource_reference(&buf, NULL);
+   }
+
+   float out[5][4];
+   run_tgsi_capture(tpipe, vs, ARRAY_SIZE(out), &out[0][0]);
+   for (unsigned v = 0; v < ARRAY_SIZE(out); ++v) {
+      CHECK(out[v][0] == 1.0f);
+      CHECK(out[v][1] == 11.0f);
+      CHECK(out[v][2] == 35.0f);
+      CHECK(out[v][3] == 21.0f);
+   }
+
+   for (unsigned i = 0; i < 4; ++i)
+      tpipe->set_constant_buffer(tpipe, MESA_SHADER_VERTEX, i, NULL);
+   tpipe->delete_vs_state(tpipe, vs);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1905,6 +2056,8 @@ main(int argc, char **argv)
          check_swtnl_tgsi_null_guards(screen);
       else if (!strcmp(argv[1], "--check-swtnl-tgsi-infinite-lod"))
          check_swtnl_tgsi_infinite_lod(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-uniform-blocks"))
+         check_swtnl_tgsi_uniform_blocks(screen);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2231,6 +2384,9 @@ main(int argc, char **argv)
 
    /* Case 23: Non-LLVM TGSI sampling with an infinite LOD or max_lod. */
    check_swtnl_tgsi_infinite_lod(screen);
+
+   /* Case 24: Non-LLVM TGSI reads of uniform blocks other than the first. */
+   check_swtnl_tgsi_uniform_blocks(screen);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};
