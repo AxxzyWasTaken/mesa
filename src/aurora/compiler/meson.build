@@ -999,6 +999,7 @@ if with_tests
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
          'test/test-shuffle-uniform-index.cpp',
+         'test/test-subgroup-uniform-ids.cpp',
          'test/test-agx3-ballot-modifiers.cpp',
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',

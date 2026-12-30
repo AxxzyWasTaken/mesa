@@ -44,6 +44,9 @@ struct agx_subgroup_lower_options {
     * reductions and scans through shuffle + ALU so
     * agx_nir_lower_denorm_preserve() preserves denormals at every step. */
    bool preserve32_arith;
+   /* The divergence flags of the defs that lower() did not create are current,
+    * and hold for every read_invocation (subgroup_uniformity_is_known). */
+   bool divergence_known;
 };
 
 static nir_intrinsic_instr *
@@ -916,8 +919,8 @@ opt_compute_ballot_bit_walk_election(nir_shader *s)
 }
 
 /* Whether a scalar is the same in every invocation of the subgroup that
- * reaches `use`, from the operations that compute it. Conservative:
- * divergence analysis cannot run this early for every stage. */
+ * reaches `use`, from the operations that compute it. Conservative, for
+ * shaders whose divergence is not known (subgroup_uniformity_is_known). */
 static bool
 is_subgroup_uniform(nir_scalar s, nir_block *use, unsigned *budget)
 {
@@ -1198,10 +1201,17 @@ lower_shuffle_one_op(nir_builder *b, nir_def *val, nir_def *target,
    if (quad)
       return quad;
 
-   /* A subgroup-uniform index reads one invocation for every lane. */
+   /* A subgroup-uniform index reads one invocation for every lane. Defs made
+    * by lower() start out divergent, so an index computed from one is only
+    * recognized by is_subgroup_uniform(). */
    unsigned budget = 64;
-   if (is_subgroup_uniform(nir_get_scalar(target, 0), use, &budget))
-      return nir_read_invocation(b, val, target);
+   if ((agx_options->divergence_known &&
+        !nir_def_is_divergent_at_use_block(target, use)) ||
+       is_subgroup_uniform(nir_get_scalar(target, 0), use, &budget)) {
+      nir_def *read = nir_read_invocation(b, val, target);
+      read->divergent = false;
+      return read;
+   }
 
    return NULL;
 }
@@ -2117,6 +2127,52 @@ pair_scalar_16bit_subgroups(nir_shader *s)
    return progress;
 }
 
+static bool cf_list_supports_divergence_analysis(struct exec_list *cf_list);
+
+/* Compute the divergence of a shader with shuffles, for lower() to tell which
+ * of their indices are subgroup-uniform. Return false if it is not known.
+ *
+ * Divergence analysis takes the result of read_invocation as uniform because
+ * its index has to be. The general shuffle lowering of an earlier run of this
+ * pass breaks that rule: it reads lanes that differ between quads. Do not
+ * trust the analysis of a shader with such a read.
+ */
+static bool
+subgroup_uniformity_is_known(nir_shader *s)
+{
+   bool has_shuffle = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            has_shuffle |= instr->type == nir_instr_type_intrinsic &&
+                           nir_instr_as_intrinsic(instr)->intrinsic ==
+                              nir_intrinsic_shuffle;
+         }
+      }
+      if (!impl->structured ||
+          !cf_list_supports_divergence_analysis(&impl->body))
+         return false;
+   }
+   if (!has_shuffle)
+      return false;
+
+   nir_divergence_analysis(s);
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_read_invocation &&
+                nir_src_is_divergent(&intr->src[1]))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
 static bool
 agx_nir_lower_subgroups_internal(nir_shader *s,
                                  struct agx_subgroup_lower_options agx_options)
@@ -2189,6 +2245,7 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
    progress |= agx_nir_opt_convergent_ballot(s);
 
    /* Then do AGX-only lowerings on top */
+   agx_options.divergence_known = subgroup_uniformity_is_known(s);
    const bool lowered_custom = nir_shader_intrinsics_pass(
       s, lower, nir_metadata_control_flow, (void *)&agx_options);
    progress |= lowered_custom;

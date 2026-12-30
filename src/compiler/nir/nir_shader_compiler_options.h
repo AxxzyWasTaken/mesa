@@ -105,6 +105,20 @@ typedef enum {
 
    /* Whether InvocationID in TCS is considered uniform */
    nir_divergence_tcs_invocation_id_uniform = (1 << 14),
+
+   /* Whether local_invocation_id.y is considered uniform, under the same
+    * conditions as nir_divergence_uniform_local_invocation_id_z.
+    */
+   nir_divergence_uniform_local_invocation_id_y = (1 << 15),
+
+   /* Whether each subgroup of a compute shader holds max_subgroup_size
+    * invocations with consecutive values of local_invocation_index (X varies
+    * fastest). The analysis then derives which components of
+    * local_invocation_id are uniform from the workgroup size of the shader,
+    * see nir_uniform_local_invocation_id_components(). A static property of
+    * the driver, unlike the two per-shader options above.
+    */
+   nir_divergence_linear_compute_subgroups = (1 << 16),
 } nir_divergence_options;
 
 /** An instruction filtering callback

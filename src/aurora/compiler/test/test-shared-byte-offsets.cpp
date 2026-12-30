@@ -975,6 +975,7 @@ enum class DirectGemmCase {
    DirectCBiasMutable,
    DirectCBiasAliasedRO,
    DirectCBiasSameBaseAsC,
+   ColumnBaseFromLocalY,
 };
 
 static nir_builder
@@ -1008,6 +1009,8 @@ build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
    nir_def *x = nir_channel(&b, local, 0);
    nir_def *y8 = nir_ishl_imm(&b, nir_channel(&b, local, 1), 3);
    nir_def *col_orig = nir_ishl_imm(&b, nir_channel(&b, wg, 0), 5);
+   if (tc == DirectGemmCase::ColumnBaseFromLocalY)
+      col_orig = nir_iadd(&b, col_orig, nir_channel(&b, local, 1));
    nir_def *col = nir_iadd(&b, col_orig, x);
    nir_def *row_orig = nir_ishl_imm(&b, nir_channel(&b, wg, 1), 5);
    nir_def *c_row_base = nir_iadd(&b, row_orig, y8);
@@ -1251,6 +1254,28 @@ TEST(GemmMatch, DirectBAndCUnguarded)
    nir_validate_shader(b.shader, "gemm-direct unguarded lowered");
    EXPECT_EQ(b.shader->info.shared_size, 4u * AGX_GEMM_TILE_WORDS);
    ralloc_free(b.shader);
+}
+
+/* An application shader with this workgroup size has local_invocation_id.y
+ * uniform within each subgroup. The tile is one for the whole workgroup: keep
+ * matching the row that comes from Y, and refuse Y as part of a tile base. */
+TEST(GemmMatch, SubgroupUniformIsNotWorkgroupUniform)
+{
+   for (bool y_in_base : {false, true}) {
+      SCOPED_TRACE(y_in_base);
+      nir_builder b = build_direct_gemm_shader(
+         y_in_base ? DirectGemmCase::ColumnBaseFromLocalY
+                   : DirectGemmCase::UnguardedBC);
+      b.shader->info.internal = false;
+      b.impl->valid_metadata &= ~nir_metadata_divergence;
+      ASSERT_EQ(nir_uniform_local_invocation_id_components(
+                   b.shader, agx_nir_options.divergence_analysis_options), 0x6);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_EQ(match.b_direct, !y_in_base);
+      EXPECT_EQ(match.c_direct, !y_in_base);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(GemmMatch, DirectBAndCKeepSignedOffsets)
