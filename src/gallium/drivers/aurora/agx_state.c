@@ -5113,7 +5113,9 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+   const bool rect = tex->sampler_dim == GLSL_SAMPLER_DIM_RECT;
+   if (tex->op != nir_texop_tg4 ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !rect))
       return false;
    const int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -5123,8 +5125,12 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    b->cursor = nir_before_instr(instr);
    nir_def *coord = tex->src[coord_idx].src.ssa;
    nir_def *offset = nir_i2f32(b, nir_trim_vector(b, tex->src[offset_idx].src.ssa, 2));
-   nir_def *size = nir_i2f32(b, nir_trim_vector(b, nir_get_texture_size(b, tex), 2));
-   nir_def *xy = nir_fadd(b, nir_trim_vector(b, coord, 2), nir_fdiv(b, offset, size));
+   /* The coordinates of a rectangle texture are in texels. */
+   if (!rect) {
+      nir_def *size = nir_get_texture_size(b, tex);
+      offset = nir_fdiv(b, offset, nir_i2f32(b, nir_trim_vector(b, size, 2)));
+   }
+   nir_def *xy = nir_fadd(b, nir_trim_vector(b, coord, 2), offset);
    nir_def *comps[4] = {nir_channel(b, xy, 0), nir_channel(b, xy, 1)};
    for (unsigned i = 2; i < coord->num_components; ++i)
       comps[i] = nir_channel(b, coord, i);
