@@ -64,6 +64,18 @@ struct hk_ioto_patch_reloc {
 static_assert(sizeof(struct hk_ioto_patch_reloc) == 16,
               "hk_ioto_patch_reloc should stay 16 bytes for cache density");
 
+/* Compact non-self-leader cluster constraint: ranges[child].address -
+ * ranges[leader].address must equal delta (template_addr[child] -
+ * template_addr[leader], guaranteed < 2^22 by HK_IOTO_PATCH_CLUSTER_GAP). */
+struct hk_ioto_patch_shared_pair {
+   uint32_t delta;
+   uint8_t child;
+   uint8_t leader;
+   uint16_t _pad;
+};
+static_assert(sizeof(struct hk_ioto_patch_shared_pair) == 8,
+              "hk_ioto_patch_shared_pair should stay 8 bytes for cache density");
+
 struct hk_ioto_patch_plan {
    uint64_t address[HK_IOTO_PATCH_MAX_RANGES];
    uint8_t leader[HK_IOTO_PATCH_MAX_RANGES];
@@ -235,6 +247,20 @@ hk_ioto_patch_shared_clusters_fit(uint8_t range_count,
          return false;
    }
    return true;
+}
+
+static ALWAYS_INLINE bool
+hk_ioto_patch_shared_pairs_fit(uint8_t pair_count,
+                               const struct hk_ioto_patch_shared_pair *pairs,
+                               const struct agx3_ioto_uniform_range *ranges)
+{
+   uint64_t diff = 0;
+   for (unsigned k = 0; k < pair_count; ++k) {
+      const struct hk_ioto_patch_shared_pair *p = &pairs[k];
+      diff |= (ranges[p->child].address - ranges[p->leader].address) ^
+              (uint64_t)p->delta;
+   }
+   return diff == 0;
 }
 
 static inline bool

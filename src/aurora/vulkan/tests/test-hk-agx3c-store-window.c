@@ -66,7 +66,21 @@ check_record(void)
    /* The flag is clear of the window's tile logs. */
    CHECK(hk_pack_m5_store_window(1 << 20, 1 << 16, 16, 64, 64, 1 << 15,
                                  1 << 15, 3, rec));
+   CHECK(!(rec[1] & (HK_M5_STORE_2D | HK_M5_STORE_LINEAR)));
+
+   /* Multi-layer linear store window: stores row stride in elements with
+    * HK_M5_STORE_LINEAR set and zero overlap with HK_M5_STORE_2D. */
+   CHECK(hk_pack_m5_store_linear_window(16384, 256, 4, 64, 64, 4, rec) ==
+         (3u * 4096u + 4096u + HK_M5_STORE_WINDOW_WIDTH - 1) /
+            HK_M5_STORE_WINDOW_WIDTH);
+   CHECK(rec[0] == 4096);
+   CHECK(rec[1] == (HK_M5_STORE_LINEAR | 64u));
    CHECK(!(rec[1] & HK_M5_STORE_2D));
+   CHECK(rec[2] == (64 | (64 << 16)));
+   CHECK(rec[3] == 4);
+   CHECK(!hk_pack_m5_store_linear_window(16384, 128, 4, 64, 64, 4, rec));
+   CHECK(!hk_pack_m5_store_linear_window(16384, 258, 4, 64, 64, 4, rec));
+   CHECK(!hk_pack_m5_store_linear_window(16384, 256, 4, 64, 64, 0, rec));
 }
 
 struct counts {

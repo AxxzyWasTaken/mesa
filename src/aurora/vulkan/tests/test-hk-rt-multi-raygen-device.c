@@ -415,6 +415,16 @@ main(int argc, char **argv)
       const unsigned min_inline_launches =
          native_groups ? 1 + RAYGENS : 1 + 2 * RAYGENS;
       const struct walk walk = walk_command_buffer(cb);
+      VK_FROM_HANDLE(hk_cmd_buffer, hcb, cb);
+      bool saw_bda_write = false;
+      list_for_each_entry(struct hk_cs, cs, &hcb->control_streams, node) {
+         if (cs->type != HK_CS_CDM)
+            continue;
+         CHECK(cs->uses_bda);
+         if (cs->writes_bda)
+            saw_bda_write = true;
+      }
+      CHECK(saw_bda_write);
       const bool ok = calls ? walk.calls == 1 && walk.indirect_launches == 0 &&
                                  walk.launches >= 1
                             : walk.calls == 0 &&

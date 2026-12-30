@@ -8,6 +8,7 @@ extern "C" {
 #include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx3_transcode.h"
+#include "aurora/layout/layout.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
 }
@@ -669,6 +670,56 @@ TEST(AGX3CFirstPassLegalize, EndToEndNirCompile)
       agx_device_key_set_target(&key.dev, t.chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part)) << t.name;
+      EXPECT_GT(part.info.main_size, 0u) << t.name;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(AGX3CFirstPassLegalize, EndToEndMediumpFragmentCompile)
+{
+   for (const auto &t : kTargets) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3c_mediump_fs");
+      b.shader->info.io_lowered = true;
+
+      nir_def *bary = nir_load_barycentric_pixel(
+         &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *v0 = nir_load_interpolated_input(
+         &b, 4, 16, bary, nir_imm_int(&b, 0), .base = 0,
+         .dest_type = nir_type_float16,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_def *x = nir_channel(&b, v0, 0);
+      nir_def *y = nir_channel(&b, v0, 1);
+      nir_def *z = nir_channel(&b, v0, 2);
+
+      /* Formerly refused mediump fragment shapes on G18G:
+       * 1.0 - |x|, saturating HFMA with immediate addend, half FCMPSEL with
+       * immediate threshold/selects, and half derivatives/rounding. */
+      nir_def *c0 = nir_fsat(&b, nir_fsub(&b, nir_imm_float16(&b, 1.0),
+                                          nir_fabs(&b, x)));
+      nir_def *c1 = nir_fsat(&b, nir_ffma(&b, nir_fabs(&b, x), nir_fneg(&b, y),
+                                          nir_imm_float16(&b, 0.5)));
+      nir_def *c2 = nir_bcsel(&b, nir_flt(&b, z, nir_imm_float16(&b, 0.5)),
+                              nir_imm_float16(&b, 1.0),
+                              nir_imm_float16(&b, 0.0));
+      nir_def *c3 = nir_fadd(&b, nir_fabs(&b, nir_ddx(&b, x)),
+                             nir_fabs(&b, nir_ddy(&b, y)));
+
+      nir_store_local_pixel_agx(
+         &b, nir_vec4(&b, c0, c1, c2, c3), nir_imm_intN_t(&b, 0xff, 16),
+         nir_undef(&b, 2, 16), .base = 0, .write_mask = 0xf,
+         .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, t.chip);
+      key.fs.nr_samples = 1;
+      key.no_preamble = t.emit_agx3d;
 
       agx_preprocess_nir(b.shader);
       agx_shader_part part = {};

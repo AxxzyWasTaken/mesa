@@ -40,6 +40,36 @@ iv_get(const struct fp_interval *ivs, unsigned n_ssa, const nir_def *def)
    return iv_unknown();
 }
 
+static inline struct fp_interval
+iv_get_scalar(const struct fp_interval *ivs, unsigned n_ssa, nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s) &&
+       (s.def->bit_size == 16 || s.def->bit_size == 32)) {
+      double v = nir_scalar_as_float(s);
+      if (isnan(v))
+         return iv_unknown();
+      return (struct fp_interval){
+         .lo = v,
+         .hi = v,
+         .may_be_nan = false,
+         .valid = true,
+      };
+   }
+   if (s.def->num_components == 1)
+      return iv_get(ivs, n_ssa, s.def);
+   return iv_unknown();
+}
+
+static inline struct fp_interval
+iv_get_alu_src(const struct fp_interval *ivs, unsigned n_ssa,
+               const nir_alu_instr *alu, unsigned src_idx)
+{
+   return iv_get_scalar(
+      ivs, n_ssa,
+      nir_get_scalar(alu->src[src_idx].src.ssa, alu->src[src_idx].swizzle[0]));
+}
+
 static double
 widen_for_bits(double v, unsigned bit_size, bool up)
 {
@@ -108,13 +138,23 @@ scalar_is_rounded_of(nir_scalar whole, nir_scalar x, nir_op op)
 }
 
 static int8_t
-get_bool_val(nir_def *def, const int8_t *bool_vals, unsigned n_ssa)
+get_bool_scalar(nir_scalar s, const int8_t *bool_vals, unsigned n_ssa)
 {
-   if (def->num_components != 1)
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_instr_as_load_const(nir_def_instr(s.def))->value[s.comp].b ? 1 : 0;
+   if (s.def->num_components != 1)
       return -1;
-   if (nir_def_instr(def)->type == nir_instr_type_load_const)
-      return nir_instr_as_load_const(nir_def_instr(def))->value[0].b ? 1 : 0;
-   return def->index < n_ssa ? bool_vals[def->index] : -1;
+   return s.def->index < n_ssa ? bool_vals[s.def->index] : -1;
+}
+
+static int8_t
+get_bool_alu_src(const nir_alu_instr *alu, unsigned src_idx,
+                 const int8_t *bool_vals, unsigned n_ssa)
+{
+   return get_bool_scalar(
+      nir_get_scalar(alu->src[src_idx].src.ssa, alu->src[src_idx].swizzle[0]),
+      bool_vals, n_ssa);
 }
 
 static struct fp_interval
@@ -134,7 +174,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    nir_scalar fa, fb;
    if (match_fsub_parts(alu, &fa, &fb)) {
       if (scalar_is_rounded_of(fb, fa, nir_op_ffloor)) {
-         struct fp_interval ia = iv_get(ivs, n_ssa, fa.def);
+         struct fp_interval ia = iv_get_scalar(ivs, n_ssa, fa);
          bool finite_in = !ia.may_be_nan && isfinite(ia.lo) && isfinite(ia.hi);
          return (struct fp_interval){
             .lo = 0.0,
@@ -144,7 +184,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
          };
       }
       if (scalar_is_rounded_of(fb, fa, nir_op_ftrunc)) {
-         struct fp_interval ia = iv_get(ivs, n_ssa, fa.def);
+         struct fp_interval ia = iv_get_scalar(ivs, n_ssa, fa);
          bool finite_in = !ia.may_be_nan && isfinite(ia.lo) && isfinite(ia.hi);
          return (struct fp_interval){
             .lo = -1.0,
@@ -156,18 +196,11 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    switch (alu->op) {
-   case nir_op_mov: {
-      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(&alu->def, 0));
-      if (s.def->num_components == 1)
-         return iv_get(ivs, n_ssa, s.def);
-      return iv_unknown();
-   }
+   case nir_op_mov:
+      return iv_get_alu_src(ivs, n_ssa, alu, 0);
 
    case nir_op_ffract: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       bool finite_in = !ia.may_be_nan && isfinite(ia.lo) && isfinite(ia.hi);
       return (struct fp_interval){
          .lo = 0.0,
@@ -178,10 +211,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_fsat: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       /* fsat(NaN) is 0, so a possible NaN pulls the lower bound down to 0. */
       return (struct fp_interval){
          .lo = ia.may_be_nan ? 0.0 : fmax(0.0, fmin(1.0, ia.lo)),
@@ -195,10 +225,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       return (struct fp_interval){
          .lo = widen_for_bits(ia.lo, bits, false),
          .hi = widen_for_bits(ia.hi, bits, true),
@@ -208,10 +235,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_fneg: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       return (struct fp_interval){
          .lo = -ia.hi,
          .hi = -ia.lo,
@@ -221,10 +245,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_fabs: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       double lo, hi;
       if (ia.lo >= 0.0) {
          lo = ia.lo;
@@ -245,10 +266,7 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_fsqrt: {
-      nir_def *src = alu->src[0].src.ssa;
-      if (src->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, src);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
       double lo = ia.lo > 0.0 ? widen_for_bits(sqrt(ia.lo), bits, false) : 0.0;
       double hi =
          ia.hi >= 0.0 ? widen_for_bits(sqrt(ia.hi), bits, true) : 0.0;
@@ -262,12 +280,8 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
 
    case nir_op_fadd:
    case nir_op_fsub: {
-      nir_def *s0 = alu->src[0].src.ssa;
-      nir_def *s1 = alu->src[1].src.ssa;
-      if (s0->num_components != 1 || s1->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, s0);
-      struct fp_interval ib = iv_get(ivs, n_ssa, s1);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
       if (alu->op == nir_op_fsub) {
          double t = ib.lo;
          ib.lo = -ib.hi;
@@ -291,12 +305,8 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_fmul: {
-      nir_def *s0 = alu->src[0].src.ssa;
-      nir_def *s1 = alu->src[1].src.ssa;
-      if (s0->num_components != 1 || s1->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, s0);
-      struct fp_interval ib = iv_get(ivs, n_ssa, s1);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
       if (!isfinite(ia.lo) || !isfinite(ia.hi) ||
           !isfinite(ib.lo) || !isfinite(ib.hi))
          return iv_unknown();
@@ -314,17 +324,39 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
       };
    }
 
+   case nir_op_ffma: {
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
+      struct fp_interval ic = iv_get_alu_src(ivs, n_ssa, alu, 2);
+      if (!isfinite(ia.lo) || !isfinite(ia.hi) ||
+          !isfinite(ib.lo) || !isfinite(ib.hi) ||
+          !isfinite(ic.lo) || !isfinite(ic.hi))
+         return iv_unknown();
+      double p0 = ia.lo * ib.lo;
+      double p1 = ia.lo * ib.hi;
+      double p2 = ia.hi * ib.lo;
+      double p3 = ia.hi * ib.hi;
+      double plo = fmin(fmin(p0, p1), fmin(p2, p3));
+      double phi = fmax(fmax(p0, p1), fmax(p2, p3));
+      double lo = widen_for_bits(plo + ic.lo, bits, false);
+      double hi = widen_for_bits(phi + ic.hi, bits, true);
+      if (isnan(lo) || isnan(hi))
+         return iv_unknown();
+      return (struct fp_interval){
+         .lo = lo,
+         .hi = hi,
+         .may_be_nan = ia.may_be_nan || ib.may_be_nan || ic.may_be_nan,
+         .valid = true,
+      };
+   }
+
    case nir_op_fmin:
    case nir_op_fmin_agx: {
       /* IEEE minNum: if one operand is non-NaN, the result is never NaN.
        * When the other operand may be NaN, the non-NaN operand's value is also
        * a possible output, so take the union with it. */
-      nir_def *s0 = alu->src[0].src.ssa;
-      nir_def *s1 = alu->src[1].src.ssa;
-      if (s0->num_components != 1 || s1->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, s0);
-      struct fp_interval ib = iv_get(ivs, n_ssa, s1);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
       if (!ia.may_be_nan && !ib.may_be_nan) {
          return (struct fp_interval){
             .lo = fmin(ia.lo, ib.lo),
@@ -359,12 +391,8 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
 
    case nir_op_fmax:
    case nir_op_fmax_agx: {
-      nir_def *s0 = alu->src[0].src.ssa;
-      nir_def *s1 = alu->src[1].src.ssa;
-      if (s0->num_components != 1 || s1->num_components != 1)
-         return iv_unknown();
-      struct fp_interval ia = iv_get(ivs, n_ssa, s0);
-      struct fp_interval ib = iv_get(ivs, n_ssa, s1);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
       if (!ia.may_be_nan && !ib.may_be_nan) {
          return (struct fp_interval){
             .lo = fmax(ia.lo, ib.lo),
@@ -398,19 +426,14 @@ eval_alu_interval(nir_alu_instr *alu, const struct fp_interval *ivs,
    }
 
    case nir_op_bcsel: {
-      nir_def *cond = alu->src[0].src.ssa;
-      nir_def *s1 = alu->src[1].src.ssa;
-      nir_def *s2 = alu->src[2].src.ssa;
-      if (cond->num_components != 1 || s1->num_components != 1 ||
-          s2->num_components != 1)
-         return iv_unknown();
-      int8_t cv = bool_vals ? get_bool_val(cond, bool_vals, n_ssa) : -1;
+      int8_t cv =
+         bool_vals ? get_bool_alu_src(alu, 0, bool_vals, n_ssa) : -1;
       if (cv == 1)
-         return iv_get(ivs, n_ssa, s1);
+         return iv_get_alu_src(ivs, n_ssa, alu, 1);
       if (cv == 0)
-         return iv_get(ivs, n_ssa, s2);
-      struct fp_interval ia = iv_get(ivs, n_ssa, s1);
-      struct fp_interval ib = iv_get(ivs, n_ssa, s2);
+         return iv_get_alu_src(ivs, n_ssa, alu, 2);
+      struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 1);
+      struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 2);
       return (struct fp_interval){
          .lo = fmin(ia.lo, ib.lo),
          .hi = fmax(ia.hi, ib.hi),
@@ -506,12 +529,8 @@ compute_intervals_and_fold_guards(nir_function_impl *impl,
             case nir_op_flt:
             case nir_op_feq:
             case nir_op_fneu: {
-               nir_def *s0 = alu->src[0].src.ssa;
-               nir_def *s1 = alu->src[1].src.ssa;
-               if (s0->num_components != 1 || s1->num_components != 1)
-                  break;
-               struct fp_interval ia = iv_get(ivs, n_ssa, s0);
-               struct fp_interval ib = iv_get(ivs, n_ssa, s1);
+               struct fp_interval ia = iv_get_alu_src(ivs, n_ssa, alu, 0);
+               struct fp_interval ib = iv_get_alu_src(ivs, n_ssa, alu, 1);
                if (ia.may_be_nan || ib.may_be_nan)
                   break;
                if (alu->op == nir_op_fge) {
@@ -538,14 +557,14 @@ compute_intervals_and_fold_guards(nir_function_impl *impl,
                break;
             }
             case nir_op_inot: {
-               int8_t v0 = get_bool_val(alu->src[0].src.ssa, bool_vals, n_ssa);
+               int8_t v0 = get_bool_alu_src(alu, 0, bool_vals, n_ssa);
                if (v0 >= 0)
                   folded = 1 - v0;
                break;
             }
             case nir_op_iand: {
-               int8_t v0 = get_bool_val(alu->src[0].src.ssa, bool_vals, n_ssa);
-               int8_t v1 = get_bool_val(alu->src[1].src.ssa, bool_vals, n_ssa);
+               int8_t v0 = get_bool_alu_src(alu, 0, bool_vals, n_ssa);
+               int8_t v1 = get_bool_alu_src(alu, 1, bool_vals, n_ssa);
                if (v0 == 0 || v1 == 0)
                   folded = 0;
                else if (v0 == 1 && v1 == 1)
@@ -553,8 +572,8 @@ compute_intervals_and_fold_guards(nir_function_impl *impl,
                break;
             }
             case nir_op_ior: {
-               int8_t v0 = get_bool_val(alu->src[0].src.ssa, bool_vals, n_ssa);
-               int8_t v1 = get_bool_val(alu->src[1].src.ssa, bool_vals, n_ssa);
+               int8_t v0 = get_bool_alu_src(alu, 0, bool_vals, n_ssa);
+               int8_t v1 = get_bool_alu_src(alu, 1, bool_vals, n_ssa);
                if (v0 == 1 || v1 == 1)
                   folded = 1;
                else if (v0 == 0 && v1 == 0)
@@ -578,13 +597,15 @@ compute_intervals_and_fold_guards(nir_function_impl *impl,
 
          if (alu->def.bit_size == 16 || alu->def.bit_size == 32) {
             if (fold_guards && alu->op == nir_op_bcsel) {
-               int8_t cv = get_bool_val(alu->src[0].src.ssa, bool_vals, n_ssa);
+               int8_t cv = get_bool_alu_src(alu, 0, bool_vals, n_ssa);
                if (cv >= 0) {
-                  nir_def *chosen =
-                     cv ? alu->src[1].src.ssa : alu->src[2].src.ssa;
-                  ivs[alu->def.index] = iv_get(ivs, n_ssa, chosen);
-                  if (chosen->num_components == 1) {
-                     nir_def_replace(&alu->def, chosen);
+                  unsigned chosen_idx = cv ? 1 : 2;
+                  nir_scalar chosen_s = nir_scalar_chase_movs(nir_get_scalar(
+                     alu->src[chosen_idx].src.ssa,
+                     alu->src[chosen_idx].swizzle[0]));
+                  ivs[alu->def.index] = iv_get_scalar(ivs, n_ssa, chosen_s);
+                  if (chosen_s.def->num_components == 1) {
+                     nir_def_replace(&alu->def, chosen_s.def);
                      progress = true;
                      continue;
                   }
@@ -1067,8 +1088,8 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
          if ((alu->op != nir_op_frcp && alu->op != nir_op_fdiv) ||
              alu->def.num_components != 1 || alu->def.bit_size != 32)
             continue;
-         if (alu->fp_math_ctrl &
-             (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan))
+         if (alu->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_inf |
+                                  nir_fp_preserve_nan | nir_fp_no_reassoc))
             continue;
 
          nir_def *denom = div_entry_denom(alu);
@@ -1307,13 +1328,216 @@ opt_pow2_scaled_rcp(nir_function_impl *impl)
    return progress;
 }
 
-/* Match `u = d * (pi/2)` where `d` is scalar float32 with `min_lo <= d <= max_hi`
- * and !nan. Allows direct quarter-turn reduction in units of pi/2 without
- * multiplying by pi/2 and then by 2/pi back. */
+/* Sound affine decomposition `d = k + sign * base` in units of quarter-turns
+ * (pi/2) or half-turns (pi). Tracks whether arithmetic was performed in fp32
+ * or single-rounded fp16 in the uniform [1, 2] / [-2, -1] exponent bin. */
+struct quarter_phase {
+   nir_def *base;
+   struct fp_interval base_iv;
+   int sign;
+   int k;
+   unsigned bits;
+   int fp16_bin;
+   unsigned fp16_adds;
+};
+
+static bool
+decompose_unit_affine(nir_def *d, const struct fp_interval *ivs, unsigned n_ssa,
+                      struct quarter_phase *out)
+{
+   if (!d || d->num_components != 1 || d->bit_size != 32)
+      return false;
+
+   nir_def *cur = d;
+   int sign = 1;
+   int k = 0;
+   unsigned bits = 32;
+   int fp16_bin = -1;
+   unsigned fp16_adds = 0;
+
+   for (unsigned iter = 0; iter < 12; iter++) {
+      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(cur, 0));
+      if (s.def->num_components != 1)
+         break;
+      cur = s.def;
+
+      if (nir_def_instr(cur)->type != nir_instr_type_alu)
+         break;
+
+      nir_alu_instr *alu = nir_def_as_alu(cur);
+      if (alu->op == nir_op_f2f32 && bits == 32) {
+         nir_def *x16 = alu->src[0].src.ssa;
+         if (x16->num_components != 1 || x16->bit_size != 16)
+            break;
+         struct fp_interval ix16 = iv_get(ivs, n_ssa, x16);
+         if (ix16.may_be_nan)
+            break;
+         bits = 16;
+         if ((ix16.lo >= 1.0 && ix16.hi <= 2.0) ||
+             (ix16.lo >= -2.0 && ix16.hi <= -1.0))
+            fp16_bin = 0;
+         else
+            fp16_bin = -1;
+         cur = x16;
+         continue;
+      }
+
+      if (alu->op == nir_op_fneg) {
+         nir_def *x = alu->src[0].src.ssa;
+         if (x->num_components != 1)
+            break;
+         sign = -sign;
+         cur = x;
+         continue;
+      }
+
+      if (alu->op == nir_op_fabs) {
+         nir_def *x = alu->src[0].src.ssa;
+         if (x->num_components != 1)
+            break;
+         struct fp_interval ix = iv_get(ivs, n_ssa, x);
+         if (ix.may_be_nan)
+            break;
+         if (ix.lo >= 0.0) {
+            cur = x;
+            continue;
+         }
+         if (ix.hi <= 0.0) {
+            sign = -sign;
+            cur = x;
+            continue;
+         }
+         break;
+      }
+
+      if (alu->op == nir_op_fmin || alu->op == nir_op_fmin_agx ||
+          alu->op == nir_op_fmax || alu->op == nir_op_fmax_agx) {
+         bool is_min = (alu->op == nir_op_fmin || alu->op == nir_op_fmin_agx);
+         bool peeled = false;
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar sc =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+            nir_scalar sx =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+            if (!nir_scalar_is_const(sc) || sx.def->num_components != 1)
+               continue;
+            double c = nir_scalar_as_float(sc);
+            if (!isfinite(c))
+               continue;
+            struct fp_interval ix = iv_get(ivs, n_ssa, sx.def);
+            if (ix.may_be_nan)
+               continue;
+            if ((is_min && ix.hi <= c) || (!is_min && ix.lo >= c)) {
+               cur = sx.def;
+               peeled = true;
+               break;
+            }
+         }
+         if (peeled)
+            continue;
+         break;
+      }
+
+      if ((alu->op == nir_op_fadd || alu->op == nir_op_fsub) &&
+          !(alu->fp_math_ctrl & nir_fp_exact)) {
+         bool peeled = false;
+         struct fp_interval iout = iv_get(ivs, n_ssa, cur);
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar sc =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+            nir_scalar sy =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+            if (!nir_scalar_is_const(sc) || sy.def->num_components != 1)
+               continue;
+            double c = nir_scalar_as_float(sc);
+            if (!isfinite(c) || fabs(c) > 8.0 || floor(c) != c)
+               continue;
+            struct fp_interval iy = iv_get(ivs, n_ssa, sy.def);
+            if (iy.may_be_nan || !isfinite(iy.lo) || !isfinite(iy.hi))
+               continue;
+
+            if (bits == 16) {
+               if (fp16_adds > 0 || iy.lo < -1.0 || iy.hi > 1.0 ||
+                   !((iout.lo >= 1.0 && iout.hi <= 2.0) ||
+                     (iout.lo >= -2.0 && iout.hi <= -1.0)))
+                  fp16_bin = -1;
+               fp16_adds++;
+            }
+
+            int ic = (int)c;
+            if (alu->op == nir_op_fadd) {
+               k += sign * ic;
+            } else if (i == 0) {
+               /* c - y */
+               k += sign * ic;
+               sign = -sign;
+            } else {
+               /* y - c */
+               k -= sign * ic;
+            }
+            cur = sy.def;
+            peeled = true;
+            break;
+         }
+         if (peeled)
+            continue;
+         break;
+      }
+
+      break;
+   }
+
+   if (k < -8 || k > 8)
+      return false;
+
+   struct fp_interval ib = iv_get(ivs, n_ssa, cur);
+   if (ib.may_be_nan || !isfinite(ib.lo) || !isfinite(ib.hi))
+      return false;
+
+   *out = (struct quarter_phase){
+      .base = cur,
+      .base_iv = ib,
+      .sign = sign,
+      .k = k,
+      .bits = bits,
+      .fp16_bin = fp16_bin,
+      .fp16_adds = fp16_adds,
+   };
+   return true;
+}
+
+static bool
+quarter_phases_exact_match(const struct quarter_phase *a,
+                           const struct quarter_phase *b,
+                           bool fp16_rtz)
+{
+   if (a->base != b->base)
+      return false;
+   if (a->bits == 32 && b->bits == 32)
+      return a->base_iv.lo >= -2.0 && a->base_iv.hi <= 2.0;
+
+   /* Single-rounded binary16 sums in the uniform [1, 2] / [-2, -1] exponent
+    * bin (2^-10 ULP) satisfy exact IEEE round-to-nearest-even reflection:
+    * rn16(1 + fh) + rn16(2 - fh) == 3.0 bit-exactly for all fh in [0, 1].
+    * Skip reflection symmetry under FP16 RTZ where rounding can drift 1 ULP. */
+   if (a->bits == 16 && b->bits == 16 && a->fp16_bin == 0 && b->fp16_bin == 0 &&
+       a->fp16_adds == 1 && b->fp16_adds == 1 && a->base_iv.lo >= 0.0 &&
+       a->base_iv.hi <= 1.0) {
+      int sum_k = a->k + b->k;
+      return (!fp16_rtz && a->sign == -b->sign &&
+              (sum_k == 3 || sum_k == -3 || sum_k == 0)) ||
+             (a->sign == b->sign && a->k == b->k);
+   }
+   return false;
+}
+
+/* Match `u = d * (pi/2)` (mult=1) or `u = d * pi` (mult=2) where `d` is scalar
+ * float32 with `min_lo <= d <= max_hi` and !nan. */
 static nir_def *
-match_half_pi_scaled(nir_def *u, const struct fp_interval *ivs,
-                     unsigned n_ssa, double min_lo, double max_hi,
-                     struct fp_interval *id_out)
+match_pi_quarter_scaled(nir_def *u, const struct fp_interval *ivs,
+                        unsigned n_ssa, double min_lo, double max_hi,
+                        bool allow_pi, int *mult_out,
+                        struct fp_interval *id_out)
 {
    nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(u, 0));
    if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
@@ -1323,27 +1547,508 @@ match_half_pi_scaled(nir_def *u, const struct fp_interval *ivs,
       return NULL;
 
    const uint32_t half_pi_bits = 0x3fc90fdbu;
+   const uint32_t pi_bits = 0x40490fdbu;
    for (unsigned i = 0; i < 2; i++) {
       nir_scalar sc = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
-      if (nir_scalar_is_const(sc) &&
-          fui((float)nir_scalar_as_float(sc)) == half_pi_bits) {
-         nir_scalar d =
-            nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
-         if (d.def->num_components != 1 || d.def->bit_size != 32)
-            continue;
-         struct fp_interval id = iv_get(ivs, n_ssa, d.def);
-         if (!id.may_be_nan && id.lo >= min_lo && id.hi <= max_hi) {
-            if (id_out)
-               *id_out = id;
-            return d.def;
-         }
+      if (!nir_scalar_is_const(sc))
+         continue;
+      uint32_t bits = fui((float)nir_scalar_as_float(sc));
+      int mult = 0;
+      if (bits == half_pi_bits)
+         mult = 1;
+      else if (allow_pi && bits == pi_bits)
+         mult = 2;
+      else
+         continue;
+
+      nir_scalar d = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+      if (d.def->num_components != 1 || d.def->bit_size != 32)
+         continue;
+      struct fp_interval id = iv_get(ivs, n_ssa, d.def);
+      if (!id.may_be_nan && id.lo >= min_lo && id.hi <= max_hi) {
+         if (mult_out)
+            *mult_out = mult;
+         if (id_out)
+            *id_out = id;
+         return d.def;
       }
    }
    return NULL;
 }
 
+/* Match `u = d * (pi/2)` where `d` is scalar float32 with `min_lo <= d <= max_hi`
+ * and !nan. Allows direct quarter-turn reduction in units of pi/2 without
+ * multiplying by pi/2 and then by 2/pi back. */
+static nir_def *
+match_half_pi_scaled(nir_def *u, const struct fp_interval *ivs,
+                     unsigned n_ssa, double min_lo, double max_hi,
+                     struct fp_interval *id_out)
+{
+   return match_pi_quarter_scaled(u, ivs, n_ssa, min_lo, max_hi, false, NULL,
+                                  id_out);
+}
+
+/* Check whether `sin_alu` feeds a first-quadrant sinc `sin(u) / u` so we keep
+ * it intact for native fsinc_agx3 lowering (which eliminates frcp(u) and
+ * avoids 0/0 at u = 0). */
+static bool
+is_q1_sinc_sin(nir_alu_instr *sin_alu, const struct fp_interval *ivs,
+               unsigned n_ssa)
+{
+   if (sin_alu->op != nir_op_fsin)
+      return false;
+   nir_def *u = sin_alu->src[0].src.ssa;
+   const double half_pi_hi = (double)uif(0x3fc90fdbu);
+   struct fp_interval iu = iv_get(ivs, n_ssa, u);
+   if (iu.may_be_nan || iu.lo < -half_pi_hi || iu.hi > half_pi_hi)
+      return false;
+
+   nir_foreach_use(use, &sin_alu->def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *ua = nir_instr_as_alu(ui);
+      if (ua->op == nir_op_fdiv && ua->src[0].src.ssa == &sin_alu->def &&
+          ua->src[1].src.ssa == u)
+         return true;
+      if (ua->op == nir_op_fmul) {
+         nir_def *other = (ua->src[0].src.ssa == &sin_alu->def)
+                             ? ua->src[1].src.ssa
+                             : ua->src[0].src.ssa;
+         if (nir_def_instr(other)->type == nir_instr_type_alu) {
+            nir_alu_instr *oa = nir_def_as_alu(other);
+            if (oa->op == nir_op_frcp && oa->src[0].src.ssa == u)
+               return true;
+         }
+         /* Also check `fmul(fmul(other, fsin(u)), frcp(u))`. */
+         nir_foreach_use(u2, &ua->def) {
+            if (nir_src_is_if(u2))
+               continue;
+            nir_instr *ui2 = nir_src_use_instr(u2);
+            if (ui2->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *ua2 = nir_instr_as_alu(ui2);
+            if (ua2->op != nir_op_fmul)
+               continue;
+            nir_def *other2 = (ua2->src[0].src.ssa == &ua->def)
+                                 ? ua2->src[1].src.ssa
+                                 : ua2->src[0].src.ssa;
+            if (nir_def_instr(other2)->type == nir_instr_type_alu) {
+               nir_alu_instr *oa2 = nir_def_as_alu(other2);
+               if (oa2->op == nir_op_frcp && oa2->src[0].src.ssa == u)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+/* Reuse dominating fsin/fcos across quarter-turn phase-shifted arguments:
+ *   theta2 = theta1 + delta*(pi/2)  or  theta2 = sum_k*(pi/2) - theta1
+ * Eliminates redundant paired trig ops on symmetric stencils (such as outer
+ * Lanczos2 taps d0 = 1 + f, d3 = 2 - f where d0 + d3 == 3.0 bit-exactly in
+ * both fp16 and fp32). */
+static bool
+opt_quarter_turn_phase_shift_trig(nir_function_impl *impl,
+                                  const struct fp_interval *ivs,
+                                  unsigned n_ssa)
+{
+   nir_metadata_require(impl, nir_metadata_dominance);
+
+   struct phase_trig_entry {
+      nir_alu_instr *alu;
+      struct quarter_phase qp;
+      int mult;
+      bool is_cos;
+      bool removed;
+      bool is_base;
+   };
+
+   unsigned cap = 32, count = 0;
+   struct phase_trig_entry *entries = malloc(cap * sizeof(*entries));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op != nir_op_fsin && alu->op != nir_op_fcos) ||
+             alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+         if (list_is_empty(&alu->def.uses))
+            continue;
+
+         nir_def *arg = alu->src[0].src.ssa;
+         if (arg->num_components != 1)
+            continue;
+
+         int mult = 0;
+         nir_def *d = match_pi_quarter_scaled(arg, ivs, n_ssa, -8.0, 8.0, true,
+                                              &mult, NULL);
+         if (!d)
+            continue;
+
+         struct quarter_phase qp;
+         if (!decompose_unit_affine(d, ivs, n_ssa, &qp))
+            continue;
+
+         if (count == cap) {
+            cap *= 2;
+            entries = realloc(entries, cap * sizeof(*entries));
+         }
+         entries[count++] = (struct phase_trig_entry){
+            .alu = alu,
+            .qp = qp,
+            .mult = mult,
+            .is_cos = alu->op == nir_op_fcos,
+            .removed = false,
+            .is_base = false,
+         };
+      }
+   }
+
+   if (count < 2) {
+      free(entries);
+      return false;
+   }
+
+   const bool fp16_rtz =
+      (impl->function->shader->info.float_controls_execution_mode &
+       FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16) != 0;
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   for (unsigned i = 0; i < count; i++) {
+      struct phase_trig_entry *e2 = &entries[i];
+      if (e2->removed || e2->is_base ||
+          (e2->alu->fp_math_ctrl &
+           (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan)))
+         continue;
+      if (is_q1_sinc_sin(e2->alu, ivs, n_ssa))
+         continue;
+
+      for (unsigned j = 0; j < count; j++) {
+         if (i == j || entries[j].removed)
+            continue;
+         struct phase_trig_entry *e1 = &entries[j];
+         if (e1->mult != e2->mult)
+            continue;
+         if (!quarter_phases_exact_match(&e1->qp, &e2->qp, fp16_rtz))
+            continue;
+
+         nir_block *b1 = e1->alu->instr.block;
+         nir_block *b2 = e2->alu->instr.block;
+         if (b1 != b2 && !nir_block_dominates(b1, b2))
+            continue;
+         if (b1 == b2 && !instr_precedes_in_block(&e1->alu->instr,
+                                                  &e2->alu->instr))
+            continue;
+
+         /* Determine which partner (sin or cos of theta1) and sign matches
+          * trig2(theta2). */
+         bool want_cos = false;
+         int res_sign = 1;
+         int k1 = e1->mult * e1->qp.k;
+         int k2 = e2->mult * e2->qp.k;
+
+         if (e2->qp.sign == e1->qp.sign) {
+            /* theta2 = theta1 + delta * (pi/2) */
+            int delta = (k2 - k1) & 3;
+            if (!e2->is_cos) {
+               /* sin(t + delta*pi/2): +sin, +cos, -sin, -cos */
+               want_cos = (delta & 1) != 0;
+               res_sign = (delta >= 2) ? -1 : 1;
+            } else {
+               /* cos(t + delta*pi/2): +cos, -sin, -cos, +sin */
+               want_cos = (delta & 1) == 0;
+               res_sign = (delta == 1 || delta == 2) ? -1 : 1;
+            }
+         } else {
+            /* theta2 = sum_k * (pi/2) - theta1 */
+            int sum_k = (k1 + k2) & 3;
+            if (!e2->is_cos) {
+               /* sin(sum_k*pi/2 - t): -sin, +cos, +sin, -cos */
+               want_cos = (sum_k & 1) != 0;
+               res_sign = (sum_k == 0 || sum_k == 3) ? -1 : 1;
+            } else {
+               /* cos(sum_k*pi/2 - t): +cos, +sin, -cos, -sin */
+               want_cos = (sum_k & 1) == 0;
+               res_sign = (sum_k >= 2) ? -1 : 1;
+            }
+         }
+
+         if (e1->is_cos != want_cos)
+            continue;
+
+         e1->is_base = true;
+         b.cursor = nir_before_instr(&e2->alu->instr);
+         b.fp_math_ctrl = e2->alu->fp_math_ctrl;
+         nir_def *rep = res_sign < 0 ? nir_fneg(&b, &e1->alu->def)
+                                     : &e1->alu->def;
+         nir_def_replace(&e2->alu->def, rep);
+         e2->removed = true;
+         progress = true;
+         break;
+      }
+   }
+
+   free(entries);
+   return progress;
+}
+
+static bool
+all_uses_after_in_block_or_dominated(nir_def *def, const nir_instr *target)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use)) {
+         nir_if *nif = nir_src_use_if(use);
+         nir_block *if_pred = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+         if (if_pred != target->block &&
+             !nir_block_dominates(target->block, if_pred))
+            return false;
+         continue;
+      }
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->block == target->block) {
+         if (!instr_precedes_in_block((nir_instr *)target, ui))
+            return false;
+      } else if (!nir_block_dominates(target->block, ui->block)) {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+can_hoist_pure_cross_block(nir_instr *src_instr, const nir_instr *target,
+                           unsigned depth)
+{
+   if (src_instr == target)
+      return false;
+   if (src_instr->block == target->block &&
+       instr_precedes_in_block(src_instr, target))
+      return true;
+   if (src_instr->block != target->block &&
+       nir_block_dominates(src_instr->block, target->block))
+      return true;
+   if (depth == 0)
+      return false;
+   if (src_instr->type == nir_instr_type_load_const)
+      return true;
+   if (src_instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(src_instr);
+   unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+   for (unsigned i = 0; i < num_srcs; i++) {
+      nir_def *s = alu->src[i].src.ssa;
+      if (!def_dominates_instr(s, target) &&
+          !can_hoist_pure_cross_block(nir_def_instr(s), target, depth - 1))
+         return false;
+   }
+   return true;
+}
+
+static void
+hoist_pure_cross_block_rec(nir_instr *src_instr, nir_instr *target)
+{
+   if (src_instr->block == target->block &&
+       instr_precedes_in_block(src_instr, target))
+      return;
+   if (src_instr->block != target->block &&
+       nir_block_dominates(src_instr->block, target->block))
+      return;
+
+   if (src_instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(src_instr);
+      unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < num_srcs; i++) {
+         nir_def *s = alu->src[i].src.ssa;
+         if (!def_dominates_instr(s, target))
+            hoist_pure_cross_block_rec(nir_def_instr(s), target);
+      }
+   }
+
+   nir_instr_move(nir_before_instr(target), src_instr);
+}
+
+/* Batch pairs of bounded positive reciprocals at the same CF nesting level:
+ *   frcp(a), frcp(b) -> inv = frcp(a * b); b * inv; a * inv
+ * when sound IEEE interval analysis proves both a and b are non-NaN and lie
+ * strictly in [0.0625, 64.0], guaranteeing zero overflow, underflow, or
+ * subnormal rounding in a * b (product in [2^-8, 2^12]). */
+static bool
+opt_paired_bounded_rcp(nir_function_impl *impl, const struct fp_interval *ivs,
+                       unsigned n_ssa)
+{
+   nir_metadata_require(impl, nir_metadata_dominance);
+
+   unsigned cap = 32, count = 0;
+   nir_alu_instr **cands = malloc(cap * sizeof(*cands));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_frcp || alu->def.num_components != 1 ||
+             alu->def.bit_size != 32)
+            continue;
+         if (list_is_empty(&alu->def.uses))
+            continue;
+         if (alu->fp_math_ctrl &
+             (nir_fp_exact | nir_fp_preserve_inf | nir_fp_preserve_nan))
+            continue;
+
+         nir_def *a = alu->src[0].src.ssa;
+         if (a->num_components != 1 ||
+             nir_def_instr(a)->type == nir_instr_type_load_const)
+            continue;
+
+         struct fp_interval ia = iv_get(ivs, n_ssa, a);
+         if (ia.may_be_nan || ia.lo < 0.0625 || ia.hi > 64.0)
+            continue;
+
+         if (count == cap) {
+            cap *= 2;
+            cands = realloc(cands, cap * sizeof(*cands));
+         }
+         cands[count++] = alu;
+      }
+   }
+
+   if (count < 2) {
+      free(cands);
+      return false;
+   }
+
+   bool *used = calloc(count, sizeof(*used));
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   for (unsigned i = 0; i < count; i++) {
+      if (used[i])
+         continue;
+      nir_alu_instr *ea = cands[i];
+      nir_def *a = ea->src[0].src.ssa;
+      nir_block *ba = ea->instr.block;
+
+      for (unsigned j = i + 1; j < count; j++) {
+         if (used[j])
+            continue;
+         nir_alu_instr *eb = cands[j];
+         nir_def *b_val = eb->src[0].src.ssa;
+         if (a == b_val)
+            continue;
+
+         /* Earlier pairings may have hoisted an unvisited candidate above ea,
+          * so re-verify current block/instruction order and dominance before
+          * choosing an insertion point. */
+         nir_block *bb = eb->instr.block;
+         if (ba == bb) {
+            if (!instr_precedes_in_block(&ea->instr, &eb->instr))
+               continue;
+         } else if (ba->cf_node.parent != bb->cf_node.parent ||
+                    !nir_block_dominates(ba, bb)) {
+            continue;
+         }
+
+         nir_instr *insert_before = NULL;
+         if (all_uses_after_in_block_or_dominated(&eb->def, &ea->instr)) {
+            if (def_dominates_instr(b_val, &ea->instr)) {
+               insert_before = &ea->instr;
+            } else if (ba == bb && ensure_dominates(b_val, &ea->instr)) {
+               insert_before = &ea->instr;
+            } else if (ba != bb &&
+                       can_hoist_pure_cross_block(nir_def_instr(b_val),
+                                                  &ea->instr, 3)) {
+               hoist_pure_cross_block_rec(nir_def_instr(b_val), &ea->instr);
+               insert_before = &ea->instr;
+            }
+         }
+         if (!insert_before) {
+            if (def_dominates_instr(a, &eb->instr) &&
+                all_uses_after_in_block_or_dominated(&ea->def, &eb->instr) &&
+                all_uses_after_in_block_or_dominated(&eb->def, &eb->instr)) {
+               insert_before = &eb->instr;
+            } else {
+               continue;
+            }
+         }
+
+         b.cursor = nir_before_instr(insert_before);
+         b.fp_math_ctrl = ea->fp_math_ctrl | eb->fp_math_ctrl;
+         nir_def *prod = nir_fmul(&b, a, b_val);
+         nir_def *inv = nir_frcp(&b, prod);
+         nir_def *rcp_a = nir_fmul(&b, b_val, inv);
+         nir_def *rcp_b = nir_fmul(&b, a, inv);
+         nir_def_replace(&ea->def, rcp_a);
+         nir_def_replace(&eb->def, rcp_b);
+         used[i] = true;
+         used[j] = true;
+         progress = true;
+         break;
+      }
+   }
+
+   free(used);
+   free(cands);
+   return progress;
+}
+
+/* Try to express `r = offset + d_sign * d` in canonical quarter-turn form
+ * using an underlying fp32 base in [0, 1] (`r = +-r_sinc_arg`), exploiting the
+ * evenness `fsinc_agx3(-r) == fsinc_agx3(r)` so nir_opt_cse collapses all
+ * symmetric taps onto `fsinc_agx3(base)` and `fsinc_agx3(1 - base)`. */
+static bool
+build_canonical_fp32_sinc_arg(nir_builder *b, nir_def *d, int offset,
+                              int d_sign, const struct fp_interval *ivs,
+                              unsigned n_ssa, const nir_instr *target,
+                              nir_def **r_signed_out, nir_def **r_sinc_arg_out)
+{
+   struct quarter_phase qp;
+   if (!decompose_unit_affine(d, ivs, n_ssa, &qp))
+      return false;
+   if (qp.bits != 32 || qp.base_iv.lo < 0.0 || qp.base_iv.hi > 1.0)
+      return false;
+   if (!def_dominates_instr(qp.base, target))
+      return false;
+
+   int c0 = offset + d_sign * qp.k;
+   int s0 = d_sign * qp.sign;
+
+   if (c0 == 0 && s0 == 1) {
+      *r_sinc_arg_out = qp.base;
+      *r_signed_out = qp.base;
+      return true;
+   }
+   if (c0 == 0 && s0 == -1) {
+      *r_sinc_arg_out = qp.base;
+      *r_signed_out = nir_fneg(b, qp.base);
+      return true;
+   }
+   if (c0 == 1 && s0 == -1) {
+      nir_def *one_minus =
+         nir_fadd(b, nir_fneg(b, qp.base), nir_imm_float(b, 1.0f));
+      *r_sinc_arg_out = one_minus;
+      *r_signed_out = one_minus;
+      return true;
+   }
+   if (c0 == -1 && s0 == 1) {
+      nir_def *one_minus =
+         nir_fadd(b, nir_fneg(b, qp.base), nir_imm_float(b, 1.0f));
+      *r_sinc_arg_out = one_minus;
+      *r_signed_out = nir_fneg(b, one_minus);
+      return true;
+   }
+   return false;
+}
+
 /* On native sinc targets (AGX3), use sound interval bounds to lower:
- *   1. sinc(u) = sin(u) / u for |u| <= pi/2 directly to (2/pi) * fsinc_agx3(u*2/pi)
+ *   1. sinc(u) = sin(u) / u for |u| <= pi/2 directly to (2/pi) * fsinc_agx3(r)
  *   2. cos(u) for |u| <= pi to 5-op half-turn cosine (dropping small-angle clamp
  *      when |u| >= 2^-6)
  *   3. sin(u) for u in [pi/2, pi] to 3-op second-quadrant reduction
@@ -1353,6 +2058,8 @@ static bool
 opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                         unsigned n_ssa)
 {
+   nir_metadata_require(impl, nir_metadata_dominance);
+
    const double half_pi_hi = (double)uif(0x3fc90fdbu);
    const double pi_hi = (double)uif(0x40490fdbu);
    const bool ftz32 = nir_is_denorm_flush_to_zero(
@@ -1451,8 +2158,15 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
          nir_def *inv_half_pi = nir_imm_float(&b, uif(0x3f22f983u));
          nir_def *unit_d =
             match_half_pi_scaled(u, ivs, n_ssa, -1.0, 1.0, NULL);
-         nir_def *r = unit_d ? unit_d : nir_fmul(&b, u, inv_half_pi);
-         nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r), inv_half_pi);
+         nir_def *r_signed = NULL, *r_sinc = NULL;
+         if (unit_d &&
+             build_canonical_fp32_sinc_arg(&b, unit_d, 0, 1, ivs, n_ssa, instr,
+                                           &r_signed, &r_sinc)) {
+            /* fsinc_agx3 is even; r_sinc is canonical in [0, 1]. */
+         } else {
+            r_sinc = unit_d ? unit_d : nir_fmul(&b, u, inv_half_pi);
+         }
+         nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r_sinc), inv_half_pi);
          if (extra_factor) {
             b.fp_math_ctrl = alu->fp_math_ctrl;
             res = nir_fmul(&b, extra_factor, res);
@@ -1495,13 +2209,18 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                (!exact_trig && bits == 32)
                   ? match_half_pi_scaled(x_orig, ivs, n_ssa, -2.0, 2.0, &id)
                   : NULL;
-            nir_def *r;
-            if (d) {
+            nir_def *r = NULL, *r_sinc = NULL;
+            if (d && (id.lo >= 0.0 || id.hi <= 0.0) &&
+                build_canonical_fp32_sinc_arg(&b, d, 1, id.lo >= 0.0 ? -1 : 1,
+                                              ivs, n_ssa, instr, &r, &r_sinc)) {
+               /* Canonical signed r and non-negative r_sinc built. */
+            } else if (d) {
                nir_def *minus_d =
                   id.lo >= 0.0   ? nir_fneg(&b, d)
                   : id.hi <= 0.0 ? d
                                  : nir_fneg(&b, nir_fabs(&b, d));
                r = nir_fadd(&b, minus_d, nir_imm_float(&b, 1.0f));
+               r_sinc = r;
             } else {
                nir_def *x = nir_f2f32(&b, x_orig);
                nir_def *minus =
@@ -1511,8 +2230,9 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                r = nir_ffma(&b, minus, nir_imm_float(&b, uif(0x3f22f984u)),
                             nir_imm_float(&b, 1.0f));
                r = nir_ffma(&b, minus, nir_imm_float(&b, uif(0xb311b1bcu)), r);
+               r_sinc = r;
             }
-            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r), r);
+            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r_sinc), r);
             if (ix.lo < 0x1p-6 && ix.hi > -0x1p-6) {
                res = nir_bcsel(&b,
                                nir_flt(&b, nir_imm_float(&b, 1.0f - 0x1p-13f), r),
@@ -1531,17 +2251,22 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                (!exact_trig && bits == 32)
                   ? match_half_pi_scaled(x_orig, ivs, n_ssa, 1.0, 2.0, NULL)
                   : NULL;
-            nir_def *r;
-            if (d) {
+            nir_def *r = NULL, *r_sinc = NULL;
+            if (d && build_canonical_fp32_sinc_arg(&b, d, 2, -1, ivs, n_ssa,
+                                                   instr, &r, &r_sinc)) {
+               /* Canonical r and r_sinc built. */
+            } else if (d) {
                r = nir_fadd(&b, nir_fneg(&b, d), nir_imm_float(&b, 2.0f));
+               r_sinc = r;
             } else {
                nir_def *x = nir_f2f32(&b, x_orig);
                nir_def *neg_x = nir_fneg(&b, x);
                r = nir_ffma(&b, neg_x, nir_imm_float(&b, uif(0x3f22f983u)),
                             nir_imm_float(&b, 2.0f));
                r = nir_ffma(&b, neg_x, nir_imm_float(&b, uif(0x32dc9c88u)), r);
+               r_sinc = r;
             }
-            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r), r);
+            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r_sinc), r);
             if (bits != 32)
                res = nir_f2fN(&b, res, bits);
             nir_def_replace(&alu->def, res);
@@ -1555,9 +2280,15 @@ opt_bounded_native_trig(nir_function_impl *impl, const struct fp_interval *ivs,
                (!exact_trig && bits == 32)
                   ? match_half_pi_scaled(x_orig, ivs, n_ssa, -1.0, 1.0, NULL)
                   : NULL;
-            nir_def *r =
-               d ? d : nir_fmul(&b, x, nir_imm_float(&b, uif(0x3f22f983u)));
-            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r), r);
+            nir_def *r = NULL, *r_sinc = NULL;
+            if (d && build_canonical_fp32_sinc_arg(&b, d, 0, 1, ivs, n_ssa,
+                                                   instr, &r, &r_sinc)) {
+               /* Canonical r and r_sinc built. */
+            } else {
+               r = d ? d : nir_fmul(&b, x, nir_imm_float(&b, uif(0x3f22f983u)));
+               r_sinc = r;
+            }
+            nir_def *res = nir_fmul(&b, nir_fsinc_agx3(&b, r_sinc), r);
             if (ix.lo < 0x1p-12 && ix.hi > -0x1p-12) {
                nir_def *small = x;
                if (bits == 32 && ftz32)
@@ -1663,6 +2394,30 @@ agx_nir_opt_trig_identities(nir_shader *shader, bool has_native_sinc)
       NIR_PASS(_, shader, nir_opt_dce);
    }
 
+   /* Step 3.5: Quarter-turn phase-shift trig CSE across paired symmetric taps
+    * (e.g. d0 = 1 + f, d3 = 2 - f where d0 + d3 == 3.0 bit-exactly in fp16 &
+    * fp32). Runs on all GPUs; leaves Q1 sinc(u) = sin(u)/u untouched. */
+   if (has_trig) {
+      bool phase_changed = false;
+      nir_foreach_function_impl(impl, shader) {
+         if (impl->function->is_preamble)
+            continue;
+         struct fp_interval *ivs = NULL;
+         unsigned n_ssa = 0;
+         compute_intervals_and_fold_guards(impl, &ivs, &n_ssa, false, true);
+         if (opt_quarter_turn_phase_shift_trig(impl, ivs, n_ssa)) {
+            phase_changed = true;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+         free(ivs);
+      }
+      if (phase_changed) {
+         progress = true;
+         NIR_PASS(_, shader, nir_opt_cse);
+         NIR_PASS(_, shader, nir_opt_dce);
+      }
+   }
+
    /* Step 4: Bounded native sinc & quadrant-specialized lowering (AGX3). */
    if (has_native_sinc && has_trig) {
       bool lowered = false;
@@ -1679,6 +2434,30 @@ agx_nir_opt_trig_identities(nir_shader *shader, bool has_native_sinc)
          free(ivs);
       }
       if (lowered) {
+         progress = true;
+         NIR_PASS(_, shader, nir_opt_cse);
+         NIR_PASS(_, shader, nir_opt_dce);
+      }
+   }
+
+   /* Step 5: Pair remaining same-block bounded positive reciprocals
+    * (strict IEEE NaN tracking; runs after Step 4 Q1 sinc eliminates
+    * near-zero frcp(u) ops). */
+   if (has_div) {
+      bool paired = false;
+      nir_foreach_function_impl(impl, shader) {
+         if (impl->function->is_preamble)
+            continue;
+         struct fp_interval *ivs = NULL;
+         unsigned n_ssa = 0;
+         compute_intervals_and_fold_guards(impl, &ivs, &n_ssa, false, false);
+         if (opt_paired_bounded_rcp(impl, ivs, n_ssa)) {
+            paired = true;
+            nir_progress(true, impl, nir_metadata_control_flow);
+         }
+         free(ivs);
+      }
+      if (paired) {
          progress = true;
          NIR_PASS(_, shader, nir_opt_cse);
          NIR_PASS(_, shader, nir_opt_dce);

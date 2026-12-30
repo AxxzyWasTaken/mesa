@@ -206,8 +206,168 @@ static void windows(void)
    /* Freed bases are reused before any new window. */
    assert(create_at(&handles[0], buffer, 256) == VK_SUCCESS);
    assert(table_entry(id(handles[0])) % (256 * PAGE) == first_window % (256 * PAGE));
+
+   /* Structures at non-64B-aligned VAs (16/32/48 mod 64) must fail closed
+    * rather than silently truncating into corrupt trampoline slots, leaving
+    * existing windows, live counts, and trampoline memory untouched. */
+   const uint32_t win_count =
+      util_dynarray_num_elements(&dev.gen1_as_windows, struct hk_gen1_as_window);
+   assert(win_count >= 2);
+   uint32_t *saved_live = calloc(win_count, sizeof(*saved_live));
+   uint32_t (*saved_used)[ARRAY_SIZE(((struct hk_gen1_as_window *)0)->used)] =
+      calloc(win_count, sizeof(*saved_used));
+   uint8_t (*saved_trampolines)[PAGE] =
+      calloc(win_count, sizeof(*saved_trampolines));
+   assert(saved_live && saved_used && saved_trampolines);
+   uint32_t total_live = 0;
+   for (unsigned w = 0; w < win_count; ++w) {
+      const struct hk_gen1_as_window *win = util_dynarray_element(
+         &dev.gen1_as_windows, struct hk_gen1_as_window, w);
+      saved_live[w] = win->live;
+      total_live += win->live;
+      memcpy(saved_used[w], win->used, sizeof(saved_used[w]));
+      memcpy(saved_trampolines[w], win->trampolines->_map, PAGE);
+   }
+   assert(total_live == 1);
+   const uint32_t saved_entries = dev.gen1_as_ids->entries;
+
+   const uint64_t mis_offsets[] = {16, 32, 48, 256 + 16, 256 + 32, 256 + 48};
+   for (unsigned i = 0; i < ARRAY_SIZE(mis_offsets); ++i) {
+      VkAccelerationStructureKHR bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+      assert(create_at(&bad, buffer, mis_offsets[i]) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(bad == VK_NULL_HANDLE);
+      assert(util_dynarray_num_elements(&dev.gen1_as_windows,
+                                        struct hk_gen1_as_window) == win_count);
+      assert(dev.gen1_as_ids->entries == saved_entries);
+      for (unsigned w = 0; w < win_count; ++w) {
+         const struct hk_gen1_as_window *win = util_dynarray_element(
+            &dev.gen1_as_windows, struct hk_gen1_as_window, w);
+         assert(win->live == saved_live[w]);
+         assert(memcmp(win->used, saved_used[w], sizeof(saved_used[w])) == 0);
+         assert(memcmp(win->trampolines->_map, saved_trampolines[w], PAGE) == 0);
+      }
+   }
+
+   /* Misaligned buffer base address with offset 0 (suballocation case) and
+    * deferred bind publication must both fail closed without touching windows. */
+   const uint64_t mis_bases[] = {16, 32, 48};
+   for (unsigned i = 0; i < ARRAY_SIZE(mis_bases); ++i) {
+      VkAccelerationStructureKHR bad = (VkAccelerationStructureKHR)(uintptr_t)0xdead;
+      assert(create_at(&bad, buffer + mis_bases[i], 0) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(bad == VK_NULL_HANDLE);
+
+      struct hk_buffer unbound = {0};
+      vk_object_base_init(&dev.vk, &unbound.vk.base, VK_OBJECT_TYPE_BUFFER);
+      const VkAccelerationStructureCreateInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+         .buffer = hk_buffer_to_handle(&unbound),
+         .offset = 0,
+         .size = 20000,
+         .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+      };
+      VkAccelerationStructureKHR deferred = VK_NULL_HANDLE;
+      assert(hk_CreateAccelerationStructureKHR(
+                hk_device_to_handle(&dev), &info, NULL, &deferred) == VK_SUCCESS);
+      unbound.vk.device_address = buffer + mis_bases[i];
+      assert(!hk_gen1_publish_buffer_as_addresses(&dev, &unbound.vk));
+      assert(util_dynarray_num_elements(&dev.gen1_as_windows,
+                                        struct hk_gen1_as_window) == win_count);
+      for (unsigned w = 0; w < win_count; ++w) {
+         const struct hk_gen1_as_window *win = util_dynarray_element(
+            &dev.gen1_as_windows, struct hk_gen1_as_window, w);
+         assert(win->live == saved_live[w]);
+         assert(memcmp(win->used, saved_used[w], sizeof(saved_used[w])) == 0);
+         assert(memcmp(win->trampolines->_map, saved_trampolines[w], PAGE) == 0);
+      }
+      destroy(deferred);
+      vk_object_base_finish(&unbound.vk.base);
+      assert(dev.gen1_as_ids->entries == saved_entries);
+   }
+
+   free(saved_trampolines);
+   free(saved_used);
+   free(saved_live);
+
    destroy(handles[0]);
-   printf("PASS: %u windowed structures over 2 windows, forwarding chain, reuse\n", COUNT);
+   printf("PASS: %u windowed structures over 2 windows, forwarding chain, reuse, misaligned rejection\n", COUNT);
+}
+
+static VkMemoryRequirements
+buffer_mem_reqs(VkBufferUsageFlags usage, VkBufferUsageFlags2KHR usage2,
+                bool use_usage2)
+{
+   VkBufferUsageFlags2CreateInfoKHR u2 = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      .usage = usage2,
+   };
+   VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .pNext = use_usage2 ? &u2 : NULL,
+      .size = 16,
+      .usage = usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkDeviceBufferMemoryRequirements info = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+      .pCreateInfo = &bci,
+   };
+   VkMemoryRequirements2 reqs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+   hk_GetDeviceBufferMemoryRequirements(hk_device_to_handle(&dev), &info, &reqs);
+   return reqs.memoryRequirements;
+}
+
+static void buffer_alignment(void)
+{
+   VkMemoryRequirements plain =
+      buffer_mem_reqs(VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, false);
+   assert(plain.alignment == 16 && plain.size == 16);
+
+   VkMemoryRequirements as_v1 = buffer_mem_reqs(
+      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0, false);
+   assert(as_v1.alignment >= 256 && (as_v1.alignment % 256) == 0);
+   assert(as_v1.size == align64(16, as_v1.alignment));
+
+   VkMemoryRequirements sbt_v1 = buffer_mem_reqs(
+      VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, 0, false);
+   assert(sbt_v1.alignment >= 64 && (sbt_v1.alignment % 64) == 0);
+   assert(sbt_v1.size == align64(16, sbt_v1.alignment));
+
+   VkMemoryRequirements as_v2 = buffer_mem_reqs(
+      0, VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, true);
+   assert(as_v2.alignment >= 256 && (as_v2.alignment % 256) == 0);
+   assert(as_v2.size == align64(16, as_v2.alignment));
+
+   VkMemoryRequirements sbt_v2 = buffer_mem_reqs(
+      0, VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR, true);
+   assert(sbt_v2.alignment >= 64 && (sbt_v2.alignment % 64) == 0);
+   assert(sbt_v2.size == align64(16, sbt_v2.alignment));
+
+   VkMemoryRequirements both_v2 = buffer_mem_reqs(
+      0,
+      VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+         VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR,
+      true);
+   assert(both_v2.alignment >= 256 && (both_v2.alignment % 256) == 0);
+   assert(both_v2.size == align64(16, both_v2.alignment));
+
+   VkMemoryRequirements as_bda = buffer_mem_reqs(
+      VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      0, false);
+   assert(as_bda.alignment >= 256 && (as_bda.alignment % 256) == 0);
+
+   VkMemoryRequirements sbt_bda = buffer_mem_reqs(
+      VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
+         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      0, false);
+   assert(sbt_bda.alignment >= 64 && (sbt_bda.alignment % 64) == 0);
+
+   printf("PASS: AS storage (>= 256 B) and SBT (>= 64 B) buffer memory alignments (v1 + UsageFlags2)\n");
 }
 /* The launches of a copy and of a property batch, and the record each ends
  * in. */
@@ -1153,6 +1313,7 @@ int main(void)
          dev.gen1_as_free_head = UINT32_MAX;
       }
    }
+   buffer_alignment();
    windows();
    gpu_patched_table();
    meta_launches();

@@ -798,6 +798,87 @@ test_agx2_ring_and_growth(void)
    }
 }
 
+/* The queues of G13 and G14 on legacy drm/asahi never overlap work, so live
+ * command buffers share one slot instead of pinning one each. */
+static void
+test_serialized_queue_shares_slot(bool resize_oom)
+{
+   const uint32_t grown_B = 256u << 20;
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G14G, true);
+   f.dev.heap_queue_serialized = true;
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512u << 20;
+   uint32_t status[HK_HEAP_SLOTS] = {0};
+   f.dev.rodata.heap_overflow = status;
+
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 4);
+   for (unsigned i = 0; i < 3; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
+      CHECK(cbs[i].heap_slot == 0 && cbs[i].heap_leased == BITFIELD_BIT(0));
+   }
+   CHECK(fake_bo_create_calls == 1 && f.dev.heap_leases[0] == 3);
+
+   /* After an overflow the held slot is too small to share. */
+   status[0] = 128;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == grown_B);
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[3]));
+   CHECK(cbs[3].heap_slot == 1 && f.dev.heap_slot_bytes[1] == grown_B);
+   CHECK(fake_bo_create_calls == 2);
+
+   /* While slot 0 is held, the others share the larger slot. */
+   cmd_reset(&cbs[0]);
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[0]));
+   CHECK(cbs[0].heap_slot == 1 && fake_bo_create_calls == 2);
+
+   /* Slot 0 drains. The next lease grows it, or shares slot 1 when that
+    * allocation fails; it never gets the small slot. */
+   cmd_reset(&cbs[1]);
+   cmd_reset(&cbs[2]);
+   CHECK(f.dev.heap_leases[0] == 0 && f.dev.heap_leases[1] == 2);
+   if (resize_oom)
+      fail_create_on_call = fake_bo_create_calls + 1;
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[1]));
+   CHECK(cbs[1].heap_slot == (resize_oom ? 1 : 0));
+   CHECK(f.dev.heap_slot_bytes[cbs[1].heap_slot] == grown_B);
+   fail_create_on_call = 0;
+
+   if (!resize_oom) {
+      /* From then on slot 0 takes every lease, idle slot 1 or not, and slot 1
+       * is trimmed. */
+      cmd_reset(&cbs[0]);
+      cmd_reset(&cbs[3]);
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[0]) && cbs[0].heap_slot == 0);
+      now_ns += ONE_SECOND_NS + 1;
+      cmd_reset(&cbs[0]);
+      CHECK(f.dev.heap_slots[0] && !f.dev.heap_slots[1]);
+   }
+
+   for (unsigned i = 0; i < 4; ++i)
+      cmd_reset(&cbs[i]);
+   check_no_leases(&f.dev);
+   free(cbs);
+   fixture_fini(&f);
+}
+
+static void
+test_queue_serialized(void)
+{
+   static struct test_fixture f;
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      fixture_init(&f, chips[c], true);
+      CHECK(hk_queue_serialized(&f.dev) == (chips[c] != AGX_CHIP_G15S));
+
+      /* drm/aurora overlaps work on every chip. */
+      f.dev.dev.aurora_v2 = (void *)&f;
+      CHECK(!hk_queue_serialized(&f.dev));
+      f.dev.dev.aurora_v2 = NULL;
+      fixture_fini(&f);
+   }
+}
+
 static void *
 stress_worker(void *ptr)
 {
@@ -1449,6 +1530,9 @@ main(void)
    test_oom_and_map_failure_cleanup();
    test_oom_rotates_across_allocated_slots();
    test_agx2_ring_and_growth();
+   test_serialized_queue_shares_slot(false);
+   test_serialized_queue_shares_slot(true);
+   test_queue_serialized();
    test_multithreaded_stress();
    test_overflow_keeps_device();
    test_overflow_grows_slots();

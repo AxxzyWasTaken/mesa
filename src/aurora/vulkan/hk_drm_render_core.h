@@ -19,6 +19,7 @@ struct hk_drm_attachment_set {
    struct drm_asahi_attachment list[HK_DRM_MAX_FRAGMENT_ATTACHMENTS];
    uint32_t count;
    bool complete;
+   bool overflowed;
 };
 
 struct hk_drm_command_span {
@@ -103,6 +104,7 @@ hk_drm_attachment_set_copy(struct hk_drm_attachment_set *dst,
       memmove(dst->list, src->list, (size_t)count * sizeof(src->list[0]));
    dst->count = count;
    dst->complete = complete;
+   dst->overflowed = src->overflowed || overflow;
 }
 
 bool hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,

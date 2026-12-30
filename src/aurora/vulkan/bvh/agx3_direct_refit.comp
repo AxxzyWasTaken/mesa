@@ -279,15 +279,16 @@ publish_direct_metadata(hk_agx3_refit_direct_task task, uint64_t image_bytes)
    REF(libagx_gen1_as_metadata) meta_ref =
       REF(libagx_gen1_as_metadata)(task.metadata);
    libagx_gen1_as_metadata previous = DEREF(meta_ref);
+   bool prev_valid = previous.version == LIBAGX_GEN1_AS_METADATA_VERSION;
    libagx_gen1_as_metadata live;
    live.native_base = task.output_bvh;
    live.image_bytes = image_bytes;
-   live.retained_offset = previous.retained_offset;
-   live.retained_bytes = previous.retained_bytes;
+   live.retained_offset = prev_valid ? previous.retained_offset : 0ul;
+   live.retained_bytes = prev_valid ? previous.retained_bytes : 0ul;
    live.storage_bytes = max(image_bytes, live.retained_offset + live.retained_bytes);
    live.build_flags = task.build_flags;
-   live.leaf_bound = previous.leaf_bound;
-   live.node_bound = previous.node_bound;
+   live.leaf_bound = prev_valid ? previous.leaf_bound : task.leaf_bound;
+   live.node_bound = prev_valid ? previous.node_bound : task.node_bound;
    live.geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
    live.resource_id = task.resource_id;
    live.version = LIBAGX_GEN1_AS_METADATA_VERSION;
@@ -497,7 +498,8 @@ main()
    } else {
       /* Only a single tiny BLAS skips grid sizing. Finish all metadata reads
        * in its sole workgroup before write_envelope() can publish an update. */
-      src = hk_agx3_refit_direct_load(DEREF(task_ref).metadata);
+      src = hk_agx3_refit_direct_load(DEREF(task_ref).metadata,
+                                      DEREF(task_ref).node_bound);
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
    }
@@ -597,10 +599,12 @@ main()
             my_bad |= HK_AGX3_LEAF_RANGE;
          root_axis_fit = (floatBitsToUint(base) & 0xffff0000u) | exponent;
       }
+#if !HK_AGX3_RECORDS_FIRST
       vec3 qbase = vec3(0.0);
       uvec3 qexp = uvec3(0u);
       if (mine && loaded_bad == 0u && !fit_qtb(block_lo, block_hi, qbase, qexp))
          my_bad |= HK_AGX3_LEAF_RANGE;
+#endif
       root_fit_axis[tid] = root_axis_fit | (my_type << 8);
 
       uint quad_node_bad = subgroupClusteredOr(my_bad, 4u);
@@ -616,11 +620,11 @@ main()
 
       if (live && node_bad == 0u && lane < count) {
          uint64_t children = output_bvh + uint64_t(record.child_slot) * 64ul;
-         uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
 #if HK_AGX3_RECORDS_FIRST
          uint64_t geometry = children +
-            uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, lane)) * 64ul;
+            uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(0u, lane)) * 64ul;
 #else
+         uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
          uint64_t geometry = children +
             uint64_t(HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane)) * 64ul;
 #endif
@@ -632,15 +636,11 @@ main()
          store128(geometry + 32ul, uvec4(p2.y, p0.z, p1.z, p2.z));
          store128(geometry + 48ul, uvec4(p2.z, my_geometry_id, my_primitive, my_primitive));
 
+#if !HK_AGX3_RECORDS_FIRST
          uint block = HK_AGX3_M5_QTB_BLOCK(lane);
          uint in_block = HK_AGX3_M5_QTB_LANE(lane);
-#if HK_AGX3_RECORDS_FIRST
-         uint64_t qtb = children +
-            uint64_t(HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)) * 64ul;
-#else
          uint64_t qtb = children +
             uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
-#endif
          if (in_block == 0u) {
             store128(qtb, uvec4(6u | (qexp.z << 8) | (floatBitsToUint(qbase.x) & 0xffff0000u),
                                 (floatBitsToUint(qbase.y) >> 16) |
@@ -658,6 +658,7 @@ main()
                               HK_AGX3_M5_QTB_WORD1(v2, v1),
                               HK_AGX3_M5_QTB_WORD2(v1, v0));
          store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
+#endif
       }
 
       /* Finish the leaf root after the geometry and QTB state die. */

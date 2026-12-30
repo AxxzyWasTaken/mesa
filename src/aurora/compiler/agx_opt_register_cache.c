@@ -335,9 +335,6 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
 {
    if (ctx->is_preamble)
       return;
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d && ctx->stage != MESA_SHADER_FRAGMENT)
-      return;
 
    /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so
     * forwarding an in-flight async STACK_LOAD into a synchronous register copy

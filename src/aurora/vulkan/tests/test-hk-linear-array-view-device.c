@@ -93,6 +93,15 @@ check(VkFormat format, VkImageTiling tiling)
    CHECK(f->planes[0].emrt_pbe_valid);
    CHECK(a->planes[0].emrt_pbe_valid);
 
+   const bool m5_no_layer_op =
+      agx_chip_g17_m5(dev->dev.chip) &&
+      !agx_chip_m5_layer_operand(dev->dev.chip);
+   if (tiling == VK_IMAGE_TILING_LINEAR) {
+      CHECK(f->planes[0].storage_window[1] == 0);
+      CHECK(a->planes[0].storage_window[1] ==
+            (m5_no_layer_op ? HK_M5_STORE_2D : 0));
+   }
+
    PROC(DestroyImageView)(device, array, NULL);
    PROC(DestroyImageView)(device, flat, NULL);
    PROC(DestroyImage)(device, image, NULL);

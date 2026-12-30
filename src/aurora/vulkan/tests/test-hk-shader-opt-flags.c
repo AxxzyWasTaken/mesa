@@ -1147,6 +1147,31 @@ check_chip(enum agx_chip chip)
       free(tex_layout);
    }
 
+   /* 7. Cooperative-matrix compute shaders bypass Tier-0 fast-compile and
+    *    compile directly at Tier-1 so first-prompt inference and pre-recorded
+    *    command buffers do not run unscheduled Tier-0 GEMM code. */
+   {
+      const VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+      struct hk_descriptor_set_layout *layout = make_layout(&f, 1, types);
+
+      nir_shader *cmat_nir = build_bounded_loop_cs(chip, false, true, 31);
+      cmat_nir->info.cs.has_cooperative_matrix = true;
+      struct hk_api_shader *cmat_cs = compile_stage_via_ops(
+         &f, MESA_SHADER_COMPUTE, cmat_nir, 0, NULL, layout);
+      CHECK(!cmat_cs->is_tier0);
+      CHECK(__atomic_load_n(&cmat_cs->tier1_reopt, __ATOMIC_ACQUIRE) == NULL);
+
+      /* Contrasting non-cooperative-matrix compute shader still uses Tier-0. */
+      struct hk_api_shader *plain_cs = compile_stage_via_ops(
+         &f, MESA_SHADER_COMPUTE, build_bounded_loop_cs(chip, false, true, 32),
+         0, NULL, layout);
+      CHECK(plain_cs->is_tier0);
+
+      hk_api_shader_destroy(&f.dev->vk, &plain_cs->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &cmat_cs->vk, &f.dev->vk.alloc);
+      free(layout);
+   }
+
    fixture_fini(&f);
 }
 

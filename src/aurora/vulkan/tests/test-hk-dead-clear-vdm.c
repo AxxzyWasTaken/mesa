@@ -32,10 +32,12 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device_aurora.h"
+#include "hk_buffer.h"
 #include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_drm_render_core.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_queue.h"
@@ -394,6 +396,190 @@ test_sync_strip_leading_and_pre_vdm_clamp(void)
    /* Rollback must restore q identically to before Submit 2. */
    hk_sync_queue_undo_rollback(q, &undo);
    assert(memcmp(q, &q_snapshot, sizeof(*q)) == 0);
+}
+
+static void
+test_sync_strip_preserves_prior_submit_wait_across_cdm_and_tails(void)
+{
+   /* Regression test for stripping an independent leading dead-clear VDM when
+    * an intervening CDM dispatch or in-submission barrier collapsed a wait on
+    * an unretired prior-submit VDM (ordinal N = base_vdm) onto the dead clear.
+    * Verify across M3 (G15S), M4 (G16G), A18 Pro (G17P), and M5 (G17S), plus
+    * both unretired and retired prior submissions. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+   const unsigned compute_k = util_logbase2(HK_SYNC_COMPUTE);
+   const unsigned vtx_mem_k = util_logbase2(HK_SYNC_GFX_VTX_MEM);
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      for (unsigned retired = 0; retired < 2; ++retired) {
+         struct hk_device dev;
+         init_dev(&dev, chips[ci], DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+
+         struct hk_queue queue;
+         init_queue(&queue, &dev);
+         struct hk_sync_queue *q = &queue.sync;
+         q->compute_ta_barriers = true;
+
+         /* Submission 1: render pass drawing texture T (VDM ordinal N = 1),
+          * with NO barriers yet so all pre_vdm tails start at 0. */
+         struct hk_cmd_buffer cb_pre;
+         struct hk_cs cs_pre;
+         init_cmd(&cb_pre, &dev);
+         init_vdm_cs(&cb_pre, &cs_pre, 1, HK_SYNC_GFX | HK_SYNC_GFX_MEM, W, H);
+         cs_pre.stats.cmds = 1;
+
+         struct hk_cmd_buffer *sub1[1] = {&cb_pre};
+         struct hk_sync_resolved res1[1] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub1, 1, false, false, 0,
+                                          res1, NULL));
+         assert(q->submitted[HK_SYNC_VDM] == 1);
+         assert(q->tail[compute_k][HK_SYNC_VDM] == 0);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == 0);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == 0);
+         assert(q->tail_cdm_vdm_ta == 0);
+
+         if (retired)
+            q->retired_ord[HK_SYNC_VDM] = 1;
+
+         /* Submission 2:
+          *  cb0:
+          *   0: vdm_clear (dead clear on X, waits on NOTHING)
+          *   1: cdm_indep (no VDM dep at all -> must stay barrier=NONE, prior=0)
+          *   2: cdm_mid   (reads T from Sub 1 after barrier in Sub 2, collapsed
+          *                 onto vdm_clear -> barrier[VDM]=1, prior[VDM]=0)
+          *   3: cdm_ta    (TA-only VDM wait collapsed onto vdm_clear)
+          *   + end-of-cb0 barriers populating in-submission tail[COMPUTE],
+          *     tail_vtx_indirect, tail_buf_mem_linear_img, and tail_cdm_vdm_ta.
+          *  cb1:
+          *   4: vdm_cons  (consumer of X, waits on vdm_clear) */
+         struct hk_cmd_buffer cb0, cb1;
+         struct hk_cs vdm_clear, cdm_indep, cdm_mid, cdm_ta, vdm_cons;
+         init_cmd(&cb0, &dev);
+         init_vdm_cs(&cb0, &vdm_clear, 1, HK_SYNC_GFX, W, H);
+
+         init_cdm_cs(&cb0, &cdm_indep, 2, HK_SYNC_COMPUTE);
+         cdm_indep.stats.cmds = 1;
+
+         init_cdm_cs(&cb0, &cdm_mid, 3, HK_SYNC_COMPUTE);
+         cdm_mid.stats.cmds = 1;
+         cdm_mid.sync.dep[HK_SYNC_VDM].cut = &vdm_clear;
+         cdm_mid.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cdm_mid.sync.cdm_write_img_dims = HK_IMG_DIM_2D;
+
+         init_cdm_cs(&cb0, &cdm_ta, 4, HK_SYNC_COMPUTE);
+         cdm_ta.stats.cmds = 1;
+         cdm_ta.sync.dep_cdm_vdm_ta.cut = &vdm_clear;
+         cdm_ta.sync.dep_cdm_vdm_ta.prior = HK_SYNC_GFX;
+
+         cb0.sync.req[compute_k][HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req[compute_k][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.req[vtx_mem_k][HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req[vtx_mem_k][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.buf_barrier_skipped_gfx_img = true;
+         cb0.sync.req_vtx_indirect[HK_SYNC_VDM].cut = &vdm_clear;
+         cb0.sync.req_vtx_indirect[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         cb0.sync.req_cdm_vdm_ta.cut = &vdm_clear;
+         cb0.sync.req_cdm_vdm_ta.prior = HK_SYNC_GFX;
+
+         init_cmd(&cb1, &dev);
+         init_vdm_cs(&cb1, &vdm_cons, 1, HK_SYNC_GFX, W, H);
+         vdm_cons.stats.cmds = 2;
+         vdm_cons.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+         vdm_cons.sync.dep_ta[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+
+         struct hk_sync_queue q_snapshot = *q;
+         struct hk_sync_queue_undo undo = {0};
+         hk_sync_queue_undo_begin(q, &undo);
+
+         struct hk_sync_vdm_pre_state pre_vdm;
+         hk_sync_capture_vdm_pre_state(q, &pre_vdm);
+         const uint64_t prior_base[HK_SYNC_NUM_SQ] = {
+            q->submitted[HK_SYNC_VDM],
+            q->submitted[HK_SYNC_CDM],
+         };
+
+         struct hk_cmd_buffer *sub2[2] = {&cb0, &cb1};
+         struct hk_sync_resolved res2[5] = {0};
+         assert(hk_sync_resolve_submit_ex(&queue, sub2, 2, false, false, 0,
+                                          res2, NULL));
+         /* Before stripping: vdm_clear waits on nothing, cdm_mid and cdm_ta
+          * collapsed onto vdm_clear (barrier=1), and all 4 tails hold 2. */
+         assert(res2[0].index == 1 &&
+                res2[0].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[0].prior[HK_SYNC_VDM] == 0);
+         assert(res2[1].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[1].prior[HK_SYNC_VDM] == 0);
+         assert(res2[2].barrier[HK_SYNC_VDM] == 1 &&
+                res2[2].prior[HK_SYNC_VDM] == 0);
+         assert(res2[3].ta_split &&
+                res2[3].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior[HK_SYNC_VDM] == 0 &&
+                res2[3].barrier_ta[HK_SYNC_VDM] == 1 &&
+                res2[3].prior_ta[HK_SYNC_VDM] == 0);
+         assert(q->tail[compute_k][HK_SYNC_VDM] == 2);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == 2);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == 2);
+         assert(q->tail_cdm_vdm_ta == 2);
+
+         uint32_t sq_vdm = 2;
+         const bool strip[5] = {true, false, false, false, false};
+         struct hk_sync_vdm_remap vdm_map[3];
+         const unsigned removed = hk_sync_strip_dead_clear_vdms(
+            q, sub2, 2, prior_base, &sq_vdm, res2, 5, strip, vdm_map, &pre_vdm);
+         assert(removed == 1 && sq_vdm == 1);
+         assert(q->submitted[HK_SYNC_VDM] == 2);
+         assert(res2[0].index == 0);
+         assert(res2[4].index == 1);
+
+         const uint64_t expect_older = retired ? 0 : 1;
+
+         /* Independent CDM must stay unblocked (never raised to older). */
+         assert(res2[1].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[1].prior[HK_SYNC_VDM] == 0);
+
+         /* Intervening CDM must retain wait on prior-submit VDM N (1) when
+          * unretired, and drop to 0 when N is already retired. */
+         assert(res2[2].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[2].prior[HK_SYNC_VDM] == expect_older);
+
+         /* TA-split CDM must retain TA-only wait on N while keeping FS wait 0. */
+         assert(res2[3].barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior[HK_SYNC_VDM] == 0);
+         assert(res2[3].barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+                res2[3].prior_ta[HK_SYNC_VDM] == expect_older);
+         assert(res2[3].ta_split == (expect_older > 0));
+
+         /* In-submission queue tails must clamp to older (N when unretired). */
+         assert(q->tail[compute_k][HK_SYNC_VDM] == expect_older);
+         assert(q->tail_vtx_indirect[HK_SYNC_VDM] == expect_older);
+         assert(q->tail_buf_mem_linear_img[HK_SYNC_VDM] == expect_older);
+         assert(q->tail_cdm_vdm_ta == expect_older);
+
+         /* Recent CDM records for cdm_mid and cdm_ta must remap vdm_wait to
+          * older (never stale base_vdm + 1 and never 0 when unretired). */
+         bool saw_cdm_mid = false, saw_cdm_ta = false;
+         for (uint32_t k = 0; k < q->recent_cdm_count; ++k) {
+            const struct hk_sync_cdm_rec *e = &q->recent_cdm[k];
+            if (e->ordinal == res2[2].index) {
+               assert(e->vdm_wait == expect_older);
+               saw_cdm_mid = true;
+            } else if (e->ordinal == res2[3].index) {
+               assert(e->vdm_wait == expect_older);
+               saw_cdm_ta = true;
+            }
+         }
+         assert(saw_cdm_mid && saw_cdm_ta);
+
+         /* Rollback must restore q byte-for-byte (including recent_cdm). */
+         hk_sync_queue_undo_rollback(q, &undo);
+         assert(memcmp(q, &q_snapshot, sizeof(*q)) == 0);
+      }
+   }
 }
 
 static void
@@ -906,15 +1092,22 @@ test_select_negative_hazards(void)
    struct hk_image_view view0;
    const VkClearColorValue cv = {.uint32 = {11, 22, 33, 44}};
 
-   for (unsigned mode = 0; mode < 19; ++mode) {
+   for (unsigned mode = 0; mode < 24; ++mode) {
       init_dev(&dev, AGX_CHIP_G17S, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
       struct agx_aurora_v2_state aurora_v2 = {
          .info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS,
       };
-      if (mode != 16)
+      if (mode != 16 && mode != 22 && mode != 23)
          dev.dev.aurora_v2 = &aurora_v2;
       init_mem(&mem, &bo, &va, UINT64_C(0x300000000), UINT64_C(0x10000000));
       init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, true);
+      const bool track = mode >= 19 && mode <= 22;
+      if (track) {
+         simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
+         rb_tree_init(&mem.image_va_binds);
+         rb_tree_init(&mem.buffer_va_binds);
+         hk_sync_note_image_bind(&dev, &img0, &mem);
+      }
 
       struct hk_cmd_buffer cb0, cb_mid, cb1;
       struct hk_cs prod_cs, mid_cs, cons_cs;
@@ -1072,6 +1265,36 @@ test_select_negative_hazards(void)
          /* drm/aurora (has_frag_atts) with incomplete fragment_attachments. */
          cons_cs.fragment_attachments.complete = false;
          break;
+      case 19:
+      case 20:
+      case 21:
+      case 22: {
+         /* Destroying another binding advances image_va_alias_gen. An
+          * unrelated destroy recovers via hk_dead_clear_binding_intact(),
+          * while an overlap or buffer alias still rejects. On mode 22, exact
+          * consumption ignores a stale alias att_bloom. */
+         struct hk_image other;
+         struct hk_image_view view;
+         init_color_image(&other, &view, &mem, mode == 20 ? 0 : 0x4000000,
+                          W, H, 1, 1, true);
+         hk_sync_note_image_bind(&dev, &other, &mem);
+         hk_sync_note_image_destroy(&dev, &other);
+         assert(dev.image_va_alias_gen != plane.alias_gen);
+         if (mode == 21)
+            img0.has_buf_va_alias = 1;
+         if (mode == 22) {
+            cb1.sync.used_alias_att_bloom = true;
+            cb1.sync.alias_att_bloom_gen = plane.alias_gen;
+         }
+         break;
+      }
+      case 23:
+         /* No exact match in an intervening render with a stale bloom. */
+         use_mid = true;
+         init_vdm_cs(&cb_mid, &mid_cs, 1, HK_SYNC_GFX, W, H);
+         cb_mid.sync.used_alias_att_bloom = true;
+         cb_mid.sync.alias_att_bloom_gen = plane.alias_gen - 1;
+         break;
       }
 
       struct vk_command_buffer *vk_cbs[3];
@@ -1099,12 +1322,16 @@ test_select_negative_hazards(void)
       const unsigned n = hk_queue_select_dead_clear_vdms(
          &dev, &sub, uts_cs, bindings_ready, 0, NULL, 0, NULL, NULL,
          stream_count, strip, pet);
-      if (mode == 0) {
+      if (mode == 0 || mode == 19 || mode == 22) {
          assert(n == 1 && strip[0] && pet[1]);
       } else {
          assert(n == 0);
          for (unsigned s = 0; s < stream_count; ++s)
             assert(!strip[s] && !pet[s]);
+      }
+      if (track) {
+         hk_sync_note_image_destroy(&dev, &img0);
+         simple_mtx_destroy(&dev.image_va_binds_lock);
       }
    }
 
@@ -1324,15 +1551,1065 @@ test_select_z16_rounding_and_subrect_z_elided(void)
    assert(n == 1 && strip[0] && !strip[1] && !pet[0] && pet[1]);
 }
 
+static void
+test_select_normal_cdm_incomplete_and_exposure_filters(void)
+{
+   /* Verify normal CDM dead-clear VDM preservation, exposure filters, and
+    * soundness guards across both M5 (has_comp_atts=true) and AGX2
+    * (has_comp_atts=false):
+    *  (a) Normal CDM stream with compute_attachments.complete == false (as set
+    *      by hk_cs_create_at()) preserves dead-clear stripping.
+    *  (b) Intervening CDM with complete == false AND an overlapping
+    *      compute_attachments span STILL cancels.
+    *  (c) Intervening sparse-image barrier, sparse non-att transfer, >64 real
+    *      va_bind_checked / BDA / sparse buffer barriers, and non-attachment
+    *      texture barriers do NOT spuriously cancel dead-clear stripping.
+    *  (d) Intervening fs2cs-style hk_cclear_note_image_non_att_use() cancels
+    *      only for matching images (not disjoint ones) on both M5 and AGX2.
+    *  (e) Open pre_gfx hk_cclear_note_va_non_att_use() ahead of an open
+    *      consumer VDM cancels on overlap and preserves on disjoint VA.
+    *  (f) Open pre_gfx hk_zclear_write_all() ahead of an open consumer VDM
+    *      cancels even when the consumer uses LOAD_OP_CLEAR overwrite. */
+   const enum agx_chip chips[2] = {AGX_CHIP_G17S, AGX_CHIP_G14X};
+   const VkClearColorValue cv = {.uint32 = {1, 2, 3, 4}};
+
+   for (unsigned ci = 0; ci < 2; ++ci) {
+      struct hk_device dev;
+      init_dev(&dev, chips[ci], DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
+      struct agx_aurora_v2_state aurora_v2 = {
+         .info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS,
+      };
+      dev.dev.aurora_v2 = &aurora_v2;
+
+      struct hk_device_memory mem;
+      struct agx_bo bo;
+      struct agx_va va;
+      init_mem(&mem, &bo, &va, UINT64_C(0x500000000), UINT64_C(0x20000000));
+      rb_tree_init(&mem.image_va_binds);
+      rb_tree_init(&mem.buffer_va_binds);
+
+      struct hk_image img0, img_other, img_tex, img_sparse;
+      struct hk_image_view view0, view_other, view_tex, view_sparse;
+      init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, true);
+      img0.vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+      hk_sync_note_image_bind(&dev, &img0, &mem);
+
+      init_color_image(&img_other, &view_other, &mem, UINT64_C(0x4000000), W, H,
+                       1, 1, true);
+      img_other.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      hk_sync_note_image_bind(&dev, &img_other, &mem);
+
+      init_color_image(&img_tex, &view_tex, &mem, UINT64_C(0x8000000), W, H, 1,
+                       1, false);
+      img_tex.vk.usage =
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      hk_sync_note_image_bind(&dev, &img_tex, &mem);
+
+      init_color_image(&img_sparse, &view_sparse, &mem, UINT64_C(0xc000000), W,
+                       H, 1, 1, false);
+      img_sparse.vk.create_flags =
+         VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+      img_sparse.planes[0].addr = 0;
+
+      /* (a)-(d): 0=normal incomplete CDM (strip), 1=overlapping incomplete CDM
+       * (cancel), 2=sparse/buffer/non-att barriers + incomplete CDM (strip),
+       * 3=disjoint fs2cs non-att use (strip), 4=matching fs2cs non-att use
+       * (cancel). */
+      for (unsigned mode = 0; mode < 5; ++mode) {
+         struct hk_cmd_buffer cb0, cb_mid, cb1;
+         struct hk_cs prod_cs, mid_cs, cons_cs;
+         struct hk_dead_clear_info dc_storage;
+         struct hk_cclear_pass pass;
+         struct hk_bg_eot progs[2];
+
+         init_cmd(&cb0, &dev);
+         init_vdm_cs(&cb0, &prod_cs, 1, HK_SYNC_GFX, W, H);
+         prod_cs.sync.att_bloom = hk_image_att_bloom(&img0.vk);
+         struct hk_dead_clear_plane plane;
+         assert(hk_dead_clear_plane_init_color(&dev, &img0, 0,
+                                               PIPE_FORMAT_R32_UINT, &cv,
+                                               dev.image_va_alias_gen, true,
+                                               &plane));
+         add_vdm_att(&prod_cs, plane.lo, plane.hi);
+         add_vdm_att(&prod_cs, plane.meta_lo, plane.meta_hi);
+         prod_cs.dead_clear =
+            make_dead_clear_info(&dc_storage, &cb0, &prod_cs, &plane, 1);
+         cb0.cclear.dead_clears = prod_cs.dead_clear;
+
+         hk_cclear_fills_begin(&cb0);
+         hk_cclear_note_clear_layer_ex(&cb0, &img0, 0, PIPE_FORMAT_R32_UINT,
+                                       &cv, false, true, false,
+                                       dev.image_va_alias_gen, true);
+         hk_cclear_fills_end(&cb0);
+
+         init_cmd(&cb_mid, &dev);
+         if (mode == 2) {
+            /* Sparse image barrier + sparse non-att transfer. */
+            const VkImageMemoryBarrier2 sp_bar = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               .image = hk_image_to_handle(&img_sparse),
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            const VkImageMemoryBarrier2 tex_bar = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .image = hk_image_to_handle(&img_tex),
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            const VkImageMemoryBarrier2 img_bars[2] = {sp_bar, tex_bar};
+            const VkDependencyInfo img_dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .imageMemoryBarrierCount = 2,
+               .pImageMemoryBarriers = img_bars,
+            };
+            hk_cclear_note_barrier(&cb_mid, &img_dep);
+            hk_cclear_note_image_non_att_use(&cb_mid, &img_sparse);
+            hk_cclear_note_image_non_att_use(&cb_mid, &img_tex);
+
+            /* Sparse buffer + 80 va_bind_checked disjoint buffers (would
+             * previously overflow HK_CCLEAR_EXPOSE_RANGES or trip buf->va). */
+            struct hk_buffer sp_buf = {
+               .vk = {
+                  .base.type = VK_OBJECT_TYPE_BUFFER,
+                  .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+                  .size = 4096,
+               },
+            };
+            struct hk_buffer checked_buf = {
+               .vk = {
+                  .base.type = VK_OBJECT_TYPE_BUFFER,
+                  .device_address = va.addr + UINT64_C(0x10000000),
+                  .size = 4096,
+               },
+               .va_bind_checked = true,
+            };
+            const VkBufferMemoryBarrier2 sp_bbar = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+               .buffer = hk_buffer_to_handle(&sp_buf),
+               .offset = 0,
+               .size = VK_WHOLE_SIZE,
+            };
+            const VkBufferMemoryBarrier2 chk_bbar = {
+               .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+               .buffer = hk_buffer_to_handle(&checked_buf),
+               .offset = 0,
+               .size = VK_WHOLE_SIZE,
+            };
+            const VkDependencyInfo sp_bdep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .bufferMemoryBarrierCount = 1,
+               .pBufferMemoryBarriers = &sp_bbar,
+            };
+            const VkDependencyInfo chk_bdep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .bufferMemoryBarrierCount = 1,
+               .pBufferMemoryBarriers = &chk_bbar,
+            };
+            hk_cclear_note_barrier(&cb_mid, &sp_bdep);
+            for (unsigned k = 0; k < 80; ++k)
+               hk_cclear_note_barrier(&cb_mid, &chk_bdep);
+            assert(cb_mid.cclear.att_only_expose_all_gen == 0);
+            assert(cb_mid.cclear.att_only_expose_count == 0);
+            assert(!cb_mid.cclear.expose_all);
+         } else if (mode == 3) {
+            hk_cclear_note_image_non_att_use(&cb_mid, &img_other);
+         } else if (mode == 4) {
+            hk_cclear_note_image_non_att_use(&cb_mid, &img0);
+         }
+
+         init_cdm_cs(&cb_mid, &mid_cs, 1, HK_SYNC_COMPUTE);
+         /* Match real hk_cs_create_at() state: complete == false! */
+         mid_cs.compute_attachments.complete = false;
+         mid_cs.stats.cmds = 2;
+         hk_zclear_write_shader(&cb_mid);
+         if (mode == 1) {
+            mid_cs.compute_attachments.list[0] = (struct drm_asahi_attachment){
+               .pointer = plane.lo,
+               .size = plane.hi - plane.lo,
+            };
+            mid_cs.compute_attachments.count = 1;
+         }
+
+         init_cmd(&cb1, &dev);
+         init_vdm_cs(&cb1, &cons_cs, 1, HK_SYNC_GFX, W, H);
+         cons_cs.stats.cmds = 5;
+         cons_cs.eot_stored_mask = 1;
+         cons_cs.eot_full_stored_mask = 1;
+         cons_cs.sync.att_bloom = hk_image_att_bloom(&img0.vk);
+         add_vdm_att(&cons_cs, plane.lo, plane.hi);
+         add_vdm_att(&cons_cs, plane.meta_lo, plane.meta_hi);
+         {
+            struct hk_image_view *vs[1] = {&view0};
+            const uint8_t rts[1] = {0};
+            setup_consumer_cclear(&cb1, &cons_cs, &pass, progs, 1, vs, rts, W,
+                                  H);
+         }
+
+         struct vk_command_buffer *vk_cbs[3] = {&cb0.vk, &cb_mid.vk, &cb1.vk};
+         hk_cclear_resolve(vk_cbs, 3, true);
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 3,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[3] = {0}, pet[3] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 3, strip, pet);
+         const bool expect_strip = (mode == 0 || mode == 2 || mode == 3);
+         if (expect_strip) {
+            assert(n == 1 && strip[0] && !strip[1] && !strip[2] && pet[2]);
+         } else {
+            assert(n == 0 && !strip[0] && !pet[2]);
+         }
+      }
+
+      /* (e) & (f): Open pre_gfx placed directly before an already-open
+       * depth-overwrite (LOAD_OP_CLEAR: !z_load && z_store) consumer VDM in
+       * the same CB:
+       *  - mode 0: hk_cclear_note_va_non_att_use() on disjoint VA -> strip
+       *  - mode 1: hk_cclear_note_va_non_att_use() on depth VA -> cancel
+       *  - mode 2: hk_zclear_write_all(PRE_GFX) after pre_gfx/cons_cs were
+       *            created -> cancel (even with full-overwrite LOAD_OP_CLEAR) */
+      struct hk_image dsimg;
+      struct hk_image_view dsview;
+      init_ds_image(&dsimg, &dsview, &mem, UINT64_C(0x14000000), W, H, 1, 1,
+                    true);
+      dsimg.vk.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+      hk_sync_note_image_bind(&dev, &dsimg, &mem);
+      const VkClearDepthStencilValue dsv = {.depth = 1.0f, .stencil = 0};
+
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         struct hk_cmd_buffer cb;
+         struct hk_cs prod_cs, pre_cs, cons_cs;
+         struct hk_dead_clear_info dc_storage;
+
+         init_cmd(&cb, &dev);
+         init_vdm_cs(&cb, &prod_cs, 1, HK_SYNC_GFX, W, H);
+         prod_cs.sync.att_bloom = hk_image_att_bloom(&dsimg.vk);
+         struct hk_dead_clear_plane plane;
+         assert(hk_dead_clear_plane_init_zs(&dev, &dsimg,
+                                            VK_IMAGE_ASPECT_DEPTH_BIT, 0, &dsv,
+                                            dev.image_va_alias_gen, true,
+                                            &plane));
+         add_vdm_att(&prod_cs, plane.lo, plane.hi);
+         add_vdm_att(&prod_cs, plane.meta_lo, plane.meta_hi);
+         prod_cs.dead_clear =
+            make_dead_clear_info(&dc_storage, &cb, &prod_cs, &plane, 1);
+         cb.cclear.dead_clears = prod_cs.dead_clear;
+
+         /* Consumer VDM opens first (full-overwrite LOAD_OP_CLEAR: !z_load). */
+         init_vdm_cs(&cb, &cons_cs, 2, HK_SYNC_GFX, W, H);
+         cons_cs.stats.cmds = 3;
+         cons_cs.sync.att_bloom = hk_image_att_bloom(&dsimg.vk);
+         add_vdm_att(&cons_cs, plane.lo, plane.hi);
+         add_vdm_att(&cons_cs, plane.meta_lo, plane.meta_hi);
+         cons_cs.cr.depth.buffer = plane.lo;
+         cons_cs.cr.depth.meta =
+            dsimg.planes[0].addr + dsimg.planes[0].layout.metadata_offset_B;
+         agx_pack(&cons_cs.cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = false;
+            cfg.z_store = true;
+         }
+         cb.current_cs.gfx = &cons_cs;
+
+         /* pre_gfx is inserted right ahead of cons_cs before the touch runs. */
+         memset(&pre_cs, 0, sizeof(pre_cs));
+         pre_cs.cmd = &cb;
+         pre_cs.type = HK_CS_CDM;
+         pre_cs.sync.seq = 3;
+         pre_cs.sync.kind = HK_SYNC_COMPUTE;
+         pre_cs.compute_attachments.complete = false;
+         pre_cs.att_only_expose_mark = cb.cclear.att_only_expose_count;
+         pre_cs.att_only_expose_gen = cb.cclear.att_only_expose_all_gen;
+         pre_cs.zclear_unknown_gen = cb.zclear.wrote_unknown_gen;
+         list_addtail(&pre_cs.node, &cons_cs.node);
+         cb.current_cs.pre_gfx = &pre_cs;
+
+         if (mode == 0) {
+            hk_cclear_note_va_non_att_use(&cb, &pre_cs,
+                                          img_other.planes[0].addr,
+                                          img_other.planes[0].addr +
+                                             img_other.planes[0].layout.size_B);
+         } else if (mode == 1) {
+            hk_cclear_note_va_non_att_use(&cb, &pre_cs, plane.lo, plane.hi);
+         } else {
+            hk_zclear_write_all(&cb, HK_ZCLEAR_STAT_ALL_PRE_GFX);
+         }
+
+         cb.current_cs.pre_gfx = NULL;
+         cb.current_cs.gfx = NULL;
+
+         struct vk_command_buffer *vk_cbs[1] = {&cb.vk};
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 1,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[3] = {0}, pet[3] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 3, strip, pet);
+         if (mode == 0) {
+            assert(n == 1 && strip[0] && !strip[1] && !strip[2] && pet[2]);
+         } else {
+            assert(n == 0 && !strip[0] && !pet[2]);
+         }
+      }
+   }
+}
+
+
+static void
+setup_consumer_cclear_layout(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             struct hk_cclear_pass *pass,
+                             struct hk_bg_eot *programs, unsigned count,
+                             struct hk_image_view *const *views,
+                             const uint8_t *rts, VkImageLayout layout,
+                             uint32_t w, uint32_t h)
+{
+   VkRenderingAttachmentInfo atts[HK_MAX_RTS] = {0};
+   uint8_t max_rt = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      max_rt = MAX2(max_rt, rts[i] + 1);
+      atts[rts[i]] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(views[i]),
+         .imageLayout = layout,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+   }
+   VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {w, h}},
+      .layerCount = 1,
+      .colorAttachmentCount = max_rt,
+      .pColorAttachments = atts,
+   };
+   hk_cclear_begin_rendering(cmd, &ri);
+   assert(cmd->cclear.pending_count == count);
+
+   memset(pass, 0, sizeof(*pass));
+   pass->base_usc = 0x1000;
+   pass->count = count;
+   for (unsigned i = 0; i < count; ++i) {
+      pass->rt[i] = cmd->cclear.pending_rt[i];
+      pass->layers[i] = cmd->cclear.pending[i];
+      programs[i].usc = 0x2000 + i * 0x100;
+   }
+   if (count > 1)
+      programs[count].usc = 0x3000;
+   pass->programs = programs;
+   pass->next = cmd->cclear.passes;
+   cmd->cclear.passes = pass;
+   cmd->cclear.pending_count = 0;
+
+   cs->cr.bg.main.usc = 0x1000;
+   cs->cclear = pass;
+}
+
+static void
+test_general_cdm_unknown_and_waw_hazards(void)
+{
+   /* Multi-pass split-consumer shape with intervening incomplete CDM
+    * in VK_IMAGE_LAYOUT_GENERAL, plus negative checks for:
+    *  - dead_clear_cdm_unknown (FS2CS)
+    *  - compute_attachments.overflowed (> HK_DRM_MAX_FRAGMENT_ATTACHMENTS)
+    *  - GENERAL + COMP WAW on storage-capable image vs non-storage exec-only
+    *  - GENERAL RAW via VkMemoryBarrier2 (direct & split avail+vis)
+    *  - GENERAL graphics shader WAW (m5_shader_writes_memory)
+    *  - >64 disjoint expose ranges (< 240) + dedup + sparse-barrier isolation.
+    */
+   enum {
+      MODE_POS_GENERAL = 0,
+      MODE_NEG_CDM_UNKNOWN,
+      MODE_NEG_CDM_OVERFLOW,
+      MODE_NEG_GENERAL_COMP_WAW_STORAGE,
+      MODE_POS_GENERAL_COMP_EXEC_NONSTORAGE,
+      MODE_NEG_GENERAL_RAW_DIRECT,
+      MODE_NEG_GENERAL_RAW_SPLIT,
+      MODE_NEG_GENERAL_GFX_SHADER_WAW,
+      MODE_POS_MANY_BARRIERS_AND_SPARSE,
+      MODE_COUNT,
+   };
+
+   const VkImageUsageFlags storage_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_STORAGE_BIT;
+   const VkImageUsageFlags non_storage_usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkClearColorValue c0 = {.uint32 = {1, 2, 3, 4}};
+   const VkClearColorValue c1 = {.uint32 = {5, 6, 7, 8}};
+
+   for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+      struct hk_device dev;
+      struct hk_device_memory mem;
+      struct agx_bo bo;
+      struct agx_va va;
+      init_dev(&dev, AGX_CHIP_G17S, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      struct agx_aurora_v2_state aurora_v2 = {
+         .info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS,
+      };
+      dev.dev.aurora_v2 = &aurora_v2;
+      init_mem(&mem, &bo, &va, UINT64_C(0x500000000), UINT64_C(0x20000000));
+
+      struct hk_image img0, img1, img_other;
+      struct hk_image_view view0, view1, view_other;
+      init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, true);
+      init_color_image(&img1, &view1, &mem, UINT64_C(0x2000000), W, H, 1, 1,
+                       true);
+      init_color_image(&img_other, &view_other, &mem, UINT64_C(0x4000000), W, H,
+                       1, 1, true);
+
+      const bool rt1_non_storage =
+         mode == MODE_POS_GENERAL_COMP_EXEC_NONSTORAGE ||
+         mode == MODE_NEG_GENERAL_RAW_DIRECT ||
+         mode == MODE_NEG_GENERAL_RAW_SPLIT;
+      img0.vk.usage = storage_usage;
+      img1.vk.usage = rt1_non_storage ? non_storage_usage : storage_usage;
+      img_other.vk.usage = storage_usage;
+
+      /* Register shader-reachable binding across img0+img1 to ensure
+       * layout_hidden / sync_hidden are actually exercised. */
+      hk_device_memory_note_binding(&mem, 0, UINT64_C(0x4000000), false);
+
+      struct hk_cmd_buffer cb95, cb96, cb_mid, cb100;
+      struct hk_cs cs95, cs96, cs_cdm, cs99, cs_i3, cs100;
+      struct hk_dead_clear_info dc_storage;
+      struct hk_cclear_pass pass96, pass100;
+      struct hk_bg_eot progs96[2], progs100[2];
+
+      /* Stream 0: i=95 coalesced clear VDM for RT0 + RT1 in GENERAL. */
+      init_cmd(&cb95, &dev);
+      init_vdm_cs(&cb95, &cs95, 1, HK_SYNC_GFX, W, H);
+      cs95.sync.att_bloom =
+         hk_image_att_bloom(&img0.vk) | hk_image_att_bloom(&img1.vk);
+      struct hk_dead_clear_plane planes[2];
+      assert(hk_dead_clear_plane_init_color(&dev, &img0, 0,
+                                            PIPE_FORMAT_R32_UINT, &c0,
+                                            dev.image_va_alias_gen, true,
+                                            &planes[0]));
+      assert(hk_dead_clear_plane_init_color(&dev, &img1, 0,
+                                            PIPE_FORMAT_R32_UINT, &c1,
+                                            dev.image_va_alias_gen, true,
+                                            &planes[1]));
+      planes[0].general_layout = true;
+      planes[0].storage_capable = true;
+      planes[1].general_layout = true;
+      planes[1].storage_capable = !rt1_non_storage;
+      add_vdm_att(&cs95, planes[0].lo, planes[0].hi);
+      add_vdm_att(&cs95, planes[0].meta_lo, planes[0].meta_hi);
+      add_vdm_att(&cs95, planes[1].lo, planes[1].hi);
+      add_vdm_att(&cs95, planes[1].meta_lo, planes[1].meta_hi);
+      cs95.dead_clear =
+         make_dead_clear_info(&dc_storage, &cb95, &cs95, planes, 2);
+      cs95.dead_clear->sync_event_mark = cb95.cclear.sync_event_count;
+      cs95.dead_clear->sync_event_overflow_gen =
+         cb95.cclear.sync_event_overflow_gen;
+      cb95.cclear.dead_clears = cs95.dead_clear;
+
+      hk_cclear_fills_begin(&cb95);
+      hk_cclear_note_clear_layer_sync(&cb95, &img0, 0, PIPE_FORMAT_R32_UINT,
+                                      &c0, false, false, HK_CSYNC_COLOR, false,
+                                      0, false);
+      hk_cclear_note_clear_layer_sync(
+         &cb95, &img1, 0, PIPE_FORMAT_R32_UINT, &c1, false, rt1_non_storage,
+         rt1_non_storage ? 0 : HK_CSYNC_COLOR, false, 0, false);
+      hk_cclear_fills_end(&cb95);
+
+      /* Stream 1: i=96 consumer A overwrites RT0 in GENERAL. */
+      init_cmd(&cb96, &dev);
+      init_vdm_cs(&cb96, &cs96, 1, HK_SYNC_GFX, W, H);
+      cs96.stats.cmds = 10;
+      cs96.eot_stored_mask = 1;
+      cs96.eot_full_stored_mask = 1;
+      cs96.sync.att_bloom = hk_image_att_bloom(&img0.vk);
+      add_vdm_att(&cs96, planes[0].lo, planes[0].hi);
+      add_vdm_att(&cs96, planes[0].meta_lo, planes[0].meta_hi);
+      {
+         struct hk_image_view *vs[1] = {&view0};
+         const uint8_t rts[1] = {0};
+         setup_consumer_cclear_layout(&cb96, &cs96, &pass96, progs96, 1, vs,
+                                      rts, VK_IMAGE_LAYOUT_GENERAL, W, H);
+      }
+
+      /* Streams 2, 3, 4: C(complete=false) -> i=99 -> i3 in cb_mid. */
+      init_cmd(&cb_mid, &dev);
+      if (mode == MODE_NEG_GENERAL_COMP_WAW_STORAGE ||
+          mode == MODE_POS_GENERAL_COMP_EXEC_NONSTORAGE) {
+         /* Execution-only COLOR -> COMPUTE barrier (no COLOR_WRITE avail). */
+         const VkMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      } else if (mode == MODE_NEG_GENERAL_RAW_DIRECT) {
+         const VkMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      } else if (mode == MODE_NEG_GENERAL_RAW_SPLIT) {
+         /* Split avail+vis: COLOR/COLOR_WRITE -> BOTTOM/0, then
+          * BOTTOM/0 -> COMPUTE/SHADER_READ. */
+         const VkMemoryBarrier2 b1 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+         };
+         const VkDependencyInfo d1 = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &b1,
+         };
+         hk_cclear_note_barrier(&cb_mid, &d1);
+
+         const VkMemoryBarrier2 b2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         };
+         const VkDependencyInfo d2 = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &b2,
+         };
+         hk_cclear_note_barrier(&cb_mid, &d2);
+      } else if (mode == MODE_NEG_GENERAL_GFX_SHADER_WAW) {
+         const VkMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &bar,
+         };
+         hk_cclear_note_barrier(&cb_mid, &dep);
+      } else if (mode == MODE_POS_MANY_BARRIERS_AND_SPARSE) {
+         struct hk_image dummy = img_other;
+         dummy.planes[0].layout.size_B = 4096;
+         for (unsigned k = 0; k < 120; ++k) {
+            dummy.planes[0].addr =
+               va.addr + UINT64_C(0x10000000) + (uint64_t)k * 4096;
+            const VkImageMemoryBarrier2 bar = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = hk_image_to_handle(&dummy),
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .imageMemoryBarrierCount = 1,
+               .pImageMemoryBarriers = &bar,
+            };
+            hk_cclear_note_barrier(&cb_mid, &dep);
+            hk_cclear_note_barrier(&cb_mid, &dep);
+         }
+         struct hk_buffer sbuf = {
+            .vk = {
+               .base.type = VK_OBJECT_TYPE_BUFFER,
+               .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+               .size = 4096,
+            },
+         };
+         struct hk_image simg = img_other;
+         simg.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+         simg.planes[0].addr = 0;
+         const VkBufferMemoryBarrier2 sb = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .buffer = hk_buffer_to_handle(&sbuf),
+            .size = VK_WHOLE_SIZE,
+         };
+         const VkImageMemoryBarrier2 si = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&simg),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo sdep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount = 1,
+            .pBufferMemoryBarriers = &sb,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &si,
+         };
+         hk_cclear_note_barrier(&cb_mid, &sdep);
+      }
+
+      /* Stream 2: app CDM C with compute_attachments.complete = false. */
+      hk_zclear_write_shader(&cb_mid);
+      init_cdm_cs(&cb_mid, &cs_cdm, 1, HK_SYNC_COMPUTE);
+      cs_cdm.stats.cmds = 2;
+      cs_cdm.sync_event_mark = cb_mid.cclear.sync_event_count;
+      cs_cdm.sync_event_overflow_gen = cb_mid.cclear.sync_event_overflow_gen;
+      hk_drm_attachment_set_init(&cs_cdm.compute_attachments);
+      cs_cdm.compute_attachments.complete = false;
+      if (mode == MODE_NEG_CDM_UNKNOWN) {
+         cs_cdm.dead_clear_cdm_unknown = true;
+      } else if (mode == MODE_NEG_CDM_OVERFLOW) {
+         for (unsigned k = 0; k < HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++k) {
+            assert(hk_drm_attachment_set_add(
+               &cs_cdm.compute_attachments,
+               va.addr + UINT64_C(0x8000000) + (uint64_t)k * 0x10000, 4096));
+         }
+         assert(!hk_drm_attachment_set_add(
+            &cs_cdm.compute_attachments, va.addr + UINT64_C(0x9000000), 4096));
+         assert(cs_cdm.compute_attachments.overflowed);
+      }
+
+      /* Stream 3: i=99 disjoint VDM. */
+      init_vdm_cs(&cb_mid, &cs99, 2, HK_SYNC_GFX, W, H);
+      cs99.stats.cmds = 4;
+      cs99.sync_event_mark = cb_mid.cclear.sync_event_count;
+      cs99.sync_event_overflow_gen = cb_mid.cclear.sync_event_overflow_gen;
+      cs99.sync.att_bloom = hk_image_att_bloom(&img_other.vk);
+      add_vdm_att(&cs99, img_other.planes[0].addr,
+                  img_other.planes[0].addr + img_other.planes[0].layout.size_B);
+      if (mode == MODE_NEG_GENERAL_GFX_SHADER_WAW)
+         cs99.m5_shader_writes_memory = true;
+
+      /* Stream 4: i3 disjoint VDM. */
+      init_vdm_cs(&cb_mid, &cs_i3, 3, HK_SYNC_GFX, W, H);
+      cs_i3.stats.cmds = 3;
+      cs_i3.sync_event_mark = cb_mid.cclear.sync_event_count;
+      cs_i3.sync_event_overflow_gen = cb_mid.cclear.sync_event_overflow_gen;
+      cs_i3.sync.att_bloom = hk_image_att_bloom(&img_other.vk);
+      add_vdm_att(&cs_i3, img_other.planes[0].addr,
+                  img_other.planes[0].addr + img_other.planes[0].layout.size_B);
+
+      /* Stream 5: i=100 consumer B overwrites RT1 in GENERAL. */
+      init_cmd(&cb100, &dev);
+      init_vdm_cs(&cb100, &cs100, 1, HK_SYNC_GFX, W, H);
+      cs100.stats.cmds = 12;
+      cs100.eot_stored_mask = 1;
+      cs100.eot_full_stored_mask = 1;
+      cs100.sync_event_mark = cb100.cclear.sync_event_count;
+      cs100.sync_event_overflow_gen = cb100.cclear.sync_event_overflow_gen;
+      cs100.sync.att_bloom = hk_image_att_bloom(&img1.vk);
+      add_vdm_att(&cs100, planes[1].lo, planes[1].hi);
+      add_vdm_att(&cs100, planes[1].meta_lo, planes[1].meta_hi);
+      {
+         struct hk_image_view *vs[1] = {&view1};
+         const uint8_t rts[1] = {0};
+         setup_consumer_cclear_layout(&cb100, &cs100, &pass100, progs100, 1, vs,
+                                      rts, VK_IMAGE_LAYOUT_GENERAL, W, H);
+      }
+
+      struct vk_command_buffer *vk_cbs[4] = {
+         &cb95.vk, &cb96.vk, &cb_mid.vk, &cb100.vk,
+      };
+      hk_cclear_resolve(vk_cbs, 4, true);
+
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 4,
+         .command_buffers = vk_cbs,
+      };
+      bool strip[6] = {0}, pet[6] = {0};
+      const unsigned n = hk_queue_select_dead_clear_vdms(
+         &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 6, strip, pet);
+
+      const bool expect_strip =
+         mode == MODE_POS_GENERAL ||
+         mode == MODE_POS_GENERAL_COMP_EXEC_NONSTORAGE ||
+         mode == MODE_POS_MANY_BARRIERS_AND_SPARSE;
+      if (expect_strip) {
+         assert(n == 1);
+         assert(strip[0] && !strip[1] && !strip[2] && !strip[3] && !strip[4] &&
+                !strip[5]);
+         assert(!pet[0] && pet[1] && !pet[2] && !pet[3] && !pet[4] && pet[5]);
+      } else {
+         assert(n == 0);
+         for (unsigned s = 0; s < 6; ++s)
+            assert(!strip[s] && !pet[s]);
+      }
+   }
+}
+
+static void
+test_select_uab_layout_hidden_dead_clear(void)
+{
+   /* Exact M4 BeamNG CB16 pre=52 shape:
+    *   prod_cs (empty clear VDM on rt0 g17p_storage_decomp uncompressed +
+    *            rt1 normal compressed color attachment)
+    *   -> SHADER_READ_ONLY_OPTIMAL barrier (soft att_only_expose_flags == 0)
+    *   -> comp_cs (HK_CS_CDM binding compute UAB set updated AFTER record /
+    *               BEFORE submit)
+    *   -> [optional intervening VDM]
+    *   -> cons_cs (R i=35 overwriting both rt0 & rt1 via cclear cstart=3)
+    */
+   enum uab_dc_mode {
+      MODE_POS_DISJOINT_UAB = 0,
+      MODE_POS_INTERVENING_VDM_DISJOINT,
+      MODE_POS_MERGED_CDM_NON_UAB_AND_UAB,
+      MODE_NEG_UAB_HIT_RT0,
+      MODE_NEG_UAB_UNSAFE,
+      MODE_NEG_UAB_UPDATE_UNUSED,
+      MODE_NEG_UAB_ACTIVE_WRITER,
+      MODE_NEG_UAB_ALLOC_ID_MISMATCH,
+      MODE_NEG_UAB_ALIAS_FD,
+      MODE_NEG_UAB_POISONED,
+      MODE_NEG_CDM_UNTRACKED_CMDS,
+      MODE_NEG_BARRIER_GENERAL,
+      MODE_NEG_BARRIER_UNDEFINED,
+      MODE_NEG_BARRIER_QFOT,
+      MODE_NEG_BARRIER_TRANSFER_SRC,
+      MODE_NEG_INTERVENING_VDM_SAMPLES_RT0,
+      MODE_NEG_INTERVENING_VDM_UAB_READ_UNKNOWN,
+      MODE_NEG_CONSUMER_VS_READS_RT0,
+      MODE_NEG_CONSUMER_VS_UNSAFE,
+      MODE_NEG_MERGED_CDM_UAB_HIT_RT0,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+      struct hk_device dev;
+      struct hk_device_memory mem;
+      struct agx_bo bo;
+      struct agx_va va;
+
+      init_dev(&dev, AGX_CHIP_G16G, DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES);
+      struct agx_aurora_v2_state aurora_v2 = {
+         .info.feat_compat = DRM_AURORA_FEAT_RENDER_ATTACHMENTS,
+      };
+      dev.dev.aurora_v2 = &aurora_v2;
+      init_mem(&mem, &bo, &va, UINT64_C(0x100000000), UINT64_C(0x20000000));
+
+      struct hk_image img0, img1, img_ao, img_other;
+      struct hk_image_view view0, view1, view_ao, view_other;
+      /* rt0: g17p_storage_decomp adaptively-demoted (uncompressed). */
+      init_color_image(&img0, &view0, &mem, 0, W, H, 1, 1, false);
+      img0.g17p_storage_decomp = true;
+      img0.vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      /* rt1: normal compressed color attachment. */
+      init_color_image(&img1, &view1, &mem, UINT64_C(0x2000000), W, H, 1, 1,
+                       true);
+      img1.g17p_storage_decomp = true;
+      img1.vk.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      /* Disjoint compute image & disjoint intervening VDM attachment. */
+      init_color_image(&img_ao, &view_ao, &mem, UINT64_C(0x4000000), W, H, 1, 1,
+                       false);
+      init_color_image(&img_other, &view_other, &mem, UINT64_C(0x6000000), W, H,
+                       1, 1, false);
+
+      const uint64_t bloom0 = hk_image_att_bloom(&img0.vk);
+      const uint64_t bloom1 = hk_image_att_bloom(&img1.vk);
+      const uint64_t bloom_ao = hk_image_att_bloom(&img_ao.vk);
+      const uint64_t bloom_other = hk_image_att_bloom(&img_other.vk);
+      assert(bloom0 && bloom1 && bloom_ao && bloom_other);
+      assert(((bloom0 | bloom1) & (bloom_ao | bloom_other)) == 0);
+
+      const VkClearColorValue c0 = {.uint32 = {1, 2, 3, 4}};
+      const VkClearColorValue c1 = {.uint32 = {5, 6, 7, 8}};
+
+      struct hk_descriptor_set_layout uab_layout = {
+         .has_update_after_bind = true,
+         .has_uab_cs_images = true,
+         .has_uab_cs_img_update_unused = (mode == MODE_NEG_UAB_UPDATE_UNUSED),
+      };
+      struct hk_descriptor_set uab_set = {
+         .layout = &uab_layout,
+         .alloc_id = 77,
+         .uab_cs_img_bloom = 0, /* Updated AFTER record, BEFORE submit below! */
+         .uab_cs_img_gen = 10,
+         .uab_cs_img_writers = 0,
+         .uab_cs_img_unsafe = false,
+         .has_alias_fd = false,
+      };
+
+      struct hk_cmd_buffer cb;
+      struct hk_cs prod_cs, comp_cs, comp_extra_cs, mid_vdm_cs, cons_cs;
+      struct hk_dead_clear_info dc_storage;
+      struct hk_cclear_pass pass_cons;
+      struct hk_bg_eot progs_cons[3];
+
+      init_cmd(&cb, &dev);
+
+      /* Stream 0: empty clear-only VDM clearing rt0 + rt1. */
+      init_vdm_cs(&cb, &prod_cs, 1, HK_SYNC_GFX, W, H);
+      prod_cs.sync.att_bloom = bloom0 | bloom1;
+      struct hk_dead_clear_plane planes[2];
+      assert(hk_dead_clear_plane_init_color(&dev, &img0, 0,
+                                            PIPE_FORMAT_R32_UINT, &c0,
+                                            dev.image_va_alias_gen, true,
+                                            &planes[0]));
+      assert(hk_dead_clear_plane_init_color(&dev, &img1, 0,
+                                            PIPE_FORMAT_R32_UINT, &c1,
+                                            dev.image_va_alias_gen, true,
+                                            &planes[1]));
+      planes[0].uab_layout_hidden = true;
+      planes[1].uab_layout_hidden = true;
+      add_vdm_att(&prod_cs, planes[0].lo, planes[0].hi);
+      add_vdm_att(&prod_cs, planes[1].lo, planes[1].hi);
+      add_vdm_att(&prod_cs, planes[1].meta_lo, planes[1].meta_hi);
+      prod_cs.dead_clear =
+         make_dead_clear_info(&dc_storage, &cb, &prod_cs, planes, 2);
+      cb.cclear.dead_clears = prod_cs.dead_clear;
+
+      hk_cclear_fills_begin(&cb);
+      hk_cclear_note_clear_layer_sync(&cb, &img0, 0, PIPE_FORMAT_R32_UINT, &c0,
+                                      false, true, 0, false,
+                                      dev.image_va_alias_gen, true);
+      hk_cclear_note_clear_layer_sync(&cb, &img1, 0, PIPE_FORMAT_R32_UINT, &c1,
+                                      false, true, 0, false,
+                                      dev.image_va_alias_gen, true);
+      hk_cclear_fills_end(&cb);
+
+      /* Transition rt0 & rt1 from COLOR_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
+       * (soft exposure: att_only_expose_flags == 0). */
+      VkImageMemoryBarrier2 ro_bars[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&img0),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&img1),
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+      };
+      VkDependencyInfo ro_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = ro_bars,
+      };
+      hk_cclear_note_barrier(&cb, &ro_dep);
+      assert(cb.cclear.att_only_expose_count == 2);
+      assert(cb.cclear.att_only_expose_flags[0] == 0);
+      assert(cb.cclear.att_only_expose_flags[1] == 0);
+
+      /* Optional hard-exposure barrier tests. */
+      if (mode == MODE_NEG_BARRIER_GENERAL ||
+          mode == MODE_NEG_BARRIER_UNDEFINED || mode == MODE_NEG_BARRIER_QFOT ||
+          mode == MODE_NEG_BARRIER_TRANSFER_SRC) {
+         VkImageMemoryBarrier2 bad_bar = ro_bars[0];
+         if (mode == MODE_NEG_BARRIER_GENERAL) {
+            bad_bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bad_bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            bad_bar.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+         } else if (mode == MODE_NEG_BARRIER_UNDEFINED) {
+            bad_bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bad_bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+         } else if (mode == MODE_NEG_BARRIER_QFOT) {
+            bad_bar.srcQueueFamilyIndex = 0;
+            bad_bar.dstQueueFamilyIndex = 1;
+         } else if (mode == MODE_NEG_BARRIER_TRANSFER_SRC) {
+            bad_bar.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            bad_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bad_bar.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            bad_bar.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+         }
+         VkDependencyInfo bad_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bad_bar,
+         };
+         hk_cclear_note_barrier(&cb, &bad_dep);
+         assert(cb.cclear.att_only_expose_count == 3);
+         assert(cb.cclear.att_only_expose_flags[2] & HK_ATT_EXPOSE_UAB_HIDDEN);
+      }
+
+      /* Stream 1: intervening CDM dispatch with compute UAB set. */
+      init_cdm_cs(&cb, &comp_cs, 2, HK_SYNC_COMPUTE);
+      comp_cs.stats.cmds = 1;
+      comp_cs.sync.cdm_img_access_cmds =
+         (mode == MODE_NEG_CDM_UNTRACKED_CMDS) ? 0 : 1;
+      if (mode == MODE_POS_MERGED_CDM_NON_UAB_AND_UAB ||
+          mode == MODE_NEG_MERGED_CDM_UAB_HIT_RT0) {
+         /* Merge a non-UAB CDM stream (bloom_ao) with a UAB CDM stream and
+          * verify cdm_img_access_cmds stays exact (not zeroed) while UAB
+          * base bloom + set list preserve exact submit-time resolution. */
+         comp_cs.sync.cdm_img_access_bloom = bloom_ao;
+         comp_cs.sync.cdm_access_uab_base_bloom = bloom_ao;
+
+         init_cdm_cs(&cb, &comp_extra_cs, 3, HK_SYNC_COMPUTE);
+         comp_extra_cs.stats.cmds = 1;
+         comp_extra_cs.sync.cdm_img_access_cmds = 1;
+         comp_extra_cs.sync.cdm_img_access_bloom = UINT64_MAX;
+         comp_extra_cs.sync.cdm_access_uab_base_bloom = 0;
+         assert(hk_sync_uab_set_list_add(
+            &comp_extra_cs.sync.cdm_access_uab_img_sets, &uab_set,
+            uab_set.alloc_id));
+         hk_sync_merge(&cb, &comp_cs, &comp_extra_cs);
+         comp_cs.stats.cmds += comp_extra_cs.stats.cmds;
+         list_del(&comp_extra_cs.node);
+         assert(comp_cs.sync.cdm_img_access_cmds == 2);
+         assert(comp_cs.sync.cdm_img_access_bloom == UINT64_MAX);
+         assert(comp_cs.sync.cdm_access_uab_base_bloom == bloom_ao);
+         assert(comp_cs.sync.cdm_access_uab_img_sets.count == 1);
+         assert(!comp_cs.sync.cdm_access_uab_poisoned);
+      } else {
+         comp_cs.sync.cdm_img_access_bloom = UINT64_MAX;
+         comp_cs.sync.cdm_access_uab_base_bloom = 0;
+         assert(hk_sync_uab_set_list_add(&comp_cs.sync.cdm_access_uab_img_sets,
+                                         &uab_set, uab_set.alloc_id));
+         if (mode == MODE_NEG_UAB_POISONED)
+            comp_cs.sync.cdm_access_uab_poisoned = true;
+      }
+
+      unsigned stream_count = 3;
+      const bool has_mid_vdm =
+         mode == MODE_POS_INTERVENING_VDM_DISJOINT ||
+         mode == MODE_NEG_INTERVENING_VDM_SAMPLES_RT0 ||
+         mode == MODE_NEG_INTERVENING_VDM_UAB_READ_UNKNOWN;
+      if (has_mid_vdm) {
+         init_vdm_cs(&cb, &mid_vdm_cs, 4, HK_SYNC_GFX, W, H);
+         mid_vdm_cs.stats.cmds = 2;
+         mid_vdm_cs.sync.att_bloom = bloom_other;
+         add_vdm_att(&mid_vdm_cs, img_other.planes[0].addr,
+                     img_other.planes[0].addr +
+                        img_other.planes[0].layout.size_B);
+         if (mode == MODE_POS_INTERVENING_VDM_DISJOINT) {
+            mid_vdm_cs.m5_read_img_view_bloom = bloom_ao;
+            mid_vdm_cs.sync.read_img_bloom = bloom_ao;
+         } else if (mode == MODE_NEG_INTERVENING_VDM_SAMPLES_RT0) {
+            mid_vdm_cs.m5_read_img_view_bloom = bloom0;
+            mid_vdm_cs.sync.read_img_bloom = bloom0;
+         } else {
+            mid_vdm_cs.m5_read_img_view_bloom = UINT64_MAX;
+            mid_vdm_cs.sync.read_img_bloom = UINT64_MAX;
+         }
+         stream_count = 4;
+      }
+
+      /* Final stream: consumer VDM (R i=35) overwriting rt0 + rt1 via cclear
+       * cstart=3. Simulate FS reading GBuffer through a UAB graphics set
+       * (m5_read_img_view_bloom == UINT64_MAX) while VS reads no images. */
+      init_vdm_cs(&cb, &cons_cs, 5, HK_SYNC_GFX, W, H);
+      cons_cs.stats.cmds = 2;
+      cons_cs.g17p_primitive_bound = 4;
+      cons_cs.eot_stored_mask = 0x3;
+      cons_cs.eot_full_stored_mask = 0x3;
+      cons_cs.sync.att_bloom = bloom0 | bloom1;
+      cons_cs.m5_read_img_view_bloom = UINT64_MAX;
+      cons_cs.sync.read_img_bloom = UINT64_MAX;
+      if (mode == MODE_NEG_CONSUMER_VS_READS_RT0) {
+         cons_cs.sync.vtx_images = true;
+         cons_cs.sync.vtx_img_bloom = bloom0;
+      } else if (mode == MODE_NEG_CONSUMER_VS_UNSAFE) {
+         cons_cs.sync.vtx_images = true;
+         cons_cs.sync.vtx_img_unsafe = true;
+      }
+      add_vdm_att(&cons_cs, planes[0].lo, planes[0].hi);
+      add_vdm_att(&cons_cs, planes[1].lo, planes[1].hi);
+      add_vdm_att(&cons_cs, planes[1].meta_lo, planes[1].meta_hi);
+      {
+         struct hk_image_view *vs[2] = {&view0, &view1};
+         const uint8_t rts[2] = {0, 1};
+         setup_consumer_cclear(&cb, &cons_cs, &pass_cons, progs_cons, 2, vs,
+                               rts, W, H);
+      }
+
+      /* Simulate host UPDATE_AFTER_BIND update AFTER record, BEFORE submit! */
+      if (mode == MODE_NEG_UAB_HIT_RT0 ||
+          mode == MODE_NEG_MERGED_CDM_UAB_HIT_RT0) {
+         __atomic_store_n(&uab_set.uab_cs_img_bloom, bloom_ao | bloom0,
+                          __ATOMIC_SEQ_CST);
+      } else {
+         __atomic_store_n(&uab_set.uab_cs_img_bloom, bloom_ao,
+                          __ATOMIC_SEQ_CST);
+      }
+      __atomic_fetch_add(&uab_set.uab_cs_img_gen, 2, __ATOMIC_SEQ_CST);
+
+      if (mode == MODE_NEG_UAB_UNSAFE)
+         __atomic_store_n(&uab_set.uab_cs_img_unsafe, true, __ATOMIC_SEQ_CST);
+      if (mode == MODE_NEG_UAB_ACTIVE_WRITER)
+         __atomic_store_n(&uab_set.uab_cs_img_writers, 1, __ATOMIC_SEQ_CST);
+      if (mode == MODE_NEG_UAB_ALLOC_ID_MISMATCH)
+         __atomic_store_n(&uab_set.alloc_id, 78, __ATOMIC_SEQ_CST);
+      if (mode == MODE_NEG_UAB_ALIAS_FD)
+         __atomic_store_n(&uab_set.has_alias_fd, true, __ATOMIC_SEQ_CST);
+
+      struct vk_command_buffer *vk_cbs[1] = {&cb.vk};
+      hk_cclear_resolve(vk_cbs, 1, true);
+      assert(pass_cons.chosen != NULL && pass_cons.chosen_rts == 0x3);
+
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = vk_cbs,
+      };
+      bool strip[4] = {0}, pet[4] = {0};
+      const unsigned n = hk_queue_select_dead_clear_vdms(
+         &dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, stream_count, strip,
+         pet);
+
+      const bool expect_strip =
+         mode == MODE_POS_DISJOINT_UAB ||
+         mode == MODE_POS_INTERVENING_VDM_DISJOINT ||
+         mode == MODE_POS_MERGED_CDM_NON_UAB_AND_UAB;
+      if (expect_strip) {
+         assert(n == 1);
+         assert(strip[0]);
+         assert(!strip[1]);
+         assert(pet[stream_count - 1]);
+      } else {
+         assert(n == 0);
+         for (unsigned s = 0; s < stream_count; ++s)
+            assert(!strip[s] && !pet[s]);
+      }
+   }
+}
+
 int
 main(void)
 {
    test_sync_strip_leading_and_pre_vdm_clamp();
+   test_sync_strip_preserves_prior_submit_wait_across_cdm_and_tails();
    test_sync_strip_transitive_cdm_ta_split_and_fused_compose();
    test_select_multi_rt_split_consumers_and_post_barrier();
    test_select_cubemap_color_depth_stencil();
    test_select_negative_hazards();
    test_select_z16_rounding_and_subrect_z_elided();
+   test_select_normal_cdm_incomplete_and_exposure_filters();
+   test_general_cdm_unknown_and_waw_hazards();
+   test_select_uab_layout_hidden_dead_clear();
    printf("test-hk-dead-clear-vdm: PASS\n");
    return 0;
 }

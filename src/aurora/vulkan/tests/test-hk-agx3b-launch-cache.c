@@ -1121,6 +1121,282 @@ test_agx3_fs_speclm_and_att_desc_filter(void)
    assert(hk_m5_descriptor_set_may_read_atts(&set, atts_b, 1, shared_bit));
 }
 
+static void
+test_launch_cache_2way_collision_avoidance(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   f.cmd.used_gfx = true;
+   f.cmd.g17p_gfx_caches_used = true;
+
+   /* Find 3 distinct FS (linked, hw_vs) pairs hashing to the exact same slot0. */
+   const struct hk_linked_shader *shared_fs =
+      (const struct hk_linked_shader *)(uintptr_t)0x7f1234001000ULL;
+   const struct hk_shader *vs_a =
+      (const struct hk_shader *)(uintptr_t)0x7f5500000000ULL;
+   const unsigned slot0 = hk_ioto_launch_slot_index(shared_fs, vs_a);
+   const unsigned slot1 = slot0 ^ 1u;
+
+   const struct hk_shader *vs_b = NULL;
+   const struct hk_shader *vs_c = NULL;
+   for (uintptr_t i = 1; i < 8192 && !vs_c; ++i) {
+      const struct hk_shader *cand =
+         (const struct hk_shader *)(uintptr_t)(0x7f5500000000ULL + i * 64ULL);
+      if (hk_ioto_launch_slot_index(shared_fs, cand) == slot0) {
+         if (!vs_b)
+            vs_b = cand;
+         else
+            vs_c = cand;
+      }
+   }
+   assert(vs_b != NULL && vs_c != NULL);
+
+   /* 1st colliding pair picks slot0 (preserving single-shader slot0 compat). */
+   const unsigned rec_a =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_a);
+   assert(rec_a == slot0);
+   gfx->g17p_launch[1][rec_a].linked = shared_fs;
+   gfx->g17p_launch[1][rec_a].hw_vs = vs_a;
+   gfx->g17p_launch[1][rec_a].root_bypass_ok = true;
+   hk_ioto_launch_slot_set_valid(gfx, 1, rec_a, true);
+
+   /* 2nd colliding pair with identical slot0 picks buddy slot1 without evicting A. */
+   const unsigned rec_b =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_b);
+   assert(rec_b == slot1);
+   gfx->g17p_launch[1][rec_b].linked = shared_fs;
+   gfx->g17p_launch[1][rec_b].hw_vs = vs_b;
+   gfx->g17p_launch[1][rec_b].root_bypass_ok = true;
+   hk_ioto_launch_slot_set_valid(gfx, 1, rec_b, true);
+
+   /* Both A and B stay simultaneously valid and discoverable. */
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_a) == slot0);
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_b) == slot1);
+   assert(hk_agx3_fs_root_bypass_ok(gfx, shared_fs, vs_a));
+   assert(hk_agx3_fs_root_bypass_ok(gfx, shared_fs, vs_b));
+
+   /* Re-recording B updates slot1 in place without disturbing A. */
+   assert(hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_b) == slot1);
+   assert(hk_ioto_launch_find_slot(gfx, 1, shared_fs, vs_a) == slot0);
+
+   /* 3rd colliding pair alternates victim between slot0 and slot1 via victim mask. */
+   const unsigned rec_c1 =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   const unsigned rec_c2 =
+      hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   assert((rec_c1 == slot0 && rec_c2 == slot1) ||
+          (rec_c1 == slot1 && rec_c2 == slot0));
+   assert(gfx->g17p_launch_victim_mask[1] == 0);
+
+   /* Leave a victim bit set and verify CB reset clears both masks. */
+   (void)hk_ioto_launch_select_record_slot(gfx, 1, shared_fs, vs_c);
+   assert(gfx->g17p_launch_victim_mask[1] != 0);
+   hk_reset_cmd_buffer_quiesced(&f.cmd, 0, false);
+   assert(gfx->g17p_launch_valid_mask[0] == 0);
+   assert(gfx->g17p_launch_valid_mask[1] == 0);
+   assert(gfx->g17p_launch_victim_mask[0] == 0);
+   assert(gfx->g17p_launch_victim_mask[1] == 0);
+
+   fixture_fini(&f);
+   printf("PASS test_launch_cache_2way_collision_avoidance\n");
+}
+
+static void
+check_delta_vs_full_emit(struct hk_cmd_buffer *cmd, struct hk_shader *vs,
+                         struct hk_linked_shader *linked,
+                         uint64_t expected_va_min)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   const uint32_t cur_before = cmd->ioto.cursor;
+   const uint64_t p_delta = hk_upload_usc_words(cmd, vs, linked);
+   assert(p_delta != 0 && p_delta >= expected_va_min);
+   const uint32_t delta_off = (uint32_t)(p_delta - cmd->ioto.base);
+   const uint32_t delta_len = cmd->ioto.cursor - delta_off;
+   assert(delta_len > 0 && delta_off >= cur_before);
+
+   /* Save delta output, invalidate MRU + prog_cache + history to force a cold
+    * full template emit with identical inputs, then assert byte-for-byte
+    * equality and restore cached state to the delta program. */
+   uint8_t delta_bytes[2048];
+   assert(delta_len <= sizeof(delta_bytes));
+   memcpy(delta_bytes, cmd->ioto.map + delta_off, delta_len);
+
+   struct hk_graphics_ioto_cache_entry saved_cached = *cached;
+   uint32_t saved_prog_gen = gfx->g17p_ioto_prog_cache_gen[0];
+   if (gfx->g17p_ioto_prog_cache)
+      gfx->g17p_ioto_prog_cache_gen[0]++;
+   cached->loader = NULL;
+   cached->loader_program = 0;
+   cached->history_count = 0;
+   const uint64_t p_full = hk_upload_usc_words(cmd, vs, linked);
+   assert(p_full != 0 && p_full != p_delta);
+   const uint32_t full_off = (uint32_t)(p_full - cmd->ioto.base);
+   const uint32_t full_len = cmd->ioto.cursor - full_off;
+   assert(full_len == delta_len);
+   assert(memcmp(delta_bytes, cmd->ioto.map + full_off, delta_len) == 0);
+
+   /* Restore MRU to p_delta (keeping cursor past p_full so p_delta remains a
+    * valid earlier program in the active BO for the next delta test). */
+   *cached = saved_cached;
+   gfx->g17p_ioto_prog_cache_gen[0] = saved_prog_gen;
+}
+
+static void
+test_ioto_same_primary_delta_emit(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   const uint64_t base = UINT64_C(0x1000000000);
+   f.dev.dev.shader_base = base;
+   f.dev.dev.params.num_clusters_total = 1;
+
+   struct agx_va code = {.addr = base + 0x40000, .size_B = 4096};
+   struct agx_va arena = {.addr = base + 0x20000, .size_B = 65536};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &code, .size = code.size_B, .refcnt = 1,
+   };
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena, .size = arena.size_B, .refcnt = 1,
+   };
+   util_dynarray_init(&cmd->large_bos, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = calloc(1, arena.size_B),
+      .base = arena.addr,
+      .capacity = arena.size_B,
+   };
+   cmd->uploader.main.map = calloc(1, 16384);
+   cmd->uploader.main.base = 0x100000;
+   cmd->uploader.main.capacity = 16384;
+   assert(cmd->ioto.map && cmd->uploader.main.map);
+
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &shader_bo;
+   linked.b.entry_offset = 0x280;
+   linked.b.size = 256;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+
+   /* Multi-range VS: root + draw_params + 2 dynamic UBOs so we exercise
+    * single-range, multi-range, all-range, short-hi overflow, and out-of-BO
+    * delta emission paths. */
+   struct hk_shader vs = {0};
+   vs.compiled = true;
+   vs.info.stage = vs.b.info.stage = MESA_SHADER_VERTEX;
+   vs.agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+   vs.info.agx3_uses_root = true;
+   vs.info.agx3_root_uniform = 12;
+   vs.b.info.uses_base_param = true;
+   vs.b.info.agx3_root_uniform_usage_valid = true;
+   vs.b.info.agx3_main_uses_root_uniform = true;
+   vs.b.info.agx3_uniform_dma_count = 2;
+   vs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = vs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 0,
+      .dest = 32,
+      .halfs = 8,
+   };
+   vs.b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = vs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers) +
+                      sizeof(struct hk_buffer_address),
+      .offset_B = 16,
+      .dest = 40,
+      .halfs = 8,
+   };
+
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+   };
+   gfx->root = UINT64_C(0x110000000);
+   gfx->draw_params = UINT64_C(0x120000000);
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x130000000),
+      .size = 256,
+   };
+   desc->root.dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x140000000),
+      .size = 256,
+   };
+
+   /* 0. Initial emit seeds cached->loader & launch record. */
+   const uint64_t p0 = hk_upload_usc_words(cmd, &vs, &linked);
+   assert(p0 != 0 && cached->loader != NULL && cached->loader_program == p0);
+   const unsigned slot = hk_ioto_launch_slot_index(&linked, NULL);
+   assert(hk_ioto_launch_slot_valid(gfx, 0, slot));
+
+   /* 1. Single-range delta (draw_params only). */
+   gfx->draw_params = UINT64_C(0x120000100);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena.addr);
+
+   /* 2. Single-range delta (dynbuf 1 only). */
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x140000200);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena.addr);
+
+   /* 3. Multi-range delta (root + dynbuf 0). */
+   gfx->root = UINT64_C(0x110000400);
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x130000400);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena.addr);
+
+   /* 4. All-range delta (every range changes). */
+   gfx->root = UINT64_C(0x110000800);
+   gfx->draw_params = UINT64_C(0x120000800);
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x130000800);
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x140000800);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena.addr);
+
+   /* 5. Short-hi overflow (>= 128 << 32) on a single changed range must fail
+    * fits_delta and fall back cleanly to a fresh long-reloc loader. */
+   const struct hk_ioto_gfx_loader *short_loader = cached->loader;
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x9000000000);
+   const uint64_t p_hi = hk_upload_usc_words(cmd, &vs, &linked);
+   assert(p_hi != 0 && cached->loader != short_loader);
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x9000000400);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena.addr);
+
+   /* 6. Out-of-arena prev_program (simulates BO growth across draws): delta
+    * emit must fall back to template copy + full apply and match byte-for-byte. */
+   struct agx_va arena2 = {.addr = base + 0x80000, .size_B = 65536};
+   struct agx_bo arena2_bo = {
+      .dev = &f.dev.dev, .va = &arena2, .size = arena2.size_B, .refcnt = 1,
+   };
+   uint8_t *old_map = cmd->ioto.map;
+   cmd->ioto.bo = &arena2_bo;
+   cmd->ioto.base = arena2.addr;
+   cmd->ioto.map = calloc(1, arena2.size_B);
+   cmd->ioto.capacity = arena2.size_B;
+   cmd->ioto.cursor = 0;
+   assert(cmd->ioto.map != NULL);
+   /* cached->loader_program still points into arena1 (< arena2.addr). */
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x140001000);
+   check_delta_vs_full_emit(cmd, &vs, &linked, arena2.addr);
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   free(gfx->g17p_ioto_prog_cache);
+   free(old_map);
+   free(cmd->ioto.map);
+   free(cmd->uploader.main.map);
+   fixture_fini(&f);
+   printf("PASS test_ioto_same_primary_delta_emit\n");
+}
+
 int
 main(void)
 {
@@ -1130,5 +1406,7 @@ main(void)
    test_xfer_draw_early_exit();
    test_g17p_fast_direct_dispatch();
    test_agx3_fs_speclm_and_att_desc_filter();
+   test_launch_cache_2way_collision_avoidance();
+   test_ioto_same_primary_delta_emit();
    return 0;
 }

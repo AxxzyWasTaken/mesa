@@ -2988,6 +2988,962 @@ check_host_qcopy_range_bo_and_cross_queue(void)
    query_test_env_fini(&env);
 }
 
+struct delayed_mock_signal_arg {
+   uint32_t handle;
+   uint64_t point;
+};
+
+static int
+delayed_mock_signal_thread(void *data)
+{
+   const struct delayed_mock_signal_arg *arg = data;
+   struct timespec ts = {0, 20000000L}; /* 20 ms */
+   nanosleep(&ts, NULL);
+   mock_syncobj_set_point(arg->handle, arg->point);
+   return 0;
+}
+
+static VkResult
+mock_sync_wait_many_for_qcopy(struct vk_device *vk_dev, uint32_t wait_count,
+                              const struct vk_sync_wait *waits,
+                              enum vk_sync_wait_flags wait_flags,
+                              uint64_t abs_timeout_ns)
+{
+   (void)vk_dev;
+   uint32_t handles[8];
+   uint64_t points[8];
+   assert(wait_count <= ARRAY_SIZE(handles));
+   for (uint32_t i = 0; i < wait_count; ++i) {
+      const struct vk_drm_syncobj *s = vk_sync_as_drm_syncobj(waits[i].sync);
+      handles[i] = s->syncobj;
+      points[i] = (vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE)
+                     ? waits[i].wait_value
+                     : 0;
+   }
+   unsigned flags = 0;
+   if (!(wait_flags & VK_SYNC_WAIT_ANY))
+      flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+   if (wait_flags & VK_SYNC_WAIT_PENDING)
+      flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+   int ret = drmSyncobjTimelineWait(-1, handles, points, wait_count,
+                                    (int64_t)abs_timeout_ns, flags, NULL);
+   if (ret == 0)
+      return VK_SUCCESS;
+   if (ret == -ETIME)
+      return VK_TIMEOUT;
+   return VK_ERROR_UNKNOWN;
+}
+
+static VkResult
+mock_sync_wait_for_qcopy(struct vk_device *vk_dev, struct vk_sync *sync,
+                         uint64_t wait_value,
+                         enum vk_sync_wait_flags wait_flags,
+                         uint64_t abs_timeout_ns)
+{
+   struct vk_sync_wait w = {
+      .sync = sync,
+      .wait_value = wait_value,
+   };
+   return mock_sync_wait_many_for_qcopy(vk_dev, 1, &w, wait_flags,
+                                        abs_timeout_ns);
+}
+
+static VkResult
+mock_sync_get_value_for_qcopy(struct vk_device *vk_dev, struct vk_sync *sync,
+                              uint64_t *value)
+{
+   (void)vk_dev;
+   const struct vk_drm_syncobj *s = vk_sync_as_drm_syncobj(sync);
+   uint64_t v = 0;
+   if (drmSyncobjQuery(-1, (uint32_t *)&s->syncobj, &v, 1) != 0)
+      return VK_ERROR_UNKNOWN;
+   *value = v;
+   return VK_SUCCESS;
+}
+
+static VkResult
+mock_sync_move_for_qcopy(struct vk_device *vk_dev, struct vk_sync *dst,
+                         struct vk_sync *src)
+{
+   (void)vk_dev;
+   (void)dst;
+   (void)src;
+   return VK_SUCCESS;
+}
+
+/* A device whose private semaphores are signalled by the kernel. */
+static void
+qcopy_kernel_signals_env_init(struct query_test_env *env)
+{
+   reset_mock_syncobj();
+   query_test_env_init(env, AGX_CHIP_G17D);
+   env->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS |
+                                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   env->dev.host_qcopy_enabled = true;
+   env->dev.host_qreset_enabled = true;
+
+   struct vk_sync_type base_type = host_qcopy_test_sync_type;
+   base_type.wait = mock_sync_wait_for_qcopy;
+   base_type.wait_many = mock_sync_wait_many_for_qcopy;
+   base_type.get_value = mock_sync_get_value_for_qcopy;
+   base_type.move = mock_sync_move_for_qcopy;
+   env->pdev.syncobj_base_type = base_type;
+   env->pdev.syncobj_sync_type = base_type;
+   hk_gpu_waits_wrap_type(&env->pdev.syncobj_sync_type,
+                          &env->pdev.syncobj_base_type);
+   assert(hk_gpu_waits_type_is_wrapped(&env->pdev.syncobj_sync_type));
+
+   env->dev.host_qcopy_kernel_signals = true;
+   env->dev.host_qcopy_flush_ready = hk_device_flush_ready_host_qcopies;
+   env->dev.host_qcopy_wait_clock = hk_device_wait_host_qcopy_clock;
+   hk_query_stamps_init(&env->dev);
+   hk_gpu_waits_init(&env->dev);
+}
+
+static void
+qcopy_sem_init(struct query_test_env *env, struct vk_drm_syncobj *sem,
+               uint32_t syncobj, enum vk_sync_flags flags, uint64_t value)
+{
+   *sem = (struct vk_drm_syncobj){
+      .base = {.type = &env->pdev.syncobj_sync_type, .flags = flags},
+      .syncobj = syncobj,
+   };
+   assert(sem->base.type->init(&env->dev.vk, &sem->base, value) == VK_SUCCESS);
+   if (value)
+      vk_sync_note_pending(&sem->base, value, 0);
+}
+
+/* Submit cb, a pure query reset that the host performs, with at most one wait
+ * and any signals, then note the signals pending as vk_queue_submit() does. */
+static void
+qcopy_sync_submit(struct query_test_env *env, struct hk_queue *q,
+                  struct hk_cmd_buffer *cb, struct vk_drm_syncobj *wait,
+                  uint64_t wait_value, uint32_t signal_count,
+                  struct vk_sync_signal *signals)
+{
+   struct vk_command_buffer *cbs[1] = {&cb->vk};
+   struct vk_sync_wait w = {
+      .sync = wait ? &wait->base : NULL,
+      .wait_value = wait_value,
+   };
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .wait_count = wait ? 1 : 0,
+      .waits = &w,
+      .signal_count = signal_count,
+      .signals = signals,
+   };
+   unsigned elided = 0;
+   bool untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env->dev, q, &submit, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   for (uint32_t i = 0; i < signal_count; ++i) {
+      vk_sync_note_pending(signals[i].sync, signals[i].signal_value,
+                           vk_sync_pending_token(signals[i].sync));
+   }
+}
+
+/* Verify kernel-signalled private outputs with host_qcopy:
+ *  1. Private trailing submits stay materialized in the kernel while host_qcopy
+ *     is in flight (host_qcopy_signal_inflight == 0, no cross-queue stall).
+ *  2. Wrapped wait_many (WAIT_ALL and WAIT_ANY) and get_value flush ready FIFO
+ *     host_qcopy jobs without blocking on later unfinished GPU jobs.
+ *  3. Shareable signals stay deferred; while only shareable signals are
+ *     deferred, private waits skip hk_host_qcopy_wait_pending_inputs().
+ *  4. Mixed private+shareable deferred signals set
+ *     host_qcopy_private_signal_inflight so private waits still synchronize.
+ *  5. empty_wait_syncobj prerequisites gate flush without blocking when pending. */
+static void
+check_host_qcopy_kernel_signals(void)
+{
+   struct query_test_env env;
+   qcopy_kernel_signals_env_init(&env);
+
+   struct hk_queue q1;
+   init_worker_test_queue(&env, &q1, 1, 2, 1);
+   q1.sync.exact_prior = true;
+   q1.drm.timeline_value = 10;
+
+   alignas(8) uint64_t ts_slots[4] = {
+      UINT64_C(0x1111111111111111),
+      UINT64_C(0x2222222222222222),
+      UINT64_C(0x3333333333333333),
+      UINT64_C(0x4444444444444444),
+   };
+   alignas(8) uint64_t dst_slots[4] = {
+      UINT64_C(0xaaaaaaaaaaaaaaaa),
+      UINT64_C(0xbbbbbbbbbbbbbbbb),
+      UINT64_C(0xcccccccccccccccc),
+      UINT64_C(0xdddddddddddddddd),
+   };
+   struct agx_bo pool_bo = {0}, dst_bo = {0};
+   p_atomic_set(&pool_bo.refcnt, 16);
+   p_atomic_set(&dst_bo.refcnt, 16);
+
+   struct hk_query_pool ts_pool;
+   memset(&ts_pool, 0, sizeof(ts_pool));
+   ts_pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   ts_pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   ts_pool.vk.query_count = 4;
+   ts_pool.bo = &pool_bo;
+   ts_pool.handle = 91;
+   ts_pool.query_start = 0;
+   ts_pool.query_stride = sizeof(uint64_t);
+   ts_pool.bo_map = ts_slots;
+
+   struct hk_host_qcopy_op op1 = {
+      .pool_bo = &pool_bo,
+      .pool_map = ts_slots,
+      .pool_offset = 0,
+      .pool_stride = sizeof(uint64_t),
+      .pool_handle = 91,
+      .first_query = 0,
+      .query_count = 1,
+      .flags = VK_QUERY_RESULT_64_BIT,
+      .dst_bo = &dst_bo,
+      .dst_map = &dst_slots[0],
+      .dst_stride = sizeof(uint64_t),
+      .dst_va = 0x80000,
+      .dst_size = sizeof(uint64_t),
+   };
+   struct hk_host_qcopy_op op2 = op1;
+   op2.first_query = 1;
+   op2.pool_offset = sizeof(uint64_t);
+   op2.dst_map = &dst_slots[1];
+   op2.dst_va = 0x80008;
+
+   /* Enqueue two host_qcopy jobs with kernel-owned private signals (0 deferred):
+    * job1 at wait_point=10, job2 at wait_point=20. */
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 10, 0, &op1, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 20, 0, &op2, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   assert(p_atomic_read(&env.dev.host_qcopy_op_inflight) == 2);
+   assert(p_atomic_read(&q1.host_qcopy.op_inflight) == 2);
+   assert(p_atomic_read(&env.dev.host_qcopy_signal_inflight) == 0);
+   assert(p_atomic_read(&env.dev.host_qcopy_private_signal_inflight) == 0);
+
+   /* 1. Trailing pure-reset submit on q1 with a private timeline semaphore
+    * must materialize immediately in the kernel (no deferred signal). */
+   struct hk_cmd_buffer *cb_reset = calloc(1, sizeof(*cb_reset));
+   assert(cb_reset);
+   struct hk_cs cs_reset;
+   init_pure_ts_qreset_cmd(cb_reset, &cs_reset, &env.dev, &ts_pool, 3, 1);
+   struct vk_command_buffer *reset_cbs[1] = {&cb_reset->vk};
+   struct vk_drm_syncobj sem_priv = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 50,
+   };
+   struct vk_sync_signal sig_priv = {.sync = &sem_priv.base, .signal_value = 7};
+   struct vk_queue_submit sub_priv = {
+      .command_buffer_count = 1,
+      .command_buffers = reset_cbs,
+      .signal_count = 1,
+      .signals = &sig_priv,
+   };
+   unsigned elided = 0;
+   bool untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &sub_priv, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(elided == 1);
+   assert(p_atomic_read(&env.dev.host_qcopy_signal_inflight) == 0);
+   assert(p_atomic_read(&env.dev.host_qcopy_private_signal_inflight) == 0);
+
+   /* Cross-queue submit waiting on sem_priv must not block in
+    * hk_host_qcopy_wait_pending_inputs() while GPU is still at point 1. */
+   struct vk_sync_wait wait_priv = {.sync = &sem_priv.base, .wait_value = 7};
+   struct vk_queue_submit sub_cross = {.wait_count = 1, .waits = &wait_priv};
+   uint64_t t0 = os_time_get_nano();
+   assert(hk_host_qcopy_wait_pending_inputs(&env.dev, &sub_cross) == VK_SUCCESS);
+   assert((os_time_get_nano() - t0) / 1000000ull < 100);
+
+   /* 2. Advance GPU point to 10 (job1 done, job2 still pending at 20).
+    * Wrapped wait_many (WAIT_ANY + WAIT_ALL) and get_value must flush job1
+    * immediately without blocking on unfinished job2. */
+   mock_syncobj_set_point(q1.drm.syncobj, 10);
+   mock_syncobj_set_point(sem_priv.syncobj, 7);
+
+   struct vk_drm_syncobj sem_unready = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 51,
+   };
+   struct vk_sync_wait any_waits[2] = {
+      {.sync = &sem_unready.base, .wait_value = 1},
+      {.sync = &sem_priv.base, .wait_value = 7},
+   };
+   t0 = os_time_get_nano();
+   assert(env.pdev.syncobj_sync_type.wait_many(
+             &env.dev.vk, 2, any_waits, VK_SYNC_WAIT_ANY,
+             os_time_get_absolute_timeout(2000000000ull)) == VK_SUCCESS);
+   assert((os_time_get_nano() - t0) / 1000000ull < 200);
+   assert(dst_slots[0] == ts_slots[0]);
+   assert(dst_slots[1] == UINT64_C(0xbbbbbbbbbbbbbbbb));
+
+   /* Now advance GPU point to 20 and verify get_value flushes job2. */
+   mock_syncobj_set_point(q1.drm.syncobj, 20);
+   uint64_t queried_val = 0;
+   assert(env.pdev.syncobj_sync_type.get_value(&env.dev.vk, &sem_priv.base,
+                                               &queried_val) == VK_SUCCESS);
+   assert(queried_val == 7);
+   assert(dst_slots[1] == ts_slots[1]);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(p_atomic_read(&env.dev.host_qcopy_op_inflight) == 0);
+
+   /* 3. Shareable trailing signal stays deferred behind an in-flight copy;
+    * while only shareable signals are deferred, private waits do not block. */
+   struct hk_host_qcopy_op op3 = op1;
+   op3.first_query = 2;
+   op3.pool_offset = 2 * sizeof(uint64_t);
+   op3.dst_map = &dst_slots[2];
+   op3.dst_va = 0x80010;
+   q1.drm.timeline_value = 30;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 30, 0, &op3, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+
+   struct vk_drm_syncobj fence_ext = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_SHAREABLE},
+      .syncobj = 52,
+   };
+   struct vk_sync_signal sig_ext = {.sync = &fence_ext.base, .signal_value = 0};
+   struct vk_queue_submit sub_ext = {
+      .command_buffer_count = 1,
+      .command_buffers = reset_cbs,
+      .signal_count = 1,
+      .signals = &sig_ext,
+   };
+   elided = 0;
+   untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &sub_ext, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(p_atomic_read(&env.dev.host_qcopy_signal_inflight) == 1);
+   assert(p_atomic_read(&env.dev.host_qcopy_private_signal_inflight) == 0);
+   assert(drmSyncobjWait(-1, &fence_ext.syncobj, 1, 0, 0, NULL) == -ETIME);
+
+   /* Even an unmaterialized private wait is skipped when
+    * host_qcopy_private_signal_inflight == 0 (no private signal is deferred). */
+   struct vk_drm_syncobj sem_priv_unmat = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_TIMELINE},
+      .syncobj = 53,
+   };
+   struct vk_sync_wait wait_priv_unmat = {
+      .sync = &sem_priv_unmat.base,
+      .wait_value = 9,
+   };
+   struct vk_queue_submit sub_priv_unmat = {
+      .wait_count = 1,
+      .waits = &wait_priv_unmat,
+   };
+   t0 = os_time_get_nano();
+   assert(hk_host_qcopy_wait_pending_inputs(&env.dev, &sub_priv_unmat) ==
+          VK_SUCCESS);
+   assert((os_time_get_nano() - t0) / 1000000ull < 100);
+
+   /* 4. Mixed {private, shareable} deferred submit sets
+    * host_qcopy_private_signal_inflight so private waits do synchronize. */
+   struct vk_drm_syncobj fence_mix_priv = {
+      .base = {.type = &env.pdev.syncobj_sync_type, .flags = 0},
+      .syncobj = 54,
+   };
+   struct vk_drm_syncobj fence_mix_ext = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_SHAREABLE},
+      .syncobj = 55,
+   };
+   struct vk_sync_signal sig_mix[2] = {
+      {.sync = &fence_mix_priv.base, .signal_value = 0},
+      {.sync = &fence_mix_ext.base, .signal_value = 0},
+   };
+   struct vk_queue_submit sub_mix = {
+      .command_buffer_count = 1,
+      .command_buffers = reset_cbs,
+      .signal_count = 2,
+      .signals = sig_mix,
+   };
+   elided = 0;
+   untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q1, &sub_mix, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(p_atomic_read(&env.dev.host_qcopy_signal_inflight) == 2);
+   assert(p_atomic_read(&env.dev.host_qcopy_private_signal_inflight) == 1);
+
+   mock_syncobj_set_point(q1.drm.syncobj, 30);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(dst_slots[2] == ts_slots[2]);
+   assert(drmSyncobjWait(-1, &fence_ext.syncobj, 1, 0, 0, NULL) == 0);
+   assert(drmSyncobjWait(-1, &fence_mix_priv.syncobj, 1, 0, 0, NULL) == 0);
+   assert(drmSyncobjWait(-1, &fence_mix_ext.syncobj, 1, 0, 0, NULL) == 0);
+   assert(p_atomic_read(&env.dev.host_qcopy_op_inflight) == 0);
+   assert(p_atomic_read(&env.dev.host_qcopy_signal_inflight) == 0);
+   assert(p_atomic_read(&env.dev.host_qcopy_private_signal_inflight) == 0);
+
+   /* 5. empty_wait_syncobj prerequisite: gpu done (30), empty_wait pending (5)
+    * must not block flush; once empty_wait reaches 5, flush completes copy. */
+   struct hk_host_qcopy_op op4 = op1;
+   op4.first_query = 2;
+   op4.pool_offset = 2 * sizeof(uint64_t);
+   op4.dst_map = &dst_slots[3];
+   op4.dst_va = 0x80018;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 30, 5, &op4, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   t0 = os_time_get_nano();
+   hk_device_flush_ready_host_qcopies(&env.dev);
+   assert((os_time_get_nano() - t0) / 1000000ull < 100);
+   assert(dst_slots[3] == UINT64_C(0xdddddddddddddddd));
+
+   mock_syncobj_set_point(q1.drm.empty_wait_syncobj, 5);
+   hk_device_flush_ready_host_qcopies(&env.dev);
+   assert(dst_slots[3] == ts_slots[2]);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(p_atomic_read(&env.dev.host_qcopy_op_inflight) == 0);
+
+   /* 6. WAIT_ALL + single wait hook (including timeout=0) flush ready copies. */
+   dst_slots[0] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+   dst_slots[1] = UINT64_C(0xbbbbbbbbbbbbbbbb);
+   q1.drm.timeline_value = 40;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 40, 0, &op1, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   mock_syncobj_set_point(q1.drm.syncobj, 40);
+   struct vk_sync_wait wait_all[1] = {
+      {.sync = &sem_priv.base, .wait_value = 7},
+   };
+   assert(env.pdev.syncobj_sync_type.wait_many(
+             &env.dev.vk, 1, wait_all, VK_SYNC_WAIT_COMPLETE,
+             os_time_get_absolute_timeout(2000000000ull)) == VK_SUCCESS);
+   assert(dst_slots[0] == ts_slots[0]);
+
+   q1.drm.timeline_value = 41;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 41, 0, &op2, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   mock_syncobj_set_point(q1.drm.syncobj, 41);
+   assert(env.pdev.syncobj_sync_type.wait(
+             &env.dev.vk, &sem_priv.base, 7, VK_SYNC_WAIT_COMPLETE, 0) ==
+          VK_SUCCESS);
+   assert(dst_slots[1] == ts_slots[1]);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+
+   /* 7. B2 regression test: host_seq_slot ahead of drmSyncobjQuery with a
+    * higher non_kick_timeline_point must still flush the completed copy. */
+   dst_slots[0] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+   struct hk_host_seq_slot fake_slot = {0};
+   q1.host_seq_slot = &fake_slot;
+   q1.drm.timeline_value = 60;
+   p_atomic_set(&q1.drm.signalled_value, 41);
+   p_atomic_set(&q1.drm.non_kick_timeline_point, 61);
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 60, 0, &op1, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   __atomic_store_n(&fake_slot.signalled_value, 60, __ATOMIC_RELEASE);
+   struct delayed_mock_signal_arg darg_b2 = {.handle = q1.drm.syncobj, .point = 60};
+   thrd_t dthr_b2;
+   assert(thrd_create(&dthr_b2, delayed_mock_signal_thread, &darg_b2) ==
+          thrd_success);
+   /* Flush sees done_gpu=60 from host_seq_slot even though syncobj is still 41
+    * and non_kick_timeline_point=61, so it waits for the worker instead of
+    * returning stale dst_slots[0]. */
+   hk_device_flush_ready_host_qcopies(&env.dev);
+   assert(dst_slots[0] == ts_slots[0]);
+   thrd_join(dthr_b2, NULL);
+   q1.host_seq_slot = NULL;
+   p_atomic_set(&q1.drm.non_kick_timeline_point, 0);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+
+   /* 8. B1 regression test: cross-queue BDA reader after a sticky semaphore
+    * wait must block in hk_host_qcopy_wait_conflicts() until q1's copy finishes. */
+   struct hk_queue q2;
+   init_worker_test_queue(&env, &q2, 3, 4, 1);
+   q2.sync.exact_prior = true;
+   struct hk_device_memory bda_mem = {0};
+   bda_mem.qcopy_bda_queried = true;
+   struct hk_host_qcopy_op op_bda = op1;
+   op_bda.dst_mem = &bda_mem;
+   op_bda.dst_multi_usage = true;
+   dst_slots[0] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+   q1.drm.timeline_value = 70;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 70, 0, &op_bda, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+
+   /* q2 waits on q1's private semaphore in an earlier submit, without any
+    * pipeline barrier in the CB that reads through the address. */
+   struct vk_drm_syncobj sem_q1;
+   qcopy_sem_init(&env, &sem_q1, 57, VK_SYNC_IS_TIMELINE, 0);
+   struct vk_sync_signal sig_q1 = {.sync = &sem_q1.base, .signal_value = 1};
+   qcopy_sync_submit(&env, &q1, cb_reset, NULL, 0, 1, &sig_q1);
+   qcopy_sync_submit(&env, &q2, cb_reset, &sem_q1, 1, 0, NULL);
+
+   struct hk_cmd_buffer *cb_bda = alloc_test_cmdbuf(&env.dev);
+   struct hk_cs cs_bda;
+   init_cdm_cs(&cs_bda);
+   cs_bda.cmd = cb_bda;
+   cs_bda.sync.kind = HK_SYNC_COMPUTE;
+   cs_bda.stats.calls = 1;
+   cs_bda.uses_bda = true;
+   list_addtail(&cs_bda.node, &cb_bda->control_streams);
+
+   struct delayed_mock_signal_arg darg_b1 = {.handle = q1.drm.syncobj, .point = 70};
+   thrd_t dthr_b1;
+   assert(thrd_create(&dthr_b1, delayed_mock_signal_thread, &darg_b1) ==
+          thrd_success);
+   hk_host_qcopy_wait_conflicts(&env.dev, &q2, &cb_bda, 1, NULL, 1);
+   assert(dst_slots[0] == ts_slots[0]);
+   assert(p_atomic_read(&q2.host_qcopy.stats_conflict_bda) == 1);
+   thrd_join(dthr_b1, NULL);
+   free(cb_bda);
+
+   /* 9. Cross-queue shareable signal on q2 after a semaphore wait drains q1's
+    * in-flight host_qcopy before publishing the exported fence. */
+   dst_slots[1] = UINT64_C(0xbbbbbbbbbbbbbbbb);
+   q1.drm.timeline_value = 80;
+   assert(hk_host_qcopy_enqueue_direct(&env.dev, &q1, 80, 0, &op2, 1, 1, 0,
+                                       NULL) == VK_SUCCESS);
+   sig_q1.signal_value = 2;
+   qcopy_sync_submit(&env, &q1, cb_reset, NULL, 0, 1, &sig_q1);
+   qcopy_sync_submit(&env, &q2, cb_reset, &sem_q1, 2, 0, NULL);
+   struct delayed_mock_signal_arg darg_m1 = {.handle = q1.drm.syncobj, .point = 80};
+   thrd_t dthr_m1;
+   assert(thrd_create(&dthr_m1, delayed_mock_signal_thread, &darg_m1) ==
+          thrd_success);
+   struct vk_drm_syncobj fence_q2_ext = {
+      .base = {.type = &env.pdev.syncobj_sync_type,
+               .flags = VK_SYNC_IS_SHAREABLE},
+      .syncobj = 56,
+   };
+   struct vk_sync_signal sig_q2_ext = {
+      .sync = &fence_q2_ext.base,
+      .signal_value = 0,
+   };
+   struct vk_queue_submit sub_q2_ext = {
+      .command_buffer_count = 1,
+      .command_buffers = reset_cbs,
+      .signal_count = 1,
+      .signals = &sig_q2_ext,
+   };
+   elided = 0;
+   untouched = true;
+   assert(hk_queue_try_host_reset_submit(&env.dev, &q2, &sub_q2_ext, &elided,
+                                         &untouched) == VK_SUCCESS);
+   assert(dst_slots[1] == ts_slots[1]);
+   thrd_join(dthr_m1, NULL);
+
+   hk_host_qcopy_worker_finish(&env.dev, &q2);
+   free(cb_reset);
+   hk_host_qcopy_worker_finish(&env.dev, &q1);
+   hk_gpu_waits_finish(&env.dev);
+   hk_query_stamps_finish(&env.dev);
+   query_test_env_fini(&env);
+}
+
+enum { QCOPY_CAUSAL_QUEUES = 4 };
+
+struct qcopy_causal_test {
+   struct query_test_env env;
+   struct hk_queue q[QCOPY_CAUSAL_QUEUES];
+   struct hk_device_memory mem[QCOPY_CAUSAL_QUEUES];
+   struct agx_bo pool_bo, dst_bo;
+   struct hk_query_pool pool;
+   alignas(8) uint64_t ts[QCOPY_CAUSAL_QUEUES + 1];
+   alignas(8) uint64_t dst[QCOPY_CAUSAL_QUEUES];
+   struct hk_cmd_buffer *cb_reset, *cb_bda;
+   struct hk_cs cs_reset, cs_bda;
+};
+
+static void
+qcopy_causal_init(struct qcopy_causal_test *t)
+{
+   memset(t, 0, sizeof(*t));
+   qcopy_kernel_signals_env_init(&t->env);
+   p_atomic_set(&t->pool_bo.refcnt, 64);
+   p_atomic_set(&t->dst_bo.refcnt, 64);
+   for (unsigned i = 0; i < QCOPY_CAUSAL_QUEUES; ++i) {
+      init_worker_test_queue(&t->env, &t->q[i], 1 + 2 * i, 2 + 2 * i, 1);
+      t->q[i].sync.exact_prior = true;
+      t->mem[i].qcopy_bda_queried = true;
+      t->ts[i] = 0x1000 + i;
+   }
+
+   t->pool.vk.base.type = VK_OBJECT_TYPE_QUERY_POOL;
+   t->pool.vk.query_type = VK_QUERY_TYPE_TIMESTAMP;
+   t->pool.vk.query_count = ARRAY_SIZE(t->ts);
+   t->pool.bo = &t->pool_bo;
+   t->pool.handle = 91;
+   t->pool.query_stride = sizeof(uint64_t);
+   t->pool.bo_map = t->ts;
+
+   t->cb_reset = calloc(1, sizeof(*t->cb_reset));
+   assert(t->cb_reset);
+   init_pure_ts_qreset_cmd(t->cb_reset, &t->cs_reset, &t->env.dev, &t->pool,
+                           QCOPY_CAUSAL_QUEUES, 1);
+
+   t->cb_bda = alloc_test_cmdbuf(&t->env.dev);
+   init_cdm_cs(&t->cs_bda);
+   t->cs_bda.cmd = t->cb_bda;
+   t->cs_bda.sync.kind = HK_SYNC_COMPUTE;
+   t->cs_bda.stats.calls = 1;
+   t->cs_bda.uses_bda = true;
+   list_addtail(&t->cs_bda.node, &t->cb_bda->control_streams);
+
+   /* A submit that waits for a copy nothing will complete never returns. */
+   alarm(10);
+}
+
+static void
+qcopy_causal_finish(struct qcopy_causal_test *t)
+{
+   for (unsigned i = 0; i < QCOPY_CAUSAL_QUEUES; ++i) {
+      mock_syncobj_set_point(t->q[i].drm.syncobj, 1000);
+      hk_host_qcopy_worker_wait_idle(&t->env.dev, &t->q[i]);
+      hk_host_qcopy_worker_finish(&t->env.dev, &t->q[i]);
+   }
+   assert(p_atomic_read(&t->env.dev.host_qcopy_op_inflight) == 0);
+   alarm(0);
+   free(t->cb_reset);
+   free(t->cb_bda);
+   hk_gpu_waits_finish(&t->env.dev);
+   hk_query_stamps_finish(&t->env.dev);
+   query_test_env_fini(&t->env);
+}
+
+/* A copy on queue i into its own slab, once the queue's GPU work reaches
+ * point. */
+static void
+qcopy_causal_copy(struct qcopy_causal_test *t, unsigned i, uint64_t point)
+{
+   const struct hk_host_qcopy_op op = {
+      .pool_bo = &t->pool_bo,
+      .pool_map = t->ts,
+      .pool_offset = i * sizeof(uint64_t),
+      .pool_stride = sizeof(uint64_t),
+      .pool_handle = t->pool.handle,
+      .first_query = i,
+      .query_count = 1,
+      .flags = VK_QUERY_RESULT_64_BIT,
+      .dst_bo = &t->dst_bo,
+      .dst_mem = &t->mem[i],
+      .dst_multi_usage = true,
+      .dst_map = &t->dst[i],
+      .dst_stride = sizeof(uint64_t),
+      .dst_va = 0x80000 + i * sizeof(uint64_t),
+      .dst_size = sizeof(uint64_t),
+   };
+   t->dst[i] = 0;
+   t->q[i].drm.timeline_value = point;
+   assert(hk_host_qcopy_enqueue_direct(&t->env.dev, &t->q[i], point, 0, &op, 1,
+                                       t->env.dev.qcopy_alias_gen, 0,
+                                       NULL) == VK_SUCCESS);
+}
+
+static void
+qcopy_causal_signal(struct qcopy_causal_test *t, unsigned i,
+                    struct vk_drm_syncobj *wait, uint64_t wait_value,
+                    struct vk_drm_syncobj *sem, uint64_t value)
+{
+   struct vk_sync_signal sig = {.sync = &sem->base, .signal_value = value};
+   qcopy_sync_submit(&t->env, &t->q[i], t->cb_reset, wait, wait_value, 1, &sig);
+}
+
+static void
+qcopy_causal_bda_read(struct qcopy_causal_test *t, unsigned i)
+{
+   hk_host_qcopy_wait_conflicts(&t->env.dev, &t->q[i], &t->cb_bda, 1, NULL, 1);
+}
+
+static bool
+qcopy_causal_in_flight(struct qcopy_causal_test *t, unsigned i)
+{
+   return p_atomic_read(&t->q[i].host_qcopy.op_inflight) == 1 && t->dst[i] == 0;
+}
+
+/* Copies on q1 that q2 does not depend on must not hold up a submission to
+ * q2, because the work of q1 can be waiting for what that submission signals
+ * (timeline wait-before-signal). The GPU point of q1's copy is never reached
+ * here until the test ends. */
+static void
+check_host_qcopy_unrelated_waits(void)
+{
+   struct qcopy_causal_test t;
+   struct vk_drm_syncobj x, t1, shared_t, fence, s0;
+
+   /* Shareable signals, with the wait in an earlier submit or the same one. */
+   qcopy_causal_init(&t);
+   qcopy_sem_init(&t.env, &x, 40, VK_SYNC_IS_TIMELINE, 1);
+   qcopy_sem_init(&t.env, &t1, 41, VK_SYNC_IS_TIMELINE, 0);
+   qcopy_sem_init(&t.env, &shared_t, 42,
+                  VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 0);
+   qcopy_sem_init(&t.env, &fence, 43, VK_SYNC_IS_SHAREABLE, 0);
+   qcopy_causal_copy(&t, 1, 10);
+
+   qcopy_sync_submit(&t.env, &t.q[2], t.cb_reset, &x, 1, 0, NULL);
+   struct vk_sync_signal sigs[2] = {
+      {.sync = &t1.base, .signal_value = 1},
+      {.sync = &fence.base},
+   };
+   qcopy_sync_submit(&t.env, &t.q[2], t.cb_reset, NULL, 0, 2, sigs);
+   qcopy_sync_submit(&t.env, &t.q[2], t.cb_reset, &x, 1, 2, sigs);
+   qcopy_causal_signal(&t, 2, NULL, 0, &shared_t, 1);
+   assert(qcopy_causal_in_flight(&t, 1));
+
+   /* A shader reading through an address. */
+   qcopy_causal_bda_read(&t, 2);
+   assert(qcopy_causal_in_flight(&t, 1));
+   assert(t.q[2].host_qcopy.stats_conflict_bda == 0);
+   assert(!t.mem[1].qcopy_gpu_conflict_demoted);
+   qcopy_causal_finish(&t);
+   assert(t.dst[1] == t.ts[1]);
+
+   /* q2 depends on a copy of q0 that is younger than the one of q1: it waits
+    * for that one only. */
+   for (unsigned bda = 0; bda < 2; ++bda) {
+      qcopy_causal_init(&t);
+      qcopy_sem_init(&t.env, &s0, 40, VK_SYNC_IS_TIMELINE, 0);
+      qcopy_sem_init(&t.env, &fence, 43, VK_SYNC_IS_SHAREABLE, 0);
+      qcopy_causal_copy(&t, 1, 10);
+      qcopy_causal_copy(&t, 0, 10);
+      qcopy_causal_signal(&t, 0, NULL, 0, &s0, 1);
+      qcopy_sync_submit(&t.env, &t.q[2], t.cb_reset, &s0, 1, 0, NULL);
+
+      struct delayed_mock_signal_arg arg = {t.q[0].drm.syncobj, 10};
+      thrd_t thread;
+      assert(thrd_create(&thread, delayed_mock_signal_thread, &arg) ==
+             thrd_success);
+      if (bda)
+         qcopy_causal_bda_read(&t, 2);
+      else
+         qcopy_causal_signal(&t, 2, NULL, 0, &fence, 0);
+      assert(t.dst[0] == t.ts[0]);
+      assert(qcopy_causal_in_flight(&t, 1));
+      assert(!t.mem[1].qcopy_gpu_conflict_demoted);
+      assert(t.q[2].host_qcopy.stats_conflict_bda == bda);
+      thrd_join(thread, NULL);
+      qcopy_causal_finish(&t);
+   }
+}
+
+/* A dependency through a queue without copies of its own still holds. */
+static void
+check_host_qcopy_transitive_waits(void)
+{
+   struct qcopy_causal_test t;
+   struct vk_drm_syncobj s0, s1, fence;
+
+   for (unsigned bda = 0; bda < 2; ++bda) {
+      qcopy_causal_init(&t);
+      qcopy_sem_init(&t.env, &s0, 40, VK_SYNC_IS_TIMELINE, 0);
+      qcopy_sem_init(&t.env, &s1, 41, VK_SYNC_IS_TIMELINE, 0);
+      qcopy_sem_init(&t.env, &fence, 43, VK_SYNC_IS_SHAREABLE, 0);
+      qcopy_causal_copy(&t, 1, 10);
+      qcopy_causal_copy(&t, 0, 10);
+      qcopy_causal_signal(&t, 0, NULL, 0, &s0, 1);
+      qcopy_causal_signal(&t, 3, &s0, 1, &s1, 1);
+      qcopy_sync_submit(&t.env, &t.q[2], t.cb_reset, &s1, 1, 0, NULL);
+
+      struct delayed_mock_signal_arg arg = {t.q[0].drm.syncobj, 10};
+      thrd_t thread;
+      assert(thrd_create(&thread, delayed_mock_signal_thread, &arg) ==
+             thrd_success);
+      if (bda)
+         qcopy_causal_bda_read(&t, 2);
+      else
+         qcopy_causal_signal(&t, 2, NULL, 0, &fence, 0);
+      assert(t.dst[0] == t.ts[0]);
+      assert(qcopy_causal_in_flight(&t, 1));
+      thrd_join(thread, NULL);
+      qcopy_causal_finish(&t);
+   }
+}
+
+/* The copies of queues 0 and 1 a wait depends on, as a bit mask. */
+static unsigned
+qcopy_causal_deps(struct qcopy_causal_test *t, struct vk_drm_syncobj *sem,
+                  uint64_t value)
+{
+   const struct vk_sync_wait wait = {.sync = &sem->base, .wait_value = value};
+   struct hk_qcopy_clock clock = {0};
+   hk_gpu_waits_collect_qcopies(&t->env.dev, 1, &wait, &clock);
+   unsigned mask = 0;
+   for (unsigned i = 0; i < QCOPY_CAUSAL_QUEUES; ++i) {
+      if (clock.seq[t->q[i].host_qcopy.clock_slot])
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
+}
+
+static int
+mock_provider_transfer(struct util_sync_provider *p, uint32_t dst_handle,
+                       uint64_t dst_point, uint32_t src_handle,
+                       uint64_t src_point, uint32_t flags)
+{
+   (void)p;
+   return drmSyncobjTransfer(-1, dst_handle, dst_point, src_handle, src_point,
+                             flags);
+}
+
+/* How the dependency follows a payload. */
+static void
+check_host_qcopy_payload_clocks(void)
+{
+   struct qcopy_causal_test t;
+   struct vk_drm_syncobj tl, bin, tmp, copy, many[40];
+
+   qcopy_causal_init(&t);
+   const struct vk_sync_type *type = &t.env.pdev.syncobj_sync_type;
+   struct vk_device *vk = &t.env.dev.vk;
+   qcopy_causal_copy(&t, 0, 10);
+   qcopy_causal_copy(&t, 1, 10);
+
+   /* A timeline wait takes the signals up to the one that satisfies it. */
+   qcopy_sem_init(&t.env, &tl, 40, VK_SYNC_IS_TIMELINE, 3);
+   qcopy_causal_signal(&t, 3, NULL, 0, &tl, 4);
+   qcopy_causal_signal(&t, 0, NULL, 0, &tl, 6);
+   qcopy_causal_signal(&t, 0, NULL, 0, &tl, 7);
+   qcopy_causal_signal(&t, 1, NULL, 0, &tl, 9);
+   assert(qcopy_causal_deps(&t, &tl, 0) == 0);
+   assert(qcopy_causal_deps(&t, &tl, 3) == 0);
+   assert(qcopy_causal_deps(&t, &tl, 4) == 0);
+   assert(qcopy_causal_deps(&t, &tl, 5) == 0x1);
+   assert(qcopy_causal_deps(&t, &tl, 7) == 0x1);
+   assert(qcopy_causal_deps(&t, &tl, 8) == 0x3);
+   assert(qcopy_causal_deps(&t, &tl, 9) == 0x3);
+   /* The second signal of queue 0 adds nothing. */
+   assert(t.env.dev.gpu_waits.qcopy.count == 2);
+
+   /* A host signal below a pending one satisfies the waits up to it. */
+   qcopy_sem_init(&t.env, &tl, 41, VK_SYNC_IS_TIMELINE, 0);
+   assert(t.env.dev.gpu_waits.qcopy.count == 0);
+   qcopy_causal_signal(&t, 1, NULL, 0, &tl, 9);
+   assert(qcopy_causal_deps(&t, &tl, 5) == 0x2);
+   assert(type->signal(vk, &tl.base, 5) == VK_SUCCESS);
+   assert(qcopy_causal_deps(&t, &tl, 5) == 0);
+   assert(qcopy_causal_deps(&t, &tl, 6) == 0x2);
+
+   /* An out-of-order lower GPU signal (without copies) also advances the floor
+    * of a previously submitted higher signal, so waiting on the lower point
+    * never inherits the higher signal's unrelated copy. */
+   struct vk_drm_syncobj ooo_tl;
+   qcopy_sem_init(&t.env, &ooo_tl, 47, VK_SYNC_IS_TIMELINE, 0);
+   qcopy_causal_signal(&t, 1, NULL, 0, &ooo_tl, 10);
+   assert(qcopy_causal_deps(&t, &ooo_tl, 5) == 0x2);
+   qcopy_causal_signal(&t, 3, NULL, 0, &ooo_tl, 5);
+   assert(qcopy_causal_deps(&t, &ooo_tl, 5) == 0);
+   assert(qcopy_causal_deps(&t, &ooo_tl, 6) == 0x2);
+
+   /* A concurrent higher timeline signal submitted before pending_value is
+    * updated still picks up the lower live entry as its floor. */
+   struct vk_drm_syncobj conc_tl;
+   qcopy_sem_init(&t.env, &conc_tl, 48, VK_SYNC_IS_TIMELINE, 0);
+   struct hk_qcopy_clock c0 = {0}, c1 = {0};
+   c0.seq[t.q[0].host_qcopy.clock_slot] = t.q[0].host_qcopy.op_seq;
+   c1.seq[t.q[1].host_qcopy.clock_slot] = t.q[1].host_qcopy.op_seq;
+   const struct vk_sync_signal csig5 = {.sync = &conc_tl.base, .signal_value = 5};
+   const struct vk_sync_signal csig10 = {.sync = &conc_tl.base, .signal_value = 10};
+   hk_gpu_waits_stamp_qcopies(&t.env.dev, 1, &csig5, &c0);
+   hk_gpu_waits_stamp_qcopies(&t.env.dev, 1, &csig10, &c1);
+   assert(qcopy_causal_deps(&t, &conc_tl, 5) == 0x1);
+   assert(qcopy_causal_deps(&t, &conc_tl, 6) == 0x3);
+
+   /* A host-deferred (mixed shareable) signal on q0 (which has an in-flight
+    * copy so signals defer to the host worker) drops any stale binary entry
+    * and raises the floor of a higher pending timeline entry without inheriting
+    * unrelated copies. */
+   struct vk_drm_syncobj def_bin, def_tl, def_fence;
+   qcopy_sem_init(&t.env, &def_bin, 49, 0, 0);
+   qcopy_sem_init(&t.env, &def_tl, 50, VK_SYNC_IS_TIMELINE, 0);
+   qcopy_sem_init(&t.env, &def_fence, 51, VK_SYNC_IS_SHAREABLE, 0);
+   qcopy_causal_signal(&t, 1, NULL, 0, &def_bin, 0);
+   qcopy_causal_signal(&t, 1, NULL, 0, &def_tl, 10);
+   assert(qcopy_causal_deps(&t, &def_bin, 0) == 0x2);
+   assert(qcopy_causal_deps(&t, &def_tl, 5) == 0x2);
+   struct vk_sync_signal def_sigs[3] = {
+      {.sync = &def_bin.base},
+      {.sync = &def_tl.base, .signal_value = 5},
+      {.sync = &def_fence.base},
+   };
+   qcopy_sync_submit(&t.env, &t.q[0], t.cb_reset, NULL, 0, 3, def_sigs);
+   assert(p_atomic_read(&t.env.dev.host_qcopy_signal_inflight) > 0);
+   assert(qcopy_causal_deps(&t, &def_bin, 0) == 0);
+   assert(qcopy_causal_deps(&t, &def_tl, 5) == 0);
+   assert(qcopy_causal_deps(&t, &def_tl, 6) == 0x2);
+
+   /* A binary payload carries its last signal only, moves with it, and loses
+    * it when reset. */
+   qcopy_sem_init(&t.env, &bin, 42, 0, 0);
+   qcopy_sem_init(&t.env, &tmp, 43, 0, 0);
+   qcopy_causal_signal(&t, 0, NULL, 0, &bin, 0);
+   qcopy_causal_signal(&t, 1, NULL, 0, &bin, 0);
+   assert(qcopy_causal_deps(&t, &bin, 0) == 0x2);
+   assert(type->move(vk, &tmp.base, &bin.base) == VK_SUCCESS);
+   assert(qcopy_causal_deps(&t, &bin, 0) == 0);
+   assert(qcopy_causal_deps(&t, &tmp, 0) == 0x2);
+
+   /* A copied payload depends on what the source did. */
+   struct util_sync_provider provider = {.transfer = mock_provider_transfer};
+   const struct vk_sync_type *types[] = {type, NULL};
+   vk->sync = &provider;
+   vk->physical->supported_sync_types = types;
+   qcopy_sem_init(&t.env, &copy, 44, 0, 0);
+   const struct vk_sync_wait from = {.sync = &tmp.base};
+   const struct vk_sync_signal to = {.sync = &copy.base};
+   assert(hk_gpu_waits_copy_sync_payloads(vk, 1, &from, 1, &to) == VK_SUCCESS);
+   assert(qcopy_causal_deps(&t, &copy, 0) == 0x2);
+   assert(type->reset(vk, &copy.base) == VK_SUCCESS);
+   assert(qcopy_causal_deps(&t, &copy, 0) == 0);
+
+   /* Copying a private payload with a live copy into a shareable output drains
+    * only that causal copy (q0) and leaves unrelated copies (q1) in flight. */
+   struct vk_drm_syncobj priv_q0, shared_out;
+   qcopy_sem_init(&t.env, &priv_q0, 52, 0, 0);
+   qcopy_sem_init(&t.env, &shared_out, 53, VK_SYNC_IS_SHAREABLE, 0);
+   qcopy_causal_signal(&t, 0, NULL, 0, &priv_q0, 0);
+   struct delayed_mock_signal_arg copy_arg = {t.q[0].drm.syncobj, 10};
+   thrd_t copy_thr;
+   assert(thrd_create(&copy_thr, delayed_mock_signal_thread, &copy_arg) ==
+          thrd_success);
+   const struct vk_sync_wait copy_from = {.sync = &priv_q0.base};
+   const struct vk_sync_signal copy_to = {.sync = &shared_out.base};
+   assert(hk_gpu_waits_copy_sync_payloads(vk, 1, &copy_from, 1, &copy_to) ==
+          VK_SUCCESS);
+   assert(t.dst[0] == t.ts[0]);
+   assert(qcopy_causal_in_flight(&t, 1));
+   assert(qcopy_causal_deps(&t, &shared_out, 0) == 0);
+   thrd_join(copy_thr, NULL);
+   hk_host_qcopy_worker_wait_idle(&t.env.dev, &t.q[0]);
+   assert(p_atomic_read(&t.env.dev.host_qcopy_signal_inflight) == 0);
+   /* Re-arm q0 with a fresh copy for the remaining pruning/OOM subtests. */
+   qcopy_causal_copy(&t, 0, 20);
+
+   /* Any number of payloads is exact. */
+   for (unsigned i = 0; i < ARRAY_SIZE(many); ++i) {
+      qcopy_sem_init(&t.env, &many[i], 45, 0, 0);
+      qcopy_causal_signal(&t, i & 1, NULL, 0, &many[i], 0);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(many); ++i)
+      assert(qcopy_causal_deps(&t, &many[i], 0) == BITFIELD_BIT(i & 1));
+
+   /* Once a copy has finished its entries make room for others. Without
+    * memory for one, waits depend on more instead of on too little. */
+   mock_syncobj_set_point(t.q[0].drm.syncobj, 20);
+   hk_host_qcopy_worker_wait_idle(&t.env.dev, &t.q[0]);
+   const uint32_t capacity = t.env.dev.gpu_waits.qcopy.capacity;
+   struct vk_drm_syncobj *more = calloc(capacity + 1, sizeof(*more));
+   assert(more);
+   for (unsigned i = 0; i < capacity; ++i) {
+      qcopy_sem_init(&t.env, &more[i], 46, 0, 0);
+      if (t.env.dev.gpu_waits.qcopy.count == capacity)
+         fail_realloc = 1;
+      qcopy_causal_signal(&t, 1, NULL, 0, &more[i], 0);
+   }
+   assert(fail_realloc == 0);
+   assert(t.env.dev.gpu_waits.qcopy.capacity == capacity);
+   assert(t.env.dev.gpu_waits.qcopy.has_lost);
+   for (unsigned i = 0; i < capacity; ++i)
+      assert(qcopy_causal_deps(&t, &more[i], 0) == 0x2);
+   free(more);
+   qcopy_causal_finish(&t);
+}
+
 /* Regression test for dEQP-VK.pipeline.monolithic.timestamp.misc_tests.reset_query_before_copy:
  * vkCmdResetQueryPool -> vkCmdWriteTimestamp(TOP_OF_PIPE) -> vkCmdResetQueryPool
  * -> vkCmdCopyQueryPoolResults(64_BIT | WITH_AVAILABILITY_BIT).
@@ -6997,6 +7953,10 @@ main(int argc, char **argv)
    check_pre_gfx_rotated_order();
    check_host_qcopy();
    check_host_qcopy_worker_lifecycle_and_nonblocking();
+   check_host_qcopy_kernel_signals();
+   check_host_qcopy_unrelated_waits();
+   check_host_qcopy_transitive_waits();
+   check_host_qcopy_payload_clocks();
    check_host_qcopy_wait_bit_and_loss();
    check_host_qcopy_hung_gpu_shutdown();
    check_host_qcopy_range_bo_and_cross_queue();
@@ -7111,9 +8071,24 @@ main(int argc, char **argv)
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       buf.va_bind_tracked = true;
 
+      buf.vk.usage |=
+         VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+         VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
       buf.vk.usage |= VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       buf.vk.usage &= ~VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT;
       assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
 
       mem.has_image_binding = true;

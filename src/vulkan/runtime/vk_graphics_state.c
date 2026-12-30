@@ -2510,14 +2510,16 @@ static ALWAYS_INLINE void
 vk_dynamic_graphics_state_copy_overlap(
    struct vk_dynamic_graphics_state *dst,
    const struct vk_dynamic_graphics_state *src,
+   const BITSET_WORD *src_mask,
    const BITSET_WORD *dst_set,
-   const bool all_in_dst)
+   const bool all_in_dst,
+   BITSET_WORD *changed_out)
 {
    BITSET_DECLARE(changed, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
    BITSET_ZERO(changed);
 
 #define IS_SET_IN_SRC(STATE) \
-   BITSET_TEST(src->set, MESA_VK_DYNAMIC_##STATE)
+   BITSET_TEST(src_mask, MESA_VK_DYNAMIC_##STATE)
 
 #define MISSING_IN_DST(STATE) \
    (!all_in_dst && !BITSET_TEST(dst_set, MESA_VK_DYNAMIC_##STATE))
@@ -2555,7 +2557,7 @@ vk_dynamic_graphics_state_copy_overlap(
                  MESA_VK_DYNAMIC_RP_ATTACHMENTS < MESA_VK_DYNAMIC_CB_BLEND_ADVANCED,
                  "dynamic graphics state enum group ranges changed");
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_VI,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_VI,
                          MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE)) {
       if (IS_SET_IN_SRC(VI)) {
          assert(dst->vi != NULL);
@@ -2605,7 +2607,7 @@ vk_dynamic_graphics_state_copy_overlap(
       COPY_IF_SET(VI_BINDINGS_VALID, vi_bindings_valid);
 
       if (IS_SET_IN_SRC(VI_BINDING_STRIDES)) {
-         assert(IS_SET_IN_SRC(VI_BINDINGS_VALID));
+         assert(BITSET_TEST(src->set, MESA_VK_DYNAMIC_VI_BINDINGS_VALID));
          if (src->vi_bindings_valid) {
             if (MISSING_IN_DST(VI_BINDING_STRIDES)) {
                u_foreach_bit(a, src->vi_bindings_valid)
@@ -2629,24 +2631,24 @@ vk_dynamic_graphics_state_copy_overlap(
       COPY_IF_SET(IA_PRIMITIVE_RESTART_ENABLE, ia.primitive_restart_enable);
    }
 
-   if (unlikely(BITSET_TEST_RANGE(src->set,
+   if (unlikely(BITSET_TEST_RANGE(src_mask,
                                   MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS,
                                   MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN))) {
       COPY_IF_SET(TS_PATCH_CONTROL_POINTS, ts.patch_control_points);
       COPY_IF_SET(TS_DOMAIN_ORIGIN, ts.domain_origin);
    }
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT,
                          MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE)) {
       COPY_IF_SET(VP_VIEWPORT_COUNT, vp.viewport_count);
       if (IS_SET_IN_SRC(VP_VIEWPORTS)) {
-         assert(IS_SET_IN_SRC(VP_VIEWPORT_COUNT));
+         assert(BITSET_TEST(src->set, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT));
          COPY_ARRAY(VP_VIEWPORTS, vp.viewports, src->vp.viewport_count);
       }
 
       COPY_IF_SET(VP_SCISSOR_COUNT, vp.scissor_count);
       if (IS_SET_IN_SRC(VP_SCISSORS)) {
-         assert(IS_SET_IN_SRC(VP_SCISSOR_COUNT));
+         assert(BITSET_TEST(src->set, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT));
          COPY_ARRAY(VP_SCISSORS, vp.scissors, src->vp.scissor_count);
       }
 
@@ -2670,18 +2672,18 @@ vk_dynamic_graphics_state_copy_overlap(
       }
    }
 
-   if (unlikely(BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_DR_RECTANGLES,
+   if (unlikely(BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_DR_RECTANGLES,
                                   MESA_VK_DYNAMIC_DR_ENABLE))) {
       COPY_IF_SET(DR_ENABLE, dr.enable);
       COPY_IF_SET(DR_MODE, dr.mode);
       COPY_IF_SET(DR_RECTANGLE_COUNT, dr.rectangle_count);
       if (IS_SET_IN_SRC(DR_RECTANGLES)) {
-         assert(IS_SET_IN_SRC(DR_RECTANGLE_COUNT));
+         assert(BITSET_TEST(src->set, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT));
          COPY_ARRAY(DR_RECTANGLES, dr.rectangles, src->dr.rectangle_count);
       }
    }
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE,
                          MESA_VK_DYNAMIC_FSR)) {
       COPY_IF_SET(RS_RASTERIZER_DISCARD_ENABLE, rs.rasterizer_discard_enable);
       COPY_IF_SET(RS_DEPTH_CLAMP_ENABLE, rs.depth_clamp_enable);
@@ -2690,7 +2692,7 @@ vk_dynamic_graphics_state_copy_overlap(
       COPY_IF_SET(RS_CULL_MODE, rs.cull_mode);
       COPY_IF_SET(RS_FRONT_FACE, rs.front_face);
 
-      if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE,
+      if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE,
                             MESA_VK_DYNAMIC_FSR)) {
          COPY_IF_SET(RS_CONSERVATIVE_MODE, rs.conservative_mode);
          COPY_IF_SET(RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE,
@@ -2752,7 +2754,7 @@ vk_dynamic_graphics_state_copy_overlap(
       }
    }
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES,
                          MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
       COPY_IF_SET(MS_RASTERIZATION_SAMPLES, ms.rasterization_samples);
       COPY_IF_SET(MS_SAMPLE_MASK, ms.sample_mask);
@@ -2792,7 +2794,7 @@ vk_dynamic_graphics_state_copy_overlap(
       }
    }
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE,
                          MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE)) {
       COPY_IF_SET(DS_DEPTH_TEST_ENABLE, ds.depth.test_enable);
       COPY_IF_SET(DS_DEPTH_WRITE_ENABLE, ds.depth.write_enable);
@@ -2865,7 +2867,7 @@ vk_dynamic_graphics_state_copy_overlap(
       }
    }
 
-   if (BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE,
+   if (BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE,
                          MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS)) {
       COPY_IF_SET(CB_LOGIC_OP_ENABLE, cb.logic_op_enable);
       COPY_IF_SET(CB_LOGIC_OP, cb.logic_op);
@@ -2894,7 +2896,7 @@ vk_dynamic_graphics_state_copy_overlap(
       }
       if (IS_SET_IN_SRC(CB_BLEND_EQUATIONS) && att_count) {
          const bool preserve_adv_op =
-            !IS_SET_IN_SRC(CB_BLEND_ADVANCED) &&
+            !BITSET_TEST(src->set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED) &&
             BITSET_TEST(dst_set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
          if (MISSING_IN_DST(CB_BLEND_EQUATIONS)) {
             for (uint32_t a = 0; a < att_count; a++) {
@@ -2967,7 +2969,7 @@ vk_dynamic_graphics_state_copy_overlap(
          COPY_ARRAY(CB_BLEND_CONSTANTS, cb.blend_constants, 4);
    }
 
-   if (unlikely(BITSET_TEST_RANGE(src->set, MESA_VK_DYNAMIC_RP_ATTACHMENTS,
+   if (unlikely(BITSET_TEST_RANGE(src_mask, MESA_VK_DYNAMIC_RP_ATTACHMENTS,
                                   MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))) {
       if (IS_SET_IN_SRC(CB_BLEND_ADVANCED) && src->cb.attachment_count) {
          if (MISSING_IN_DST(CB_BLEND_ADVANCED)) {
@@ -3050,6 +3052,8 @@ vk_dynamic_graphics_state_copy_overlap(
 
    for (uint32_t w = 0; w < ARRAY_SIZE(dst->dirty); w++) {
       any_changed |= changed[w];
+      if (changed_out)
+         changed_out[w] = changed[w];
       if (all_in_dst) {
          dst->dirty[w] |= changed[w];
       } else {
@@ -3065,6 +3069,52 @@ vk_dynamic_graphics_state_copy_overlap(
    }
    if (any_changed)
       dst->generation++;
+}
+
+void
+vk_dynamic_graphics_state_copy_record_diff(
+   struct vk_dynamic_graphics_state *dst,
+   const struct vk_dynamic_graphics_state *src,
+   BITSET_WORD *diff_out)
+{
+   vk_dynamic_graphics_state_copy_overlap(dst, src, src->set, dst->set, true,
+                                          diff_out);
+
+   /* Count-dependent array states must be re-checked whenever their count
+    * changed between prev and next, because prev may have left trailing array
+    * slots untouched from an earlier pipeline. */
+   if (BITSET_TEST(diff_out, MESA_VK_DYNAMIC_VI_BINDINGS_VALID) &&
+       BITSET_TEST(src->set, MESA_VK_DYNAMIC_VI_BINDING_STRIDES))
+      BITSET_SET(diff_out, MESA_VK_DYNAMIC_VI_BINDING_STRIDES);
+   if (BITSET_TEST(diff_out, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) &&
+       BITSET_TEST(src->set, MESA_VK_DYNAMIC_VP_VIEWPORTS))
+      BITSET_SET(diff_out, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   if (BITSET_TEST(diff_out, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) &&
+       BITSET_TEST(src->set, MESA_VK_DYNAMIC_VP_SCISSORS))
+      BITSET_SET(diff_out, MESA_VK_DYNAMIC_VP_SCISSORS);
+   if (BITSET_TEST(diff_out, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT) &&
+       BITSET_TEST(src->set, MESA_VK_DYNAMIC_DR_RECTANGLES))
+      BITSET_SET(diff_out, MESA_VK_DYNAMIC_DR_RECTANGLES);
+   if (BITSET_TEST(diff_out, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT)) {
+      if (BITSET_TEST(src->set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES))
+         BITSET_SET(diff_out, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+      if (BITSET_TEST(src->set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS))
+         BITSET_SET(diff_out, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+      if (BITSET_TEST(src->set, MESA_VK_DYNAMIC_CB_WRITE_MASKS))
+         BITSET_SET(diff_out, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
+      if (BITSET_TEST(src->set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED))
+         BITSET_SET(diff_out, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
+   }
+}
+
+void
+vk_dynamic_graphics_state_copy_masked(
+   struct vk_dynamic_graphics_state *dst,
+   const struct vk_dynamic_graphics_state *src,
+   const BITSET_WORD *src_mask)
+{
+   vk_dynamic_graphics_state_copy_overlap(dst, src, src_mask, dst->set, true,
+                                          NULL);
 }
 
 void
@@ -3095,9 +3145,11 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
    }
 
    if (likely(!new_in_dst))
-      vk_dynamic_graphics_state_copy_overlap(dst, src, dst_set, true);
+      vk_dynamic_graphics_state_copy_overlap(dst, src, src->set, dst_set, true,
+                                             NULL);
    else
-      vk_dynamic_graphics_state_copy_overlap(dst, src, dst_set, false);
+      vk_dynamic_graphics_state_copy_overlap(dst, src, src->set, dst_set, false,
+                                             NULL);
 }
 
 void

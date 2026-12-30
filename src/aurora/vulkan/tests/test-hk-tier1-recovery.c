@@ -2217,6 +2217,428 @@ idle_resumes_cold_recovery(void)
    end_run();
 }
 
+/* Promoted HOT recovered shaders must use at most one reopt.queue worker at a
+ * time so a burst of active recovered shaders cannot saturate every reopt
+ * worker alongside recover_queue, while still draining sequentially through
+ * that single slot without losing wakeups. */
+static void
+hot_recovered_reopt_concurrency_capped(void)
+{
+   step = "hot recovered reopt concurrency capped";
+   new_cache_dir();
+
+   begin_run(INTERRUPTED, NULL, 0);
+   const unsigned rec_max = run.dev->reopt.recover_queue.max_threads;
+   const unsigned reopt_max = run.dev->reopt.queue.max_threads;
+   CHECK(rec_max >= 1 && reopt_max >= 1);
+   CHECK(rec_max + 2 <= NUM_SEEDS);
+   VkPipeline seed_p[8];
+   CHECK(rec_max + 2 <= ARRAY_SIZE(seed_p));
+   for (unsigned i = 0; i < rec_max + 2; i++) {
+      CHECK(create_compute(i, (struct how){0}, &seed_p[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(seed_p[i]), true));
+      destroy(seed_p[i]);
+   }
+   end_run();
+
+   begin_run(NORMAL, NULL, 0);
+   util_queue_adjust_num_threads(&run.dev->reopt.queue, reopt_max);
+   util_queue_adjust_num_threads(&run.dev->reopt.recover_queue, rec_max);
+
+   /* Wedge every recover_queue worker on cold recovered shaders. */
+   p_atomic_set(&hold_hard_entered, 0);
+   p_atomic_set(&hold_hard_slots, rec_max);
+   p_atomic_set(&hold_hard, true);
+   for (unsigned i = 0; i < rec_max; i++)
+      CHECK(create_compute(i, (struct how){0}, &seed_p[i]) == VK_SUCCESS);
+
+   const int64_t wait_wedge = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_hard_entered) < rec_max &&
+          os_time_get_nano() < wait_wedge)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_hard_entered) == rec_max);
+
+   /* Park any promoted recovered job that enters reopt.queue. */
+   p_atomic_set(&hold_rec_hard_entered, 0);
+   p_atomic_set(&hold_rec_hard_slots, 2);
+   p_atomic_set(&hold_rec_hard, true);
+
+   VkPipeline hot0, hot1;
+   CHECK(create_compute(rec_max, (struct how){0}, &hot0) == VK_SUCCESS);
+   CHECK(create_compute(rec_max + 1, (struct how){0}, &hot1) == VK_SUCCESS);
+   struct hk_api_shader *t0_0 = tier0_of(dispatched(hot0));
+   struct hk_api_shader *t0_1 = tier0_of(dispatched(hot1));
+   (void)dispatched(hot0);
+   (void)dispatched(hot1);
+
+   const int64_t wait_one = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_rec_hard_entered) < 1 &&
+          os_time_get_nano() < wait_one)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_rec_hard_entered) == 1);
+
+   /* Even with multiple reopt.queue workers available, only one promoted
+    * recovered job may occupy reopt.queue concurrently. */
+   os_time_sleep(50000);
+   CHECK(p_atomic_read(&hold_rec_hard_entered) == 1);
+   CHECK(p_atomic_read(&run.dev->reopt.promoted_recover_active) == 1);
+
+   /* Releasing the single slot must drain BOTH HOT recovered shaders even
+    * while recover_queue remains wedged. */
+   p_atomic_set(&hold_rec_hard, false);
+   const int64_t wait_both = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while ((!is_recovered(t0_0) || !is_recovered(t0_1)) &&
+          os_time_get_nano() < wait_both)
+      os_time_sleep(1000);
+   CHECK(is_recovered(t0_0) && is_recovered(t0_1));
+   CHECK(has_code(dispatched(hot0), reference[rec_max]));
+   CHECK(has_code(dispatched(hot1), reference[rec_max + 1]));
+
+   p_atomic_set(&hold_hard, false);
+   finish_background();
+   for (unsigned i = 0; i < rec_max; i++) {
+      CHECK(is_recovered(compute_shader(seed_p[i])));
+      destroy(seed_p[i]);
+   }
+   destroy(hot0);
+   destroy(hot1);
+   end_run();
+}
+
+/* A compile that was already HOT when dispatched must not self-preempt if
+ * use_epoch advances past HK_REOPT_RECENT_WINDOW while it is compiling. */
+static void
+started_hot_not_aborted_when_epoch_advances(void)
+{
+   step = "started hot not aborted when epoch advances";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   /* Pause workers so seed 0 reaches HOT before a worker pops it. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   VkPipeline hot0, hot1;
+   CHECK(create_compute(0, (struct how){0}, &hot0) == VK_SUCCESS);
+   struct hk_api_shader *t0_0 = tier0_of(dispatched(hot0));
+   (void)dispatched(hot0);
+   CHECK(is_fast(t0_0, true));
+
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+   p_atomic_set(&hold_until_abort, true);
+
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   const int64_t wait_enter = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_enter)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   /* Advance use_epoch past HK_REOPT_RECENT_WINDOW and make another shader
+    * HOT; the in-flight started_hot compile must NOT abort. */
+   __atomic_add_fetch(&run.dev->reopt.use_epoch, HK_REOPT_RECENT_WINDOW + 100u,
+                      __ATOMIC_RELAXED);
+   CHECK(create_compute(1, (struct how){0}, &hot1) == VK_SUCCESS);
+   (void)dispatched(hot1);
+   (void)dispatched(hot1);
+
+   os_time_sleep(50000);
+   CHECK(p_atomic_read(&hold_abort_preempted) == 0);
+
+   p_atomic_set(&hold_until_abort, false);
+   finish_background();
+   CHECK(is_recovered(t0_0));
+   CHECK(has_code(dispatched(hot0), reference[0]));
+   CHECK(has_code(dispatched(hot1), reference[1]));
+   destroy(hot0);
+   destroy(hot1);
+   end_run();
+}
+
+struct bg_waiter_ctx {
+   struct hk_device *dev;
+   enum hk_bg_compile_prio prio;
+   uint32_t cancel;
+   uint32_t acquired;
+   uint32_t release;
+   uint32_t returned;
+};
+
+static bool
+bg_waiter_cancel(void *arg)
+{
+   struct bg_waiter_ctx *ctx = arg;
+   return __atomic_load_n(&ctx->cancel, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int
+bg_waiter_thread(void *arg)
+{
+   struct bg_waiter_ctx *ctx = arg;
+   bool (*cancel_fn)(void *) =
+      ctx->prio > HK_BG_COMPILE_PRIO_LOW ? bg_waiter_cancel : NULL;
+   if (!hk_device_bg_compile_acquire(ctx->dev, ctx->prio, cancel_fn, ctx)) {
+      __atomic_store_n(&ctx->returned, 1, __ATOMIC_RELEASE);
+      return 0;
+   }
+   __atomic_store_n(&ctx->acquired, 1, __ATOMIC_RELEASE);
+   while (!__atomic_load_n(&ctx->release, __ATOMIC_ACQUIRE))
+      os_time_sleep(1000);
+   hk_device_bg_compile_release(ctx->dev);
+   __atomic_store_n(&ctx->returned, 1, __ATOMIC_RELEASE);
+   return 0;
+}
+
+/* During active 3D rendering (< 500 ms since submit), reopt.queue,
+ * recover_queue, and fs_mono share a single active_limit=1 budget with
+ * HIGH priority ahead of NORMAL/LOW, then automatically resume parallel
+ * idle_limit compilation once rendering goes idle. Also verifies that Tier-0
+ * fragment shaders skip capturing g17p_mono_nir while Tier-1 twins keep it. */
+static void
+bg_compile_active_render_cap_and_idle_resume(void)
+{
+   step = "bg compile active render cap and idle resume";
+   new_cache_dir();
+
+   /* Seed 2 recovered shaders in an interrupted run. */
+   begin_run(INTERRUPTED, NULL, 0);
+   VkPipeline seed0, seed1;
+   CHECK(create_compute(0, (struct how){0}, &seed0) == VK_SUCCESS);
+   CHECK(create_compute(1, (struct how){0}, &seed1) == VK_SUCCESS);
+   CHECK(is_fast(compute_shader(seed0), true));
+   CHECK(is_fast(compute_shader(seed1), true));
+   destroy(seed0);
+   destroy(seed1);
+   end_run();
+
+   begin_run(NORMAL, NULL, 0);
+   CHECK(run.dev->bg_compile.initialized);
+   CHECK(run.dev->bg_compile.active_limit == 1);
+   CHECK(run.dev->bg_compile.idle_limit >= 2);
+   util_queue_adjust_num_threads(&run.dev->reopt.queue,
+                                 run.dev->reopt.queue.max_threads);
+   util_queue_adjust_num_threads(&run.dev->reopt.recover_queue,
+                                 run.dev->reopt.recover_queue.max_threads);
+
+   /* Tier-0 fragment shaders do not capture pre-optimized inline-blend NIR,
+    * avoiding throwaway fs_mono compiles before Tier 1 supersedes them. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   VkPipeline gfx_p;
+   CHECK(create_graphics((struct how){0}, &gfx_p) == VK_SUCCESS);
+   struct hk_api_shader *fs_t0 = fragment_shader(gfx_p);
+   CHECK(is_fast(fs_t0, true));
+   CHECK(fs_t0->variants[0].g17p_mono_nir == NULL);
+
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
+
+   finish_background();
+   CHECK(is_recovered(fs_t0));
+   struct hk_api_shader *fs_t1 = p_atomic_read(&fs_t0->tier1_twin);
+   CHECK(fs_t1 != NULL);
+   if (agx_chip_agx3_path(run.dev->dev.chip) &&
+       (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND))
+      CHECK(fs_t1->variants[0].g17p_mono_nir != NULL);
+   destroy(gfx_p);
+
+   /* Simulate active 3D rendering and queue simultaneous recover + new jobs. */
+   __atomic_store_n(&run.dev->bg_compile.last_submit_ns,
+                    (uint64_t)os_time_get_nano(), __ATOMIC_RELAXED);
+
+   p_atomic_set(&hold_hard_entered, 0);
+   p_atomic_set(&hold_hard_slots, 4);
+   p_atomic_set(&hold_hard, true);
+
+   VkPipeline rec0, rec1, new0, new1;
+   CHECK(create_compute(0, (struct how){0}, &rec0) == VK_SUCCESS);
+   CHECK(create_compute(1, (struct how){0}, &rec1) == VK_SUCCESS);
+   CHECK(create_compute(2, (struct how){0}, &new0) == VK_SUCCESS);
+   CHECK(create_compute(3, (struct how){0}, &new1) == VK_SUCCESS);
+
+   const int64_t wait_one = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_hard_entered) < 1 &&
+          os_time_get_nano() < wait_one)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_hard_entered) == 1);
+
+   /* Keep active-render timestamp fresh; no second worker across reopt or
+    * recover may enter while active_limit == 1. */
+   for (unsigned i = 0; i < 4; ++i) {
+      __atomic_store_n(&run.dev->bg_compile.last_submit_ns,
+                       (uint64_t)os_time_get_nano(), __ATOMIC_RELAXED);
+      os_time_sleep(20000);
+   }
+   CHECK(p_atomic_read(&hold_hard_entered) == 1);
+   CHECK(__atomic_load_n(&run.dev->bg_compile.active, __ATOMIC_RELAXED) == 1);
+
+   /* Park a HIGH-priority waiter (fs_mono / HOT) while active_limit == 1;
+    * it must wait until the active slot releases, then jump ahead of LOW/NORMAL
+    * waiters when released. */
+   struct bg_waiter_ctx high = {
+      .dev = run.dev,
+      .prio = HK_BG_COMPILE_PRIO_HIGH,
+   };
+   thrd_t high_thr;
+   CHECK(thrd_create(&high_thr, bg_waiter_thread, &high) == thrd_success);
+   const int64_t wait_park = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (__atomic_load_n(&run.dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+             0 &&
+          os_time_get_nano() < wait_park)
+      os_time_sleep(1000);
+   CHECK(__atomic_load_n(&run.dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+         1);
+   CHECK(__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 0);
+
+   /* Release the single active worker; HIGH waiter must acquire next while
+    * remaining LOW/NORMAL workers stay blocked behind it. */
+   __atomic_store_n(&run.dev->bg_compile.last_submit_ns,
+                    (uint64_t)os_time_get_nano(), __ATOMIC_RELAXED);
+   p_atomic_set(&hold_hard_slots, 3);
+   p_atomic_set(&hold_hard, false);
+   const int64_t wait_high = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 0 &&
+          os_time_get_nano() < wait_high)
+      os_time_sleep(1000);
+   CHECK(__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 1);
+
+   /* Re-arm hold_hard before releasing HIGH waiter, then let rendering go idle
+    * (500 ms window expires) without any extra wakeup: parked workers must
+    * wake via monotonic timedwait and scale up to >= 2 concurrent compiles. */
+   p_atomic_set(&hold_hard_entered, 0);
+   p_atomic_set(&hold_hard_slots, 3);
+   p_atomic_set(&hold_hard, true);
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   __atomic_store_n(&run.dev->bg_compile.last_submit_ns,
+                    now > (HK_BG_COMPILE_ACTIVE_WINDOW_NS - 80000000ull)
+                       ? now - (HK_BG_COMPILE_ACTIVE_WINDOW_NS - 80000000ull)
+                       : 1ull,
+                    __ATOMIC_RELAXED);
+   __atomic_store_n(&high.release, 1, __ATOMIC_RELEASE);
+   CHECK(thrd_join(high_thr, NULL) == thrd_success);
+
+   const int64_t wait_idle = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_hard_entered) < 2 &&
+          os_time_get_nano() < wait_idle)
+      os_time_sleep(5000);
+   CHECK(p_atomic_read(&hold_hard_entered) >= 2);
+
+   p_atomic_set(&hold_hard, false);
+   finish_background();
+   CHECK(has_code(dispatched(rec0), reference[0]));
+   CHECK(has_code(dispatched(rec1), reference[1]));
+   CHECK(has_code(dispatched(new0), reference[2]));
+   CHECK(has_code(dispatched(new1), reference[3]));
+   destroy(rec0);
+   destroy(rec1);
+   destroy(new0);
+   destroy(new1);
+   end_run();
+}
+
+/* A cancelled parked HIGH waiter must broadcast to wake parked lower-priority
+ * waiters when idle (unbounded u_cnd_monotonic_wait); otherwise a LOW waiter
+ * that already saw higher_waiters > 0 and re-slept would deadlock forever. */
+static void
+bg_compile_cancelled_high_wakes_low(void)
+{
+   step = "bg compile cancelled high wakes low";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   struct hk_device *dev = run.dev;
+   const uint32_t saved_idle_limit = dev->bg_compile.idle_limit;
+   mtx_lock(&dev->bg_compile.lock);
+   dev->bg_compile.idle_limit = 1;
+   __atomic_store_n(&dev->bg_compile.last_submit_ns, 0, __ATOMIC_RELAXED);
+   mtx_unlock(&dev->bg_compile.lock);
+
+   /* Hold the single idle slot while parking HIGH then LOW waiters. */
+   CHECK(hk_device_bg_compile_acquire(dev, HK_BG_COMPILE_PRIO_LOW, NULL, NULL));
+
+   struct bg_waiter_ctx high = {
+      .dev = dev,
+      .prio = HK_BG_COMPILE_PRIO_HIGH,
+   };
+   struct bg_waiter_ctx low = {
+      .dev = dev,
+      .prio = HK_BG_COMPILE_PRIO_LOW,
+   };
+   thrd_t high_thr, low_thr;
+   CHECK(thrd_create(&high_thr, bg_waiter_thread, &high) == thrd_success);
+
+   const int64_t wait_high_park = os_time_get_nano() + 5 * INT64_C(1000000000);
+   for (;;) {
+      mtx_lock(&dev->bg_compile.lock);
+      const uint32_t hw = dev->bg_compile.waiters[HK_BG_COMPILE_PRIO_HIGH];
+      mtx_unlock(&dev->bg_compile.lock);
+      if (hw == 1)
+         break;
+      CHECK(os_time_get_nano() < wait_high_park);
+      os_time_sleep(1000);
+   }
+
+   CHECK(thrd_create(&low_thr, bg_waiter_thread, &low) == thrd_success);
+   const int64_t wait_low_park = os_time_get_nano() + 5 * INT64_C(1000000000);
+   for (;;) {
+      mtx_lock(&dev->bg_compile.lock);
+      const uint32_t lw = dev->bg_compile.waiters[HK_BG_COMPILE_PRIO_LOW];
+      mtx_unlock(&dev->bg_compile.lock);
+      if (lw == 1)
+         break;
+      CHECK(os_time_get_nano() < wait_low_park);
+      os_time_sleep(1000);
+   }
+
+   /* Replicate the post-race state directly: active drops to 0 while LOW is
+    * already asleep in u_cnd_monotonic_wait(), then wake only HIGH via signal
+    * so LOW can wake strictly via HIGH's cancellation broadcast. */
+   mtx_lock(&dev->bg_compile.lock);
+   assert(dev->bg_compile.active == 1);
+   __atomic_sub_fetch(&dev->bg_compile.active, 1, __ATOMIC_RELAXED);
+   __atomic_store_n(&high.cancel, 1, __ATOMIC_RELEASE);
+   const int64_t wait_high_exit = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (dev->bg_compile.waiters[HK_BG_COMPILE_PRIO_HIGH] > 0) {
+      CHECK(os_time_get_nano() < wait_high_exit);
+      u_cnd_monotonic_signal(&dev->bg_compile.cnd);
+      mtx_unlock(&dev->bg_compile.lock);
+      os_time_sleep(10000);
+      mtx_lock(&dev->bg_compile.lock);
+   }
+   mtx_unlock(&dev->bg_compile.lock);
+
+   CHECK(thrd_join(high_thr, NULL) == thrd_success);
+   CHECK(__atomic_load_n(&high.acquired, __ATOMIC_ACQUIRE) == 0);
+   CHECK(__atomic_load_n(&high.returned, __ATOMIC_ACQUIRE) == 1);
+
+   const int64_t wait_low_acq = os_time_get_nano() + 5 * INT64_C(1000000000);
+   while (__atomic_load_n(&low.acquired, __ATOMIC_ACQUIRE) == 0 &&
+          os_time_get_nano() < wait_low_acq)
+      os_time_sleep(1000);
+   CHECK(__atomic_load_n(&low.acquired, __ATOMIC_ACQUIRE) == 1);
+
+   __atomic_store_n(&low.release, 1, __ATOMIC_RELEASE);
+   CHECK(thrd_join(low_thr, NULL) == thrd_success);
+   CHECK(__atomic_load_n(&low.returned, __ATOMIC_ACQUIRE) == 1);
+
+   mtx_lock(&dev->bg_compile.lock);
+   dev->bg_compile.idle_limit = saved_idle_limit;
+   mtx_unlock(&dev->bg_compile.lock);
+
+   end_run();
+}
+
 int
 main(void)
 {
@@ -2248,6 +2670,10 @@ main(void)
    budget_evicts_cold_for_drawn_shaders();
    idle_resumes_cold_recovery();
    sync_compute_fallback_populates_cache();
+   hot_recovered_reopt_concurrency_capped();
+   started_hot_not_aborted_when_epoch_advances();
+   bg_compile_active_render_cap_and_idle_resume();
+   bg_compile_cancelled_high_wakes_low();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);

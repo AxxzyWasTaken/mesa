@@ -580,3 +580,144 @@ TEST_F(LowerPseudo, Agx3ImmediateCmpselLoweredFormsPackCleanly)
       EXPECT_GT(bin.size, 0u);
    }
 }
+
+TEST_F(LowerPseudo, DivergentShuffleReusesSameBlockLaneAndInvalidates)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   agx_index r_dst1 = agx_register(12, AGX_SIZE_32);
+   agx_index r_dst2 = agx_register(14, AGX_SIZE_32);
+   agx_index r_dst3 = agx_register(16, AGX_SIZE_32);
+   agx_index r_dst4 = agx_register(18, AGX_SIZE_32);
+   agx_index r_val = agx_register(4, AGX_SIZE_32);
+   agx_index r_tmp = agx_register(6, AGX_SIZE_32);
+   agx_index lane = agx_register(8, AGX_SIZE_32);
+   agx_index other = agx_register(10, AGX_SIZE_32);
+
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   actual->shader->key = &key;
+   actual->shader->any_cf = true;
+   actual->shader->any_quad_divergent_shuffle = true;
+   actual->cursor.block->cf_divergent = true;
+   /* Back-to-back shuffles with same unmodified lane reuse scratch. */
+   agx_shuffle_to(actual, r_dst1, r_val, lane);
+   agx_iadd_to(actual, r_tmp, r_val, agx_immediate(1), 0);
+   agx_shuffle_to(actual, r_dst2, r_tmp, lane);
+   /* Overwriting lane invalidates cache and forces a reload. */
+   agx_iadd_to(actual, lane, lane, agx_immediate(1), 0);
+   agx_shuffle_to(actual, r_dst3, r_val, lane);
+   /* SWAP invalidates cache even though it has no explicit dests. */
+   agx_swap(actual, lane, other);
+   agx_shuffle_to(actual, r_dst4, r_val, lane);
+
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   expected->shader->key = &key;
+   expected->shader->any_cf = true;
+   expected->shader->any_quad_divergent_shuffle = true;
+   expected->cursor.block->cf_divergent = true;
+   agx_index scratch = agx_register(2, AGX_SIZE_32);
+   agx_mov_imm_to(expected, scratch, 0);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst1, r_val, scratch);
+   agx_iadd_to(expected, r_tmp, r_val, agx_immediate(1), 0);
+   agx_shuffle_to(expected, r_dst2, r_tmp, scratch);
+   agx_iadd_to(expected, lane, lane, agx_immediate(1), 0);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst3, r_val, scratch);
+   agx_swap(expected, lane, other);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst4, r_val, scratch);
+   agx_mov_imm_to(expected, scratch, 0);
+
+   agx_lower_divergent_shuffle(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(LowerPseudo, DivergentShuffleSkipsConvergentBlocks)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   agx_index r_dst1 = agx_register(12, AGX_SIZE_32);
+   agx_index r_dst2 = agx_register(14, AGX_SIZE_32);
+   agx_index r_val = agx_register(4, AGX_SIZE_32);
+   agx_index lane = agx_register(8, AGX_SIZE_32);
+
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   actual->shader->key = &key;
+   actual->shader->any_cf = true;
+   actual->shader->any_quad_divergent_shuffle = true;
+   agx_block *b0 = actual->cursor.block;
+   b0->cf_divergent = false;
+   agx_shuffle_to(actual, r_dst1, r_val, lane);
+   agx_block *b1 = rzalloc(actual->shader, agx_block);
+   b1->index = 1;
+   b1->cf_divergent = true;
+   list_inithead(&b1->instructions);
+   util_dynarray_init(&b1->predecessors, b1);
+   list_addtail(&b1->link, &actual->shader->blocks);
+   agx_block_add_successor(b0, b1);
+   actual->cursor = agx_after_block(b1);
+   agx_shuffle_to(actual, r_dst2, r_val, lane);
+
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   expected->shader->key = &key;
+   expected->shader->any_cf = true;
+   expected->shader->any_quad_divergent_shuffle = true;
+   agx_block *eb0 = expected->cursor.block;
+   eb0->cf_divergent = false;
+   agx_index scratch = agx_register(2, AGX_SIZE_32);
+   agx_mov_imm_to(expected, scratch, 0);
+   agx_shuffle_to(expected, r_dst1, r_val, lane);
+   agx_block *eb1 = rzalloc(expected->shader, agx_block);
+   eb1->index = 1;
+   eb1->cf_divergent = true;
+   list_inithead(&eb1->instructions);
+   util_dynarray_init(&eb1->predecessors, eb1);
+   list_addtail(&eb1->link, &expected->shader->blocks);
+   agx_block_add_successor(eb0, eb1);
+   expected->cursor = agx_after_block(eb1);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst2, r_val, scratch);
+   agx_mov_imm_to(expected, scratch, 0);
+
+   agx_lower_divergent_shuffle(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+TEST_F(LowerPseudo, DivergentShuffleZeroesBeforeMidBlockExecChange)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   agx_index r_dst1 = agx_register(12, AGX_SIZE_32);
+   agx_index r_dst2 = agx_register(14, AGX_SIZE_32);
+   agx_index r_val = agx_register(4, AGX_SIZE_32);
+   agx_index lane = agx_register(8, AGX_SIZE_32);
+   agx_index cond = agx_register(10, AGX_SIZE_32);
+
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   actual->shader->key = &key;
+   actual->shader->any_cf = true;
+   actual->shader->any_quad_divergent_shuffle = true;
+   actual->cursor.block->cf_divergent = true;
+   agx_shuffle_to(actual, r_dst1, r_val, lane);
+   agx_break_if_icmp(actual, cond, agx_zero(), 1, false, AGX_ICOND_UEQ, NULL);
+   agx_shuffle_to(actual, r_dst2, r_val, lane);
+
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   expected->shader->key = &key;
+   expected->shader->any_cf = true;
+   expected->shader->any_quad_divergent_shuffle = true;
+   expected->cursor.block->cf_divergent = true;
+   agx_index scratch = agx_register(2, AGX_SIZE_32);
+   agx_mov_imm_to(expected, scratch, 0);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst1, r_val, scratch);
+   agx_mov_imm_to(expected, scratch, 0);
+   agx_break_if_icmp(expected, cond, agx_zero(), 1, false, AGX_ICOND_UEQ, NULL);
+   agx_mov_to(expected, scratch, lane);
+   agx_shuffle_to(expected, r_dst2, r_val, scratch);
+   agx_mov_imm_to(expected, scratch, 0);
+
+   agx_lower_divergent_shuffle(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}

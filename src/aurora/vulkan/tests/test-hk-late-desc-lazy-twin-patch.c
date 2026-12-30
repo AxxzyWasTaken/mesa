@@ -158,6 +158,33 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
+/* The fragment program that the draw-time link merged, while asked for. */
+static bool capture_merged_fs;
+static nir_shader *merged_fs;
+static bool merged_compiled;
+
+bool __real_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+bool __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out);
+
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   const bool capture =
+      capture_merged_fs && nir->info.stage == MESA_SHADER_FRAGMENT;
+   if (capture) {
+      CHECK(!merged_fs && key->fs.reads_own_zs);
+      merged_fs = nir_shader_clone(NULL, nir);
+   }
+   const bool compiled = __real_agx_compile_shader_nir(nir, key, out);
+   if (capture) {
+      merged_compiled = compiled;
+   }
+   return compiled;
+}
+
 /* What the last generated vertex [0] and fragment [1] programs load. */
 static struct captured_ranges {
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -746,6 +773,7 @@ fixture_finish(struct patch_fixture *f)
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    util_dynarray_fini(&f->cs.compute_resources);
    util_dynarray_fini(&f->cs.pending_indirect);
@@ -2866,6 +2894,67 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
    check_disjoint_ranges(loads);
 }
 
+/* Record what a draw with `fs` needs to get its linked fragment program, to
+ * `rt_count` RGBA32F targets of `samples` samples. An inline epilog has no
+ * blend constants, so it blends only on request and by one and one. */
+static struct hk_linked_shader *
+link_to_rgba32f_targets(struct patch_fixture *f, struct hk_image_view *rt,
+                        struct hk_api_shader *vs_api,
+                        struct hk_api_shader *fs_api, unsigned rt_count,
+                        unsigned samples, bool blend_inline,
+                        struct hk_fast_link_key_fs *fs_key)
+{
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   gfx->render.tilebuffer =
+      rgba32f_tilebuffer(f->dev.dev.chip, rt_count, samples);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.color_att_count = rt_count;
+   const unsigned all_rts = BITFIELD_MASK(rt_count);
+   gfx->render.active_color_mask = all_rts;
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   dyn->ms.rasterization_samples = samples;
+   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   dyn->cb.attachment_count = rt_count;
+   dyn->cb.color_write_enables = all_rts;
+   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
+      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
+   const bool inline_samples = fs->info.fs.m5_inline_sample_shading;
+   for (unsigned i = 0; i < rt_count; ++i) {
+      gfx->render.color_att[i].iview = rt;
+      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
+         .blend_enable = !inline_samples || blend_inline,
+         .src_color_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
+         .src_alpha_blend_factor = inline_samples
+                                      ? VK_BLEND_FACTOR_ONE
+                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      };
+   }
+
+   /* Record the fragment program as a draw does. */
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   CHECK(hk_fill_fast_link_key_fs(
+      &f->cmd, fs, &vs_api->variants[HK_VS_VARIANT_HW], fs_key, true));
+   struct hk_linked_shader *linked_fs = hk_get_fast_linked(&f->dev, fs, fs_key);
+   CHECK(linked_fs);
+   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
+   gfx->fast_link_fs.key = *fs_key;
+   gfx->fast_link_fs.valid = true;
+   return linked_fs;
+}
+
 /* Draw a late-bound texture to RGBA32F targets with an epilog that has uniforms
  * of its own, then need the emulating twin at submit. */
 static void
@@ -2903,59 +2992,13 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
 
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
-   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
    struct hk_image_view *rt = calloc(1, sizeof(*rt));
    CHECK(rt);
-   rt->planes[0].emrt_pbe_valid = true;
-   rt->planes[0].emrt_read_heap_index = 1;
-   gfx->render.tilebuffer = rgba32f_tilebuffer(chip, rt_count, samples);
-   gfx->render.g17p_rt0_layout_supported = true;
-   gfx->render.color_att_count = rt_count;
-   const unsigned all_rts = BITFIELD_MASK(rt_count);
-   gfx->render.active_color_mask = all_rts;
-   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
-   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
-   dyn->ms.rasterization_samples = samples;
-   const unsigned all_samples = BITFIELD_MASK(samples);
-   dyn->ms.sample_mask = all_samples;
-   dyn->cb.attachment_count = rt_count;
-   dyn->cb.color_write_enables = all_rts;
-   for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
-      dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
-   for (unsigned i = 0; i < rt_count; ++i) {
-      gfx->render.color_att[i].iview = rt;
-      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
-      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
-         /* An inline epilog has no blend constants. */
-         .blend_enable = !inline_samples,
-         .src_color_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
-         .src_alpha_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
-         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
-         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
-         .color_blend_op = VK_BLEND_OP_ADD,
-         .alpha_blend_op = VK_BLEND_OP_ADD,
-         .write_mask = 0xf,
-      };
-   }
-
-   /* Record the fragment program as a draw does. */
-   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
-   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
    struct hk_fast_link_key_fs fs_key;
-   CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs,
-                                  &vs_api->variants[HK_VS_VARIANT_HW], &fs_key,
-                                  true));
+   struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
+      f, rt, vs_api, fs_api, rt_count, samples, false, &fs_key);
+   CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
    CHECK(fs_key.epilog.native_spills == spills);
-   struct hk_linked_shader *linked_fs =
-      hk_get_fast_linked(&f->dev, fs, &fs_key);
-   CHECK(linked_fs);
-   gfx->linked[MESA_SHADER_FRAGMENT] = linked_fs;
-   gfx->fast_link_fs.key = fs_key;
-   gfx->fast_link_fs.valid = true;
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
    gfx->descriptors.buffer_active = BITFIELD_BIT(0);
    hk_root_mark_dirty(&gfx->descriptors);
@@ -3015,6 +3058,142 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
                             8);
    }
 
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Write the texel of this sample, as a feedback loop reads its own depth. With
+ * `conditional`, only some pixels read it, so the read cannot run first. */
+static nir_shader *
+build_sample_fetch_fragment_shader(bool conditional)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "feedback loop fs");
+   b.shader->info.internal = false;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false, GLSL_TYPE_FLOAT),
+      "fs_attachment");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "col");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *coord =
+      nir_f2i32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+   nir_def *none = nir_imm_vec4(&b, 0, 0, 0, 0);
+   if (conditional)
+      nir_push_if(&b, nir_ilt_imm(&b, nir_channel(&b, coord, 0), 8));
+   nir_def *texel =
+      nir_txf_ms(&b, coord, nir_load_sample_id(&b), .texture_deref = deref);
+   if (conditional) {
+      nir_pop_if(&b, NULL);
+      texel = nir_if_phi(&b, texel, none);
+   }
+   nir_store_var(&b, out, texel, 0xf);
+   return b.shader;
+}
+
+/* The program that M5 merges for eight shaded samples of six targets is one
+ * schedule for every sample, so all of them must read the attachment before
+ * any of them writes it, and no colour may be accessed before that. With a
+ * read that cannot run first, each sample still reads before its own write. */
+static void
+test_m5_inline_feedback_loop_read_order(enum agx_chip chip, bool blend,
+                                        bool conditional)
+{
+   const unsigned rt_count = 6, samples = 8;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir =
+      use_uniform_constants(build_sample_fetch_fragment_shader(conditional));
+   fs_nir->info.fs.uses_sample_shading = true;
+   broadcast_colour(fs_nir, rt_count);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   struct hk_api_shader *twin = hk_fbl_twin(&f->dev, fs_api);
+   CHECK(twin != NULL && twin != fs_api);
+   CHECK(hk_fs_build_sample_variant(&f->dev, twin, samples) == VK_SUCCESS);
+   CHECK(hk_fs_variant(twin, samples)->info.fs.m5_inline_sample_shading);
+
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   struct hk_fast_link_key_fs fs_key;
+   capture_merged_fs = true;
+   link_to_rgba32f_targets(f, rt, vs_api, twin, rt_count, samples, blend,
+                           &fs_key);
+   capture_merged_fs = false;
+
+   CHECK(merged_fs && merged_compiled);
+   merged_compiled = false;
+   unsigned index = 0, reads = 0, writes = 0;
+   unsigned last_read = 0, first_write = 0, last_write = 0, first_colour = 0;
+   unsigned target_loads = 0;
+   bool read_before_own_write = true;
+   nir_foreach_block(block, nir_shader_get_entrypoint(merged_fs)) {
+      nir_foreach_instr(instr, block) {
+         ++index;
+         if (instr->type == nir_instr_type_tex) {
+            last_read = index;
+            reads++;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_store_zs_agx:
+            read_before_own_write &= reads > writes;
+            first_write = writes++ ? first_write : index;
+            last_write = index;
+            break;
+         case nir_intrinsic_bindless_image_load:
+            target_loads++;
+            FALLTHROUGH;
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_load_local_pixel_agx:
+         case nir_intrinsic_store_local_pixel_agx:
+            first_colour = first_colour ? first_colour : index;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   fprintf(stderr,
+           "M5 merged feedback loop%s%s: %u reads, last at %u; %u depth writes "
+           "at %u..%u; %u target loads, first colour access at %u\n",
+           conditional ? " with a conditional read" : "",
+           blend ? " with blending" : "", reads, last_read, writes, first_write,
+           last_write, target_loads, first_colour);
+   CHECK(reads == samples && writes == samples && first_colour);
+   /* Blending loads the spilled targets, and those loads stay where they are. */
+   CHECK(!target_loads == !blend);
+   CHECK(read_before_own_write);
+   if (!conditional) {
+      CHECK(last_read < first_write);
+      CHECK(last_write < first_colour);
+   }
+
+   ralloc_free(merged_fs);
+   merged_fs = NULL;
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
    free(rt);
@@ -6932,6 +7111,60 @@ test_g18g_combined_tables_rejects_uab_pool_layout(void)
    free(f);
 }
 
+static void
+test_reset_trims_oversized_lazy_twin_arrays(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_lazy_twin_ref ref = {
+      .refcnt = 2,
+   };
+   struct hk_lazy_twin_ref *ref_ptr = &ref;
+   struct util_dynarray *arrays[] = {
+      &f->cmd.lazy_twin_sites,
+      &f->cmd.lazy_twin_refs,
+      &f->cmd.lazy_twin_border_uab_sets,
+      &f->cmd.lazy_twin_minmax_uab_sets,
+      &f->cmd.lazy_twin_bos,
+   };
+
+   /* Steady-state capacities (<= 128 KiB) stay warm across reset. */
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 64u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity >= 64u * 1024u);
+      CHECK(arrays[i]->data != NULL);
+   }
+
+   /* Oversized burst capacities (> 128 KiB) are released on reset. */
+   p_atomic_set(&ref.refcnt, 2);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 256u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity == 0);
+      CHECK(arrays[i]->data == NULL);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6943,6 +7176,7 @@ main(int argc, char **argv)
       printf("PASS hk_batch_indirect_late_lazy\n");
       return 0;
    }
+   test_reset_trims_oversized_lazy_twin_arrays();
    test_nested_cdm_site_moves();
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);
@@ -6966,6 +7200,10 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   for (unsigned i = 0; i < 4; ++i) {
+      test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17S, i & 1, i & 2);
+      test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17G, i & 1, i & 2);
+   }
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
    test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);

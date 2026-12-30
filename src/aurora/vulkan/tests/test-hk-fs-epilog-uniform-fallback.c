@@ -313,6 +313,7 @@ fixture_finish(struct test_fixture *f)
    agx_scratch_fini(&f->dev.scratch.fs);
    agx_scratch_fini(&f->dev.scratch.cs);
    util_dynarray_fini(&f->gfx_cs.render_resources);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);

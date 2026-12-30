@@ -336,6 +336,7 @@ hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 
    set->count = 0;
    set->complete = true;
+   set->overflowed = false;
 }
 
 bool
@@ -348,11 +349,13 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    if (set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
       set->count = HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
       set->complete = false;
+      set->overflowed = true;
       return false;
    }
 
    if (!hk_drm_attachment_span_valid(pointer, size)) {
       set->complete = false;
+      set->overflowed = true;
       return false;
    }
 
@@ -369,6 +372,7 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       const uint64_t current_size = set->list[i].size;
       if (!hk_drm_attachment_span_valid(current_start, current_size)) {
          set->complete = false;
+         set->overflowed = true;
          return false;
       }
 
@@ -383,6 +387,7 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    if (first_hit == count) {
       if (count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
          set->complete = false;
+         set->overflowed = true;
          return false;
       }
 
@@ -489,6 +494,7 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
    struct hk_drm_attachment_set trial;
    trial.count = set->count;
    trial.complete = set->complete;
+   trial.overflowed = set->overflowed;
    if (trial.count)
       memcpy(trial.list, set->list, (size_t)trial.count * sizeof(trial.list[0]));
    for (uint32_t i = 0; i < trial.count; ++i) {

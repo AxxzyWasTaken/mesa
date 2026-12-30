@@ -232,6 +232,7 @@ fixture_init(struct test_fixture *f)
 static void
 fixture_fini(struct test_fixture *f)
 {
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->linked_vs);
    util_dynarray_fini(&f->cmd.large_bos);
    hk_cmd_pending_finish(&f->dev);

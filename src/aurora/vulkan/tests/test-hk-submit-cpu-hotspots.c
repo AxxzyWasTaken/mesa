@@ -180,6 +180,61 @@ test_vdm_lookup_caches(void)
 }
 
 static void
+test_vdm_lookup_compact_first(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   /* With no VDM slab allocations leased, direct-aperture addresses take the
+    * O(1) compact-first fast path without touching BO caches, while addresses
+    * above AGX_G17P_VDM_USER_LIMIT still resolve through BO aliases. */
+   CHECK(list_is_empty(&f.cmd.vdm_allocations));
+   struct hk_cmd_bo low_bo = {
+      .addr = AGX_G17P_VDM_USER_BASE + UINT64_C(0x20000000),
+      .size = 0x10000,
+      .stream_only = true,
+   };
+   struct hk_cmd_bo high_bo = {
+      .addr = AGX_G17P_VDM_USER_LIMIT + UINT64_C(0x400000),
+      .size = 0x20000,
+      .g17p_vdm_alias = AGX_G17P_VDM_ALIAS_BASE + UINT64_C(0x200000),
+   };
+   list_addtail(&low_bo.link, &f.cmd.uploader.streams.bos);
+   list_addtail(&high_bo.link, &f.cmd.uploader.main.bos);
+   f.cmd.uploader.streams.current_bo = &low_bo;
+   f.cmd.uploader.main.current_bo = &high_bo;
+
+   for (unsigned i = 0; i < 4; ++i) {
+      const uint64_t addr = low_bo.addr + i * 0x100;
+      CHECK(hk_g17p_vdm_compact(&f.cmd, addr) == addr - AGX_G17P_VDM_USER_BASE);
+      CHECK(hk_g17p_vdm_alias(&f.cmd, addr) == addr);
+   }
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == NULL);
+
+   /* High-VA BO outside direct aperture still translates via alias + caches BO. */
+   const uint64_t hi_addr = high_bo.addr + 0x180;
+   CHECK(hk_g17p_vdm_compact(&f.cmd, hi_addr) ==
+         (high_bo.g17p_vdm_alias + 0x180) - AGX_G17P_VDM_USER_BASE);
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == &high_bo);
+   CHECK(hk_g17p_vdm_alias(&f.cmd, hi_addr + 0x40) ==
+         high_bo.g17p_vdm_alias + 0x1c0);
+
+   /* Unaligned address inside direct aperture MUST fail the compact-inline
+    * 4-byte alignment check and return 0 (never falsely bypass alignment). */
+   const uint64_t unaligned = low_bo.addr + 0x101;
+   CHECK(hk_g17p_vdm_alias(&f.cmd, unaligned) == 0);
+
+   /* SIMULTANEOUS_USE keeps bind=false lookups strictly read-only on BO caches. */
+   memset(f.cmd.g17p_vdm_recent_bos, 0, sizeof(f.cmd.g17p_vdm_recent_bos));
+   f.cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   CHECK(hk_g17p_vdm_alias(&f.cmd, hi_addr + 0x80) ==
+         high_bo.g17p_vdm_alias + 0x200);
+   CHECK(f.cmd.g17p_vdm_recent_bos[0] == NULL);
+
+   printf("PASS test_vdm_lookup_compact_first\n");
+}
+
+static void
 seed_fast_link_variant(struct hk_shader *shader,
                        struct hk_linked_shader *linked, const void *key,
                        size_t key_size)
@@ -756,13 +811,386 @@ test_uvs_stale(void)
    printf("PASS test_uvs_stale\n");
 }
 
+static void
+test_fast_link_l2_and_ordered_hazard_and_pass_merge(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   /* 1. 64-entry direct-mapped L2 fast_link_{vs,fs} cache: cycle 16 VS and 16
+    * FS shaders (> 4-entry recent[] MRU), then hide shader->linked.fast_count
+    * to prove all 16 are served from the L2 cache without table lookups. */
+   struct hk_shader vs[16], fs[16];
+   struct hk_linked_shader vs_linked[16], fs_linked[16];
+   struct hk_fast_link_key_vs vs_keys[16];
+   struct hk_fast_link_key_fs fs_keys[16];
+   memset(vs, 0, sizeof(vs));
+   memset(fs, 0, sizeof(fs));
+   memset(vs_linked, 0, sizeof(vs_linked));
+   memset(fs_linked, 0, sizeof(fs_linked));
+   memset(vs_keys, 0, sizeof(vs_keys));
+   memset(fs_keys, 0, sizeof(fs_keys));
+
+   for (unsigned i = 0; i < 16; ++i) {
+      vs[i].info.stage = MESA_SHADER_VERTEX;
+      vs_keys[i].prolog.hw = true;
+      vs_keys[i].prolog.uniform_base = i + 1;
+      seed_fast_link_variant(&vs[i], &vs_linked[i], &vs_keys[i],
+                             sizeof(vs_keys[i]));
+      CHECK(hk_update_fast_linked(&f.cmd, &vs[i], &vs_keys[i]));
+
+      fs[i].info.stage = MESA_SHADER_FRAGMENT;
+      fs_keys[i].nr_samples_shaded = 1;
+      fs_keys[i].prolog.api_sample_mask = (uint8_t)(0xe0 | i);
+      fs_keys[i].epilog.nr_samples = 1;
+      seed_fast_link_variant(&fs[i], &fs_linked[i], &fs_keys[i],
+                             sizeof(fs_keys[i]));
+      CHECK(hk_update_fast_linked(&f.cmd, &fs[i], &fs_keys[i]));
+   }
+
+   for (unsigned i = 0; i < 16; ++i) {
+      vs[i].linked.fast_count = 0;
+      fs[i].linked.fast_count = 0;
+   }
+
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < 16; ++i) {
+         CHECK(hk_update_fast_linked(&f.cmd, &vs[i], &vs_keys[i]));
+         CHECK(f.cmd.state.gfx.linked[MESA_SHADER_VERTEX] == &vs_linked[i]);
+         CHECK(hk_update_fast_linked(&f.cmd, &fs[i], &fs_keys[i]));
+         CHECK(f.cmd.state.gfx.linked[MESA_SHADER_FRAGMENT] == &fs_linked[i]);
+      }
+   }
+
+   /* Negative: graphics state invalidation bumps L2 cache_gen so stale entries
+    * are ignored until repopulated. */
+   const uint32_t vs_gen_before = f.cmd.state.gfx.fast_link_vs.cache_gen;
+   const uint32_t fs_gen_before = f.cmd.state.gfx.fast_link_fs.cache_gen;
+   f.cmd.used_gfx = true;
+   hk_cmd_invalidate_graphics_state(&f.cmd);
+   CHECK(f.cmd.state.gfx.fast_link_vs.cache_gen != vs_gen_before);
+   CHECK(f.cmd.state.gfx.fast_link_fs.cache_gen != fs_gen_before);
+
+   /* 2. O(1) hk_m5_ordered_draw_hazard() fast path (positive + negative). */
+   struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) == NULL);
+
+   gfx->shaders_write_memory = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   gfx->shaders_write_memory = false;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) == NULL);
+
+   /* Direct untracked FS bind fallback (variant_flags_valid == false). */
+   struct hk_api_shader *direct_fs =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 1));
+   CHECK(direct_fs != NULL);
+   direct_fs->vk.stage = MESA_SHADER_FRAGMENT;
+   direct_fs->variants[0].info.writes_external_memory = true;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = direct_fs;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
+   free(direct_fs);
+
+   f.cmd.state.m5_ordered_split = true;
+   CHECK(hk_m5_ordered_draw_hazard(&f.cmd) != NULL);
+   f.cmd.state.m5_ordered_split = false;
+
+   /* 3. hk_pass_merge_buf_reads_add() containment fast path (positive +
+    * negative). */
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1000, 0x2000));
+   CHECK(cs.pass_merge_buf_read_count == 1);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1200, 0x1800));
+   CHECK(cs.pass_merge_buf_read_count == 1);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x3000, 0x4000));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+
+   printf("PASS test_fast_link_l2_and_ordered_hazard_and_pass_merge\n");
+}
+
+static void
+check_pass_merge_buf_reads_invariants(const struct hk_cs *cs)
+{
+   CHECK(cs->pass_merge_buf_read_count <= HK_PASS_MERGE_BUF_READS_MAX);
+   for (unsigned i = 0; i < cs->pass_merge_buf_read_count; ++i) {
+      CHECK(cs->pass_merge_buf_reads[i].lo < cs->pass_merge_buf_reads[i].hi);
+      if (i > 0)
+         CHECK(cs->pass_merge_buf_reads[i - 1].hi <
+               cs->pass_merge_buf_reads[i].lo);
+   }
+}
+
+static void
+test_pass_merge_buf_reads_and_seen_sets(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   /* 1. Sorted non-adjacent pass_merge_buf_reads[]: MRU containment, forward
+    * & backward streaming extend, out-of-order insertion, bridge merge across
+    * multiple ranges, and 64-entry overflow fail-closed. */
+   struct hk_cs cs;
+   memset(&cs, 0, sizeof(cs));
+
+   /* Initial insert + MRU containment + forward/backward extend. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x2000, 0x3000));
+   CHECK(cs.pass_merge_buf_read_count == 1 && cs.pass_merge_buf_last_idx == 0);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x2100, 0x2900));
+   CHECK(cs.pass_merge_buf_read_count == 1 && cs.pass_merge_buf_last_idx == 0);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x3000, 0x3400));
+   CHECK(cs.pass_merge_buf_read_count == 1 &&
+         cs.pass_merge_buf_reads[0].lo == 0x2000 &&
+         cs.pass_merge_buf_reads[0].hi == 0x3400);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1800, 0x2000));
+   CHECK(cs.pass_merge_buf_read_count == 1 &&
+         cs.pass_merge_buf_reads[0].lo == 0x1800 &&
+         cs.pass_merge_buf_reads[0].hi == 0x3400);
+
+   /* Out-of-order disjoint inserts remain strictly sorted. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x6000, 0x6800));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0400, 0x0800));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x4000, 0x4800));
+   CHECK(cs.pass_merge_buf_read_count == 4);
+   check_pass_merge_buf_reads_invariants(&cs);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0x0400);
+   CHECK(cs.pass_merge_buf_reads[1].lo == 0x1800);
+   CHECK(cs.pass_merge_buf_reads[2].lo == 0x4000);
+   CHECK(cs.pass_merge_buf_reads[3].lo == 0x6000);
+
+   /* MRU is at idx 2 ([0x4000, 0x4800)); extending past idx 3 ([0x6000, 0x6800))
+    * must fall through to binary-search merge and coalesce indices 2..3. */
+   CHECK(cs.pass_merge_buf_last_idx == 2);
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x4400, 0x6200));
+   CHECK(cs.pass_merge_buf_read_count == 3);
+   check_pass_merge_buf_reads_invariants(&cs);
+   CHECK(cs.pass_merge_buf_reads[2].lo == 0x4000 &&
+         cs.pass_merge_buf_reads[2].hi == 0x6800);
+
+   /* Bridge all remaining ranges into one. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0800, 0x4000));
+   CHECK(cs.pass_merge_buf_read_count == 1);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0x0400 &&
+         cs.pass_merge_buf_reads[0].hi == 0x6800);
+
+   /* Overflow past HK_PASS_MERGE_BUF_READS_MAX fails closed. */
+   memset(&cs, 0, sizeof(cs));
+   for (unsigned i = 0; i < HK_PASS_MERGE_BUF_READS_MAX; ++i) {
+      const uint64_t base = UINT64_C(0x10000) + (uint64_t)i * 0x200;
+      CHECK(hk_pass_merge_buf_reads_add(&cs, base, base + 0x100));
+   }
+   CHECK(cs.pass_merge_buf_read_count == HK_PASS_MERGE_BUF_READS_MAX);
+   CHECK(!cs.pass_merge_buf_reads_unsafe);
+   CHECK(!hk_pass_merge_buf_reads_add(&cs, UINT64_C(0x900000),
+                                      UINT64_C(0x900100)));
+   CHECK(cs.pass_merge_buf_reads_unsafe);
+
+   /* 2. Shared 64-entry direct-mapped pass_merge_buf_seen_sets[] across
+    * hk_note_pass_merge_buf_reads_slow(), hk_note_gfx_read_image_views(), and
+    * hk_note_gfx_read_images(). */
+   memset(&cs, 0, sizeof(cs));
+   struct {
+      struct hk_descriptor_set_layout hdr;
+      struct hk_descriptor_set_binding_layout bindings[2];
+   } layout_storage;
+   memset(&layout_storage, 0, sizeof(layout_storage));
+   struct hk_descriptor_set_layout *layout = &layout_storage.hdr;
+   layout->descriptor_generation = agx_chip_descriptor_generation(AGX_CHIP_G17P);
+   layout->binding_count = 2;
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .stage_flags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_buffer_address),
+   };
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .stage_flags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .array_size = 1,
+      .dynamic_buffer_index = 0,
+   };
+
+   struct hk_buffer_address static_ubo = {
+      .base_addr = UINT64_C(0x100000),
+      .size = 0x400,
+   };
+   struct hk_descriptor_set set;
+   memset(&set, 0, sizeof(set));
+   set.layout = layout;
+   set.mapped_ptr = &static_ubo;
+   set.size = sizeof(static_ubo);
+   set.alloc_id = 42;
+   set.update_seq = 1;
+   set.gfx_img_view_bloom = UINT64_C(1) << 5;
+   set.gfx_img_bloom = UINT64_C(1) << 9;
+
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 1));
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 1));
+   CHECK(vs_api && fs_api);
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   vs_api->variants[0].info.stage = MESA_SHADER_VERTEX;
+   vs_api->variants[0].info.reads_ubo = true;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variants[0].info.reads_images = true;
+
+   f.cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   f.cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   struct hk_descriptor_state *desc = &f.cmd.state.gfx.descriptors;
+   desc->bound_sets_mask = BITFIELD_BIT(0);
+   desc->sets[0] = &set;
+   desc->dynbuf_valid_mask = BITFIELD_BIT(0);
+   desc->root.set_dynamic_buffer_start[0] = 0;
+   desc->dynamic_buffer_end = 1;
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x200000),
+      .size = 0x100,
+   };
+   desc->root.dynamic_buffer_sizes[0] = 0x100;
+   desc->non_push_generation = 1;
+   desc->non_dynbuf_generation = 1;
+
+   /* First pass: scans static UBO + dynbuf and inserts HK_PASS_MERGE_SEEN_BUF. */
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   CHECK(!cs.pass_merge_buf_reads_unsafe);
+   CHECK(cs.pass_merge_buf_read_count == 2);
+   CHECK(cs.pass_merge_buf_reads[0].lo == UINT64_C(0x100000));
+   CHECK(cs.pass_merge_buf_reads[1].lo == UINT64_C(0x200000));
+   const unsigned slot = hk_pass_merge_seen_set_slot(&set);
+   CHECK(cs.pass_merge_buf_seen_sets_valid & BITFIELD64_BIT(slot));
+   CHECK(cs.pass_merge_buf_seen_sets[slot].flags == HK_PASS_MERGE_SEEN_BUF);
+
+   /* Re-bind with same (set, alloc_id, update_seq), bumped desc generations,
+    * poisoned static UBO (proves static scan was skipped), and a new dynbuf
+    * address (proves dynbuf replay still runs on seen-set hit). */
+   static_ubo.base_addr = UINT64_C(0x500000);
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x300000);
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   CHECK(!cs.pass_merge_buf_reads_unsafe);
+   CHECK(cs.pass_merge_buf_read_count == 3);
+   CHECK(cs.pass_merge_buf_reads[2].lo == UINT64_C(0x300000));
+
+   /* Advancing update_seq invalidates the seen-set entry and re-scans static UBO. */
+   set.update_seq++;
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   CHECK(!cs.pass_merge_buf_reads_unsafe);
+   CHECK(cs.pass_merge_buf_read_count == 4);
+   CHECK(cs.pass_merge_buf_reads[3].lo == UINT64_C(0x500000));
+
+   /* Image-view and image bloom folding share the same seen-set slot and skip
+    * revisiting already-folded sets when non_dynbuf_generation advances. */
+   hk_note_gfx_read_images(&f.cmd, &cs, &vs_api->variants[0],
+                           &fs_api->variants[0], false);
+   CHECK(cs.m5_read_img_view_bloom == (UINT64_C(1) << 5));
+   CHECK(cs.sync.read_img_bloom == (UINT64_C(1) << 9));
+   CHECK(cs.pass_merge_buf_seen_sets[slot].flags ==
+         (HK_PASS_MERGE_SEEN_BUF | HK_PASS_MERGE_SEEN_IMG_VIEW |
+          HK_PASS_MERGE_SEEN_IMG));
+
+   /* Mutating blooms without advancing update_seq must NOT be re-read on hit. */
+   set.gfx_img_view_bloom = UINT64_C(1) << 11;
+   set.gfx_img_bloom = UINT64_C(1) << 12;
+   desc->non_dynbuf_generation++;
+   hk_note_gfx_read_images(&f.cmd, &cs, &vs_api->variants[0],
+                           &fs_api->variants[0], false);
+   CHECK(cs.m5_read_img_view_bloom == (UINT64_C(1) << 5));
+   CHECK(cs.sync.read_img_bloom == (UINT64_C(1) << 9));
+
+   /* Advancing update_seq re-reads the updated blooms. */
+   set.update_seq++;
+   desc->non_dynbuf_generation++;
+   hk_note_gfx_read_images(&f.cmd, &cs, &vs_api->variants[0],
+                           &fs_api->variants[0], false);
+   CHECK(cs.m5_read_img_view_bloom ==
+         ((UINT64_C(1) << 5) | (UINT64_C(1) << 11)));
+   CHECK(cs.sync.read_img_bloom ==
+         ((UINT64_C(1) << 9) | (UINT64_C(1) << 12)));
+
+   /* alloc_id == 0 is never cached, and gfx_img_unsafe sets are never cached for
+    * HK_PASS_MERGE_SEEN_IMG. */
+   struct hk_descriptor_set uncached_set = set;
+   uncached_set.alloc_id = 0;
+   const unsigned uncached_slot = hk_pass_merge_seen_set_slot(&uncached_set);
+   desc->sets[0] = &uncached_set;
+   desc->non_push_generation++;
+   desc->non_dynbuf_generation++;
+   cs.pass_merge_buf_seen_sets_valid = 0;
+   hk_note_pass_merge_buf_reads_slow(&f.cmd, &cs, false);
+   hk_note_gfx_read_images(&f.cmd, &cs, &vs_api->variants[0],
+                           &fs_api->variants[0], false);
+   CHECK((cs.pass_merge_buf_seen_sets_valid & BITFIELD64_BIT(uncached_slot)) == 0);
+
+   set.gfx_img_unsafe = true;
+   set.gfx_img_alias_state = 1; /* image_va_alias_gen == 0 -> matches */
+   set.gfx_img_alias_bloom = UINT64_C(1) << 20;
+   set.update_seq++;
+   desc->sets[0] = &set;
+   desc->non_dynbuf_generation++;
+   cs.pass_merge_buf_seen_sets_valid = 0;
+   hk_note_gfx_read_images(&f.cmd, &cs, &vs_api->variants[0],
+                           &fs_api->variants[0], false);
+   CHECK(cs.sync.read_img_bloom & (UINT64_C(1) << 20));
+   CHECK(!(cs.pass_merge_buf_seen_sets[slot].flags & HK_PASS_MERGE_SEEN_IMG));
+
+   /* Graphics invalidation clears pass_merge_buf_seen_sets_valid. */
+   f.cmd.used_gfx = true;
+   f.cmd.current_cs.gfx = &cs;
+   cs.pass_merge_buf_seen_sets_valid = UINT64_MAX;
+   hk_cmd_invalidate_graphics_state(&f.cmd);
+   CHECK(cs.pass_merge_buf_seen_sets_valid == 0);
+   f.cmd.current_cs.gfx = NULL;
+
+   free(vs_api);
+   free(fs_api);
+   printf("PASS test_pass_merge_buf_reads_and_seen_sets\n");
+}
+
+static void
+test_copy_small_inline_simd(void)
+{
+   uint8_t src_buf[256];
+   uint8_t dst_buf[256];
+   for (unsigned i = 0; i < sizeof(src_buf); ++i)
+      src_buf[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+
+   for (unsigned len = 0; len <= 160; ++len) {
+      for (unsigned src_off = 0; src_off < 16; ++src_off) {
+         for (unsigned dst_off = 0; dst_off < 16; ++dst_off) {
+            memset(dst_buf, 0xa5, sizeof(dst_buf));
+            const unsigned guard_lo = 16 + dst_off;
+            hk_copy_small_inline(dst_buf + guard_lo, src_buf + src_off, len);
+            for (unsigned i = 0; i < guard_lo; ++i)
+               CHECK(dst_buf[i] == 0xa5);
+            if (len)
+               CHECK(memcmp(dst_buf + guard_lo, src_buf + src_off, len) == 0);
+            for (unsigned i = guard_lo + len; i < sizeof(dst_buf); ++i)
+               CHECK(dst_buf[i] == 0xa5);
+         }
+      }
+   }
+
+   printf("PASS test_copy_small_inline_simd\n");
+}
+
 int
 main(void)
 {
    test_vdm_lookup_caches();
+   test_vdm_lookup_compact_first();
    test_fast_link_mru();
    test_vs_link_key_build_equivalence();
    test_uvs_fs_masks();
    test_uvs_stale();
+   test_fast_link_l2_and_ordered_hazard_and_pass_merge();
+   test_pass_merge_buf_reads_and_seen_sets();
+   test_copy_small_inline_simd();
    return 0;
 }

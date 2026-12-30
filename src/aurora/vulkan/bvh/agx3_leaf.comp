@@ -194,17 +194,24 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
          t[c * 3u + r] = floatBitsToUint(otw[r][c]);
       }
    uint bounds[6];
-   for (uint i = 0; i < 6; ++i)
-      bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
-   /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
-    * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
-    * until an update of the TLAS finds it live. */
-   uint blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
-   uint inst_mask = blas_ready != 0u ? custom_and_mask >> 24 : 0u;
+   uint root_flags = 0u;
+   uint inst_mask = 0u;
+   if (blas != 0ul) {
+      for (uint i = 0; i < 6; ++i)
+         bounds[i] = DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul));
+      /* An ALLOW_UPDATE TLAS retains instances of a BLAS with no nodes to enter:
+       * its readiness word at +160 is zero. Mask 0 keeps traversal out of it
+       * until an update of the TLAS finds it live. */
+      uint blas_ready = DEREF(REF(uint32_t)(blas + 160ul));
+      inst_mask = blas_ready != 0u ? custom_and_mask >> 24 : 0u;
+      root_flags = DEREF(REF(uint32_t)(blas + 176ul));
+   } else {
+      for (uint i = 0; i < 6; ++i)
+         bounds[i] = 0u;
+   }
    uvec2 blas_words = unpackUint2x32(blas);
    uvec2 relative = unpackUint2x32(transform - record_offset);
-   store128(record, uvec4(26u, DEREF(REF(uint32_t)(blas + 176ul)), sbt >> 24,
-                          inst_mask));
+   store128(record, uvec4(26u, root_flags, sbt >> 24, inst_mask));
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
@@ -265,10 +272,6 @@ main()
       kind = (record.kind_count >> 4) & 15u;
       live = kind != HK_AGX3_NODE_INNER;
    }
-   if (live) {
-      root_slot = record.root_slot;
-      child_slot = record.child_slot;
-      count = record.kind_count & 15u;
 #else
    uint jobs = args.job_count;
    if (args.counts != 0ul)
@@ -278,20 +281,47 @@ main()
    bool live = id < jobs;
    REF(hk_agx3_leaf_job) job = INDEX(hk_agx3_leaf_job, args.jobs, id);
    uint count = 0u, kind = 0u;
+#endif
+#if HK_AGX3_RECORDS_FIRST && !defined(HK_AGX3_REFIT) &&                       \
+   (!defined(HK_AGX3_LEAF_ONLY) || HK_AGX3_LEAF_ONLY == HK_AGX3_NODE_LEAF)
+   const bool allow_mixed_kind = true;
+#else
+   const bool allow_mixed_kind = false;
+#endif
+   uint inner_count = 0u, total_count = 0u;
+   bool mixed = false;
    if (live) {
+#if defined(HK_AGX3_REFIT)
+      root_slot = record.root_slot;
+      child_slot = record.child_slot;
+      count = record.kind_count & 15u;
+#else
       count = DEREF(job).child_count;
       kind = DEREF(job).node_kind;
 #endif
+      mixed = allow_mixed_kind && kind == HK_AGX3_NODE_MIXED;
 #ifdef HK_AGX3_LEAF_ONLY
       const bool kind_ok = kind == HK_AGX3_NODE_INNER ||
-                           kind == HK_AGX3_LEAF_ONLY;
+                           kind == HK_AGX3_LEAF_ONLY || mixed;
 #else
-      const bool kind_ok = kind <= HK_AGX3_NODE_AABBS;
+      const bool kind_ok = kind <= HK_AGX3_NODE_AABBS || mixed;
 #endif
-      if (count < 1u || count > 8 || !kind_ok) {
+      bool count_ok;
+      if (mixed) {
+         inner_count = HK_AGX3_MIXED_INNER_COUNT(count);
+         uint leaf_count = HK_AGX3_MIXED_LEAF_COUNT(count);
+         total_count = inner_count + leaf_count;
+         count_ok = (count & ~0x3fu) == 0u &&
+                    inner_count >= 1u && leaf_count >= 1u && total_count <= 8u;
+      } else {
+         total_count = count;
+         count_ok = count >= 1u && count <= 8u;
+      }
+      if (!count_ok || !kind_ok) {
          if (lane == 0 && uint64_t(args.status) != 0ul)
             DEREF(INDEX(uint32_t, args.status, id)) = HK_AGX3_LEAF_INVALID_COUNT;
          live = false;
+         mixed = false;
       }
    }
    const bool valid = live;
@@ -307,9 +337,20 @@ main()
    bool instances = live && kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = live && kind == HK_AGX3_NODE_AABBS;
 #endif
+   /* Whether the node is one of a structure of instances (agx3_as_margin.h).
+    * The variant for instances encodes all of a build's. An update's leaf jobs
+    * have no inner nodes: agx3_refit.comp encodes those. */
+#ifdef HK_AGX3_LEAF_ONLY
+   const bool top_level = HK_AGX3_LEAF_ONLY == HK_AGX3_NODE_INSTANCES;
+#else
+   bool top_level = instances;
+#endif
    /* This lane's child: its bounds, record vertices and words. Lanes past
-    * the last child keep empty bounds, which the reductions ignore. */
-   bool mine = live && lane < count;
+    * the last child keep empty bounds, which the reductions ignore. For a
+    * G15 mixed node, lanes 0..inner_count-1 encode inner children and lanes
+    * inner_count..total_count-1 encode inline leaf triangle records. */
+   bool mine = live && lane < total_count;
+   bool lane_leaf = leaf || (mixed && lane >= inner_count);
    vec3 my_lo = vec3(INFINITY), my_hi = vec3(-INFINITY);
    vec3 my_vertices[VERTICES];
    uint my_primitive = 0, my_primitive1 = 0, my_geometry_id = 0, my_type = 0;
@@ -335,7 +376,7 @@ main()
 #endif
    }
    if (mine) {
-      if (!leaf) {
+      if (!lane_leaf) {
          REF(vk_ir_node) src = REF(vk_ir_node)(child_ir);
          if (aabbs) {
             REF(vk_ir_aabb_node) box = REF(vk_ir_aabb_node)(src);
@@ -350,6 +391,8 @@ main()
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
+         if (top_level)
+            agx3_as_widen_box(my_lo, my_hi);
       } else {
 #ifndef HK_AGX3_LEAF_PAIRS
          vec3 tri[3];
@@ -464,7 +507,8 @@ main()
     * in uniform control flow. */
    uint quad_bad = subgroupClusteredOr(my_bad, 4u);
    uint loaded_bad = quad_bad | subgroupShuffleXor(quad_bad, 4u);
-   uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
+   uint type0_lane = mixed ? inner_count : 0u;
+   uint type0 = subgroupShuffle(my_type, (gl_SubgroupInvocationID & ~7u) + type0_lane);
 
    /* Fit the QTB header into 3 packed uint32s so block_lo/block_hi (6 floats)
     * die before root_word(), and publish refit parent bounds right after
@@ -472,7 +516,15 @@ main()
     * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure).
     * For non-refit triangle leaves, QTB covers the full record vertices while
     * the root word uses the IR node's clipped bounds (which may be narrower
-    * after spatial pre-splitting). */
+    * after spatial pre-splitting). G15 (HK_AGX3_RECORDS_FIRST) reads triangle
+    * records directly and never reads QTB slots, so skip QTB fitting and
+    * emission completely. */
+#if HK_AGX3_RECORDS_FIRST
+   vec3 quad_lo = subgroupClusteredMin(my_lo, 4u);
+   vec3 quad_hi = subgroupClusteredMax(my_hi, 4u);
+   vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
+   vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+#else
 #ifdef HK_AGX3_REFIT
    vec3 block_lo = subgroupClusteredMin(my_lo, 4u);
    vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
@@ -514,6 +566,7 @@ main()
    vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
    vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
 #endif
+#endif
    vec3 base;
    uvec3 exponent;
    uint64_t my_root = 0ul;
@@ -529,8 +582,12 @@ main()
 #else
          uint cs = DEREF(job).child_slot;
 #endif
-         my_root = root_word(lane, count, kind, type0, cs,
-                             args.slot_bias, base, exponent, my_lo, my_hi, ok);
+         if (top_level) {
+            agx3_as_widen_grid(base, node_hi, exponent);
+            agx3_as_widen_child(base, exponent, my_lo, my_hi);
+         }
+         my_root = root_word(lane, count, kind, type0, cs, args.slot_bias,
+                             base, exponent, my_lo, my_hi, ok);
       }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
@@ -594,14 +651,18 @@ main()
       encode_instance(REF(vk_ir_instance_node)(child_ir), output_bvh,
                       child_slot, lane, transforms, pointers);
 #endif
-   } else if (mine && leaf) {
+   } else if (mine && lane_leaf) {
       /* The record: its header, the four x, y and z coordinates, then the
-       * geometry and the two primitive words, as four 16-byte stores. */
-      uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
+       * geometry and the two primitive words, as four 16-byte stores. On G15
+       * (HK_AGX3_RECORDS_FIRST), pure leaves place records at child_slot + lane
+       * and mixed nodes place inner children at child_slot + 0..inner_count-1
+       * followed by leaf records at child_slot + inner_count..total_count-1,
+       * which is child_slot + lane in both cases. */
 #if HK_AGX3_RECORDS_FIRST
       uint64_t geometry = children +
-         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, lane)) * 64ul;
+         uint64_t(HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(0u, lane)) * 64ul;
 #else
+      uint blocks = HK_AGX3_M5_QTB_BLOCK_COUNT(count);
       uint64_t geometry = children +
          uint64_t(HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, lane)) * 64ul;
 #endif
@@ -619,15 +680,12 @@ main()
       store128(geometry + 32ul, uvec4(p3.y, p0.z, p1.z, p2.z));
       store128(geometry + 48ul, uvec4(p3.z, my_geometry_id, my_primitive, second));
 
+#if !HK_AGX3_RECORDS_FIRST
       /* QTB block: the first lane of a block writes its header and clears
        * the slots of triangles it does not have; each lane writes its own
        * triangle's three words. */
       uint block = HK_AGX3_M5_QTB_BLOCK(lane), in_block = HK_AGX3_M5_QTB_LANE(lane);
-#if HK_AGX3_RECORDS_FIRST
-      uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block)) * 64ul;
-#else
       uint64_t qtb = children + uint64_t(HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block)) * 64ul;
-#endif
       if (in_block == 0u) {
          store128(qtb, uvec4(qtb_hdr, 0u));
          uint present = min(4u, count - block * 4u);
@@ -654,5 +712,6 @@ main()
                            HK_AGX3_M5_QTB_WORD1(v2, v1),
                            HK_AGX3_M5_QTB_WORD2(v1, v0));
       store96(qtb + 16ul + uint64_t(in_block * 12u), packed);
+#endif
    }
 }

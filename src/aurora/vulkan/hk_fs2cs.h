@@ -104,6 +104,21 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
  * limit is HK_FS2CS_MAX_TRIS triangles at 256x256, or two at 512x512. */
 #define HK_FS2CS_MULTI_TRI_MAX_PIXEL_TRIS (256u * 256u * HK_FS2CS_MAX_TRIS)
 #define HK_FS2CS_NUM_VERTS_MULTI_TRI 0u
+/* A blended quad on a tiny target has almost nothing to shade, so what counts is
+ * the fixed time of a step. On M5 a chain of such steps, each reading what the
+ * step before it wrote, takes about 15 us per step as dispatches with a flush
+ * between them, at 64x64 and at 128x128 alike, and 9 to 12 us as renders. The
+ * limit is the largest target that was measured. */
+#define HK_FS2CS_TINY_BLEND_QUAD_MAX_PIXELS (128u * 128u)
+
+/* Whether a draw is faster as a render although a dispatch can do it. */
+static inline bool
+hk_fs2cs_tiny_blend_quad_prefers_render(enum agx_chip chip, uint32_t num_tris,
+                                        bool blend_or_mask, uint64_t pixels)
+{
+   return agx_chip_g17_m5(chip) && num_tris >= 2 && blend_or_mask &&
+          pixels <= HK_FS2CS_TINY_BLEND_QUAD_MAX_PIXELS;
+}
 
 enum hk_fs2cs_rt_base_type {
    HK_FS2CS_RT_FLOAT = 0,
@@ -397,6 +412,29 @@ struct hk_fs2cs_pending {
    /* The subpass that ended, if it was one of a render pass object. */
    struct vk_render_pass *held_render_pass;
    uint32_t held_subpass_idx;
+   /* Inline barrier fast queue used while end_held is true before any general
+    * command or overflowing barrier forces vk.cmd_queue allocation/replay.
+    * Chronological order is always inline_barriers[0..inline_barrier_count-1]
+    * followed by vk.cmd_queue.cmds (when has_cmd_queue_cmds is true). */
+#define HK_FS2CS_INLINE_BARRIERS_MAX 4u
+#define HK_FS2CS_INLINE_MEM_MAX      4u
+#define HK_FS2CS_INLINE_BUF_MAX      2u
+#define HK_FS2CS_INLINE_IMG_MAX      4u
+   struct {
+      VkDependencyFlags dep_flags;
+      uint8_t mem_off, mem_cnt;
+      uint8_t buf_off, buf_cnt;
+      uint8_t img_off, img_cnt;
+   } inline_barriers[HK_FS2CS_INLINE_BARRIERS_MAX];
+   VkMemoryBarrier2 inline_mem[HK_FS2CS_INLINE_MEM_MAX];
+   VkBufferMemoryBarrier2 inline_buf[HK_FS2CS_INLINE_BUF_MAX];
+   VkImageMemoryBarrier2 inline_img[HK_FS2CS_INLINE_IMG_MAX];
+   uint8_t inline_barrier_count;
+   uint8_t inline_mem_count;
+   uint8_t inline_buf_count;
+   uint8_t inline_img_count;
+   uint8_t inline_rp_mask;
+   bool has_cmd_queue_cmds;
    /* The barriers in vk.cmd_queue, and which of them the runtime recorded for a
     * render pass object (vk_command_buffer::runtime_rp_barrier). */
    uint32_t held_barriers;
@@ -439,7 +477,36 @@ struct hk_fs2cs_pending {
    VkClearRect carried_clear_rect;
    int32_t carried_clear_x0, carried_clear_y0;
    int32_t carried_clear_x1, carried_clear_y1;
+   /* Transient read-image bloom passed from fs2cs_dispatch_prepared() into
+    * hk_fs2cs_dispatch_m5()/hk_fs2cs_dispatch_g17p() without changing their
+    * ABI (which unit tests wrap via -Wl,--wrap=). */
+   uint64_t dispatch_read_bloom;
+   bool has_dispatch_read_bloom;
 };
+
+/* Reconstruct the idx-th inline held barrier into @dep. */
+static inline void
+hk_fs2cs_inline_barrier_dep(const struct hk_fs2cs_pending *p, unsigned idx,
+                            VkDependencyInfo *dep)
+{
+   assert(idx < p->inline_barrier_count);
+   const uint8_t mem_cnt = p->inline_barriers[idx].mem_cnt;
+   const uint8_t buf_cnt = p->inline_barriers[idx].buf_cnt;
+   const uint8_t img_cnt = p->inline_barriers[idx].img_cnt;
+   *dep = (VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = p->inline_barriers[idx].dep_flags,
+      .memoryBarrierCount = mem_cnt,
+      .pMemoryBarriers =
+         mem_cnt ? &p->inline_mem[p->inline_barriers[idx].mem_off] : NULL,
+      .bufferMemoryBarrierCount = buf_cnt,
+      .pBufferMemoryBarriers =
+         buf_cnt ? &p->inline_buf[p->inline_barriers[idx].buf_off] : NULL,
+      .imageMemoryBarrierCount = img_cnt,
+      .pImageMemoryBarriers =
+         img_cnt ? &p->inline_img[p->inline_barriers[idx].img_off] : NULL,
+   };
+}
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
 static inline bool
@@ -489,6 +556,27 @@ hk_fs2cs_key_uses_block_store(const struct hk_fs2cs_key *key)
 {
    return key->block_fmt != HK_FS2CS_BLOCK_NONE ||
           key->block_fmt1 != HK_FS2CS_BLOCK_NONE;
+}
+
+/* On AGX3 devices without native compute CProg preambles (e.g. G18G), hoist
+ * the dispatch-uniform vertex shader, triangle setup, full-cover test, and
+ * affine varying planes into thread-0 workgroup shared memory using 16x16
+ * workgroups so the remaining 7 of 8 warps skip setup ALU and avoid carrying
+ * setup/slow-path values in GPRs across the fast shading path. */
+static inline bool
+hk_fs2cs_wg_hoist_setup(const struct hk_fs2cs_key *key)
+{
+   return key->no_compute_cprog && !hk_fs2cs_key_uses_block_store(key) &&
+          key->num_verts != HK_FS2CS_NUM_VERTS_MULTI_TRI;
+}
+
+static inline uint32_t
+hk_fs2cs_wg_size(const struct hk_fs2cs_key *key)
+{
+   return (hk_fs2cs_key_uses_block_store(key) || key->needs_dst_read ||
+           hk_fs2cs_wg_hoist_setup(key))
+             ? 16u
+             : 8u;
 }
 
 /* Compute per-RT byte offsets within a 32x32 AGX3B compute imageblock tile
@@ -827,6 +915,11 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first, int32_t vertex_offset,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+
+/* A draw that FS2CS refused follows a deferred clear: clear in the background
+ * program of the pass if that can be done (hk_try_fold_clear_rect()).
+ * Otherwise the clear stays deferred, for hk_fs2cs_flush_pending_slow(). */
+void hk_fs2cs_fold_pending_clear(struct hk_cmd_buffer *cmd);
 void hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
 void hk_cmd_clear_attachments_emit(struct hk_cmd_buffer *cmd,
@@ -843,6 +936,11 @@ bool hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd,
 void hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *next,
                                bool compute_follows);
+bool hk_fs2cs_order_in_stream_bloom(struct hk_cmd_buffer *cmd,
+                                    const struct hk_cs *vdm_cs,
+                                    struct hk_cs *open_cs,
+                                    bool overlaps_open_cs, uint64_t read_bloom,
+                                    uint64_t write_bloom);
 bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
                               const struct hk_cs *vdm_cs,
                               struct hk_cs *open_cs, bool overlaps_open_cs);

@@ -3240,8 +3240,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * whenever layers != 1 or samples != 1. Private attachments are
     * pre-decompressed in agx_set_framebuffer_state() and unsupported
     * compressed Z/S imports are rejected at import; fail closed here if an
-    * un-decompressable resource still reaches render submission (e.g. a
-    * single-layer depth import bound into a layered framebuffer). */
+    * un-decompressable resource still reaches render submission. */
    if (render && !batch->native_rejected &&
        agx_dev_g15_legacy_zls_compression_restricted(dev) &&
        (render->stencil.comp_base || render->stencil.comp_stride ||

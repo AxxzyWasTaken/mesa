@@ -418,6 +418,29 @@ check_fs_eligibility(void)
       CHECK(!hk_fs2cs_fs_eligible(s, NULL));
       ralloc_free(s);
    }
+
+   /* Reading gl_FragCoord.xy is eligible, while reading gl_FragCoord.z must be
+    * rejected because software z interpolation can differ by 1 ULP from the
+    * hardware rasterizer. */
+   for (unsigned comp = 0; comp < 3; ++comp) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragcoord_comp_fs");
+      b.shader->info.internal = false;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *v = nir_channel(&b, fc, comp);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, nir_vec4(&b, v, v, v, v), nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      nir_shader_gather_info(b.shader, b.impl);
+      if (comp == 2)
+         CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      else
+         CHECK(hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
 }
 
 static void
@@ -4941,6 +4964,45 @@ check_multidraw_and_multitri_deferral(void)
       }
    }
 
+   /* A blended quad on a tiny target stays a render on M5, and only there. One
+    * triangle, an opaque quad and a larger target are dispatches as before. A
+    * partial write mask reads the target like blending does. */
+   static const struct {
+      uint32_t w, h, count;
+      bool blend, partial_mask, m5_render;
+   } tiny[] = {
+      {64, 64, 6, true, false, true},
+      {128, 128, 6, true, false, true},
+      {128, 128, 6, false, true, true},
+      {128, 128, 9, true, false, true},
+      {128, 129, 6, true, false, false},
+      {256, 256, 6, true, false, false},
+      {64, 64, 3, true, false, false},
+      {128, 128, 6, false, false, false},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      dev->dev.chip = chips[c];
+      for (unsigned i = 0; i < ARRAY_SIZE(tiny); ++i) {
+         const uint32_t w = tiny[i].w, h = tiny[i].h;
+         img->vk.extent = (VkExtent3D){w, h, 1};
+         render->area = (VkRect2D){{0, 0}, {w, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, w, h, 0.0f, 1.0f};
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         dyn->cb.attachments[0].blend_enable = tiny[i].blend;
+         dyn->cb.attachments[0].write_mask = tiny[i].partial_mask ? 0x7 : 0xf;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+         const bool deferred =
+            !tiny[i].m5_render || !agx_chip_g17_m5(chips[c]);
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, tiny[i].count, 1, 0, 0,
+                                       0) == deferred);
+         /* A refused draw leaves nothing behind. */
+         CHECK(cmd->state.fs2cs.pending == deferred);
+         CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
+      }
+   }
+
    free(cmd->state.fs2cs.multidraw);
    free(iview);
    free(img);
@@ -7767,6 +7829,181 @@ check_fs2cs_unblock_paths(void)
    ralloc_free(fs_tex);
 }
 
+static void
+check_wg_hoist_setup(void)
+{
+   /* 1. Helper predicates: hk_fs2cs_wg_hoist_setup() and hk_fs2cs_wg_size(). */
+   {
+      struct hk_fs2cs_key k = {
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .no_compute_cprog = 0,
+      };
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 8u);
+
+      k.no_compute_cprog = 1;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.num_verts = 4;
+      k.topology = HK_FS2CS_TOPO_TRI_STRIP;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.num_verts = 6;
+      k.topology = HK_FS2CS_TOPO_TRI_LIST;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.block_fmt = HK_FS2CS_BLOCK_U8NORM_4;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.block_fmt = HK_FS2CS_BLOCK_NONE;
+      k.num_verts = HK_FS2CS_NUM_VERTS_MULTI_TRI;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 8u);
+
+      k.needs_dst_read = 1;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+   }
+
+   /* 2. NIR emission across 3-vert TRI_LIST, 4-vert TRI_STRIP, and 6-vert
+    *    TRI_LIST: no_compute_cprog == 1 hoists setup into shared memory with
+    *    16x16 workgroups and keeps uniform affine txl (0 shuffle_xor), while
+    *    no_compute_cprog == 0 keeps 8x8 workgroups and 0 shared memory. */
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs_tex = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   const struct {
+      uint8_t num_verts;
+      uint8_t topo;
+   } shapes[] = {
+      {3, HK_FS2CS_TOPO_TRI_LIST},
+      {4, HK_FS2CS_TOPO_TRI_STRIP},
+      {6, HK_FS2CS_TOPO_TRI_LIST},
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(shapes); ++s) {
+      for (unsigned nocprog = 0; nocprog < 2; ++nocprog) {
+         struct hk_fs2cs_key key = {
+            .vs_id = 1600 + s * 2 + nocprog,
+            .fs_id = 1620 + s * 2 + nocprog,
+            .num_verts = shapes[s].num_verts,
+            .topology = shapes[s].topo,
+            .rt_count = 1,
+            .no_compute_cprog = nocprog,
+            .pbe_set = 2,
+            .rts = {{
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+            }},
+         };
+         bool uses_txd = true;
+         nir_shader *cs =
+            hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
+         CHECK(cs != NULL);
+         CHECK(!uses_txd);
+
+         const unsigned expect_wg = nocprog ? 16u : 8u;
+         CHECK(cs->info.workgroup_size[0] == expect_wg);
+         CHECK(cs->info.workgroup_size[1] == expect_wg);
+         CHECK(cs->info.workgroup_size[2] == 1u);
+
+         unsigned store_shared = 0, load_shared = 0, shared_barriers = 0;
+         nir_foreach_block(blk, nir_shader_get_entrypoint(cs)) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_shared)
+                  store_shared++;
+               else if (intr->intrinsic == nir_intrinsic_load_shared)
+                  load_shared++;
+               else if (intr->intrinsic == nir_intrinsic_barrier &&
+                        nir_intrinsic_execution_scope(intr) ==
+                           SCOPE_WORKGROUP &&
+                        (nir_intrinsic_memory_modes(intr) &
+                         nir_var_mem_shared))
+                  shared_barriers++;
+            }
+         }
+
+         /* Locate full_cover_if (last top-level if: preceded by if (lid == 0)
+          * when wg_hoist_setup is active). */
+         nir_if *fc_if = NULL;
+         foreach_list_typed(nir_cf_node, n, node,
+                            &nir_shader_get_entrypoint(cs)->body) {
+            if (n->type == nir_cf_node_if)
+               fc_if = nir_cf_node_as_if(n);
+         }
+         CHECK(fc_if != NULL);
+         struct fs2cs_nir_counts fast = {0};
+         analyze_cf_list(&fc_if->then_list, key.pbe_set, &fast);
+         CHECK(fast.shuffle_xor == 0);
+         CHECK(fast.tex_txl == 1);
+         CHECK(fast.load_gid == 1);
+         if (nocprog) {
+            CHECK(cs->info.shared_size > 0);
+            CHECK(store_shared > 0 && load_shared > 0);
+            CHECK(shared_barriers == 1);
+         } else {
+            CHECK(cs->info.shared_size == 0);
+            CHECK(store_shared == 0 && load_shared == 0);
+            CHECK(shared_barriers == 0);
+         }
+         ralloc_free(cs);
+      }
+   }
+
+   /* 3. PrimitiveID on 4-vert TRI_STRIP disables full_cover (can_full_cover ==
+    *    false): workgroup size still matches hk_fs2cs_wg_size() (16x16) and no
+    *    shared memory is allocated. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "prim_id_fs");
+      nir_def *pid = nir_u2f32(&fb, nir_load_primitive_id(&fb));
+      nir_store_output(
+         &fb, nir_vec4(&fb, pid, pid, pid, nir_imm_float(&fb, 1.0f)),
+         nir_imm_int(&fb, 0),
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+         .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+
+      struct hk_fs2cs_key key = {
+         .vs_id = 1650,
+         .fs_id = 1651,
+         .num_verts = 4,
+         .topology = HK_FS2CS_TOPO_TRI_STRIP,
+         .rt_count = 1,
+         .no_compute_cprog = 1,
+         .pbe_set = 2,
+         .rts = {{
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+         }},
+      };
+      nir_shader *cs =
+         hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      CHECK(cs->info.workgroup_size[0] == hk_fs2cs_wg_size(&key));
+      CHECK(cs->info.workgroup_size[1] == hk_fs2cs_wg_size(&key));
+      CHECK(cs->info.shared_size == 0);
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs_tex);
+}
+
 int
 main(void)
 {
@@ -7817,6 +8054,7 @@ main(void)
    check_multidraw_and_multitri_deferral();
    check_2tri_rmw_subrect_clear_and_descbuf();
    check_fs2cs_unblock_paths();
+   check_wg_hoist_setup();
    check_ds_untouched_predicates();
    check_ds_footprint_pruning_and_reuse();
    check_ro_stencil_nir_and_r8g8_block_store();

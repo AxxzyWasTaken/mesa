@@ -356,6 +356,49 @@ lin_expand(struct lin_poly *p, nir_scalar s, double scale,
                                     depth - 1, false, block_limit);
                }
             }
+            /* Split non-additive variable products `a * b` into their factors
+             * when they fit in LIN_MAX_VARS so products like `(x * s) * invD`
+             * cancel against expanded `((x + y) * s) * invD` terms. */
+            if (nextra + 2 <= LIN_MAX_VARS) {
+               double pscale = scale;
+               nir_scalar push = a;
+               while (nir_scalar_is_alu(push) &&
+                      nir_scalar_alu_op(push) == nir_op_fneg &&
+                      is_fast_f32_alu(nir_def_as_alu(push.def))) {
+                  pscale = -pscale;
+                  push = nir_scalar_chase_movs(
+                     nir_scalar_chase_alu_src(push, 0));
+               }
+               nir_scalar new_extra[LIN_MAX_VARS];
+               unsigned new_n = nextra;
+               for (unsigned i = 0; i < nextra; i++)
+                  new_extra[i] = extra[i];
+               if (nir_scalar_is_alu(push) &&
+                   nir_scalar_alu_op(push) == nir_op_fmul &&
+                   is_fast_f32_alu(nir_def_as_alu(push.def))) {
+                  nir_scalar p0 = nir_scalar_chase_movs(
+                     nir_scalar_chase_alu_src(push, 0));
+                  nir_scalar p1 = nir_scalar_chase_movs(
+                     nir_scalar_chase_alu_src(push, 1));
+                  if (nir_scalar_is_const(p0) &&
+                      isfinite(nir_scalar_as_float(p0))) {
+                     pscale *= nir_scalar_as_float(p0);
+                     new_extra[new_n++] = p1;
+                  } else if (nir_scalar_is_const(p1) &&
+                             isfinite(nir_scalar_as_float(p1))) {
+                     pscale *= nir_scalar_as_float(p1);
+                     new_extra[new_n++] = p0;
+                  } else {
+                     new_extra[new_n++] = push;
+                  }
+               } else {
+                  new_extra[new_n++] = push;
+               }
+               if (count_single)
+                  p->single_use_ops++;
+               return lin_expand(p, b, pscale, new_extra, new_n, depth - 1,
+                                 false, block_limit);
+            }
             break;
          }
 
@@ -555,6 +598,35 @@ try_emit_lin_term(nir_builder *b, const struct lin_term *t,
 }
 
 static bool
+all_uses_const_scale(const nir_def *def)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *ui = nir_src_use_instr(use);
+      if (ui->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *ua = nir_instr_as_alu(ui);
+      if (!is_fast_f32_alu(ua))
+         return false;
+      if (ua->op != nir_op_fmul && ua->op != nir_op_ffma)
+         return false;
+      unsigned idx = (ua->src[0].src.ssa == def)   ? 0
+                     : (ua->src[1].src.ssa == def) ? 1
+                                                   : 2;
+      if (idx >= 2)
+         return false;
+      nir_scalar other = nir_scalar_chase_movs(
+         nir_scalar_chase_alu_src(nir_get_scalar(&ua->def, 0), 1 - idx));
+      if (!nir_scalar_is_const(other))
+         return false;
+   }
+   return true;
+}
+
+static bool
 try_linear_cancel(nir_builder *b, nir_alu_instr *alu,
                   const struct mul_record *muls, unsigned nmuls,
                   const nir_block *block_limit)
@@ -607,7 +679,17 @@ try_linear_cancel(nir_builder *b, nir_alu_instr *alu,
          est_ops = has_p ? 1 : 2;
       }
 
-      if (est_ops > 1 && est_ops >= p.single_use_ops)
+      /* Avoid 1-op -> 1-op cross-block or fmul rewrites that extend live
+       * ranges across control flow without removing an instruction. Permit
+       * local 2-op -> 2-op `c * (a * b)` when every consumer immediately
+       * multiplies by a constant so nir_opt_algebraic collapses the scale. */
+      bool allow_const_fold_2op =
+         block_limit != NULL && t->nvars == 2 && !unit && est_ops == 2 &&
+         p.single_use_ops == 2 && all_uses_const_scale(&alu->def);
+      if ((alu->op == nir_op_fmul || block_limit == NULL) &&
+          est_ops >= p.single_use_ops)
+         return false;
+      if (est_ops > 1 && est_ops >= p.single_use_ops && !allow_const_fold_2op)
          return false;
       if (est_ops > 2)
          return false;
@@ -651,6 +733,28 @@ try_linear_cancel(nir_builder *b, nir_alu_instr *alu,
       return true;
    }
 
+   /* Case 1b: (+/-1) * a * b + (+/-1) * existing_prod -> ffma (1 op). */
+   if (t0->nvars == 2 && u0 && t1->nvars == 2 && u1 &&
+       p.single_use_ops >= 2) {
+      nir_def *p1 = find_dominating_mul(muls, nmuls, t1->vars[0], t1->vars[1],
+                                        instr);
+      const struct lin_term *mul_t = t0;
+      double add_coeff = t1->coeff;
+      if (!p1) {
+         p1 = find_dominating_mul(muls, nmuls, t0->vars[0], t0->vars[1], instr);
+         mul_t = t1;
+         add_coeff = t0->coeff;
+      }
+      if (p1) {
+         nir_def *v0 = nir_mov_scalar(b, mul_t->vars[0]);
+         nir_def *v1 =
+            emit_signed(b, nir_mov_scalar(b, mul_t->vars[1]), mul_t->coeff);
+         nir_def_replace(&alu->def,
+                         nir_ffma(b, v0, v1, emit_signed(b, p1, add_coeff)));
+         return true;
+      }
+   }
+
    /* Case 2: c * a + (+/-1) * b -> ffma(c, a, +/-b) (1 op). */
    if (t0->nvars == 1 && isfinite((float)t0->coeff) &&
        ((t1->nvars == 1 && u1) || t1->nvars == 0) &&
@@ -689,7 +793,7 @@ try_linear_cancel(nir_builder *b, nir_alu_instr *alu,
 }
 
 static bool
-opt_linear_cancellation(nir_function_impl *impl)
+opt_linear_cancellation(nir_function_impl *impl, bool cross_block)
 {
    nir_metadata_require(impl, nir_metadata_dominance);
 
@@ -702,6 +806,7 @@ opt_linear_cancellation(nir_function_impl *impl)
    bool progress = false;
 
    nir_foreach_block(block, impl) {
+      const nir_block *limit = cross_block ? NULL : block;
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
@@ -727,18 +832,22 @@ opt_linear_cancellation(nir_function_impl *impl)
                   .b = b_s,
                   .def = &alu->def,
                };
+               continue;
             }
+            /* Visit `const * additive_tree` roots (e.g. `0.5 * (R - B)` after
+             * tonemap) so cancellation + scale reduction folds directly. */
+            nir_scalar other = nir_scalar_is_const(a) ? b_s : a;
+            if (!nir_scalar_is_const(other) &&
+                scalar_is_additive_tree(other, 3, limit) &&
+                try_linear_cancel(&b, alu, muls, nmuls, limit))
+               progress = true;
             continue;
          }
          if (alu->op != nir_op_fadd && alu->op != nir_op_fsub &&
              alu->op != nir_op_ffma)
             continue;
 
-         /* Try local same-block expansion first so round-trips stop at
-          * block-entry SSA definitions instead of expanding past them into
-          * wider multi-term trees; fall back to cross-block expansion. */
-         if (try_linear_cancel(&b, alu, muls, nmuls, block) ||
-             try_linear_cancel(&b, alu, muls, nmuls, NULL))
+         if (try_linear_cancel(&b, alu, muls, nmuls, limit))
             progress = true;
       }
    }
@@ -851,6 +960,15 @@ find_block_mul_pair(const struct mul_record *muls, unsigned nmuls,
    return NULL;
 }
 
+struct fma_pair_cand {
+   nir_alu_instr *outer;
+   nir_alu_instr *inner;
+   nir_scalar a; /* canonicalized a <= b */
+   nir_scalar b;
+   unsigned outer_s_idx;
+   bool used;
+};
+
 static bool
 opt_shared_sum_fma(nir_function_impl *impl)
 {
@@ -862,6 +980,8 @@ opt_shared_sum_fma(nir_function_impl *impl)
       struct sum_record *sums = malloc(scap * sizeof(*sums));
       unsigned mcap = 32, nmuls = 0;
       struct mul_record *muls = malloc(mcap * sizeof(*muls));
+      unsigned ccap = 32, ncands = 0;
+      struct fma_pair_cand *cands = malloc(ccap * sizeof(*cands));
 
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_alu)
@@ -901,7 +1021,7 @@ opt_shared_sum_fma(nir_function_impl *impl)
             continue;
          }
 
-         if (alu->op != nir_op_ffma || nsums == 0)
+         if (alu->op != nir_op_ffma)
             continue;
 
          nir_scalar s = nir_get_scalar(&alu->def, 0);
@@ -915,7 +1035,7 @@ opt_shared_sum_fma(nir_function_impl *impl)
             continue;
          nir_alu_instr *ia = nir_def_as_alu(inner.def);
          if (ia->op != nir_op_ffma || !is_fast_f32_alu(ia) ||
-             !list_is_singular(&ia->def.uses))
+             ia->instr.block != block || !list_is_singular(&ia->def.uses))
             continue;
 
          nir_scalar im[2] = {
@@ -925,6 +1045,7 @@ opt_shared_sum_fma(nir_function_impl *impl)
          nir_scalar im2 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 2));
 
          bool rewrote = false;
+         bool recorded_pair = false;
 
          for (unsigned oi = 0; oi < 2 && !rewrote; oi++) {
             nir_scalar s_raw = m[oi];
@@ -941,6 +1062,8 @@ opt_shared_sum_fma(nir_function_impl *impl)
                if (!signed_scalar_equal(s_key, ik))
                   continue;
                nir_scalar var_a = im[1 - ii];
+               if (nir_scalar_is_const(var_a))
+                  continue;
                nir_def *sum_def = find_block_sum(sums, nsums, var_a, var_b);
                if (sum_def) {
                   b.cursor = nir_before_instr(instr);
@@ -951,10 +1074,30 @@ opt_shared_sum_fma(nir_function_impl *impl)
                               nir_mov_scalar(&b, im2)));
                   progress = true;
                   rewrote = true;
+               } else if (!recorded_pair && !nir_scalar_equal(var_a, var_b)) {
+                  nir_scalar pa = var_a, pb = var_b;
+                  if (scalar_lt(pb, pa)) {
+                     nir_scalar t = pa;
+                     pa = pb;
+                     pb = t;
+                  }
+                  if (ncands == ccap) {
+                     ccap *= 2;
+                     cands = realloc(cands, ccap * sizeof(*cands));
+                  }
+                  cands[ncands++] = (struct fma_pair_cand){
+                     .outer = alu,
+                     .inner = ia,
+                     .a = pa,
+                     .b = pb,
+                     .outer_s_idx = oi,
+                     .used = false,
+                  };
+                  recorded_pair = true;
                }
             }
 
-            if (rewrote)
+            if (rewrote || nsums == 0)
                break;
 
             /* Case B: inner == ffma(cg, G, (+/-) s * A) where (A + B) exists
@@ -1008,6 +1151,74 @@ opt_shared_sum_fma(nir_function_impl *impl)
          }
       }
 
+      /* Materialize `sum = fadd(A, B)` when the same symmetric pair `{A, B}`
+       * appears in >= 2 same-block `ffma(s_k, B, ffma(s_k, A, T_k))` chains
+       * (turns 2*m FMAs into 1 FADD + m FMAs, saving m - 1 ops). */
+      for (unsigned i = 0; i < ncands; i++) {
+         if (cands[i].used)
+            continue;
+         unsigned group[16];
+         unsigned gcnt = 0;
+         for (unsigned j = i; j < ncands && gcnt < ARRAY_SIZE(group); j++) {
+            if (cands[j].used)
+               continue;
+            if (!nir_scalar_equal(cands[j].a, cands[i].a) ||
+                !nir_scalar_equal(cands[j].b, cands[i].b))
+               continue;
+            /* Ensure this candidate's inner/outer are not already nested with
+             * another candidate in the group. */
+            bool conflict = false;
+            for (unsigned k = 0; k < gcnt; k++) {
+               if (cands[group[k]].outer == cands[j].inner ||
+                   cands[group[k]].inner == cands[j].outer) {
+                  conflict = true;
+                  break;
+               }
+            }
+            if (!conflict)
+               group[gcnt++] = j;
+         }
+         if (gcnt < 2)
+            continue;
+
+         b.cursor = nir_before_instr(&cands[group[0]].outer->instr);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_def *sum_def = nir_fadd(&b, nir_mov_scalar(&b, cands[i].a),
+                                     nir_mov_scalar(&b, cands[i].b));
+         for (unsigned k = 0; k < gcnt; k++) {
+            struct fma_pair_cand *c = &cands[group[k]];
+            c->used = true;
+            /* Re-read factor and accumulator live from outer/inner in case an
+             * earlier group rewrote the accumulator def. */
+            nir_scalar s_raw = nir_scalar_chase_movs(nir_scalar_chase_alu_src(
+               nir_get_scalar(&c->outer->def, 0), c->outer_s_idx));
+            nir_scalar acc = nir_scalar_chase_movs(
+               nir_scalar_chase_alu_src(nir_get_scalar(&c->inner->def, 0), 2));
+            b.cursor = nir_before_instr(&c->outer->instr);
+            b.fp_math_ctrl = nir_fp_fast_math;
+            nir_alu_instr *old_outer = c->outer;
+            nir_alu_instr *old_inner = c->inner;
+            nir_def_replace(&old_outer->def,
+                            nir_ffma(&b, nir_mov_scalar(&b, s_raw), sum_def,
+                                     nir_mov_scalar(&b, acc)));
+            /* Invalidate any remaining candidate that references the replaced
+             * outer or orphaned inner instruction so no stale pointer is read. */
+            for (unsigned m = i + 1; m < ncands; m++) {
+               if (cands[m].used)
+                  continue;
+               if (cands[m].outer == old_outer || cands[m].inner == old_outer ||
+                   cands[m].outer == old_inner || cands[m].inner == old_inner ||
+                   cands[m].a.def == &old_outer->def ||
+                   cands[m].b.def == &old_outer->def ||
+                   cands[m].a.def == &old_inner->def ||
+                   cands[m].b.def == &old_inner->def)
+                  cands[m].used = true;
+            }
+         }
+         progress = true;
+      }
+
+      free(cands);
       free(sums);
       free(muls);
    }
@@ -1342,11 +1553,26 @@ match_const_mul_scalar(nir_scalar s, float *c_out, nir_scalar *v_out,
 }
 
 static bool
-match_single_use_affine(nir_def *def, nir_scalar *x_out, double *a_out,
-                        double *b_out)
+uses_only_in(const nir_def *def, const nir_instr *u0, const nir_instr *u1)
+{
+   if (list_is_empty(&def->uses))
+      return false;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      const nir_instr *ui = nir_src_use_instr(use);
+      if (ui != u0 && ui != u1)
+         return false;
+   }
+   return true;
+}
+
+static bool
+match_affine_for_users(nir_def *def, const nir_instr *u0, const nir_instr *u1,
+                       nir_scalar *x_out, double *a_out, double *b_out)
 {
    if (def->num_components != 1 || def->bit_size != 32 ||
-       !list_is_singular(&def->uses) ||
+       !uses_only_in(def, u0, u1) ||
        nir_def_instr(def)->type != nir_instr_type_alu)
       return false;
 
@@ -1446,15 +1672,49 @@ opt_horner_quadratic(nir_function_impl *impl)
 
          nir_def *p_def = alu->src[0].src.ssa;
          nir_def *q_def = alu->src[1].src.ssa;
-         if (p_def == q_def)
-            continue;
 
          nir_scalar x0, x1;
-         double a, b0, c, e;
-         if (!match_single_use_affine(p_def, &x0, &a, &b0) ||
-             !match_single_use_affine(q_def, &x1, &c, &e))
-            continue;
-         if (!nir_scalar_equal(x0, x1))
+         double a = 0.0, b0 = 0.0, c = 0.0, e = 0.0;
+         bool matched = false;
+
+         if (p_def == q_def) {
+            /* (a*x + b)^2 + f (with f != 0 -> 2 ops -> 2 ops, no win unless
+             * f != 0 or fmul+ffma folds; skip f == 0 so (a*x + b)^2 stays 2 ops). */
+            if (alu->op == nir_op_ffma && f != 0.0 &&
+                match_affine_for_users(p_def, instr, NULL, &x0, &a, &b0)) {
+               c = a;
+               e = b0;
+               matched = true;
+            }
+         } else {
+            /* Check scaled square: (k * p) * p + f (3 ops -> 2 ops). */
+            for (unsigned side = 0; side < 2 && !matched; side++) {
+               nir_def *scaled = side == 0 ? p_def : q_def;
+               nir_def *base = side == 0 ? q_def : p_def;
+               float kf = 0.0f;
+               nir_scalar inner;
+               bool su = false;
+               if (scaled->num_components == 1 &&
+                   match_const_mul_scalar(nir_get_scalar(scaled, 0), &kf,
+                                          &inner, &su) &&
+                   su && inner.def == base &&
+                   match_affine_for_users(base, instr, nir_def_instr(scaled),
+                                          &x0, &a, &b0)) {
+                  c = (double)kf * a;
+                  e = (double)kf * b0;
+                  matched = true;
+               }
+            }
+
+            if (!matched &&
+                match_affine_for_users(p_def, instr, NULL, &x0, &a, &b0) &&
+                match_affine_for_users(q_def, instr, NULL, &x1, &c, &e) &&
+                nir_scalar_equal(x0, x1)) {
+               matched = true;
+            }
+         }
+
+         if (!matched)
             continue;
 
          double c2 = a * c;
@@ -1768,6 +2028,8 @@ opt_separable_exp2(nir_function_impl *impl)
 bool
 agx_nir_opt_affine_fp(nir_shader *shader)
 {
+   /* Phase 1: Same-block cancellations & shared-sum FMA factoring so local
+    * round-trips simplify before conjugate min/max and cross-block passes. */
    bool phase1 = false;
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble)
@@ -1779,7 +2041,7 @@ agx_nir_opt_affine_fp(nir_shader *shader)
          nir_progress(true, impl, nir_metadata_control_flow);
       }
 
-      if (opt_linear_cancellation(impl)) {
+      if (opt_linear_cancellation(impl, false)) {
          impl_progress = true;
          nir_progress(true, impl, nir_metadata_control_flow);
       }
@@ -1796,11 +2058,34 @@ agx_nir_opt_affine_fp(nir_shader *shader)
    if (phase1)
       NIR_PASS(_, shader, nir_opt_dce);
 
+   /* Phase 2: Conjugate min/max folding before cross-block linear cancellation
+    * so local conjugates like max(Y+Cg, Y-Cg) fold cleanly without pulling
+    * cross-block intermediates. */
    bool phase2 = false;
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble)
          continue;
+      if (opt_conjugate_minmax(impl)) {
+         phase2 = true;
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
+   }
+
+   if (phase2)
+      NIR_PASS(_, shader, nir_opt_dce);
+
+   /* Phase 3: Cross-block linear cancellation, follow-up conjugate min/max,
+    * Horner quadratic folding, and separable 2D fexp2. */
+   bool phase3 = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble)
+         continue;
       bool impl_progress = false;
+
+      if (opt_linear_cancellation(impl, true)) {
+         impl_progress = true;
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
 
       if (opt_conjugate_minmax(impl)) {
          impl_progress = true;
@@ -1818,8 +2103,8 @@ agx_nir_opt_affine_fp(nir_shader *shader)
       }
 
       if (impl_progress)
-         phase2 = true;
+         phase3 = true;
    }
 
-   return phase1 || phase2;
+   return phase1 || phase2 || phase3;
 }

@@ -2543,6 +2543,7 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
    }
 
    /* Restore fixture state cleanly without invoking DRM BO free on stack BOs. */
+   hk_gfx_free_caches(&cmd->state.gfx);
    util_dynarray_fini(&cmd->large_bos);
    free(cmd->retained_set);
    cmd->retained_set = NULL;
@@ -3022,6 +3023,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
       /* Rewind both uploaders and execute the armed fast-path hk_CmdDraw. */
       cmd->uploader.main.offset = saved_main_off;
       cmd->ioto.cursor = saved_ioto_cur;
+      hk_gfx_invalidate_ioto_prog_cache_stage(&cmd->state.gfx, 0);
       cmd->state.gfx.g17p_ioto[0].loader_program = p_ref1;
 
       struct hk_cs cs = {0};
@@ -3361,6 +3363,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
          cs.m5_ordered = false;
          cs.m5_shader_writes_memory = false;
          cmd->state.gfx.shaders_write_memory = true;
+         fast->m5_ordered = false;
          fast->dyn_generation = dyn->generation;
          fast->non_dynbuf_generation = desc->non_dynbuf_generation;
          fast->valid = true;
@@ -3370,19 +3373,35 @@ direct_draw_fast_path_correctness(struct fixture *f)
          CHECK(!cs.m5_shader_writes_memory);
          CHECK(fast->valid);
 
-         /* Ordered continuation must fall back to hk_draw_impl() so
-          * hk_flush_gfx_state() runs hk_m5_ordered_draw_hazard() and refuses
-          * to re-arm the fast path. */
+         /* Hazard-free ordered continuation hits the fast path once armed for
+          * m5_ordered. */
          cs.m5_ordered = true;
+         cmd->state.gfx.shaders_write_memory = false;
+         fast->m5_ordered = true;
          hk_CmdDraw(cb, 6, 1, 0, 0);
-         CHECK(cs.m5_shader_writes_memory);
+         CHECK(cs.stats.calls == calls_cont + 2);
+         CHECK(fast->valid);
+
+         /* Ordered continuation whose fast template was armed while
+          * !cs.m5_ordered must fall back to hk_draw_impl() so
+          * hk_flush_gfx_state() runs hk_m5_ordered_draw_hazard() instead of
+          * reusing the unverified fast template. */
+         fast->m5_ordered = false;
+         hk_CmdDraw(cb, 6, 1, 0, 0);
+         CHECK(cs.stats.calls == calls_cont + 3);
          CHECK(!fast->valid);
          cmd->vk.record_result = VK_SUCCESS;
+
+         /* And a memory-writing shader on an ordered continuation must be
+          * flagged as a hazard by hk_m5_ordered_draw_hazard(). */
+         cmd->state.gfx.shaders_write_memory = true;
+         CHECK(hk_m5_ordered_draw_hazard(cmd) != NULL);
 
          cmd->state.gfx.shaders_write_memory = false;
          cs.m5_shader_writes_memory = false;
          cs.m5_continued_pass = false;
          cs.m5_ordered = false;
+         fast->m5_ordered = false;
       }
 
       if (chips[i].chip == AGX_CHIP_G15S)
@@ -3513,6 +3532,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
             /* Rewind and run armed fast-path hk_CmdDraw. */
             cmd->uploader.main.offset = saved_main_off;
             cmd->ioto.cursor = saved_ioto_cur;
+            hk_gfx_invalidate_ioto_prog_cache_stage(&cmd->state.gfx, 0);
             cmd->state.gfx.g17p_ioto[0].loader_program = saved_prog;
             cmd->state.gfx.g17p_ioto[0]
                .loader_ranges[fast->dynbuf_ranges[0].range]
@@ -3800,6 +3820,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
 
             cmd->uploader.main.offset = saved_main_off;
             cmd->ioto.cursor = saved_ioto_cur;
+            hk_gfx_invalidate_ioto_prog_cache_stage(&cmd->state.gfx, 0);
             cmd->state.gfx.g17p_ioto[0].loader_program = saved_prog;
             memcpy(cmd->state.gfx.g17p_ioto[0].loader_ranges, saved_ranges,
                    sizeof(saved_ranges));
@@ -4002,6 +4023,7 @@ direct_draw_fast_path_correctness(struct fixture *f)
    CHECK(!fast->valid);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
 
+   hk_gfx_free_caches(&cmd->state.gfx);
    util_dynarray_fini(&cmd->large_bos);
    free(cmd->retained_set);
    cmd->retained_set = NULL;

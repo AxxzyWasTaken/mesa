@@ -31,9 +31,13 @@
 #include "aurora/lib/agx_bo.h"
 #include "drm-uapi/asahi_drm.h"
 #include "drm-uapi/drm.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
+#include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
+#include "hk_gpu_waits.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
@@ -379,6 +383,7 @@ struct test_fixture {
 };
 
 static struct test_fixture *submitting;
+static struct hk_queue *submitting_queue;
 static unsigned submit_count;
 static int submit_errno;
 /* What the last submission let its checks assume, seen from the ioctl. */
@@ -408,10 +413,11 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 {
    (void)dev;
    (void)virt;
+   struct hk_queue *q = submitting_queue ? submitting_queue : submitting->queue;
    submit_count++;
-   seen_cover_ready = submitting->queue->cover_inputs_ready;
-   seen_clear_ready = submitting->queue->clear_bindings_ready;
-   seen_known_internal = submitting->queue->waits_known_internal_active;
+   seen_cover_ready = q->cover_inputs_ready;
+   seen_clear_ready = q->clear_bindings_ready;
+   seen_known_internal = q->waits_known_internal_active;
    if (submit_errno) {
       errno = submit_errno;
       return -1;
@@ -767,8 +773,8 @@ init_recording(struct test_fixture *f, struct recording *r)
 }
 
 static VkResult
-submit_recording(struct test_fixture *f, struct recording *r, unsigned count,
-                 struct vk_sync_wait *waits)
+submit_recording_on(struct hk_queue *q, struct recording *r, unsigned count,
+                    struct vk_sync_wait *waits)
 {
    struct vk_queue_submit submit = {
       .command_buffer_count = r ? 1 : 0,
@@ -777,7 +783,17 @@ submit_recording(struct test_fixture *f, struct recording *r, unsigned count,
       .waits = waits,
    };
    forced_patches = 0;
-   return f->queue->vk.driver_submit(&f->queue->vk, &submit);
+   submitting_queue = q;
+   VkResult res = q->vk.driver_submit(&q->vk, &submit);
+   submitting_queue = NULL;
+   return res;
+}
+
+static VkResult
+submit_recording(struct test_fixture *f, struct recording *r, unsigned count,
+                 struct vk_sync_wait *waits)
+{
+   return submit_recording_on(f->queue, r, count, waits);
 }
 
 /* The GPU finishes everything on the queue. */
@@ -1200,6 +1216,670 @@ test_agx2_sparse_sites_unmaterialized_wait(void)
    fixture_finish(&f);
 }
 
+static VkResult
+dummy_sync_init(struct vk_device *device, struct vk_sync *sync,
+                uint64_t initial_value)
+{
+   (void)device;
+   (void)sync;
+   (void)initial_value;
+   return VK_SUCCESS;
+}
+
+static VkResult
+dummy_sync_signal(struct vk_device *device, struct vk_sync *sync,
+                  uint64_t value)
+{
+   (void)device;
+   (void)sync;
+   (void)value;
+   return VK_SUCCESS;
+}
+
+static void
+test_cross_queue_non_gpu_wait_isolation(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.vk.enabled_features.sparseBinding = true;
+   f.dev.host_qreset_enabled = true;
+   f.queue->drm.ext_wait_syncobj = new_syncobj();
+
+   /* Add a second independent queue to f.dev.vk.queues (distinct priority class
+    * so hk_queue_share() gives it its own driver_submit). */
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR low_prio = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+   };
+   const float prios[2] = {0.5f, 0.5f};
+   const VkDeviceQueueCreateInfo qi2 = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .pNext = &low_prio,
+      .queueFamilyIndex = 0,
+      .queueCount = 2,
+      .pQueuePriorities = prios,
+   };
+   CHECK(hk_queue_init(&f.dev, &qi2, 1) == VK_SUCCESS);
+   struct hk_queue *q2 = container_of(
+      list_last_entry(&f.dev.vk.queues, struct vk_queue, link),
+      struct hk_queue, vk);
+   CHECK(q2 != f.queue && q2->vk.driver_submit != NULL);
+   q2->drm.id = 8;
+   q2->drm.timeline_value = 20;
+   q2->drm.signalled_value = 20;
+   signal_point(q2->drm.syncobj, 20);
+   q2->drm.ext_wait_syncobj = new_syncobj();
+
+   /* Register a private timeline semaphore as pure GPU-internal via the real
+    * hk_gpu_waits lifecycle so we can test q2 with vs without a GPU-internal
+    * wait. */
+   f.pdev.syncobj_base_type = fake_syncobj_type;
+   f.pdev.syncobj_base_type.init = dummy_sync_init;
+   f.pdev.syncobj_base_type.signal = dummy_sync_signal;
+   struct vk_sync_type wrapped_syncobj_type = f.pdev.syncobj_base_type;
+   hk_gpu_waits_wrap_type(&wrapped_syncobj_type, &f.pdev.syncobj_base_type);
+   f.dev.gpu_waits.enabled = true;
+   f.dev.gpu_waits.done_enabled = true;
+
+   struct vk_drm_syncobj s_gpu;
+   struct vk_sync_wait wait_gpu = init_wait(&s_gpu, VK_SYNC_IS_TIMELINE, 1);
+   s_gpu.base.type = &wrapped_syncobj_type;
+   CHECK(wrapped_syncobj_type.init(&f.dev.vk, &s_gpu.base, 0) == VK_SUCCESS);
+   const struct vk_sync_signal sig_gpu = {
+      .sync = &s_gpu.base,
+      .signal_value = 1,
+   };
+   const uint64_t tok = hk_gpu_waits_begin_submit(&f.dev, 1, &sig_gpu);
+   hk_gpu_waits_end_submit(&f.dev, q2, tok, 1, &sig_gpu, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_TIMELINE |
+                              HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                           q2->drm.timeline_value);
+   publish_point(s_gpu.syncobj, 1);
+
+   struct recording r1, r_cov;
+   init_recording(&f, &r1);
+   hk_cmd_buffer_finalize_submit_flags(&r1.cmd);
+
+   init_recording(&f, &r_cov);
+   struct hk_cclear_pass pass = {0};
+   r_cov.cs.cover_draw.depth = true;
+   r_cov.cs.m5_continued_pass = true;
+   r_cov.cmd.cclear.passes = &pass;
+   hk_cmd_buffer_finalize_submit_flags(&r_cov.cmd);
+   EXPECT((r_cov.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0);
+   EXPECT((r_cov.cmd.submit_flags & HK_CMD_SUBMIT_HAS_CCLEAR) != 0);
+
+   /* (A) Materialized external wait on q1 tracked by ext_wait_syncobj:
+    *  - q2 with no waits stays isolated (cover & clear ready).
+    *  - q2 with a pure GPU-internal wait (independent of q1's external wait)
+    *    ALSO stays isolated because any semaphore signalled by a queue with an
+    *    unsignalled external wait is tainted out of GPU_SUBMITTED!
+    *  - q1 itself blocks both cover/clear AND pure_gpu_internal while
+    *    ext_wait_syncobj is unsignalled, then unblocks BOTH once
+    *    ext_wait_syncobj signals BEFORE q1's GPU timeline retires! */
+   struct vk_drm_syncobj s_mat;
+   struct vk_sync_wait w_mat =
+      init_wait(&s_mat, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 5);
+   publish_point(s_mat.syncobj, 5);
+   CHECK(submit_recording_on(f.queue, &r1, 1, &w_mat) == VK_SUCCESS);
+   EXPECT(f.queue->drm.unsignalled_ext_wait_point == 1);
+   EXPECT(f.queue->drm.unsignalled_uncovered_wait_point == 0);
+   EXPECT(hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+
+   CHECK(submit_recording_on(q2, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_known_internal);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   /* Negative cross-queue taint check: a semaphore signalled by q1 while q1
+    * has an unsignalled external wait is NOT marked PURE_GPU_INTERNAL, so q2
+    * waiting on it MUST be classified as external and stay blocked! */
+   struct vk_drm_syncobj s_tainted;
+   struct vk_sync_wait w_tainted =
+      init_wait(&s_tainted, VK_SYNC_IS_TIMELINE, 1);
+   s_tainted.base.type = &wrapped_syncobj_type;
+   CHECK(wrapped_syncobj_type.init(&f.dev.vk, &s_tainted.base, 0) == VK_SUCCESS);
+   const struct vk_sync_signal sig_tainted = {
+      .sync = &s_tainted.base,
+      .signal_value = 1,
+   };
+   hk_gpu_waits_taint_signals(&f.dev, 1, &sig_tainted);
+   const uint64_t tok_t = hk_gpu_waits_begin_submit(&f.dev, 1, &sig_tainted);
+   hk_gpu_waits_end_submit(&f.dev, f.queue, tok_t, 1, &sig_tainted, VK_SUCCESS,
+                           HK_GPU_WAITS_ORDERED_TIMELINE,
+                           f.queue->drm.timeline_value);
+   publish_point(s_tainted.syncobj, 1);
+   CHECK(submit_recording_on(q2, &r_cov, 1, &w_tainted) == VK_SUCCESS);
+   EXPECT(!seen_known_internal);
+   EXPECT(!seen_cover_ready && !seen_clear_ready);
+   /* Signal q2's tainted wait so subsequent isolated q2 checks start clean. */
+   signal_point(s_tainted.syncobj, 1);
+   signal_point(q2->drm.ext_wait_syncobj, 1);
+   q2->drm.signalled_value = q2->drm.timeline_value;
+   signal_point(q2->drm.syncobj, q2->drm.timeline_value);
+
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(!seen_cover_ready && !seen_clear_ready);
+
+   /* External wait signals while q1's GPU timeline is still in flight:
+    * both pure_gpu_internal and cover/clear unblock on q1 immediately, while
+    * hk_queue_has_pending_external_wait() still reports the in-flight GPU work. */
+   signal_point(s_mat.syncobj, 5);
+   signal_point(f.queue->drm.ext_wait_syncobj, 1);
+   EXPECT(!hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+   EXPECT(hk_queue_has_pending_external_wait(&f.dev, f.queue));
+
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   retire_queue(&f);
+
+   /* (B) Uncovered materialized external wait on q1 (ext_wait_syncobj == 0):
+    * q1 stays blocked (and pure_gpu_internal stays tainted) until q1's GPU
+    * timeline retires; q2 with unrelated wait_gpu stays isolated. */
+   f.queue->drm.ext_wait_syncobj = 0;
+   struct vk_drm_syncobj s_uncov;
+   struct vk_sync_wait w_uncov =
+      init_wait(&s_uncov, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 7);
+   publish_point(s_uncov.syncobj, 7);
+   CHECK(submit_recording_on(f.queue, &r1, 1, &w_uncov) == VK_SUCCESS);
+   EXPECT(f.queue->drm.unsignalled_uncovered_wait_point ==
+          f.queue->drm.timeline_value);
+   EXPECT(hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+
+   CHECK(submit_recording_on(q2, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(!seen_cover_ready && !seen_clear_ready);
+
+   signal_point(s_uncov.syncobj, 7);
+   retire_queue(&f);
+   EXPECT(!hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+
+   /* (C) Unmaterialized external wait & host event wait on q1:
+    * q1 stays tainted for pure_gpu_internal (so any signal from q1 cannot be
+    * classified GPU_SUBMITTED); q2 with unrelated wait_gpu stays isolated. */
+   struct vk_drm_syncobj s_unmat;
+   struct vk_sync_wait w_unmat = init_wait(&s_unmat, VK_SYNC_IS_TIMELINE, 9);
+   CHECK(submit_recording_on(f.queue, &r1, 1, &w_unmat) == VK_SUCCESS);
+   EXPECT(hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+   CHECK(submit_recording_on(q2, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(!seen_cover_ready && !seen_clear_ready);
+   signal_point(s_unmat.syncobj, 9);
+   retire_queue(&f);
+   EXPECT(!hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+
+   struct recording r1_ev;
+   init_recording(&f, &r1_ev);
+   r1_ev.cmd.state.alias_host_wait = true;
+   hk_cmd_buffer_finalize_submit_flags(&r1_ev.cmd);
+   CHECK(submit_recording_on(f.queue, &r1_ev, 0, NULL) == VK_SUCCESS);
+   EXPECT(hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+   CHECK(submit_recording_on(q2, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   CHECK(submit_recording_on(q2, &r_cov, 1, &wait_gpu) == VK_SUCCESS);
+   EXPECT(seen_cover_ready && seen_clear_ready);
+   CHECK(submit_recording_on(f.queue, &r_cov, 0, NULL) == VK_SUCCESS);
+   EXPECT(!seen_cover_ready && !seen_clear_ready);
+   retire_queue(&f);
+   EXPECT(!hk_queue_has_pending_external_wait_for_pure_gpu(&f.dev, f.queue));
+
+   vk_object_base_finish(&r1_ev.cmd.vk.base);
+   vk_object_base_finish(&r_cov.cmd.vk.base);
+   vk_object_base_finish(&r1.cmd.vk.base);
+   hk_queue_finish(&f.dev, q2);
+   fixture_finish(&f);
+}
+
+static void
+test_cover_prepare_inline_update_exemption(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+
+   uint8_t src_bytes[512];
+   uint8_t inline_bytes[64];
+   for (unsigned i = 0; i < sizeof(src_bytes); ++i)
+      src_bytes[i] = (uint8_t)(0x40 + i);
+   for (unsigned i = 0; i < sizeof(inline_bytes); ++i)
+      inline_bytes[i] = (uint8_t)(0xa0 + i);
+
+   struct agx_va dst_va = {.addr = UINT64_C(0x50000000), .size_B = 65536};
+   struct agx_bo dst_bo = {
+      .dev = &f.dev.dev, .va = &dst_va, .size = 65536, .refcnt = 1,
+   };
+   struct hk_device_memory dst_mem = {0};
+   dst_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   dst_mem.vk.size = 65536;
+   dst_mem.bo = &dst_bo;
+   dst_mem.cover_private = true;
+   dst_mem.cover_size = 65536;
+   dst_mem.cover_notes = true;
+   simple_mtx_init(&dst_mem.shader_reach.lock, mtx_plain);
+
+   struct agx_va src_va = {.addr = UINT64_C(0x60000000), .size_B = 65536};
+   struct agx_bo src_bo = {
+      .dev = &f.dev.dev,
+      .va = &src_va,
+      .size = 65536,
+      ._map = src_bytes,
+      .refcnt = 1,
+   };
+   struct hk_device_memory src_mem = {0};
+   src_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   src_mem.vk.size = 65536;
+   src_mem.bo = &src_bo;
+   src_mem.copy_map = src_bytes;
+   src_mem.cover_size = 65536;
+   simple_mtx_init(&src_mem.shader_reach.lock, mtx_plain);
+
+   struct hk_buffer dst_buf = {0};
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 65536;
+   dst_buf.vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+   dst_buf.vk.device_address = dst_va.addr;
+   dst_buf.va_bind_mem = &dst_mem;
+   dst_buf.va_bind_lo = 0;
+   dst_buf.va_bind_tracked = true;
+
+   struct hk_buffer src_buf = {0};
+   src_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   src_buf.vk.size = 512;
+   src_buf.vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+   src_buf.vk.device_address = src_va.addr;
+   src_buf.va_bind_mem = &src_mem;
+   src_buf.va_bind_lo = 0;
+   src_buf.va_bind_tracked = true;
+
+   struct recording r;
+   init_recording(&f, &r);
+   r.cmd.vk.base.device = &f.dev.vk;
+   r.cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   util_dynarray_init(&r.cmd.cover_copies, NULL);
+
+   /* Record inline vkCmdUpdateBuffer at [0, 64), a small (48 B <= 256 B)
+    * memory-backed copy at [128, 176), and a large (320 B > 256 B)
+    * memory-backed copy at [512, 832). */
+   hk_cover_note_update(&r.cmd, &dst_buf, 0, sizeof(inline_bytes),
+                        inline_bytes);
+   const VkBufferCopy2 region128 = {
+      .srcOffset = 0,
+      .dstOffset = 128,
+      .size = 48,
+   };
+   hk_cover_note_copy(&r.cmd, &src_buf, &dst_buf, &region128);
+   const VkBufferCopy2 region512 = {
+      .srcOffset = 0,
+      .dstOffset = 512,
+      .size = 320,
+   };
+   hk_cover_note_copy(&r.cmd, &src_buf, &dst_buf, &region512);
+   CHECK(util_dynarray_num_elements(&r.cmd.cover_copies,
+                                    struct hk_cover_copy) == 3);
+
+   /* With inputs_ready == false (unsignalled external wait):
+    *  - inline update [0, 64) MUST still publish cleanly;
+    *  - large copy [512, 832) MUST fail with "dependency" and poison;
+    *  - small cover_private copy [128, 176) MUST leave its shadow unpublished
+    *    (failing draw resolution closed!) WITHOUT poisoning cover_writes, so a
+    *    later ordered clean full-overwrite upload can recover. */
+   struct hk_cover_shadow *pending = NULL;
+   struct hk_cover_shadow *claimed = NULL;
+   hk_cover_prepare_copies(&r.cmd, 0, false, &pending, &claimed, f.queue);
+   CHECK(pending != NULL);
+   EXPECT(pending->offset == 0 && pending->size == sizeof(inline_bytes));
+   EXPECT(pending->submit_next == NULL);
+   EXPECT(memcmp(pending->data, inline_bytes, sizeof(inline_bytes)) == 0);
+
+   hk_cover_finish_copies(pending, claimed, true, 11);
+
+   const struct hk_cover_input in_inline = {&dst_mem, 0, sizeof(inline_bytes)};
+   EXPECT(hk_cover_input_miss(in_inline) == NULL);
+   struct hk_cover_order order = {.queue = f.queue};
+   uint32_t avail = 0;
+   const char *why = NULL;
+   struct hk_cover_shadow *ref = NULL;
+   const uint8_t *resolved =
+      hk_cover_resolve_ref(in_inline, &avail, order, &why, true, &ref);
+   EXPECT(why == NULL && resolved != NULL && avail == sizeof(inline_bytes));
+   if (resolved && avail == sizeof(inline_bytes))
+      EXPECT(memcmp(resolved, inline_bytes, sizeof(inline_bytes)) == 0);
+   if (ref)
+      hk_cover_shadow_unref(ref);
+
+   const struct hk_cover_input in_large = {&dst_mem, 512, 320};
+   EXPECT(hk_cover_input_miss(in_large) != NULL);
+   struct hk_cover_copy_note note = hk_cover_copy_detail(&dst_mem, 512, 320);
+   EXPECT(note.reason != NULL && !strcmp(note.reason, "dependency"));
+
+   /* Small 48 B range [128, 176) is NOT permanently poisoned, yet MUST fail
+    * closed when resolved (no stale or unready bytes visible!). */
+   const struct hk_cover_input in_small = {&dst_mem, 128, 48};
+   EXPECT(hk_cover_input_miss(in_small) == NULL);
+   avail = 0;
+   why = NULL;
+   ref = NULL;
+   resolved = hk_cover_resolve_ref(in_small, &avail, order, &why, false, &ref);
+   EXPECT(resolved == NULL && ref == NULL);
+
+   /* Recovery: subsequent ordered same-queue 48 B full overwrite with
+    * inputs_ready == true cleanly replaces the unpublished shadow and
+    * resolves the fresh bytes. */
+   struct recording r_rec;
+   init_recording(&f, &r_rec);
+   r_rec.cmd.vk.base.device = &f.dev.vk;
+   r_rec.cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   util_dynarray_init(&r_rec.cmd.cover_copies, NULL);
+   const VkBufferCopy2 region128_rec = {
+      .srcOffset = 32,
+      .dstOffset = 128,
+      .size = 48,
+   };
+   hk_cover_note_copy(&r_rec.cmd, &src_buf, &dst_buf, &region128_rec);
+   pending = NULL;
+   claimed = NULL;
+   hk_cover_prepare_copies(&r_rec.cmd, 0, true, &pending, &claimed, f.queue);
+   CHECK(pending != NULL);
+   EXPECT(pending->offset == 128 && pending->size == 48);
+   hk_cover_finish_copies(pending, claimed, true, 12);
+
+   avail = 0;
+   why = NULL;
+   ref = NULL;
+   resolved = hk_cover_resolve_ref(in_small, &avail, order, &why, false, &ref);
+   EXPECT(why == NULL && resolved != NULL && avail == 48);
+   if (resolved && avail == 48)
+      EXPECT(memcmp(resolved, src_bytes + 32, 48) == 0);
+   if (ref)
+      hk_cover_shadow_unref(ref);
+
+   /* Negative cross-queue race check: another queue overwriting [128, 176)
+    * while f.queue's writer_point=12 is NOT retired MUST permanently poison
+    * with "cross_queue" (even for <= 256 B with inputs_ready == false)! */
+   struct hk_queue fake_other_q = {0};
+   struct recording r_xqueue;
+   init_recording(&f, &r_xqueue);
+   r_xqueue.cmd.vk.base.device = &f.dev.vk;
+   r_xqueue.cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   util_dynarray_init(&r_xqueue.cmd.cover_copies, NULL);
+   hk_cover_note_copy(&r_xqueue.cmd, &src_buf, &dst_buf, &region128_rec);
+   pending = NULL;
+   claimed = NULL;
+   hk_cover_prepare_copies(&r_xqueue.cmd, 0, false, &pending, &claimed,
+                           &fake_other_q);
+   EXPECT(pending == NULL);
+   hk_cover_finish_copies(pending, claimed, true, 1);
+   EXPECT(hk_cover_input_miss(in_small) != NULL);
+   note = hk_cover_copy_detail(&dst_mem, 128, 48);
+   EXPECT(note.reason != NULL && !strcmp(note.reason, "cross_queue"));
+
+   /* Contrast: when inputs_ready == true, a memory-backed copy at [256, 320)
+    * publishes and resolves cleanly. */
+   struct recording r2;
+   init_recording(&f, &r2);
+   r2.cmd.vk.base.device = &f.dev.vk;
+   r2.cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   util_dynarray_init(&r2.cmd.cover_copies, NULL);
+   const VkBufferCopy2 region256 = {
+      .srcOffset = 16,
+      .dstOffset = 256,
+      .size = 64,
+   };
+   hk_cover_note_copy(&r2.cmd, &src_buf, &dst_buf, &region256);
+   pending = NULL;
+   claimed = NULL;
+   hk_cover_prepare_copies(&r2.cmd, 0, true, &pending, &claimed, f.queue);
+   CHECK(pending != NULL);
+   EXPECT(pending->offset == 256 && pending->size == 64);
+   hk_cover_finish_copies(pending, claimed, true, 13);
+
+   const struct hk_cover_input in_copy_ok = {&dst_mem, 256, 64};
+   avail = 0;
+   why = NULL;
+   ref = NULL;
+   resolved = hk_cover_resolve_ref(in_copy_ok, &avail, order, &why, true, &ref);
+   EXPECT(why == NULL && resolved != NULL && avail == 64);
+   if (resolved && avail == 64)
+      EXPECT(memcmp(resolved, src_bytes + 16, 64) == 0);
+   if (ref)
+      hk_cover_shadow_unref(ref);
+
+   /* Cleanup shadows & dynarrays cleanly. */
+   util_dynarray_foreach(&r.cmd.cover_copies, struct hk_cover_copy, copy)
+      hk_cover_shadow_unref(copy->shadow);
+   util_dynarray_fini(&r.cmd.cover_copies);
+   util_dynarray_foreach(&r_rec.cmd.cover_copies, struct hk_cover_copy, copy)
+      hk_cover_shadow_unref(copy->shadow);
+   util_dynarray_fini(&r_rec.cmd.cover_copies);
+   util_dynarray_foreach(&r_xqueue.cmd.cover_copies, struct hk_cover_copy, copy)
+      hk_cover_shadow_unref(copy->shadow);
+   util_dynarray_fini(&r_xqueue.cmd.cover_copies);
+   util_dynarray_foreach(&r2.cmd.cover_copies, struct hk_cover_copy, copy)
+      hk_cover_shadow_unref(copy->shadow);
+   util_dynarray_fini(&r2.cmd.cover_copies);
+   while (dst_mem.cover_shadows) {
+      struct hk_cover_shadow *s = dst_mem.cover_shadows;
+      dst_mem.cover_shadows = s->next;
+      hk_cover_shadow_unref(s);
+   }
+   util_dynarray_fini(&dst_mem.cover_writes);
+   util_dynarray_fini(&dst_mem.cover_retired_ranges);
+   simple_mtx_destroy(&dst_mem.shader_reach.lock);
+   simple_mtx_destroy(&src_mem.shader_reach.lock);
+   vk_object_base_finish(&r_xqueue.cmd.vk.base);
+   vk_object_base_finish(&r_rec.cmd.vk.base);
+   vk_object_base_finish(&r2.cmd.vk.base);
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
+static void
+test_cross_queue_ext_wait_feedback_and_shadow(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES;
+   f.dev.host_qreset_enabled = true;
+   f.queue->drm.ext_wait_syncobj = new_syncobj();
+
+   /* Wrap the mock DRM syncobj type so hk_gpu_waits tracks private timelines. */
+   f.pdev.syncobj_base_type = fake_syncobj_type;
+   f.pdev.syncobj_base_type.init = dummy_sync_init;
+   f.pdev.syncobj_base_type.signal = dummy_sync_signal;
+   struct vk_sync_type wrapped_type = f.pdev.syncobj_base_type;
+   hk_gpu_waits_wrap_type(&wrapped_type, &f.pdev.syncobj_base_type);
+   f.pdev.syncobj_sync_type = wrapped_type;
+   f.dev.gpu_waits.enabled = true;
+   f.dev.gpu_waits.done_enabled = true;
+
+   /* Create a 2nd independent queue (copy/upload queue) with a distinct
+    * priority class so hk_queue_share() gives it its own driver_submit. */
+   const VkDeviceQueueGlobalPriorityCreateInfoKHR low_prio = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+   };
+   const float prios[2] = {0.5f, 0.5f};
+   const VkDeviceQueueCreateInfo qi2 = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .pNext = &low_prio,
+      .queueFamilyIndex = 0,
+      .queueCount = 2,
+      .pQueuePriorities = prios,
+   };
+   CHECK(hk_queue_init(&f.dev, &qi2, 1) == VK_SUCCESS);
+   struct hk_queue *q_copy = container_of(
+      list_last_entry(&f.dev.vk.queues, struct vk_queue, link),
+      struct hk_queue, vk);
+   CHECK(q_copy != f.queue && q_copy->vk.driver_submit != NULL);
+   q_copy->drm.id = 8;
+   q_copy->drm.timeline_value = 20;
+   q_copy->drm.signalled_value = 20;
+   signal_point(q_copy->drm.syncobj, 20);
+   q_copy->drm.ext_wait_syncobj = new_syncobj();
+   CHECK(f.queue->drm.ext_wait_syncobj != 0 && q_copy->drm.ext_wait_syncobj != 0);
+
+   struct vk_drm_syncobj tl_gfx, tl_copy, wsi_acq;
+   struct vk_sync_wait w_wsi = init_wait(&wsi_acq, VK_SYNC_IS_SHAREABLE, 0);
+   syncobjs[wsi_acq.syncobj].has_fence = true;
+
+   struct vk_sync_wait w_tl_gfx = init_wait(&tl_gfx, VK_SYNC_IS_TIMELINE, 1);
+   tl_gfx.base.type = &wrapped_type;
+   CHECK(wrapped_type.init(&f.dev.vk, &tl_gfx.base, 0) == VK_SUCCESS);
+
+   struct vk_sync_wait w_tl_copy = init_wait(&tl_copy, VK_SYNC_IS_TIMELINE, 1);
+   tl_copy.base.type = &wrapped_type;
+   CHECK(wrapped_type.init(&f.dev.vk, &tl_copy.base, 0) == VK_SUCCESS);
+
+   struct recording r_work, r_cov;
+   init_recording(&f, &r_work);
+   hk_cmd_buffer_finalize_submit_flags(&r_work.cmd);
+   init_recording(&f, &r_cov);
+   r_cov.cs.cover_draw.depth = true;
+   r_cov.cs.m5_continued_pass = true;
+   hk_cmd_buffer_finalize_submit_flags(&r_cov.cmd);
+
+   /* 1. q_gfx submits present blit waiting on unsignalled materialized
+    *    wsi_acq and signalling tl_gfx = 1. */
+   {
+      struct vk_sync_signal sig_gfx = {.sync = &tl_gfx.base, .signal_value = 1};
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = r_work.cmds,
+         .wait_count = 1,
+         .waits = &w_wsi,
+         .signal_count = 1,
+         .signals = &sig_gfx,
+      };
+      submitting_queue = f.queue;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub) == VK_SUCCESS);
+      submitting_queue = NULL;
+   }
+   uint32_t ext_so = 0;
+   uint64_t ext_pt = 0;
+   EXPECT(hk_gpu_waits_get_ext_wait_source(&f.dev, &tl_gfx.base, 1, &ext_so,
+                                           &ext_pt));
+   EXPECT(ext_so == f.queue->drm.ext_wait_syncobj && ext_pt == 1);
+
+   /* 2. q_copy submits waiting on tl_gfx = 1 BEFORE wsi_acq signals,
+    *    signalling tl_copy = 1. Transitive ext-wait tracking MUST transfer
+    *    q_gfx's wait-only syncobj (NOT tl_gfx's GPU timeline!) onto q_copy's
+    *    ext_wait_syncobj and back tl_copy = 1 by q_copy->drm.ext_wait_syncobj. */
+   {
+      struct vk_sync_signal sig_copy = {.sync = &tl_copy.base, .signal_value = 1};
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = r_cov.cmds,
+         .wait_count = 1,
+         .waits = &w_tl_gfx,
+         .signal_count = 1,
+         .signals = &sig_copy,
+      };
+      submitting_queue = q_copy;
+      CHECK(q_copy->vk.driver_submit(&q_copy->vk, &sub) == VK_SUCCESS);
+      submitting_queue = NULL;
+   }
+   EXPECT(!seen_cover_ready);
+   EXPECT(q_copy->drm.unsignalled_ext_wait_point == 1);
+   EXPECT(q_copy->drm.unsignalled_uncovered_wait_point == 0);
+   ext_so = 0;
+   ext_pt = 0;
+   EXPECT(hk_gpu_waits_get_ext_wait_source(&f.dev, &tl_copy.base, 1, &ext_so,
+                                           &ext_pt));
+   EXPECT(ext_so == q_copy->drm.ext_wait_syncobj && ext_pt == 1);
+
+   /* 3. wsi_acq signals while BOTH q_gfx and q_copy GPU timelines are still
+    *    unretired on GPU: both ext_wait_syncobj points signal, IMMEDIATELY
+    *    breaking the cross-queue taint feedback loop! */
+   syncobjs[wsi_acq.syncobj].fence_signalled = true;
+   signal_point(f.queue->drm.ext_wait_syncobj, 1);
+   signal_point(q_copy->drm.ext_wait_syncobj, 1);
+   EXPECT(hk_gpu_waits_is_gpu_submitted(&f.dev, &tl_gfx.base, 1));
+   EXPECT(hk_gpu_waits_is_gpu_submitted(&f.dev, &tl_copy.base, 1));
+
+   /* 4. Next frame: q_copy submits waiting on tl_gfx = 1 (still unretired on
+    *    GPU!) and signals tl_copy = 2 -> cover_inputs_ready MUST be TRUE! */
+   {
+      struct vk_sync_signal sig_copy2 = {.sync = &tl_copy.base, .signal_value = 2};
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = r_cov.cmds,
+         .wait_count = 1,
+         .waits = &w_tl_gfx,
+         .signal_count = 1,
+         .signals = &sig_copy2,
+      };
+      submitting_queue = q_copy;
+      CHECK(q_copy->vk.driver_submit(&q_copy->vk, &sub) == VK_SUCCESS);
+      submitting_queue = NULL;
+   }
+   EXPECT(seen_known_internal);
+   EXPECT(seen_cover_ready);
+   const uint64_t q_copy_pt2 = q_copy->drm.timeline_value;
+
+   /* 5. q_gfx submits depth pass waiting on tl_copy = 2 (VERTEX_INPUT_BIT)
+    *    while q_copy is STILL unretired on GPU -> cover_inputs_ready == TRUE
+    *    and collect_ordered_points yields (q_copy, draw_point == q_copy_pt2). */
+   w_tl_copy.wait_value = 2;
+   w_tl_copy.stage_mask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+   struct hk_cover_wait_points collected = {0};
+   hk_gpu_waits_collect_ordered_points(&f.dev, 1, &w_tl_copy, &collected);
+   EXPECT(collected.count == 1 && collected.entries[0].queue == q_copy &&
+          collected.entries[0].draw_point == q_copy_pt2 &&
+          collected.entries[0].copy_point == 0);
+   CHECK(submit_recording_on(f.queue, &r_cov, 1, &w_tl_copy) == VK_SUCCESS);
+   EXPECT(seen_known_internal);
+   EXPECT(seen_cover_ready);
+
+   /* 6. Negative check: an uncovered external wait on q_gfx (ext_wait_syncobj
+    *    == 0) signalling tl_gfx = 2 MUST keep q_copy blocked until tl_gfx = 2
+    *    itself retires on GPU. */
+   f.queue->drm.ext_wait_syncobj = 0;
+   struct vk_drm_syncobj uncov_bin;
+   struct vk_sync_wait w_uncov = init_wait(&uncov_bin, VK_SYNC_IS_SHAREABLE, 0);
+   syncobjs[uncov_bin.syncobj].has_fence = true;
+   {
+      struct vk_sync_signal sig_gfx2 = {.sync = &tl_gfx.base, .signal_value = 2};
+      struct vk_queue_submit sub = {
+         .command_buffer_count = 1,
+         .command_buffers = r_work.cmds,
+         .wait_count = 1,
+         .waits = &w_uncov,
+         .signal_count = 1,
+         .signals = &sig_gfx2,
+      };
+      submitting_queue = f.queue;
+      CHECK(f.queue->vk.driver_submit(&f.queue->vk, &sub) == VK_SUCCESS);
+      submitting_queue = NULL;
+   }
+   w_tl_gfx.wait_value = 2;
+   EXPECT(!hk_gpu_waits_get_ext_wait_source(&f.dev, &tl_gfx.base, 2, &ext_so,
+                                            &ext_pt));
+   CHECK(submit_recording_on(q_copy, &r_cov, 1, &w_tl_gfx) == VK_SUCCESS);
+   EXPECT(!seen_known_internal);
+   EXPECT(!seen_cover_ready);
+
+   vk_object_base_finish(&r_cov.cmd.vk.base);
+   vk_object_base_finish(&r_work.cmd.vk.base);
+   hk_queue_finish(&f.dev, q_copy);
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -1223,6 +1903,12 @@ main(void)
       {"sparse clear wait", test_sparse_clear_wait},
       {"agx2 sparse_sites unmaterialized wait",
        test_agx2_sparse_sites_unmaterialized_wait},
+      {"cross-queue non-GPU wait isolation",
+       test_cross_queue_non_gpu_wait_isolation},
+      {"cover prepare inline update exemption",
+       test_cover_prepare_inline_update_exemption},
+      {"cross-queue ext-wait feedback and shadow",
+       test_cross_queue_ext_wait_feedback_and_shadow},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(tests); i++) {

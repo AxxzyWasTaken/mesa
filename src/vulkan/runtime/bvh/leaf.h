@@ -224,6 +224,8 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    mat4 transform = mat4(instance.transform);
    DEREF(node).otw_matrix = mat3x4(transform);
+   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
+   DEREF(node).instance_id = global_id;
 
    vk_aabb blas_aabb = DEREF(REF(vk_aabb)(blas + BVH_BOUNDS_OFFSET));
 
@@ -236,7 +238,7 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    if (overflowed && all(lessThanEqual(blas_aabb.min, blas_aabb.max)))
       fix_overflowed_node_bounds(bounds, blas_aabb, mat3x4(transform));
 
-#ifdef CALCULATE_FINE_INSTANCE_NODE_BOUNDS
+#if defined(CALCULATE_FINE_INSTANCE_NODE_BOUNDS_EX) || defined(CALCULATE_FINE_INSTANCE_NODE_BOUNDS)
    vec3 blas_aabb_extent = blas_aabb.max - blas_aabb.min;
    float blas_aabb_volume = blas_aabb_extent.x * blas_aabb_extent.y * blas_aabb_extent.z;
    blas_aabb_volume *= abs(determinant(mat3(transform)));
@@ -249,8 +251,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     * applied. Otherwise, the finer-grained bounds won't be much smaller and the additional overhead
     * wouldn't be worth it. Skip them if the bounds overflowed, as they would as well.
     */
-   if (!overflowed && bounds_volume > 1.4f * blas_aabb_volume)
+   if (!overflowed && bounds_volume > 1.4f * blas_aabb_volume) {
+#ifdef CALCULATE_FINE_INSTANCE_NODE_BOUNDS_EX
+      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS_EX(blas, blas_aabb, bounds, mat3x4(transform));
+#else
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
+#endif
+   }
 #endif
 
    /* Infinite bounds are not empty: rays can hit an instance that reaches from
@@ -283,8 +290,6 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    DEREF(node).base.aabb = bounds;
    DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
-   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
-   DEREF(node).instance_id = global_id;
 
    if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
       return true;
@@ -342,6 +347,9 @@ main(void)
    uint32_t primitive_id = args.geom_data.first_id + global_id;
 
    vk_bvh_geometry_data geom_data = args.geom_data;
+#ifdef VK_LEAF_FIXED_GEOMETRY_TYPE
+   geom_data.geometry_type = VK_LEAF_FIXED_GEOMETRY_TYPE;
+#endif
    bool in_range = true;
    if (uint64_t(args.indirect) != 0) {
       vk_build_range_info range = DEREF(args.indirect);

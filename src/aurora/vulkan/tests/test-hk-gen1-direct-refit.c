@@ -647,7 +647,7 @@ setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
    as->jobs = as->clusters ? as->clusters * 2u - 1u : 0u;
 
    struct hk_agx3_as_layout layout;
-   assert(hk_gen1_as_layout_init(capacity, &layout));
+   assert(hk_gen1_as_layout_init_no_qtb(capacity, records_first, &layout));
    as->nodes = layout.node_bound;
    as->root_offset = capacity * sizeof(struct vk_ir_triangle_node);
    const uint32_t box_bytes =
@@ -737,7 +737,8 @@ setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
          job->node_kind = HK_AGX3_NODE_LEAF;
          job->child_count = MIN2(8u, active - id * 8u);
          job->child_slot = next_slot;
-         next_slot += job->child_count + DIV_ROUND_UP(job->child_count, 4u);
+         next_slot += job->child_count +
+                      (records_first ? 0u : DIV_ROUND_UP(job->child_count, 4u));
          for (uint32_t c = 0; c < job->child_count; ++c)
             job->triangle_offsets[c] =
                (id * 8u + c) * sizeof(struct vk_ir_triangle_node);
@@ -1194,6 +1195,92 @@ test_refused_and_recovery(struct context *ctx, bool records_first)
    printf("gen1_direct_refit refused+recovery ok: records_first=%u\n", records_first);
 }
 
+static void
+test_invalid_metadata_and_bounds(struct context *ctx)
+{
+   for (unsigned mode_case = 0; mode_case < 3; ++mode_case) {
+      for (unsigned use_grid = 0; use_grid < 2; ++use_grid) {
+         ctx->used = 0;
+         struct gen1_as as;
+         setup_as(ctx, &as, MODE_F32, 8, 8, false, false, 1, 7, true);
+         if (mode_case == 0)
+            as.meta->version = 0;
+         else if (mode_case == 1)
+            as.meta->native_base = 0;
+         else {
+            struct hk_agx3_retained_state *saved =
+               (void *)(as.image + as.retained_offset);
+            saved->job_count = as.nodes + 1;
+         }
+
+         struct hk_agx3_refit_direct_task *task =
+            reserve(ctx, sizeof(*task), 8);
+         uint32_t *group_ends = reserve(ctx, sizeof(uint32_t), 8);
+         uint32_t *grid = reserve(ctx, HK_AGX3_REFIT_GRID_BYTES, 8);
+         *as.env_status = UINT32_MAX;
+         memset(as.image, 0xcc, as.retained_offset);
+         *task = (struct hk_agx3_refit_direct_task){
+            .metadata = va(ctx, as.meta),
+            .bounds = va(ctx, as.bounds),
+            .output_bvh = va(ctx, as.image),
+            .status = va(ctx, as.status),
+            .envelope_status = va(ctx, as.env_status),
+            .geometries = va(ctx, as.geoms),
+            .geometry_count = as.geometry_count,
+            .slot_bias = as.slot_bias,
+            .leaf_bound = as.capacity,
+            .node_bound = as.nodes,
+            .resource_id = as.resource_id,
+            .build_flags = BUILD_FLAGS,
+         };
+
+         if (use_grid) {
+            const struct hk_agx3_refit_direct_grid_args gargs = {
+               .tasks = va(ctx, task),
+               .group_ends = va(ctx, group_ends),
+               .grid = va(ctx, grid),
+               .count = 1u,
+               .max_groups = REFIT_GROUP_LIMIT,
+               .grid_count = 1u,
+            };
+            begin(ctx);
+            bind_push(ctx, ctx->direct_grid, &gargs, sizeof(gargs));
+            vkCmdDispatch(ctx->cmd, 1, 1, 1);
+            barrier(ctx);
+            const struct hk_agx3_refit_direct_batch_args bargs = {
+               .tasks = va(ctx, task),
+               .group_ends = va(ctx, group_ends),
+               .count = 1u,
+               .base_group = 0u,
+            };
+            bind_push(ctx, ctx->direct[1][MODE_F32], &bargs, sizeof(bargs));
+            vkCmdDispatch(ctx->cmd, 1, 1, 1);
+            submit(ctx);
+            assert(task->source.retained == 0);
+            assert(task->source.job_count == 0);
+            assert(task->source.leaf_jobs == 0);
+         } else {
+            const struct hk_agx3_refit_direct_batch_args bargs = {
+               .tasks = va(ctx, task),
+               .group_ends = 0,
+               .count = 1u,
+               .base_group = 0u,
+            };
+            begin(ctx);
+            bind_push(ctx, ctx->tiny[1][MODE_F32], &bargs, sizeof(bargs));
+            vkCmdDispatch(ctx->cmd, 1, 1, 1);
+            submit(ctx);
+         }
+         assert(*as.env_status == HK_AGX3_LEAF_SUCCESS);
+         const uint32_t *hdr = (const uint32_t *)as.image;
+         assert(hdr[160 / 4] == 0u);
+         for (unsigned i = 0; i < 6; ++i)
+            assert(hdr[80 / 4 + i] == 0x7fc00000u);
+      }
+   }
+   puts("gen1_direct_refit invalid metadata+bounds ok");
+}
+
 int
 main(void)
 {
@@ -1212,6 +1299,7 @@ main(void)
    }
 
    test_multi_chunk_batch(&ctx);
+   test_invalid_metadata_and_bounds(&ctx);
    finish(&ctx);
    puts("PASS hk_gen1_direct_refit");
    return 0;

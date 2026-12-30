@@ -1142,10 +1142,10 @@ TEST_F(AGX3BLevelWord, WideStagingPreservesStageCacheReuse)
 
    agx_block *block = agx_start_block(b->shader);
    EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, s0, true,
-                                       false),
+                                       false, false),
              s1);
    EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3C, block, s0, true,
-                                       false),
+                                       false, false),
              nullptr);
 
    util_dynarray bin;

@@ -48,6 +48,14 @@ async_is_tex_op(const agx_instr *I)
           I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
+/* Depth/stencil and coverage operations have no register dependency on the
+ * reads of the attachment that they write. */
+static bool
+instr_writes_zs_or_coverage(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_ZS_EMIT || I->op == AGX_OPCODE_SAMPLE_MASK;
+}
+
 static bool
 instr_drains_all_slots(const agx_instr *I)
 {
@@ -217,6 +225,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
        ctx->stage == MESA_SHADER_FRAGMENT ||
        ctx->stage == MESA_SHADER_VERTEX) &&
       ctx->key && agx_chip_is_agx2(ctx->key->dev.chip);
+   /* Such a shader must have read before its depth operations run. A read in
+    * an earlier block is waited for at the end of that block. */
+   const bool reads_own_zs = ctx->stage == MESA_SHADER_FRAGMENT && ctx->key &&
+                             ctx->key->fs.reads_own_zs;
    unsigned block_len = 0;
    unsigned stack_first_use[512];
    unsigned *first_use =
@@ -254,6 +266,13 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
                if (slots[slot].nr_pending &&
                    BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
                                      nr_writes))
+                  wait_mask |= BITSET_BIT(slot);
+            }
+         }
+
+         if (reads_own_zs && instr_writes_zs_or_coverage(I)) {
+            for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+               if (slots[slot].nr_pending && slots[slot].has_tex)
                   wait_mask |= BITSET_BIT(slot);
             }
          }

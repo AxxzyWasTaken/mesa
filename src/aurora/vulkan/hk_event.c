@@ -1041,16 +1041,19 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool ro_shadow_buf_writes = cs->may_write_ro_shadow_buf;
       const bool flush_mem =
          hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst ||
-         (dev->host_alias.dynamic &&
-          p_atomic_read(&dev->ro_shadow_live) != 0) ||
+         (dev->host_alias.dynamic && ro_shadow_buf_writes &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
          (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
       if (!flush_mem) {
          hk_cdm_note_alias_site_flags(
             cmd, cs,
-            HK_ALIAS_SITE_RO_SHADOW |
+            (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
                (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
@@ -1264,6 +1267,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         cmd->current_cs.cs->rt_batch_end = NULL;
+         cmd->current_cs.cs->rt_batch_count = 0;
          if (cmd->current_cs.cs->stats.cmds > 0 &&
              agx_chip_indirect_geometry_flush(dev->dev.chip) &&
              agx_dev_native_indirect_groups(&dev->dev) &&

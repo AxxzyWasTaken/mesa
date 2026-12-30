@@ -1,0 +1,571 @@
+name: tla-ordering-fyi
+
+# Non-blocking TLA+ command-stream ordering FYI for Borealis Vulkan PRs.
+# Runs after asahi.yml build-test succeeds on a pull request touching
+# src/aurora/vulkan/, compares the PR's libvulkan_aurora.so against the latest
+# aurora-wip baseline via aurora-silicon/borealis-gpu-model's tla/trace/compare.py,
+# and posts/updates a single idempotent FYI comment only when stream deltas or
+# new ordering hazards are detected.
+#
+# Security boundary:
+# - evaluate runs with read-only permissions (no pull-requests:write) and executes
+#   record.sh + LD_PRELOAD + PR libvulkan_aurora.so strictly inside an isolated
+#   Docker container (--network=none, --read-only, --cap-drop=ALL, zero secrets,
+#   and zero .tla/.cfg files mounted).
+# - comment runs separately with pull-requests:write and executes no repo code.
+
+on:
+  workflow_run:
+    workflows: ["asahi"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: tla-ordering-fyi-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+jobs:
+  evaluate:
+    name: tla-ordering-compare
+    if: >-
+      github.repository == 'aurora-silicon/mesa' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    # Keep fork and same-repo evaluations on ARM64 Docker-capable runners.
+    runs-on: >-
+      ${{ vars.AURORA_UBICLOUD_ARM64 == 'on' && 'ubicloud-standard-16-arm' ||
+          'namespace-profile-linux-arm64-8x16' }}
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      should_comment: ${{ steps.compare.outputs.should_comment }}
+    env:
+      CHIPS: g13g,g14g,g15g,g16g,g17p,g17c,g18g
+      MESA_CI_IMAGE: ghcr.io/aurora-silicon/mesa-ci:fedora44
+      TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      TLA2TOOLS_SHA256: 660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
+    steps:
+      - name: Check deploy key configuration
+        id: deploy_key
+        env:
+          HAS_KEY: ${{ secrets.BOREALIS_GPU_MODEL_DEPLOY_KEY != '' }}
+        run: |
+          if [[ "$HAS_KEY" != "true" ]]; then
+            echo "::notice::BOREALIS_GPU_MODEL_DEPLOY_KEY secret is not configured; skipping TLA+ ordering FYI."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check triggering run for Borealis driver artifact
+        if: steps.deploy_key.outputs.configured == 'true'
+        id: pr_artifact
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const runId = context.payload.workflow_run.id;
+            const artifacts = await github.paginate(
+              github.rest.actions.listWorkflowRunArtifacts,
+              { ...context.repo, run_id: runId, per_page: 100 }
+            );
+            const found = artifacts.find(a => a.name === 'borealis-tla-driver' && !a.expired);
+            core.setOutput('present', Boolean(found));
+            if (!found) {
+              core.notice('No borealis-tla-driver artifact in triggering asahi run; skipping.');
+            }
+
+      - name: Download PR Borealis driver artifact
+        if: steps.pr_artifact.outputs.present == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: borealis-tla-driver
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pr-artifact
+
+      - name: Verify PR and resolve aurora-wip baseline artifact
+        if: steps.pr_artifact.outputs.present == 'true'
+        id: resolve
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const run = context.payload.workflow_run;
+            const metaPath = path.join(process.env.RUNNER_TEMP, 'pr-artifact', 'meta.json');
+            let prNumber = run.pull_requests?.[0]?.number ?? null;
+            if (!prNumber && fs.existsSync(metaPath)) {
+              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+              if (Number.isInteger(meta.pr_number) && meta.pr_number > 0) {
+                prNumber = meta.pr_number;
+              }
+            }
+            if (!prNumber) {
+              core.notice('Could not identify pull request number; skipping.');
+              core.setOutput('ready', 'false');
+              return;
+            }
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== 'open' || pr.head.sha !== run.head_sha || pr.base.ref !== 'aurora-wip') {
+              core.notice(`PR #${prNumber} does not match open aurora-wip head ${run.head_sha}; skipping.`);
+              core.setOutput('ready', 'false');
+              return;
+            }
+
+            // Find the newest successful asahi push run on aurora-wip that is an
+            // ancestor of pr.base.sha (or equal to it) and still has its runtime artifact.
+            const { data: runsData } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo,
+              workflow_id: 'asahi.yml',
+              branch: 'aurora-wip',
+              event: 'push',
+              status: 'success',
+              per_page: 25,
+            });
+
+            let baseRunId = null;
+            let baseArtifactName = null;
+            let baseSha = null;
+
+            for (const candidate of runsData.workflow_runs) {
+              let isAncestor = candidate.head_sha === pr.base.sha;
+              if (!isAncestor) {
+                try {
+                  const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                    ...context.repo,
+                    basehead: `${candidate.head_sha}...${pr.base.sha}`,
+                  });
+                  isAncestor = cmp.status === 'ahead' || cmp.status === 'identical';
+                } catch {
+                  isAncestor = false;
+                }
+              }
+              if (!isAncestor) continue;
+              const { data: artData } = await github.rest.actions.listWorkflowRunArtifacts({
+                ...context.repo,
+                run_id: candidate.id,
+                per_page: 50,
+              });
+              const edge = artData.artifacts.find(
+                a => a.name === `mesa-edge-arm64-${candidate.head_sha}` && !a.expired
+              );
+              if (edge) {
+                baseRunId = candidate.id;
+                baseArtifactName = edge.name;
+                baseSha = candidate.head_sha;
+                break;
+              }
+            }
+
+            if (!baseRunId) {
+              core.notice(`No unexpired aurora-wip mesa-edge artifact found at or before ${pr.base.sha}; skipping.`);
+              core.setOutput('ready', 'false');
+              return;
+            }
+
+            core.info(`Verified PR #${prNumber} (${pr.head.sha.slice(0, 12)}) vs baseline ${baseSha.slice(0, 12)} (run ${baseRunId})`);
+            core.setOutput('ready', 'true');
+            core.setOutput('pr_number', String(prNumber));
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', baseSha);
+            core.setOutput('base_run_id', String(baseRunId));
+            core.setOutput('base_artifact_name', baseArtifactName);
+
+      - name: Download aurora-wip baseline runtime artifact
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.resolve.outputs.base_artifact_name }}
+          run-id: ${{ steps.resolve.outputs.base_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/base-artifact
+
+      - name: Stage baseline and PR libvulkan_aurora.so
+        if: steps.resolve.outputs.ready == 'true'
+        env:
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/drv-old" "$RUNNER_TEMP/drv-new" "$RUNNER_TEMP/base-extract"
+          mkdir -p "$RUNNER_TEMP/drv-old" "$RUNNER_TEMP/drv-new" "$RUNNER_TEMP/base-extract"
+
+          pr_so="$RUNNER_TEMP/pr-artifact/libvulkan_aurora.so"
+          test -f "$pr_so" && test ! -L "$pr_so"
+          head -c 4 "$pr_so" | grep -q $'\x7fELF'
+          cp "$pr_so" "$RUNNER_TEMP/drv-new/libvulkan_aurora.so"
+
+          tar -xzf "$RUNNER_TEMP/base-artifact/mesa-edge-${BASE_SHA}.tar.gz" -C "$RUNNER_TEMP/base-extract"
+          base_so=$(find "$RUNNER_TEMP/base-extract" -type f -name 'libvulkan_aurora.so' | head -n 1)
+          test -n "$base_so" && test -f "$base_so" && test ! -L "$base_so"
+          head -c 4 "$base_so" | grep -q $'\x7fELF'
+          cp "$base_so" "$RUNNER_TEMP/drv-old/libvulkan_aurora.so"
+          rm -rf "$RUNNER_TEMP/base-extract" "$RUNNER_TEMP/base-artifact"
+
+      - name: Check out trusted Mesa aurora-wip
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: mesa-base
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out borealis-gpu-model (read-only deploy key)
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: aurora-silicon/borealis-gpu-model
+          ref: main
+          ssh-key: ${{ secrets.BOREALIS_GPU_MODEL_DEPLOY_KEY }}
+          path: model-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Fingerprint model and scrub git metadata
+        if: steps.resolve.outputs.ready == 'true'
+        id: fp
+        run: |
+          set -euo pipefail
+          model_sha=$(git -C model-src rev-parse HEAD)
+          rm -rf model-src/.git
+          mv model-src "$RUNNER_TEMP/model"
+
+          shim_key=$(cat \
+            "$RUNNER_TEMP/model/tla/trace/noop-gpu.patch" \
+            mesa-base/src/aurora/drm-shim/* \
+            mesa-base/src/drm-shim/* 2>/dev/null | sha256sum | cut -c1-16)
+          harness_key=$(cat \
+            "$RUNNER_TEMP/model/tla/trace/build.sh" \
+            "$RUNNER_TEMP/model/tla/trace/progs.c" \
+            "$RUNNER_TEMP/model/tla/trace/access.c" \
+            "$RUNNER_TEMP/model/tla/trace/access_test.c" \
+            "$RUNNER_TEMP/model/tla/trace/shaders/"* | sha256sum | cut -c1-16)
+
+          echo "model_sha=$model_sha" >> "$GITHUB_OUTPUT"
+          echo "model_short=${model_sha:0:12}" >> "$GITHUB_OUTPUT"
+          echo "shim_key=$shim_key" >> "$GITHUB_OUTPUT"
+          echo "harness_key=$harness_key" >> "$GITHUB_OUTPUT"
+
+      - name: Build ephemeral sandbox container image
+        if: steps.resolve.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/Dockerfile.tla-sandbox" <<EOF
+          FROM ${MESA_CI_IMAGE}
+          RUN dnf -y install gcc glslang procps-ng vulkan-headers vulkan-loader vulkan-loader-devel \
+              && dnf clean all
+          EOF
+          docker build -q -f "$RUNNER_TEMP/Dockerfile.tla-sandbox" -t borealis-tla-sandbox:local "$RUNNER_TEMP"
+
+      - name: Restore cached patched libasahi_noop_drm_shim.so
+        if: steps.resolve.outputs.ready == 'true'
+        id: shim_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/shim-cache
+          key: tla-drm-shim-v1-${{ runner.arch }}-${{ steps.fp.outputs.shim_key }}
+
+      - name: Build patched libasahi_noop_drm_shim.so from trusted aurora-wip
+        if: steps.resolve.outputs.ready == 'true' && steps.shim_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git -C mesa-base apply "$RUNNER_TEMP/model/tla/trace/noop-gpu.patch"
+          docker run --rm \
+            -v "$PWD/mesa-base:/src:rw" \
+            -w /src \
+            borealis-tla-sandbox:local \
+            bash -euo pipefail -c '
+              export CC=clang CXX=clang++
+              meson setup build-shim \
+                -Dgallium-drivers= -Dvulkan-drivers=aurora -Dplatforms= \
+                -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+                -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+                -Dtools=drm-shim -Dbuild-tests=false
+              ninja -C build-shim -j"$(nproc)" src/aurora/drm-shim/libasahi_noop_drm_shim.so
+            '
+          mkdir -p "$RUNNER_TEMP/shim-cache"
+          cp mesa-base/build-shim/src/aurora/drm-shim/libasahi_noop_drm_shim.so \
+            "$RUNNER_TEMP/shim-cache/libasahi_noop_drm_shim.so"
+
+      - name: Install patched drm-shim into both driver directories
+        if: steps.resolve.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/shim-cache/libasahi_noop_drm_shim.so" "$RUNNER_TEMP/drv-old/libasahi_noop_drm_shim.so"
+          cp "$RUNNER_TEMP/shim-cache/libasahi_noop_drm_shim.so" "$RUNNER_TEMP/drv-new/libasahi_noop_drm_shim.so"
+
+      - name: Restore cached tla/trace recording harness
+        if: steps.resolve.outputs.ready == 'true'
+        id: harness_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/model/tla/trace/build
+          key: tla-harness-v1-${{ runner.arch }}-${{ steps.fp.outputs.harness_key }}
+
+      - name: Build tla/trace recording harness inside sandbox image
+        if: steps.resolve.outputs.ready == 'true' && steps.harness_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network=none \
+            --user "$(id -u):$(id -g)" \
+            -v "$RUNNER_TEMP/model/tla/trace:/trace:rw" \
+            -w /trace \
+            borealis-tla-sandbox:local \
+            bash ./build.sh
+
+      - name: Set up Temurin Java 25 for host-side TLC
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Restore cached tla2tools.jar
+        if: steps.resolve.outputs.ready == 'true'
+        id: tlc_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/tla
+          key: tla2tools-v1-${{ env.TLA2TOOLS_SHA256 }}
+
+      - name: Download pinned tla2tools.jar and install mise Java shim
+        if: steps.resolve.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/share/tla" "$RUNNER_TEMP/bin"
+          jar="$HOME/.local/share/tla/tla2tools.jar"
+          if [[ ! -f "$jar" ]]; then
+            curl -fsSL "$TLA2TOOLS_URL" -o "$jar"
+          fi
+          printf '%s  %s\n' "$TLA2TOOLS_SHA256" "$jar" | sha256sum -c -
+          cat > "$RUNNER_TEMP/bin/mise" <<'EOF'
+          #!/usr/bin/env bash
+          if [[ "${1:-}" == "where" && "${2:-}" == java@* ]]; then
+            printf '%s\n' "$JAVA_HOME"
+            exit 0
+          fi
+          echo "unsupported mise invocation: $*" >&2
+          exit 1
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/mise"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Restore compare.py baseline cache
+        if: steps.resolve.outputs.ready == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/baseline-cache
+          key: tla-baseline-v1-${{ steps.resolve.outputs.base_sha }}-${{ steps.fp.outputs.model_short }}
+          restore-keys: |
+            tla-baseline-v1-${{ steps.resolve.outputs.base_sha }}-
+
+      - name: Run sandboxed TLA+ ordering comparison
+        if: steps.resolve.outputs.ready == 'true'
+        id: compare
+        env:
+          PR_NUMBER: ${{ steps.resolve.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
+          MODEL_SHA: ${{ steps.fp.outputs.model_sha }}
+          JOBS: '4'
+        run: |
+          set -euo pipefail
+          rec_bundle="$RUNNER_TEMP/rec-bundle"
+          sandbox_out="$RUNNER_TEMP/sandbox-out"
+          result_dir="$RUNNER_TEMP/result"
+          rm -rf "$rec_bundle" "$sandbox_out" "$result_dir"
+          mkdir -p "$rec_bundle/build" "$sandbox_out" "$result_dir" "$RUNNER_TEMP/baseline-cache"
+
+          # Stage ONLY the recording harness into the sandbox bundle — never .tla/.cfg/evidence.
+          cp "$RUNNER_TEMP/model/tla/trace/record.sh" "$rec_bundle/record.sh"
+          cp "$RUNNER_TEMP/model/tla/trace/legacy_shim.py" "$rec_bundle/legacy_shim.py"
+          cp "$RUNNER_TEMP/model/tla/trace/build/progs" "$rec_bundle/build/progs"
+          cp "$RUNNER_TEMP/model/tla/trace/build/libaccess.so" "$rec_bundle/build/libaccess.so"
+          cp "$RUNNER_TEMP/model/tla/trace/build/access.json" "$rec_bundle/build/access.json"
+
+          sandbox_name="tla-rec-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            docker rm -f "$sandbox_name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$sandbox_name" \
+            --network=none \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --pids-limit=256 \
+            --memory=4g \
+            --user "$(id -u):$(id -g)" \
+            -e ACCESS_LAYER=/rec/build \
+            -v "$RUNNER_TEMP/drv-old:/drv-old:ro" \
+            -v "$RUNNER_TEMP/drv-new:/drv-new:ro" \
+            -v "$rec_bundle:/rec:ro" \
+            -v "$sandbox_out:/out:rw" \
+            borealis-tla-sandbox:local \
+            sleep 3600 >/dev/null
+
+          set +e
+          python3 mesa-base/.github/ci/tla-ordering-run.py \
+            --model-dir "$RUNNER_TEMP/model" \
+            --old-driver "$RUNNER_TEMP/drv-old" \
+            --new-driver "$RUNNER_TEMP/drv-new" \
+            --sandbox-container "$sandbox_name" \
+            --sandbox-out "$sandbox_out" \
+            --chips "$CHIPS" \
+            --baseline-cache "$RUNNER_TEMP/baseline-cache" \
+            --baseline-key "$BASE_SHA" \
+            --markdown-out "$result_dir/report.md" \
+            2>"$result_dir/stderr.log"
+          rc=$?
+          set -e
+
+          echo "compare.py exited with status $rc"
+          if [[ -f "$result_dir/stderr.log" && ! -L "$result_dir/stderr.log" && -s "$result_dir/stderr.log" ]]; then
+            echo "::group::compare.py stderr"
+            cat "$result_dir/stderr.log"
+            echo "::endgroup::"
+          fi
+
+          python3 - "$result_dir/result.json" "$rc" <<'PYTHON'
+          import json, os, sys
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump({
+                  "pr_number": int(os.environ["PR_NUMBER"]),
+                  "head_sha": os.environ["HEAD_SHA"],
+                  "base_sha": os.environ["BASE_SHA"],
+                  "model_sha": os.environ["MODEL_SHA"],
+                  "exit_code": int(sys.argv[2]),
+              }, f, indent=2)
+              f.write("\n")
+          PYTHON
+
+          if [[ "$rc" -eq 0 || "$rc" -eq 2 || "$rc" -eq 3 ]]; then
+            echo "should_comment=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::TLA+ ordering comparison exited $rc (tool/recording error); suppressing PR comment."
+            echo "should_comment=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload sanitized TLA+ FYI result
+        if: steps.compare.outputs.should_comment == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tla-fyi-result
+          path: |
+            ${{ runner.temp }}/result/result.json
+            ${{ runner.temp }}/result/report.md
+          if-no-files-found: error
+          retention-days: 2
+
+  comment:
+    name: tla-ordering-comment
+    needs: evaluate
+    if: needs.evaluate.outputs.should_comment == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download sanitized TLA+ FYI result
+        uses: actions/download-artifact@v4
+        with:
+          name: tla-fyi-result
+          path: ${{ runner.temp }}/result
+
+      - name: Upsert idempotent TLA+ ordering FYI comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const MARKER = '<!-- aurora-tla-ordering-fyi -->';
+            const resultDir = path.join(process.env.RUNNER_TEMP, 'result');
+            const result = JSON.parse(fs.readFileSync(path.join(resultDir, 'result.json'), 'utf8'));
+            const reportRaw = fs.existsSync(path.join(resultDir, 'report.md'))
+              ? fs.readFileSync(path.join(resultDir, 'report.md'), 'utf8').trim()
+              : '';
+
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: result.pr_number,
+            });
+            if (pr.state !== 'open' || pr.head.sha !== result.head_sha) {
+              core.notice(`PR #${result.pr_number} moved on from ${result.head_sha}; skipping comment.`);
+              return;
+            }
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { ...context.repo, issue_number: result.pr_number, per_page: 100 }
+            );
+            const existing = comments.find(
+              c => c.user?.type === 'Bot' && (c.body || '').includes(MARKER)
+            );
+
+            const metaLine = `_Baseline \`${result.base_sha.slice(0, 12)}\` vs PR \`${result.head_sha.slice(0, 12)}\` · model \`${result.model_sha.slice(0, 12)}\`_`;
+
+            if (result.exit_code === 0) {
+              if (!existing) {
+                core.info('0 stream deltas and 0 new hazards; staying silent.');
+                return;
+              }
+              const body = [
+                MARKER,
+                '### TLA+ Ordering FYI — Resolved (Non-Blocking)',
+                '',
+                `0 stream deltas and 0 new hazards against \`Gpu.tla\` at \`${result.head_sha.slice(0, 12)}\`.`,
+                '',
+                metaLine,
+              ].join('\n');
+              await github.rest.issues.updateComment({
+                ...context.repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated prior TLA+ FYI comment ${existing.id} to resolved state.`);
+              return;
+            }
+
+            if (result.exit_code !== 2 && result.exit_code !== 3) {
+              core.info(`Unexpected exit code ${result.exit_code}; skipping comment.`);
+              return;
+            }
+
+            const maxLen = 60000;
+            const trimmed = reportRaw.length > maxLen
+              ? `${reportRaw.slice(0, maxLen)}\n\n_(truncated to 60 KiB)_`
+              : reportRaw;
+            if (!trimmed) {
+              core.warning('Non-zero delta exit code produced empty markdown report; skipping comment.');
+              return;
+            }
+
+            const body = [MARKER, trimmed, '', metaLine].join('\n');
+            if (existing) {
+              await github.rest.issues.updateComment({
+                ...context.repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated TLA+ FYI comment ${existing.id} (exit ${result.exit_code}).`);
+            } else {
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: result.pr_number,
+                body,
+              });
+              core.info(`Posted new TLA+ FYI comment on PR #${result.pr_number} (exit ${result.exit_code}).`);
+            }

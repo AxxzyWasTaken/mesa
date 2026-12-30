@@ -1284,6 +1284,8 @@ main(void)
          PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
       }
 
+      const uint32_t expect_scalar_wg =
+         hk_compute_preamble_enabled(&dev->dev) ? 8u : 16u;
       const VkImageView tail_views[2] = {mip_v4[0], mip_v5[0]};
       const VkRect2D tail_areas[2] = {area_l4, area_l5};
       const uint32_t tail_lvls[2] = {4, 5};
@@ -1296,7 +1298,8 @@ main(void)
          count_streams(cb, &vdms, &cdms);
          CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
                cdms == 1);
-         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(recorded[0].imageblock_stride == 0 &&
+               recorded[0].wg_sz == expect_scalar_wg);
          CHECK(pbe_pack_count == 1);
          if (agx3b)
             check_gen9_uncomp_tail_pbe(&pbe_packs[0], tail_lvls[t], 8);
@@ -1317,7 +1320,8 @@ main(void)
          count_streams(cb, &vdms, &cdms);
          CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
                cdms == 1);
-         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(recorded[0].imageblock_stride == 0 &&
+               recorded[0].wg_sz == expect_scalar_wg);
          CHECK(pbe_pack_count == 2);
          for (unsigned i = 0; i < 2; ++i) {
             if (agx3b)
@@ -1336,7 +1340,8 @@ main(void)
          count_streams(cb, &vdms, &cdms);
          CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
                cdms == 1);
-         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(recorded[0].imageblock_stride == 0 &&
+               recorded[0].wg_sz == expect_scalar_wg);
          CHECK(pbe_pack_count == 3);
          for (unsigned i = 0; i < 3; ++i) {
             if (agx3b)

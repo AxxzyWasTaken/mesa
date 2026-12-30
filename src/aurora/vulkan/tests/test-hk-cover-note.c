@@ -6,8 +6,12 @@
  * hk_cover_address_write()): once the device has physical writes, notes for
  * memory with a device address take no lock, and no proof may change by that.
  *
+ * Also the index of the upload shadows of an allocation: every query has to
+ * give the answer of a walk of all of them.
+ *
  * With the argument "bench", prints the cost of the notes behind storage
- * descriptors instead. No Vulkan device is created.
+ * descriptors instead, and with "bench-shadows" that of recording a copy into
+ * memory with many shadows. No Vulkan device is created.
  */
 #include <math.h>
 #include <pthread.h>
@@ -85,6 +89,7 @@ static void
 fixture_destroy(struct fixture *f)
 {
    for (unsigned i = 0; i < f->count; ++i) {
+      util_dynarray_fini(&f->mem[i].cover_retired_ranges);
       util_dynarray_fini(&f->mem[i].cover_writes);
       simple_mtx_destroy(&f->mem[i].shader_reach.lock);
    }
@@ -288,6 +293,412 @@ test_narrow_address_write(void)
    fixture_destroy(f);
 }
 
+/* What reclaiming remembers about a shadow must not change its answer, however
+ * notes and queries interleave. */
+static void
+test_overwritten_shadows(void)
+{
+   enum { SHADOWS = 24 };
+   uint32_t seed = 0x2545f491;
+
+   for (unsigned round = 0; round < 400; ++round) {
+      struct fixture *f = fixture_create(1, MODEL_SIZE);
+      struct hk_device_memory *mem = &f->mem[0];
+      struct hk_cover_shadow shadows[SHADOWS] = {0};
+      bool written[MODEL_SIZE] = {0};
+      mem->cover_bda = false;
+      mem->cover_notes = round & 1;
+      for (unsigned i = 0; i < SHADOWS; ++i) {
+         shadows[i].offset = rnd(&seed) % MODEL_SIZE;
+         shadows[i].size =
+            1 + rnd(&seed) % MIN2(MODEL_SIZE - shadows[i].offset, 64);
+      }
+
+      for (unsigned step = 0; step < 96; ++step) {
+         const unsigned lo = rnd(&seed) % MODEL_SIZE;
+         const unsigned hi = lo + 1 + rnd(&seed) % MIN2(MODEL_SIZE - lo, 48);
+         const uint32_t gen = mem->cover_writes_gen;
+         bool grows = false;
+         for (unsigned b = lo; b < hi; ++b) {
+            grows |= !written[b];
+            written[b] = true;
+         }
+         hk_cover_note_range(mem, lo, hi - lo, HK_COVER_WRITE_COPY);
+         CHECK((mem->cover_writes_gen != gen) == grows);
+
+         simple_mtx_lock(&mem->shader_reach.lock);
+         for (unsigned i = 0; i < SHADOWS; ++i) {
+            /* Leave some for later, with an older answer. */
+            if (rnd(&seed) % 3 == 0)
+               continue;
+            bool all = true;
+            for (unsigned b = 0; b < shadows[i].size; ++b)
+               all &= written[shadows[i].offset + b];
+            CHECK(hk_cover_shadow_overwritten_locked(mem, &shadows[i]) == all);
+         }
+         simple_mtx_unlock(&mem->shader_reach.lock);
+      }
+
+   /* A write to all of the memory changes no range. */
+      hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
+      simple_mtx_lock(&mem->shader_reach.lock);
+      for (unsigned i = 0; i < SHADOWS; ++i)
+         CHECK(hk_cover_shadow_overwritten_locked(mem, &shadows[i]));
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      fixture_destroy(f);
+   }
+}
+
+static void
+check_shadow_invariants(struct hk_device_memory *mem)
+{
+   simple_mtx_lock(&mem->shader_reach.lock);
+   rb_tree_validate(&mem->cover_shadow_tree);
+
+   unsigned cnt[2] = {0, 0}, bytes[2] = {0, 0};
+   unsigned quad_cnt = 0, quad_bytes = 0;
+   uint64_t seq = UINT64_MAX;
+   unsigned unclaimed_expected = 0, invalid_expected = 0;
+   struct hk_cover_shadow **prev_next = &mem->cover_shadows;
+   for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
+      CHECK(s->index.prev_next == prev_next);
+      prev_next = &s->next;
+      const unsigned tier = hk_cover_shadow_tier(s);
+      cnt[tier]++;
+      bytes[tier] += s->marker ? 0 : s->size;
+      if (tier && (s->quad_candidate || s->used_by_cover)) {
+         quad_cnt++;
+         quad_bytes += s->marker ? 0 : s->size;
+      }
+      CHECK(s->index.seq < seq);
+      seq = s->index.seq;
+
+      if (!s->claimed) {
+         CHECK(s->index.reclaim_prev_next != NULL);
+         unclaimed_expected++;
+      } else if (s->invalid || s->transient) {
+         CHECK(s->index.reclaim_prev_next != NULL);
+         invalid_expected++;
+      } else {
+         CHECK(s->index.reclaim_prev_next == NULL);
+      }
+
+      /* Must be findable in cover_shadow_tree. */
+      bool found = false;
+      uinterval_tree_foreach(struct hk_cover_shadow, it,
+                             hk_va_bind_units(s->offset, s->offset + s->size),
+                             &mem->cover_shadow_tree, index.node) {
+         if (it == s) {
+            found = true;
+            break;
+         }
+      }
+      CHECK(found);
+   }
+   CHECK(cnt[0] == mem->cover_tier_count[0] && cnt[1] == mem->cover_tier_count[1]);
+   CHECK(bytes[0] == mem->cover_tier_bytes[0] && bytes[1] == mem->cover_tier_bytes[1]);
+   CHECK(quad_cnt == mem->cover_quad_count && quad_bytes == mem->cover_quad_bytes);
+   CHECK(mem->cover_has_shadows == (mem->cover_shadows != NULL));
+   CHECK(rb_tree_is_empty(&mem->cover_shadow_tree) == !mem->cover_shadows);
+
+   unsigned unclaimed_actual = 0;
+   struct hk_cover_shadow **uprev = &mem->cover_unclaimed_shadows;
+   for (struct hk_cover_shadow *s = mem->cover_unclaimed_shadows; s;
+        s = s->index.reclaim_next) {
+      CHECK(s->index.reclaim_prev_next == uprev);
+      uprev = &s->index.reclaim_next;
+      CHECK(!s->claimed);
+      unclaimed_actual++;
+   }
+   CHECK(unclaimed_actual == unclaimed_expected);
+
+   unsigned invalid_actual = 0;
+   struct hk_cover_shadow **iprev = &mem->cover_invalid_shadows;
+   for (struct hk_cover_shadow *s = mem->cover_invalid_shadows; s;
+        s = s->index.reclaim_next) {
+      CHECK(s->index.reclaim_prev_next == iprev);
+      iprev = &s->index.reclaim_next;
+      CHECK(s->claimed && (s->invalid || s->transient));
+      invalid_actual++;
+   }
+   CHECK(invalid_actual == invalid_expected);
+   simple_mtx_unlock(&mem->shader_reach.lock);
+}
+
+/* Verify that interval-tree indexing, reclaim-subset tracking, and O(1) tier
+ * and quad accounting match brute-force linear scans across
+ * interleaved copies, claims, resolves, range invalidations, abandonments,
+ * and multi-queue timeline retirements. */
+static void
+test_shadow_index_equivalence(void)
+{
+   enum { POOL_SIZE = 64 * 1024, CMDS = 6 };
+   uint32_t seed = 0x7135a9c3;
+
+   for (unsigned round = 0; round < 20; ++round) {
+      struct fixture *f = fixture_create(2, POOL_SIZE);
+      struct hk_device_memory *src_mem = &f->mem[0];
+      struct hk_device_memory *dst_mem = &f->mem[1];
+      uint8_t *src_bytes = calloc(1, POOL_SIZE);
+      CHECK(src_bytes);
+      for (unsigned i = 0; i < POOL_SIZE; ++i)
+         src_bytes[i] = (uint8_t)((round * 37 + i * 13) & 0xff);
+      /* Uploads that keep their slot longer, and large ones to salvage from. */
+      static const float quad[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+      for (unsigned i = 0; i < POOL_SIZE; i += 256)
+         memcpy(src_bytes + i, quad, sizeof(quad));
+      src_mem->copy_map = src_bytes;
+      src_mem->cover_size = POOL_SIZE;
+      src_mem->cover_mapped = true;
+      src_mem->cover_bda = false;
+      dst_mem->cover_size = POOL_SIZE;
+      dst_mem->cover_private = (round % 3) != 0;
+      dst_mem->cover_bda = false;
+      dst_mem->cover_notes = (round & 1) != 0;
+
+      struct hk_buffer src = {
+         .vk.base.device = &f->dev.vk,
+         .vk.size = POOL_SIZE,
+         .va_bind_mem = src_mem,
+         .va_bind_tracked = true,
+         .vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      };
+      struct hk_buffer dst = {
+         .vk.base.device = &f->dev.vk,
+         .vk.size = POOL_SIZE,
+         .va_bind_mem = dst_mem,
+         .va_bind_tracked = true,
+         .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     ((round % 2) ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
+      };
+
+      struct hk_queue queues[2] = {0};
+      for (unsigned q = 0; q < 2; ++q)
+         queues[q].drm.id = UINT32_MAX;
+      uint64_t next_pt[2] = {1, 1};
+
+      struct hk_cmd_pool pool = {0};
+      pool.vk.base.device = &f->dev.vk;
+      struct hk_cmd_buffer *cmds[CMDS];
+      for (unsigned c = 0; c < CMDS; ++c) {
+         cmds[c] = calloc(1, sizeof(*cmds[c]));
+         CHECK(cmds[c]);
+         cmds[c]->vk.base.device = &f->dev.vk;
+         cmds[c]->vk.pool = &pool.vk;
+         cmds[c]->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         cmds[c]->cover_copies = UTIL_DYNARRAY_INIT;
+      }
+
+      for (unsigned step = 0; step < 300; ++step) {
+         const unsigned op = rnd(&seed) % 100;
+         if (op < 55) {
+            /* Reserve copy or marker. */
+            const unsigned c = rnd(&seed) % CMDS;
+            const bool large = dst_mem->cover_private && (rnd(&seed) % 5 == 0);
+            const bool is_quad = !large && rnd(&seed) % 4 == 0;
+            const uint64_t sz = large     ? (512 + (rnd(&seed) % 8) * 512)
+                                : is_quad ? sizeof(quad)
+                                          : (16 + (rnd(&seed) % 15) * 16);
+            const unsigned align = is_quad ? 256 : 16;
+            const uint64_t off = (rnd(&seed) % ((POOL_SIZE - sz) / align)) * align;
+            const VkBufferCopy2 r = {.srcOffset = off, .dstOffset = off, .size = sz};
+            const bool marker = (dst.vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) &&
+                                (rnd(&seed) % 6 == 0);
+            (void)hk_cover_reserve_copy(cmds[c], marker ? NULL : &src, &dst, &r, NULL,
+                                         HK_COVER_RETIRE_UNKNOWN);
+         } else if (op < 72) {
+            /* Submit a CB on queue 0 or 1. */
+            const unsigned c = rnd(&seed) % CMDS;
+            const unsigned q = rnd(&seed) % 2;
+            struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+            hk_cover_prepare_copies(cmds[c], 0, rnd(&seed) % 8 != 0, &pending,
+                                    &claimed, &queues[q]);
+            check_shadow_invariants(dst_mem);
+            hk_cover_finish_copies(pending, claimed, rnd(&seed) % 8 != 0,
+                                   next_pt[q]++);
+         } else if (op < 82) {
+            /* Abandon / reset a CB. */
+            const unsigned c = rnd(&seed) % CMDS;
+            hk_cover_clear_cmd_copies(cmds[c]);
+         } else if (op < 90) {
+            /* Advance a queue timeline. */
+            const unsigned q = rnd(&seed) % 2;
+            const uint64_t cur = p_atomic_read_u64(&queues[q].drm.signalled_value);
+            if (cur + 1 < next_pt[q]) {
+               const uint64_t adv = cur + 1 + (rnd(&seed) % (next_pt[q] - cur - 1));
+               p_atomic_set(&queues[q].drm.signalled_value, adv);
+            }
+         } else if (op < 96) {
+            /* Resolve a random range and compare indexed vs linear walk. */
+            const uint64_t sz = 16 + (rnd(&seed) % 8) * 16;
+            const uint64_t off = (rnd(&seed) % ((POOL_SIZE - sz) / 16)) * 16;
+            struct hk_cover_input in = {dst_mem, off, sz};
+            struct hk_cover_order order = {.queue = &queues[0]};
+            uint32_t avail = 0;
+            struct hk_cover_shadow *sh = NULL;
+            const char *miss = NULL;
+            const uint8_t *ptr = hk_cover_resolve_ref(in, &avail, order, &miss,
+                                                      false, &sh);
+
+            /* Reference linear scan under the same lock. */
+            const uint8_t *ref_ptr = NULL;
+            uint32_t ref_avail = sz;
+            simple_mtx_lock(&dst_mem->shader_reach.lock);
+            for (struct hk_cover_shadow *s = dst_mem->cover_shadows; s; s = s->next) {
+               if (off >= s->offset + s->size || s->offset >= off + sz)
+                  continue;
+               uint64_t d = off - s->offset;
+               if (d < s->size && !s->invalid && hk_cover_visible(s, order)) {
+                  ref_avail = MIN2(sz, s->size - d);
+                  ref_ptr = s->data + d;
+                  break;
+               }
+            }
+            simple_mtx_unlock(&dst_mem->shader_reach.lock);
+            if (dst_mem->cover_private) {
+               CHECK(ptr == ref_ptr);
+               if (ptr)
+                  CHECK(avail == ref_avail);
+            }
+            if (sh)
+               hk_cover_shadow_unref(sh);
+         } else {
+            /* Range invalidation via hk_cover_note_range. */
+            const uint64_t sz = 32 + (rnd(&seed) % 16) * 32;
+            const uint64_t off = (rnd(&seed) % ((POOL_SIZE - sz) / 16)) * 16;
+            hk_cover_note_range(dst_mem, off, sz, HK_COVER_WRITE_COPY);
+         }
+         check_shadow_invariants(dst_mem);
+      }
+
+      for (unsigned c = 0; c < CMDS; ++c) {
+         hk_cover_clear_cmd_copies(cmds[c]);
+         util_dynarray_fini(&cmds[c]->cover_copies);
+         free(cmds[c]);
+      }
+      while (dst_mem->cover_shadows) {
+         struct hk_cover_shadow *s = dst_mem->cover_shadows;
+         dst_mem->cover_shadows = s->next;
+         hk_cover_shadow_unref(s);
+      }
+      CHECK(!f->dev.cover_shadow_bytes);
+      free(src_bytes);
+      fixture_destroy(f);
+   }
+}
+
+static void
+bench_shadows(void)
+{
+   static const unsigned counts[] = {64, 256, 960, 3840};
+   enum { POOL_SIZE = 4 * 1024 * 1024, ITERS = 4000 };
+
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      const bool all_invalid = mode == 1;
+      for (unsigned ci = 0; ci < ARRAY_SIZE(counts); ++ci) {
+         const unsigned n = counts[ci];
+         struct fixture *f = fixture_create(2, POOL_SIZE);
+         struct hk_device_memory *src_mem = &f->mem[0];
+         struct hk_device_memory *dst_mem = &f->mem[1];
+         uint8_t *src_bytes = calloc(1, POOL_SIZE);
+         CHECK(src_bytes);
+         src_mem->copy_map = src_bytes;
+         src_mem->cover_size = POOL_SIZE;
+         src_mem->cover_mapped = true;
+         src_mem->cover_bda = false;
+         dst_mem->cover_size = POOL_SIZE;
+         dst_mem->cover_private = true;
+         dst_mem->cover_bda = false;
+
+         struct hk_buffer src = {
+            .vk.base.device = &f->dev.vk,
+            .vk.size = POOL_SIZE,
+            .va_bind_mem = src_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         };
+         struct hk_buffer dst = {
+            .vk.base.device = &f->dev.vk,
+            .vk.size = POOL_SIZE,
+            .va_bind_mem = dst_mem,
+            .va_bind_tracked = true,
+            .vk.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         };
+         struct hk_queue q = {0};
+         q.drm.id = UINT32_MAX;
+         struct hk_cmd_pool pool = {0};
+         pool.vk.base.device = &f->dev.vk;
+         struct hk_cmd_buffer *setup = calloc(1, sizeof(*setup));
+         struct hk_cmd_buffer *probe = calloc(1, sizeof(*probe));
+         CHECK(setup && probe);
+         setup->vk.base.device = probe->vk.base.device = &f->dev.vk;
+         setup->vk.pool = probe->vk.pool = &pool.vk;
+         setup->vk.level = probe->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         setup->cover_copies = UTIL_DYNARRAY_INIT;
+         probe->cover_copies = UTIL_DYNARRAY_INIT;
+
+         for (unsigned i = 0; i < n; ++i) {
+            const VkBufferCopy2 r = {
+               .srcOffset = (uint64_t)i * 256,
+               .dstOffset = (uint64_t)i * 256,
+               .size = 64,
+            };
+            CHECK(!hk_cover_reserve_copy(setup, &src, &dst, &r, NULL,
+                                         HK_COVER_RETIRE_UNKNOWN));
+         }
+         struct hk_cover_shadow *pending = NULL, *claimed = NULL;
+         hk_cover_prepare_copies(setup, 0, true, &pending, &claimed, &q);
+         hk_cover_finish_copies(pending, claimed, true, 10);
+         if (all_invalid) {
+            for (unsigned i = 0; i < n; ++i)
+               hk_cover_note_range(dst_mem, (uint64_t)i * 256, 32,
+                                   HK_COVER_WRITE_COPY);
+         }
+
+         /* Measure hk_cover_reserve_copy() at a disjoint offset (overlap miss
+          * vs clean reserve + immediate abandon). */
+         const VkBufferCopy2 probe_r = {
+            .srcOffset = (uint64_t)n * 256 + 1024,
+            .dstOffset = (uint64_t)n * 256 + 1024,
+            .size = 64,
+         };
+         /* Warm one call so fast-skip is primed in invalid mode. */
+         CHECK(!hk_cover_reserve_copy(probe, &src, &dst, &probe_r, NULL,
+                                         HK_COVER_RETIRE_UNKNOWN));
+         hk_cover_clear_cmd_copies(probe);
+
+         struct timespec t0, t1;
+         clock_gettime(CLOCK_MONOTONIC, &t0);
+         for (unsigned it = 0; it < ITERS; ++it) {
+            CHECK(!hk_cover_reserve_copy(probe, &src, &dst, &probe_r, NULL,
+                                         HK_COVER_RETIRE_UNKNOWN));
+            hk_cover_clear_cmd_copies(probe);
+         }
+         clock_gettime(CLOCK_MONOTONIC, &t1);
+         const double ns = ((t1.tv_sec - t0.tv_sec) * 1e9 +
+                            (t1.tv_nsec - t0.tv_nsec)) / ITERS;
+         printf("cover_reserve_copy (%s, n=%u): %.3f us/copy\n",
+                all_invalid ? "all-invalid" : "all-valid", n, ns / 1000.0);
+
+         hk_cover_clear_cmd_copies(setup);
+         util_dynarray_fini(&setup->cover_copies);
+         util_dynarray_fini(&probe->cover_copies);
+         free(setup);
+         free(probe);
+         while (dst_mem->cover_shadows) {
+            struct hk_cover_shadow *s = dst_mem->cover_shadows;
+            dst_mem->cover_shadows = s->next;
+            hk_cover_shadow_unref(s);
+         }
+         free(src_bytes);
+         fixture_destroy(f);
+      }
+   }
+}
+
 struct worker {
    struct fixture *f;
    unsigned index, count, rounds;
@@ -485,9 +896,15 @@ main(int argc, char **argv)
       bench();
       return 0;
    }
+   if (argc > 1 && !strcmp(argv[1], "bench-shadows")) {
+      bench_shadows();
+      return 0;
+   }
    test_same_proofs();
    test_no_lock();
    test_narrow_address_write();
+   test_overwritten_shadows();
+   test_shadow_index_equivalence();
    puts("PASS");
    return 0;
 }

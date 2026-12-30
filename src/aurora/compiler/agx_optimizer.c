@@ -1448,6 +1448,11 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
+      /* AGX3's bit reverse only reads a register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_BITREV)
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -3409,6 +3414,75 @@ agx_optimizer_signext(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 }
 
+/* The value of an integer source widened to `bits`: an immediate is its exact
+ * constant, a mov_imm-defined half sign-extends unless .abs zero-extends it. */
+static bool
+agx_int_constant(agx_instr **defs, agx_index src, unsigned bits,
+                 uint64_t *value)
+{
+   if (src.neg || src.memory)
+      return false;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      *value = src.value;
+      return true;
+   }
+   if (src.type != AGX_INDEX_NORMAL || agx_channels(src) != 1)
+      return false;
+   const agx_instr *def = defs[src.value];
+   const unsigned src_bits = agx_size_align_16(src.size) * 16;
+   if (!def || def->op != AGX_OPCODE_MOV_IMM || src_bits > bits)
+      return false;
+   *value = def->imm & BITFIELD64_MASK(src_bits);
+   if (src_bits < bits && !src.abs)
+      *value = util_sign_extend(*value, src_bits);
+   return true;
+}
+
+/*
+ * A not, bitop or imad whose every source is a constant is itself a constant.
+ * Inlining leaves such an instruction with no register source, which AGX3 has
+ * no encoding for: the G17P packer refused `bitop d, #0, #0` (a lowered not)
+ * and `imad d, #0, #72, #48` in PengVIn's fragment shaders. Fold them into a
+ * mov_imm, as the fmov and icmp folds do. Returns the move that replaces I,
+ * or NULL.
+ */
+static agx_instr *
+agx_optimizer_fold_constant_int(agx_context *ctx, agx_instr **defs,
+                                agx_instr *I)
+{
+   if ((I->op != AGX_OPCODE_BITOP && I->op != AGX_OPCODE_NOT &&
+        I->op != AGX_OPCODE_IMAD) ||
+       I->nr_dests != 1 || I->saturate || I->shift ||
+       I->dest[0].type != AGX_INDEX_NORMAL || agx_channels(I->dest[0]) != 1 ||
+       I->dest[0].size == AGX_SIZE_64)
+      return NULL;
+
+   const unsigned bits = agx_size_align_16(I->dest[0].size) * 16;
+   uint64_t v[3];
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (!agx_int_constant(defs, I->src[s], bits, &v[s]))
+         return NULL;
+   }
+
+   uint64_t result = 0;
+   if (I->op == AGX_OPCODE_NOT) {
+      result = ~v[0];
+   } else if (I->op == AGX_OPCODE_BITOP) {
+      /* Truth table bit i is the result for a = bit 0 of i, b = bit 1. */
+      for (unsigned i = 0; i < 4; ++i) {
+         if (I->truth_table & BITFIELD_BIT(i))
+            result |= ((i & 1) ? v[0] : ~v[0]) & ((i & 2) ? v[1] : ~v[1]);
+      }
+   } else {
+      result = v[0] * v[1] + v[2];
+   }
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *mov =
+      agx_mov_imm_to(&b, I->dest[0], result & BITFIELD64_MASK(bits));
+   agx_remove_instruction(I);
+   return mov;
+}
 
 struct fadd_cmp_cand {
    agx_instr *cmp;
@@ -3728,6 +3802,12 @@ agx_optimizer_forward(agx_context *ctx)
 
       /* Optimize moves */
       agx_optimizer_copyprop(ctx, defs, I);
+
+      agx_instr *folded_int = agx_optimizer_fold_constant_int(ctx, defs, I);
+      if (folded_int) {
+         defs[folded_int->dest[0].value] = folded_int;
+         continue;
+      }
 
       /* Propagate fmov down */
       if ((info.is_float && I->op != AGX_OPCODE_NORMFLT_AGX3) ||

@@ -3,17 +3,21 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <float.h>
 #include <math.h>
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/half_float.h"
 #include "util/u_dynarray.h"
 
-/* Walk backwards from one select input. Only move a producer once all
- * consumers are in the arm. Shared expressions stay in the original block,
- * as do all loads, subgroup operations and other non-ALU instructions.
+/* Walk backwards from a group of bcsels sharing one condition. Only move a
+ * producer once all consumers are in the arm (or strictly in sels[k]->src[side]
+ * for this arm). Shared expressions stay in the original block, as do all
+ * loads, subgroup operations and other non-ALU instructions.
  */
 static bool
-private_to_arm(nir_def *def, nir_instr **arm, unsigned count)
+private_to_group_arm(nir_def *def, nir_instr **arm, unsigned count,
+                     nir_alu_instr *const *sels, unsigned ngrp, unsigned side)
 {
    if (nir_def_is_unused(def))
       return false;
@@ -22,13 +26,48 @@ private_to_arm(nir_def *def, nir_instr **arm, unsigned count)
       if (nir_src_is_if(use))
          return false;
 
-      unsigned i = 0;
-      while (i < count && arm[i] != nir_src_use_instr(use))
-         ++i;
-      if (i == count)
+      nir_instr *ui = nir_src_use_instr(use);
+      bool ok = false;
+      for (unsigned i = 0; i < count; ++i) {
+         if (arm[i] == ui) {
+            ok = true;
+            break;
+         }
+      }
+      if (ok)
+         continue;
+
+      for (unsigned k = 0; k < ngrp; ++k) {
+         if (ui == &sels[k]->instr && use == &sels[k]->src[side].src) {
+            ok = true;
+            break;
+         }
+      }
+      if (!ok)
          return false;
    }
    return true;
+}
+
+static bool
+instr_in_group(const nir_instr *instr, nir_alu_instr *const *sels,
+               unsigned ngrp)
+{
+   for (unsigned k = 0; k < ngrp; ++k) {
+      if (instr == &sels[k]->instr)
+         return true;
+   }
+   return false;
+}
+
+static bool
+cond_used_by_if(const nir_def *cond)
+{
+   nir_foreach_use_including_if(use, cond) {
+      if (nir_src_is_if(use))
+         return true;
+   }
+   return false;
 }
 
 static bool
@@ -62,7 +101,7 @@ block_in_loop(const nir_block *block)
 }
 
 struct guard_arm_info {
-   nir_instr *instrs[48];
+   nir_instr *instrs[192];
    unsigned count;
    unsigned single_cost;   /* ffma/fmul/fadd count for 1-arm heuristic */
    unsigned two_arm_cost;  /* non-trivial ALU count for 2-arm heuristic */
@@ -85,114 +124,147 @@ account_arm_alu(struct guard_arm_info *info, const nir_alu_instr *alu,
 }
 
 static bool
-collect_arm(nir_alu_instr *sel, unsigned side, struct guard_arm_info *info)
+collect_group_arm(nir_alu_instr *const *sels, unsigned ngrp, unsigned side,
+                  struct guard_arm_info *info)
 {
    memset(info, 0, sizeof(*info));
 
-   nir_def *value = sel->src[side].src.ssa;
-   nir_instr *root = nir_def_instr(value);
-   if (value->num_components != 1 || value->bit_size != 32 ||
-       !value->divergent || root->block != sel->instr.block ||
-       root->type != nir_instr_type_alu || !list_is_singular(&value->uses))
+   nir_block *block = sels[0]->instr.block;
+   bool has_root = false;
+   for (unsigned k = 0; k < ngrp; ++k) {
+      nir_def *value = sels[k]->src[side].src.ssa;
+      nir_instr *root = nir_def_instr(value);
+      if (value->num_components == 1 && value->bit_size == 32 &&
+          value->divergent && root->block == block &&
+          root->type == nir_instr_type_alu &&
+          private_to_group_arm(value, NULL, 0, sels, ngrp, side)) {
+         has_root = true;
+         break;
+      }
+   }
+   if (!has_root)
       return false;
 
-   info->instrs[info->count++] = root;
-   account_arm_alu(info, nir_instr_as_alu(root), false);
-
-   unsigned budget = 96;
-   for (nir_instr *i = nir_instr_prev(root);
+   unsigned budget = 256;
+   for (nir_instr *i = nir_instr_prev(&sels[ngrp - 1]->instr);
         i && budget && info->count < ARRAY_SIZE(info->instrs);
         i = nir_instr_prev(i), --budget) {
-      if (i->type != nir_instr_type_alu)
+      if (i->type != nir_instr_type_alu || instr_in_group(i, sels, ngrp))
          continue;
 
       nir_alu_instr *alu = nir_instr_as_alu(i);
-      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
-          !private_to_arm(&alu->def, info->instrs, info->count))
+      if (alu->def.num_components != 1 ||
+          (alu->def.bit_size != 32 && alu->def.bit_size != 1))
+         continue;
+
+      bool is_single_root =
+         ngrp == 1 && &alu->def == sels[0]->src[side].src.ssa;
+      if (alu->def.bit_size == 1 && is_single_root)
+         continue;
+      if (is_single_root && !alu->def.divergent)
+         continue;
+
+      if (!private_to_group_arm(&alu->def, info->instrs, info->count, sels,
+                                ngrp, side))
          continue;
 
       info->instrs[info->count++] = i;
-      account_arm_alu(info, alu, true);
+      account_arm_alu(info, alu, !is_single_root);
    }
 
-   return true;
+   return info->count > 0;
 }
 
 static bool
-guard_arm(nir_builder *b, nir_alu_instr *sel, unsigned side)
+emit_guarded_group(nir_builder *b, nir_alu_instr *const *sels, unsigned ngrp,
+                   struct guard_arm_info *arm_t, struct guard_arm_info *arm_f)
 {
-   struct guard_arm_info arm;
-   if (!collect_arm(sel, side, &arm))
-      return false;
-
-   /* Only pay for control flow around a substantial dependent FP chain. */
-   if (!arm.has_rcp || arm.single_cost < 16)
-      return false;
-
-   b->cursor = nir_before_instr(&sel->instr);
-   nir_if *nif = nir_push_if(b, sel->src[0].src.ssa);
-   nir_block *dest = side == 1 ? nir_if_first_then_block(nif)
-                               : nir_if_first_else_block(nif);
-   while (arm.count)
-      nir_instr_move(nir_after_block(dest), arm.instrs[--arm.count]);
-   nir_pop_if(b, nif);
-
-   nir_def *result = nir_if_phi(b, sel->src[1].src.ssa, sel->src[2].src.ssa);
-   nir_def_rewrite_uses(&sel->def, result);
-   nir_instr_remove(&sel->instr);
-   return true;
-}
-
-/* Guard a uniform-condition bcsel where BOTH arms own private ALU chains
- * (e.g., light falloff selecting between inverse-square with frcp and linear
- * with fsqrt). Because the condition is uniform, all lanes take the same arm
- * via jmp_exec_none with zero divergence, skipping the untaken arm's SFU and
- * ALU work on every iteration. */
-static bool
-guard_two_arms(nir_builder *b, nir_alu_instr *sel)
-{
-   if (sel->src[1].src.ssa == sel->src[2].src.ssa)
-      return false;
-
-   struct guard_arm_info arm_t, arm_f;
-   if (!collect_arm(sel, 1, &arm_t) || !collect_arm(sel, 2, &arm_f))
-      return false;
-
-   if (arm_t.count < 2 || arm_f.count < 2)
-      return false;
-
-   bool both_sfu = arm_t.has_sfu && arm_f.has_sfu;
-   /* When only one arm contains an SFU, require the non-SFU arm to also be
-    * substantial enough (>= 5 ALU ops) to justify a non-empty else block;
-    * otherwise let single-arm guard_arm() guard the expensive arm while
-    * leaving the cheap arm empty for agx_opt_empty_else(). */
-   bool one_sfu_loop =
-      block_in_loop(sel->instr.block) && (arm_t.has_sfu || arm_f.has_sfu) &&
-      arm_t.two_arm_cost >= 5 && arm_f.two_arm_cost >= 5 &&
-      (arm_t.two_arm_cost + arm_f.two_arm_cost >= 12);
-   if (!both_sfu && !one_sfu_loop)
-      return false;
-
-   b->cursor = nir_before_instr(&sel->instr);
-   nir_if *nif = nir_push_if(b, sel->src[0].src.ssa);
+   b->cursor = nir_before_instr(&sels[ngrp - 1]->instr);
+   nir_if *nif = nir_push_if(b, sels[0]->src[0].src.ssa);
    nir_block *then_blk = nir_if_first_then_block(nif);
    nir_block *else_blk = nir_if_first_else_block(nif);
 
-   while (arm_t.count)
-      nir_instr_move(nir_after_block(then_blk), arm_t.instrs[--arm_t.count]);
-   while (arm_f.count)
-      nir_instr_move(nir_after_block(else_blk), arm_f.instrs[--arm_f.count]);
+   if (arm_t) {
+      while (arm_t->count)
+         nir_instr_move(nir_after_block(then_blk),
+                        arm_t->instrs[--arm_t->count]);
+   }
+   if (arm_f) {
+      while (arm_f->count)
+         nir_instr_move(nir_after_block(else_blk),
+                        arm_f->instrs[--arm_f->count]);
+   }
 
    nir_pop_if(b, nif);
 
-   nir_def *result = nir_if_phi(b, sel->src[1].src.ssa, sel->src[2].src.ssa);
-   nir_def_rewrite_uses(&sel->def, result);
-   nir_instr_remove(&sel->instr);
+   for (unsigned k = 0; k < ngrp; ++k) {
+      nir_def *result =
+         nir_if_phi(b, sels[k]->src[1].src.ssa, sels[k]->src[2].src.ssa);
+      nir_def_rewrite_uses(&sels[k]->def, result);
+      nir_instr_remove(&sels[k]->instr);
+   }
    return true;
 }
 
 static bool
-scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
+guard_group(nir_builder *b, nir_alu_instr *const *sels, unsigned ngrp)
+{
+   bool any_distinct = false;
+   for (unsigned k = 0; k < ngrp; ++k) {
+      if (sels[k]->src[1].src.ssa != sels[k]->src[2].src.ssa) {
+         any_distinct = true;
+         break;
+      }
+   }
+   if (!any_distinct)
+      return false;
+
+   nir_def *cond = sels[0]->src[0].src.ssa;
+   const bool uniform_cond = !cond->divergent;
+
+   struct guard_arm_info arm_t, arm_f;
+   bool has_t = collect_group_arm(sels, ngrp, 1, &arm_t);
+   bool has_f = collect_group_arm(sels, ngrp, 2, &arm_f);
+
+   /* 2-arm guard: both arms own private ALU chains. */
+   if (has_t && has_f && arm_t.count >= 2 && arm_f.count >= 2) {
+      bool take_two = false;
+      if (uniform_cond) {
+         bool both_sfu = arm_t.has_sfu && arm_f.has_sfu;
+         bool one_sfu_loop =
+            block_in_loop(sels[0]->instr.block) &&
+            (arm_t.has_sfu || arm_f.has_sfu) &&
+            arm_t.two_arm_cost >= 5 && arm_f.two_arm_cost >= 5 &&
+            (arm_t.two_arm_cost + arm_f.two_arm_cost >= 12);
+         take_two = both_sfu || one_sfu_loop;
+      } else {
+         /* Divergent 2-arm guard: only worthwhile when both arms carry SFU
+          * work and substantial ALU (e.g. FSR3 Accumulate initial-sample vs
+          * steady-state RGB path), so coherent screen regions skip the untaken
+          * arm via jmp_exec_none while cutting overlapping live ranges. */
+         take_two = arm_t.has_sfu && arm_f.has_sfu &&
+                    arm_t.two_arm_cost >= 12 && arm_f.two_arm_cost >= 12 &&
+                    ((arm_t.two_arm_cost + arm_f.two_arm_cost >= 48) ||
+                     cond_used_by_if(cond));
+      }
+      if (take_two)
+         return emit_guarded_group(b, sels, ngrp, &arm_t, &arm_f);
+   }
+
+   /* 1-arm guard: one arm holds a heavy uniform-guarded SFU/FP chain. */
+   if (uniform_cond) {
+      if (has_t && arm_t.has_rcp && arm_t.single_cost >= 16)
+         return emit_guarded_group(b, sels, ngrp, &arm_t, NULL);
+      if (has_f && arm_f.has_rcp && arm_f.single_cost >= 16)
+         return emit_guarded_group(b, sels, ngrp, NULL, &arm_f);
+   }
+
+   return false;
+}
+
+static bool
+scalar_is_proven_nonneg_fp_impl(nir_scalar s, unsigned depth,
+                                bool require_non_nan)
 {
    if (depth == 0 || !s.def ||
        (s.def->bit_size != 16 && s.def->bit_size != 32))
@@ -207,47 +279,66 @@ scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
 
    nir_alu_instr *alu = nir_def_as_alu(s.def);
    switch (alu->op) {
-   case nir_op_fabs:
    case nir_op_fsat:
+      /* AGX/NIR fsat clamps NaN to 0.0, so the result is in [0, 1] and non-NaN. */
       return true;
+   case nir_op_fabs:
+      return !require_non_nan;
    case nir_op_fmul: {
+      if (require_non_nan)
+         return false;
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
       return nir_scalar_equal(a, b) ||
-             (scalar_is_proven_nonneg_fp(a, depth - 1) &&
-              scalar_is_proven_nonneg_fp(b, depth - 1));
+             (scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+              scalar_is_proven_nonneg_fp_impl(b, depth - 1, false));
    }
    case nir_op_fadd: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) &&
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      return scalar_is_proven_nonneg_fp_impl(a, depth - 1, require_non_nan) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, require_non_nan);
    }
    case nir_op_ffma: {
+      if (require_non_nan)
+         return false;
       nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
       nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
       nir_scalar c = nir_scalar_chase_alu_src(s, 2);
       bool prod_nonneg = nir_scalar_equal(a, b) ||
-                         (scalar_is_proven_nonneg_fp(a, depth - 1) &&
-                          scalar_is_proven_nonneg_fp(b, depth - 1));
-      return prod_nonneg && scalar_is_proven_nonneg_fp(c, depth - 1);
+                         (scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+                          scalar_is_proven_nonneg_fp_impl(b, depth - 1, false));
+      return prod_nonneg && scalar_is_proven_nonneg_fp_impl(c, depth - 1, false);
    }
    case nir_op_fmax:
    case nir_op_fmax_agx: {
+      /* Under IEEE maxNum, fmax(NaN, -1.0) == -1.0. To prove fmax(a, b) >= 0,
+       * either both operands must be non-negative (or NaN) OR at least one
+       * operand must be both non-negative and non-NaN. */
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) ||
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      if (scalar_is_proven_nonneg_fp_impl(a, depth - 1, true) ||
+          scalar_is_proven_nonneg_fp_impl(b, depth - 1, true))
+         return true;
+      return !require_non_nan &&
+             scalar_is_proven_nonneg_fp_impl(a, depth - 1, false) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, false);
    }
    case nir_op_bcsel: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 1);
       nir_scalar b = nir_scalar_chase_alu_src(s, 2);
-      return scalar_is_proven_nonneg_fp(a, depth - 1) &&
-             scalar_is_proven_nonneg_fp(b, depth - 1);
+      return scalar_is_proven_nonneg_fp_impl(a, depth - 1, require_non_nan) &&
+             scalar_is_proven_nonneg_fp_impl(b, depth - 1, require_non_nan);
    }
    default:
       return false;
    }
+}
+
+static bool
+scalar_is_proven_nonneg_fp(nir_scalar s, unsigned depth)
+{
+   return scalar_is_proven_nonneg_fp_impl(s, depth, false);
 }
 
 static bool
@@ -655,6 +746,186 @@ agx_nir_opt_dedup_sqrt_rsq(nir_shader *shader)
    return progress;
 }
 
+/* Match fast-math `sqrt(x)` in either direct `fsqrt(x)` form, zero-guarded
+ * `bcsel(feq(x, 0), 0, fmul(x, frsq(x)))` form (produced by dedup_sqrt_rsq or
+ * DXIL lowering), or bare `fmul(x, frsq(x))`. */
+static bool
+match_fast_sqrt_value(nir_scalar s, nir_scalar *x_out, bool *bare_rsq_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_alu_instr *alu = nir_def_as_alu(s.def);
+   if (alu->def.num_components != 1 ||
+       (alu->def.bit_size != 16 && alu->def.bit_size != 32))
+      return false;
+
+   if (alu->op == nir_op_fsqrt && alu->fp_math_ctrl == nir_fp_fast_math) {
+      *x_out = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      *bare_rsq_out = false;
+      return true;
+   }
+
+   if (alu->op == nir_op_fmul && alu->fp_math_ctrl == nir_fp_fast_math) {
+      nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar rsq = i == 0 ? a : b;
+         nir_scalar other = i == 0 ? b : a;
+         if (nir_scalar_is_alu(rsq) && nir_scalar_alu_op(rsq) == nir_op_frsq &&
+             nir_def_as_alu(rsq.def)->fp_math_ctrl == nir_fp_fast_math) {
+            nir_scalar rx =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(rsq, 0));
+            if (nir_scalar_equal(rx, other)) {
+               *x_out = other;
+               *bare_rsq_out = true;
+               return true;
+            }
+         }
+      }
+      return false;
+   }
+
+   if (alu->op == nir_op_bcsel) {
+      nir_scalar cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar vt = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar vf = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      if (!nir_scalar_is_alu(cond))
+         return false;
+      nir_alu_instr *calu = nir_def_as_alu(cond.def);
+      if (calu->op != nir_op_feq && calu->op != nir_op_fneu)
+         return false;
+      nir_scalar zero_arm = (calu->op == nir_op_feq) ? vt : vf;
+      nir_scalar prod_arm = (calu->op == nir_op_feq) ? vf : vt;
+      if (!nir_scalar_is_const(zero_arm) ||
+          nir_scalar_as_float(zero_arm) != 0.0)
+         return false;
+      nir_scalar px;
+      bool bare = false;
+      if (!match_fast_sqrt_value(prod_arm, &px, &bare) || !bare)
+         return false;
+      nir_scalar c0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      nir_scalar c1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+      bool cmp_zero =
+         (nir_scalar_equal(c0, px) && nir_scalar_is_const(c1) &&
+          nir_scalar_as_float(c1) == 0.0) ||
+         (nir_scalar_equal(c1, px) && nir_scalar_is_const(c0) &&
+          nir_scalar_as_float(c0) == 0.0);
+      if (cmp_zero) {
+         *x_out = px;
+         *bare_rsq_out = false;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* Fold threshold comparisons against sqrt(x):
+ *   c < sqrt(x)  -> c*c < x   (exact IEEE for all x, including <0, NaN, +-Inf)
+ *   sqrt(x) >= c -> x >= c*c  (exact IEEE for all x, including <0, NaN, +-Inf)
+ *   sqrt(x) < c  -> x < c*c   (when x is proven >= 0)
+ *   c >= sqrt(x) -> c*c >= x  (when x is proven >= 0)
+ * Breaks the comparison's dependence on frsq(x)/fsqrt(x), enabling subsequent
+ * bcsel ALU guarding to sink frsq(x) inside the guarded branch.
+ */
+static bool
+opt_sqrt_cmp_to_sq_impl(nir_function_impl *impl)
+{
+   if (impl->function->is_preamble)
+      return false;
+
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *cmp = nir_instr_as_alu(instr);
+         if ((cmp->op != nir_op_flt && cmp->op != nir_op_fge) ||
+             cmp->def.num_components != 1 ||
+             (cmp->fp_math_ctrl & nir_fp_exact))
+            continue;
+
+         nir_scalar s0 = nir_scalar_chase_movs(
+            nir_get_scalar(cmp->src[0].src.ssa, cmp->src[0].swizzle[0]));
+         nir_scalar s1 = nir_scalar_chase_movs(
+            nir_get_scalar(cmp->src[1].src.ssa, cmp->src[1].swizzle[0]));
+
+         unsigned const_idx = 2;
+         if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+            const_idx = 0;
+         else if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0))
+            const_idx = 1;
+         else
+            continue;
+
+         nir_scalar sc = const_idx == 0 ? s0 : s1;
+         nir_scalar sv = const_idx == 0 ? s1 : s0;
+         unsigned bits = sv.def->bit_size;
+         if (bits != 16 && bits != 32)
+            continue;
+
+         double c = nir_scalar_as_float(sc);
+         if (!isfinite(c) || c < 0.0)
+            continue;
+
+         double c_sq = c * c;
+         if (!isfinite(c_sq))
+            continue;
+         /* Reject subnormal c^2: under DenormFlushToZero (standard in DXIL /
+          * VKD3D-Proton), subnormal c^2 flushes to 0.0 and flips comparisons
+          * against x == 0.0 (e.g. sqrt(0.0) >= 0x1p-64f). */
+         if (c_sq != 0.0 && c_sq < (bits == 32 ? (double)FLT_MIN : 0x1p-14))
+            continue;
+         if (bits == 32) {
+            float fsq = (float)c_sq;
+            if (!isfinite(fsq) || (double)fsq != c_sq)
+               continue;
+         } else {
+            uint16_t hsq = _mesa_float_to_half((float)c_sq);
+            float back = _mesa_half_to_float(hsq);
+            if (!isfinite(back) || (double)back != c_sq)
+               continue;
+         }
+
+         nir_scalar x;
+         bool bare_rsq = false;
+         if (!match_fast_sqrt_value(sv, &x, &bare_rsq))
+            continue;
+
+         /* c < sqrt(x) and sqrt(x) >= c are exact IEEE for all x (including
+          * x < 0, NaN, +-Inf); for bare x * frsq(x), require c > 0 so x == 0
+          * gives false on both sides. sqrt(x) < c and c >= sqrt(x) require
+          * x >= 0 (and non-bare so x == 0 cannot produce NaN). */
+         const bool is_gt_or_ge =
+            (cmp->op == nir_op_flt && const_idx == 0) ||
+            (cmp->op == nir_op_fge && const_idx == 1);
+         if (is_gt_or_ge) {
+            if (bare_rsq && c == 0.0)
+               continue;
+         } else {
+            if (bare_rsq || !scalar_is_proven_nonneg_fp(x, 8))
+               continue;
+         }
+
+         b.cursor = nir_before_instr(instr);
+         b.fp_math_ctrl = cmp->fp_math_ctrl;
+         nir_def *c_sq_def = nir_imm_floatN_t(&b, c_sq, bits);
+         nir_def *x_def = nir_mov_scalar(&b, x);
+         nir_def *lhs = const_idx == 0 ? c_sq_def : x_def;
+         nir_def *rhs = const_idx == 0 ? x_def : c_sq_def;
+         nir_def *rep = cmp->op == nir_op_flt ? nir_flt(&b, lhs, rhs)
+                                              : nir_fge(&b, lhs, rhs);
+         nir_def_replace(&cmp->def, rep);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
 static bool
 arm_root_syntactic_cand(const nir_alu_instr *sel, unsigned side)
 {
@@ -677,6 +948,48 @@ bcsel_is_guard_cand(const nir_alu_instr *sel)
 }
 
 static bool
+instr_reads_group_sel(const nir_instr *instr, nir_alu_instr *const *sels,
+                      unsigned ngrp)
+{
+   if (instr->type != nir_instr_type_alu)
+      return true;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+   for (unsigned s = 0; s < nsrc; ++s) {
+      for (unsigned k = 0; k < ngrp; ++k) {
+         if (alu->src[s].src.ssa == &sels[k]->def)
+            return true;
+      }
+   }
+   return false;
+}
+
+static unsigned
+collect_bcsel_group(nir_alu_instr *first, nir_alu_instr **out, unsigned max_grp)
+{
+   unsigned ngrp = 0;
+   out[ngrp++] = first;
+   nir_def *cond = first->src[0].src.ssa;
+
+   unsigned window = 24;
+   for (nir_instr *it = nir_instr_next(&first->instr);
+        it && window && ngrp < max_grp; it = nir_instr_next(it), --window) {
+      if (it->type != nir_instr_type_alu ||
+          instr_reads_group_sel(it, out, ngrp))
+         break;
+
+      nir_alu_instr *alu = nir_instr_as_alu(it);
+      if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
+          alu->def.bit_size == 32 && alu->src[0].src.ssa == cond &&
+          alu->src[1].src.ssa->num_components == 1 &&
+          alu->src[2].src.ssa->num_components == 1) {
+         out[ngrp++] = alu;
+      }
+   }
+   return ngrp;
+}
+
+static bool
 impl_has_guard_bcsel_cand(nir_function_impl *impl)
 {
    nir_foreach_block(block, impl) {
@@ -695,13 +1008,16 @@ agx_nir_opt_guard_alu(nir_shader *shader)
    nir_shader_preserve_all_metadata(shader);
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_builder b = nir_builder_create(impl);
+   bool sq_folded = opt_sqrt_cmp_to_sq_impl(impl);
+   if (sq_folded)
+      nir_progress(true, impl, nir_metadata_control_flow);
+
    bool guarded = false;
 
    /* Guarding a bcsel calls nir_push_if() which splits the current block into
     * a new post-if merge block that nir_foreach_block_safe() skips (it caches
-    * next before splitting). Iterate to a fixpoint so subsequent uniform
-    * bcsels in the same original block (e.g. VolFogMain/TileLight light
-    * falloff right after the tube-light distance bcsel) are also visited. */
+    * next before splitting). Iterate to a fixpoint so subsequent bcsel groups
+    * in the same original block are also visited. */
    for (unsigned iter = 0; iter < 64; ++iter) {
       if (!impl_has_guard_bcsel_cand(impl))
          break;
@@ -715,16 +1031,18 @@ agx_nir_opt_guard_alu(nir_shader *shader)
                continue;
 
             nir_alu_instr *sel = nir_instr_as_alu(instr);
-            if (!bcsel_is_guard_cand(sel) ||
-                nir_src_is_divergent(&sel->src[0].src))
+            if (!bcsel_is_guard_cand(sel))
                continue;
 
-            if (guard_two_arms(&b, sel) || guard_arm(&b, sel, 1) ||
-                guard_arm(&b, sel, 2)) {
+            nir_alu_instr *grp[8];
+            unsigned ngrp = collect_bcsel_group(sel, grp, ARRAY_SIZE(grp));
+            if (guard_group(&b, grp, ngrp)) {
                iter_guarded = true;
                break;
             }
          }
+         if (iter_guarded)
+            break;
       }
 
       if (!iter_guarded)
@@ -737,7 +1055,7 @@ agx_nir_opt_guard_alu(nir_shader *shader)
    bool deduped = dedup_sqrt_rsq_impl(impl);
    if (deduped)
       nir_progress(true, impl, nir_metadata_control_flow);
-   if (!guarded && !deduped)
+   if (!sq_folded && !guarded && !deduped)
       nir_no_progress(impl);
-   return guarded || deduped;
+   return sq_folded || guarded || deduped;
 }

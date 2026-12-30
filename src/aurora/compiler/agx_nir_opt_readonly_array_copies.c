@@ -935,16 +935,11 @@ opt_readonly_array_copies_impl(nir_function_impl *impl)
          if (len < 2 || len > MAX_RO_ARRAY_LEAVES)
             continue;
 
-         unsigned size = 0;
-         UNUSED unsigned align = 0;
-         glsl_get_natural_size_align_bytes(var->type, &size, &align);
-         if (size <= AGX_SCRATCH_ARRAY_THRESHOLD_B)
-            continue;
-
          const struct glsl_type *elem_type = glsl_get_array_element(var->type);
          const struct glsl_type *leaf_type = NULL;
          unsigned cols = 1;
-         if (glsl_type_is_vector_or_scalar(elem_type)) {
+         if (glsl_type_is_vector_or_scalar(elem_type) &&
+             !glsl_type_is_cmat(elem_type)) {
             leaf_type = elem_type;
          } else if (glsl_type_is_matrix(elem_type) &&
                     !matrix_type_is_row_major(elem_type)) {
@@ -956,6 +951,12 @@ opt_readonly_array_copies_impl(nir_function_impl *impl)
 
          if (glsl_type_is_boolean(leaf_type) ||
              (uint64_t)len * cols > MAX_RO_ARRAY_LEAVES)
+            continue;
+
+         unsigned size = 0;
+         UNUSED unsigned align = 0;
+         glsl_get_natural_size_align_bytes(var->type, &size, &align);
+         if (size <= AGX_SCRATCH_ARRAY_THRESHOLD_B)
             continue;
 
          if (!mem_ctx) {

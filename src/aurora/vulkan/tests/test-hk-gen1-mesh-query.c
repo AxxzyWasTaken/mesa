@@ -965,6 +965,89 @@ check_empty_launch(void)
    }
 }
 
+/* Native mesh shaders with indirect per-vertex outputs (including dynamic inner
+ * indices into compact arrays like gl_ClipDistance[]) must keep the outer
+ * per-vertex index indirect rather than expanding a full max_vertices_out
+ * if-else tree in nir_lower_indirect_derefs(). */
+static void
+check_indirect_compact_output(void)
+{
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct fake_device *f = fake_device_create(chips[c]);
+      f->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      CHECK(hk_init_internal_shaders(&f->dev.prolog_epilog) == VK_SUCCESS);
+
+      const unsigned max_verts = 64;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &agx_nir_options, "mesh indirect compact out");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.max_vertices_out = max_verts;
+      b.shader->info.mesh.max_primitives_out = 32;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+      b.shader->info.clip_distance_array_size = 4;
+
+      nir_variable *pos = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_vec4_type(), max_verts, 0), "gl_Position");
+      pos->data.location = VARYING_SLOT_POS;
+
+      nir_variable *clip = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_array_type(glsl_float_type(), 4, 0), max_verts,
+                         0),
+         "gl_ClipDistance");
+      clip->data.location = VARYING_SLOT_CLIP_DIST0;
+      clip->data.compact = true;
+
+      nir_variable *idx = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 32, 0),
+         "indices");
+      idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+      idx->data.per_primitive = true;
+
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, max_verts),
+                                         nir_imm_int(&b, 1),
+                                         nir_imm_int(&b, 0));
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *vidx = nir_iand_imm(&b, nir_iadd_imm(&b, lid, 1), max_verts - 1);
+      nir_def *cidx = nir_iand_imm(&b, lid, 3);
+      nir_def *fv = nir_u2f32(&b, lid);
+
+      nir_store_deref(
+         &b, nir_build_deref_array(&b, nir_build_deref_var(&b, pos), vidx),
+         nir_vec4(&b, fv, nir_imm_float(&b, 0), nir_imm_float(&b, 0),
+                  nir_imm_float(&b, 1)),
+         0xf);
+      nir_deref_instr *clip_v =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, clip), vidx);
+      nir_store_deref(&b, nir_build_deref_array(&b, clip_v, cidx), fv, 1);
+
+      nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+      {
+         nir_store_deref(
+            &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, idx), 0),
+            nir_imm_ivec3(&b, 0, 1, 2), 0x7);
+      }
+      nir_pop_if(&b, NULL);
+
+      struct hk_api_shader *api = compile_one(f, b.shader, false);
+      struct hk_shader *main_ms = hk_main_mesh_variant(api);
+      CHECK(main_ms && main_ms->compiled);
+      /* Expanding a 64-vertex outer if-else tree would emit thousands of
+       * instructions; keeping the outer index indirect stays compact. */
+      CHECK(main_ms->b.info.stats.instrs < 400);
+
+      hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
+      hk_destroy_internal_shaders(&f->dev, &f->dev.prolog_epilog, true);
+      free_fake_bos();
+      fake_device_destroy(f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -987,6 +1070,8 @@ main(int argc, char **argv)
       check_vertex_heaps();
    if (!only || !strcmp(only, "vertex-indirect"))
       check_vertex_indirect();
+   if (!only || !strcmp(only, "indirect-compact-output"))
+      check_indirect_compact_output();
    glsl_type_singleton_decref();
    printf("PASS: test-hk-gen1-mesh-query\n");
    return 0;

@@ -2078,12 +2078,14 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);
 
    /* If there is any unknown count, we need a geometry count shader */
-   if (info->count_words > 0)
-      *gs_count = create_geometry_count_shader(gs, &gs_state,
-                                               main_side_effects, remove_dead,
-                                               eliminate_local_ray_queries);
-   else
-      *gs_count = NULL;
+   if (gs_count) {
+      if (info->count_words > 0)
+         *gs_count = create_geometry_count_shader(
+            gs, &gs_state, main_side_effects, remove_dead,
+            eliminate_local_ray_queries);
+      else
+         *gs_count = NULL;
+   }
 
    /* With main_side_effects the main kernel keeps the API stores and
     * atomics: it is the one variant that runs once per invocation (see
@@ -2174,7 +2176,8 @@ poly_nir_lower_gs_with_options(nir_shader *gs, nir_shader **gs_count,
    }
 
    /* Create auxiliary programs */
-   *pre_gs = create_pre_gs(&key, gs->options);
+   if (pre_gs)
+      *pre_gs = create_pre_gs(&key, gs->options);
    return true;
 }
 

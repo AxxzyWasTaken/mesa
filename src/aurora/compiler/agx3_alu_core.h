@@ -48,15 +48,16 @@ bool agx3_alu_derivative_m5(bool dfdy, uint16_t dest, uint16_t src, bool half,
                             uint16_t wait_mask,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+/* Native bit reversal of a word. AGX3C also takes a half source, which it
+ * zero-extends before reversing all 32 bits, so its reversed bits occupy the
+ * high half of the result. */
+bool agx3_alu_bitrev(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+                     bool src_half, enum agx3_alu_hint hint, bool dest_cache,
+                     uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                     uint8_t *len);
+
 /* Native G17P population count of a scalar ushort or uint, with post-RA
  * source lifetime and producer waits. */
-/* Native M5 bit reversal. A half source is zero-extended before reversing
- * all 32 bits, so its reversed bits occupy the high half of the result. */
-bool agx3_alu_bitrev_m5(uint16_t dest, uint16_t src, bool src_half,
-                        enum agx3_alu_hint hint, bool dest_cache,
-                        uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
-                        uint8_t *len);
-
 bool agx3_alu_popcount(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
                        bool half, enum agx3_alu_hint hint, bool dest_cache,
                        uint16_t wait_mask,
@@ -302,6 +303,13 @@ bool agx3_alu_shift_imm32(enum agx_isa_encoding enc, bool left,
                           enum agx3_alu_hint hint, bool dest_cache,
                           uint16_t wait_mask,
                           uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
+/* Native 16-bit logical shift-left by an immediate bit count. */
+bool agx3_alu_sll_imm16(enum agx_isa_encoding enc, uint16_t dest,
+                        uint16_t src, unsigned shift,
+                        enum agx3_alu_hint hint, bool dest_cache,
+                        uint16_t wait_mask,
+                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
 /* Native 16-bit logical shift-right by an immediate bit count. */
 bool agx3_alu_srl_imm16(enum agx_isa_encoding enc, uint16_t dest,

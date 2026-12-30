@@ -130,14 +130,20 @@ TEST(MixedFloatDot, LowerNirAndPreserveFpMathCtrl)
    nir_validate_shader(b.shader, "after agx_nir_lower_f16dot2_fadd");
    EXPECT_EQ(count_alu(b.shader, nir_op_f16dot2_fadd), 0u);
    EXPECT_EQ(count_alu(b.shader, nir_op_f2f32), 4u);
-   EXPECT_EQ(count_alu(b.shader, nir_op_ffma), 2u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_fmul), 1u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_ffma), 1u);
+   EXPECT_EQ(count_alu(b.shader, nir_op_fadd), 1u);
 
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_alu &&
-             nir_instr_as_alu(instr)->op == nir_op_ffma) {
-            EXPECT_EQ(nir_instr_as_alu(instr)->fp_math_ctrl,
-                      nir_fp_preserve_sz_inf_nan);
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_fmul || alu->op == nir_op_ffma) {
+               EXPECT_EQ(alu->fp_math_ctrl, nir_fp_preserve_sz_inf_nan);
+            } else if (alu->op == nir_op_fadd) {
+               EXPECT_EQ(alu->fp_math_ctrl,
+                         nir_fp_preserve_sz_inf_nan | nir_fp_exact);
+            }
          }
       }
    }
@@ -186,6 +192,12 @@ TEST(MixedFloatDot, EdgeCasesNaNSignedZeroSubnormal)
    float inf_f = 0.0f;
    memcpy(&inf_f, &inf_res, sizeof(inf_f));
    EXPECT_TRUE(std::isnan(inf_f));
+
+   /* Dot product must complete before adding c: (1*1 + 1*1) + 2^24 == 2^24 + 2.
+    * Accumulating each product into c separately rounds 2^24 + 1 -> 2^24 twice. */
+   EXPECT_EQ(eval_f16dot2_fadd_bits(h_1, h_1, h_1, h_1, 0x4b800000u,
+                                    nir_fp_preserve_sz_inf_nan),
+             0x4b800001u);
 }
 
 TEST(MixedFloatDot, Agx3bEmitsTwoNativeMixedFfmas)

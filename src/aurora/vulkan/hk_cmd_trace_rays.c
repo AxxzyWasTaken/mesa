@@ -317,6 +317,73 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * written at. Launch it with a weak tail there and strengthen that below,
     * with memory scope only where every dependency takes it. */
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool writes_images =
+      hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline);
+   struct hk_cs *cs_pre = hk_cmd_buffer_get_cs(cmd, true /* compute */);
+   if (!cs_pre)
+      return true;
+   /* Retroactively coalesce consecutive unbarriered AGX3B and M5 single-kick
+    * traces: downgrade the previous select launch's strong tail to its chip
+    * ordering record (0x60000160 on single-die, 0x60000170 on multi-die M5),
+    * rewind past the previous returning Stream Links (and M5's 0x60000960
+    * link barrier), emit the new select launch (which ends with one shared
+    * strong flush covering all queued disjoint slots, with full memory scope
+    * whenever required), then pack all returning Stream Links back to back. */
+   const bool m5_can_coalesce = m5 && !HK_PERF(dev, FULLCDMBARRIER);
+   /* Match hk_ensure_cs_has_space(0x2000)'s hk_cs_space_fits() threshold plus
+    * the post-launch barrier + batched Stream Link tail so coalescing never
+    * rolls over to a new chunk after downgrading rt_batch_tail and rewinding. */
+   const size_t min_space =
+      (m5 ? 0x2000u : 0x200u) + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH +
+      0x40u + (size_t)(cs_pre->rt_batch_count + 1u) * AGX3_CDM_STREAM_LINK_SIZE;
+   const bool coalesce =
+      (m5_can_coalesce ||
+       (!m5 && !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER))) &&
+      cs_pre == cmd->current_cs.cs &&
+      cs_pre->rt_batch_count > 0 &&
+      cs_pre->rt_batch_count < ARRAY_SIZE(cs_pre->rt_batch_slots) &&
+      cs_pre->current == cs_pre->rt_batch_end &&
+      cs_pre->current != cs_pre->alias_pin &&
+      cs_pre->rt_batch_links_start != cs_pre->alias_pin &&
+      cs_pre->rt_batch_rq_profile == (uint8_t)rq_profile &&
+      !cs_pre->pending_ssbo_barrier_end &&
+      !cs_pre->pending_ssbo_image_flush &&
+      !cs_pre->pending_image_write_flush &&
+      !cs_pre->pending_gfx_visibility_flush &&
+      !cs_pre->pending_xfer_visibility_flush &&
+      !cs_pre->pending_att_flush &&
+      !cs_pre->pending_memory_read_flush &&
+      !cs_pre->has_unflushed_sparse_xfer_dst &&
+      (size_t)((uint8_t *)cs_pre->end -
+               (uint8_t *)cs_pre->rt_batch_links_start) >= min_space;
+   if (coalesce) {
+      const struct agx3_cdm_barrier_info weak_bar = {
+         .chip = dev->dev.chip,
+         .flags = 0,
+         .flush_memory = agx_cdm_ordering_memory_scope(&dev->dev),
+      };
+      uint8_t weak_packed[AGX3_CDM_BARRIER_SIZE];
+      if (agx3_cdm_barrier_pack(&weak_bar, weak_packed)) {
+         memcpy(cs_pre->rt_batch_tail, weak_packed, sizeof(weak_packed));
+         cs_pre->current = cs_pre->rt_batch_links_start;
+         if (m5 && cs_pre->stats.flushes)
+            cs_pre->stats.flushes--;
+         cs_pre->strong_flush_end = NULL;
+         cs_pre->memory_flush_end = NULL;
+         cs_pre->weak_barrier_end = NULL;
+         cs_pre->link_weak_end = NULL;
+         cs_pre->link_tail = NULL;
+         cs_pre->link_template_tails = NULL;
+         cs_pre->link_template_count = 0;
+         cs_pre->app_dispatch_end = NULL;
+         cs_pre->overlap_precomp_end = NULL;
+      } else {
+         cs_pre->rt_batch_end = NULL;
+         cs_pre->rt_batch_count = 0;
+         cs_pre->rt_batch_memory_scope = false;
+      }
+   }
+   const bool coalescing = coalesce && cs_pre->rt_batch_count > 0;
    const bool was_xfer = cmd->state.xfer_global_store_recording;
    cmd->state.xfer_global_store_recording = true;
    libagx_trace_rays_select_launch(cmd, agx_1d(1),
@@ -329,14 +396,20 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
       return true;
+   assert(!coalescing || cs == cs_pre);
    cs->sync.reads_images = true;
    cs->sync.writes_images = true;
-   hk_ensure_cs_has_space(cmd, cs, 0x40);
+   hk_cs_note_bda_access(cmd, cs, true);
+   const unsigned batch_n = coalescing ? cs->rt_batch_count + 1u : 1u;
+   hk_ensure_cs_has_space(cmd, cs,
+                          0x40u + batch_n * AGX3_CDM_STREAM_LINK_SIZE);
+   const bool flush_mem =
+      hk_cmd_alias_scope(cmd) || (coalescing && cs->rt_batch_memory_scope);
    if (m5)
-      hk_cdm_visibility_flush(dev, cs, hk_cmd_alias_scope(cmd));
-   const struct agx3_cdm_stream_link_info link = {
-      .chip = dev->dev.chip, .target = slot.gpu, .with_return = true,
-   };
+      hk_cdm_visibility_flush(dev, cs, flush_mem);
+   const bool flush_had_memory_scope =
+      cs->strong_flush_end == cs->current &&
+      cs->memory_flush_end == cs->current;
    /* On HAL200/G16G, the select precomp with AGX_BARRIER_ALL already terminates
     * with an inline flags=5 strong tail (0x60001560, tracked by
     * cs->strong_flush_end == cs->current); avoid emitting two strong barriers
@@ -363,28 +436,74 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
       }
       written += AGX3_CDM_BARRIER_SIZE;
    }
-   if (!agx3_cdm_stream_link_pack(&link, out + written)) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return true;
+   if (coalescing) {
+      cs->rt_batch_slots[cs->rt_batch_count++] = slot.gpu;
+      cs->rt_batch_writes_images |= writes_images;
+   } else {
+      cs->rt_batch_slots[0] = slot.gpu;
+      cs->rt_batch_count = 1;
+      cs->rt_batch_rq_profile = (uint8_t)rq_profile;
+      cs->rt_batch_writes_images = writes_images;
    }
-   written += AGX3_CDM_STREAM_LINK_SIZE;
+   for (unsigned s = 0; s < cs->rt_batch_count; ++s) {
+      const struct agx3_cdm_stream_link_info link = {
+         .chip = dev->dev.chip,
+         .target = cs->rt_batch_slots[s],
+         .with_return = true,
+      };
+      if (!agx3_cdm_stream_link_pack(&link, out + written)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return true;
+      }
+      written += AGX3_CDM_STREAM_LINK_SIZE;
+   }
    cs->current = (uint32_t *)(out + written);
    cs->strong_flush_end = NULL;
+   cs->memory_flush_end = NULL;
    /* The launch in the slot ends in its template's weak tail, so a buffer-only
-    * barrier needs no more than it does after an ordinary launch. */
-   cs->link_weak_end = link_tail ? cs->current : NULL;
-   cs->link_tail = link_tail;
-   cs->link_template_tails =
-      (uint32_t *)((uint8_t *)templates.cpu + T - AGX3_CDM_BARRIER_SIZE);
-   cs->link_template_count = count;
+    * barrier needs no more than it does after an ordinary launch. When
+    * multiple single-kick links are batched, leave link_weak_end cleared so
+    * any subsequent barrier explicitly covers every batched trace. */
+   if (cs->rt_batch_count == 1) {
+      cs->link_weak_end = link_tail ? cs->current : NULL;
+      cs->link_tail = link_tail;
+      cs->link_template_tails =
+         (uint32_t *)((uint8_t *)templates.cpu + T - AGX3_CDM_BARRIER_SIZE);
+      cs->link_template_count = count;
+   } else {
+      cs->link_weak_end = NULL;
+      cs->link_tail = NULL;
+      cs->link_template_tails = NULL;
+      cs->link_template_count = 0;
+   }
+   uint32_t *links_start =
+      link_tail ? (uint32_t *)((uint8_t *)link_tail + AGX3_CDM_BARRIER_SIZE)
+                : NULL;
+   if (link_tail && links_start != cs->alias_pin && cs == cmd->current_cs.cs &&
+       !HK_PERF(dev, FULLCDMBARRIER) &&
+       (m5 || !hk_cmd_alias_scope(cmd))) {
+      cs->rt_batch_end = cs->current;
+      cs->rt_batch_links_start = links_start;
+      cs->rt_batch_tail = link_tail;
+      cs->rt_batch_memory_scope =
+         (coalescing && cs->rt_batch_memory_scope) || flush_had_memory_scope;
+   } else {
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
+      cs->rt_batch_memory_scope = false;
+   }
    /* The select launch's strong tail cleared cdm_stream_has_images before the
     * returning Stream Link executes the raygen kernel; restore it when any
     * kernel variant can write images so a later SSBO-only barrier still flushes
     * raygen PBE writes, while pure-SSBO RT pipelines keep weak CDM barriers. */
-   if (cs == cmd->current_cs.cs &&
-       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline)) {
+   if (cs == cmd->current_cs.cs && cs->rt_batch_writes_images) {
       hk_cdm_note_image_write(cmd, cs, true);
    }
+   /* Likewise, the select launch's strong tail on G15 (or a deferred
+    * memory-scoped flush before the link on M5) clears may_write_ro_shadow_buf
+    * before the returning Stream Link runs the raygen kernel; restore it so
+    * later indirect-dispatch prep, events, and stream tails flush it. */
+   cs->may_write_ro_shadow_buf = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
@@ -468,6 +587,8 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
                                   record_addr, record_dims_addr, groups_addr,
                                   dims_addr, handles_addr, count);
    cmd->state.xfer_global_store_recording = was_xfer;
+   if (cmd->current_cs.cs)
+      hk_cs_note_bda_access(cmd, cmd->current_cs.cs, false);
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -538,6 +659,8 @@ hk_trace_rays_dispatch_multi_global_stack(
                                      record_addr, record_dims_addr, groups_addr,
                                      dims_addr, handles_addr, tps_count);
       cmd->state.xfer_global_store_recording = was_xfer;
+      if (cmd->current_cs.cs)
+         hk_cs_note_bda_access(cmd, cmd->current_cs.cs, false);
 
       for (uint32_t j = 0; j < tps_count; ++j) {
          const uint64_t group_count_addr =
@@ -597,6 +720,25 @@ hk_trace_rays_dispatch_multi_global_stack(
    }
 }
 
+static void
+hk_trace_rays_note_sbt_qcopy(
+   struct hk_cmd_buffer *cmd,
+   const VkStridedDeviceAddressRegionKHR *raygen,
+   const VkStridedDeviceAddressRegionKHR *miss,
+   const VkStridedDeviceAddressRegionKHR *hit,
+   const VkStridedDeviceAddressRegionKHR *callable)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const VkStridedDeviceAddressRegionKHR *regions[] = {
+      raygen, miss, hit, callable,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(regions); ++i) {
+      if (regions[i] && regions[i]->size && regions[i]->deviceAddress)
+         hk_device_memory_note_qcopy_gpu_bound_addr(dev,
+                                                    regions[i]->deviceAddress);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
                    const VkStridedDeviceAddressRegionKHR *pRaygenShaderBindingTable,
@@ -611,6 +753,11 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
       return;
+
+   hk_trace_rays_note_sbt_qcopy(cmd, pRaygenShaderBindingTable,
+                                pMissShaderBindingTable,
+                                pHitShaderBindingTable,
+                                pCallableShaderBindingTable);
 
    if (width == 0 || height == 0 || depth == 0)
       return;
@@ -811,6 +958,10 @@ hk_CmdTraceRaysIndirectKHR(
 
    hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
                                               indirectDeviceAddress);
+   hk_trace_rays_note_sbt_qcopy(cmd, pRaygenShaderBindingTable,
+                                pMissShaderBindingTable,
+                                pHitShaderBindingTable,
+                                pCallableShaderBindingTable);
 
    /* The application's buffer holds only a VkTraceRaysIndirectCommandKHR, so
     * the shader binding tables are assembled here and the three dimensions are

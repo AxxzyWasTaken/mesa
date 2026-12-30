@@ -1272,7 +1272,8 @@ static bool
 check_msaa_resolve_pass_folding(VkCommandPool pool)
 {
    const enum agx_chip chip = dev->dev.chip;
-   const bool expect_agx3_fold = agx_chip_agx3_path(chip);
+   const bool expect_fold =
+      agx_chip_agx3_path(chip) || agx_chip_is_agx2(chip);
 
    struct target ms =
       create_target(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_SAMPLE_COUNT_4_BIT,
@@ -1435,7 +1436,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       const unsigned n_streams = list_length(&cmd->control_streams);
       const bool folded =
          n_streams == 1 && cs1->cr.eot.main.usc != store_only_usc;
-      const bool ok = folded == expect_agx3_fold &&
+      const bool ok = folded == expect_fold &&
                       (!folded || (cs1->cr.process_empty_tiles &&
                                    (cs1->sync.att_bloom & dst_bloom) != 0));
       printf("%s resolve-only pass (storeOp=%u): %s (streams=%u)%s\n",
@@ -1503,7 +1504,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       const unsigned n_streams = list_length(&cmd->control_streams);
       const bool folded =
          n_streams == 1 && cs1->cr.eot.main.usc != store_only_usc;
-      const bool ok = folded == expect_agx3_fold &&
+      const bool ok = folded == expect_fold &&
                       (!folded || cs1->cr.process_empty_tiles);
       printf("%s resolve-only first-pass CLEAR: %s (streams=%u)%s\n",
              agx_chip_name(chip), folded ? "folded" : "separate", n_streams,
@@ -1604,7 +1605,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       const bool expect_z_drop = agx_chip_agx3bc_path(chip);
       if (expect_z_drop)
          CHECK(z_was_droppable);
-      const bool ok = folded == expect_agx3_fold &&
+      const bool ok = folded == expect_fold &&
                       (!folded || (cs1->cr.process_empty_tiles &&
                                    z_dropped == expect_z_drop));
       printf("%s resolve-only carried_z_store: %s z_dropped=%u pet=%u%s\n",
@@ -1678,7 +1679,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       const unsigned n_streams = list_length(&cmd->control_streams);
       const bool folded =
          n_streams == 1 && cs1->cr.eot.main.usc != store_only_usc;
-      const bool expect = expect_agx3_fold && !hit;
+      const bool expect = expect_fold && !hit;
       const bool ok = folded == expect;
       printf("%s textured vkCmdResolveImage (%s): %s (streams=%u)%s\n",
              agx_chip_name(chip), hit ? "WAR dst hit" : "WAR dst clean",
@@ -1857,7 +1858,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
          const unsigned n_streams = list_length(&cmd->control_streams);
          const bool folded =
             n_streams == 1 && cs1->cr.eot.main.usc != store_only_usc;
-         const bool expect = expect_agx3_fold && !reads_imgs;
+         const bool expect = expect_fold && !reads_imgs;
          const bool ok = folded == expect;
          printf("%s swapchain dst (%s, reads=%u): %s (streams=%u)%s\n",
                 agx_chip_name(chip),
@@ -1955,7 +1956,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
          PROC(CmdBeginRendering)(cb, &pb_info);
          struct hk_cs *cs_b = cmd->current_cs.gfx;
          CHECK(cs_b && cs_b != cs_a);
-         if (expect_agx3_fold)
+         if (agx_chip_agx3_path(chip))
             CHECK(cs_b->sync.dep[HK_SYNC_VDM].cut == NULL);
          cs_b->stats.cmds = 4;
          cmd->state.gfx.render.color_written = 1;
@@ -2010,11 +2011,11 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
 
          const unsigned n_streams = list_length(&cmd->control_streams);
          const bool folded_b = cs_b->cr.eot.main.usc != b_store_usc;
-         const unsigned expect_streams = expect_agx3_fold ? 2u : 4u;
-         if (expect_agx3_fold)
+         const unsigned expect_streams = expect_fold ? 2u : 4u;
+         if (expect_fold)
             CHECK(cs_b->sync.dep[HK_SYNC_VDM].cut == cs_a);
          const bool ok =
-            folded_b == expect_agx3_fold && n_streams == expect_streams;
+            folded_b == expect_fold && n_streams == expect_streams;
          printf("%s indep multi-pass B (%s): %s (streams=%u)%s\n",
                 agx_chip_name(chip),
                 via_cmd ? "vkCmdResolveImage" : "resolve-only pass",
@@ -2355,7 +2356,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
 
       const bool folded = cs1->cr.eot.main.usc != store_only_usc;
-      const bool expect_fold = mode == 1 && expect_agx3_fold;
+      const bool expect_sync_fold = mode == 1 && expect_fold;
       const bool v0_ordered =
          !folded || !v0 ||
          (cs1->sync.dep[HK_SYNC_VDM].cut != NULL &&
@@ -2365,7 +2366,7 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
          !folded || !c0 ||
          (cs1->sync.dep[HK_SYNC_CDM].cut != NULL &&
           cs1->sync.dep[HK_SYNC_CDM].cut->sync.seq >= c0->sync.seq);
-      const bool ok = folded == expect_fold && v0_ordered && c0_ordered;
+      const bool ok = folded == expect_sync_fold && v0_ordered && c0_ordered;
       static const char *const mode_names[3] = {
          "async-overlap-refuse",
          "already-ordered-fold",

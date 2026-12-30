@@ -3310,6 +3310,101 @@ test_coherent_xfer_allow_clean_images(void)
          0);
 }
 
+static void
+test_coherent_xfer_allow_vis_only(void)
+{
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT |
+                       VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   VkBufferMemoryBarrier2 bb = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = mb.srcStageMask,
+      .srcAccessMask = 0,
+      .dstStageMask = mb.dstStageMask,
+      .dstAccessMask = mb.dstAccessMask,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &bb,
+   };
+
+   check("coherent_xfer: vis-only compute barrier rejected without ALLOW_VIS_ONLY",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                     HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                     HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+   check("coherent_xfer: vis-only compute barrier admitted with ALLOW_VIS_ONLY",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_ATT_WRITE |
+                     HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC |
+                     HK_COHERENT_XFER_ALLOW_MEMORY_READ |
+                     HK_COHERENT_XFER_ALLOW_VIS_ONLY),
+         1);
+
+   /* Negative: pure graphics / TOP_OF_PIPE srcStage does not qualify. */
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   bb.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   check("coherent_xfer: vis-only without CDM/xfer srcStage rejected",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY),
+         0);
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   bb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+   /* Negative: exec-only (dstAccess == 0) rejected. */
+   mb.dstAccessMask = 0;
+   bb.dstAccessMask = 0;
+   check("coherent_xfer: exec-only rejected under ALLOW_VIS_ONLY",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY),
+         0);
+
+   /* Negative: disallowed dst accesses and HOST stage stay rejected. */
+   mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   bb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+   check("coherent_xfer: vis-only DESCRIPTOR_BUFFER_READ rejected",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY |
+                     HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+
+   mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("coherent_xfer: vis-only MEMORY_READ requires ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY),
+         0);
+   check("coherent_xfer: vis-only MEMORY_READ admitted with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY |
+                     HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         1);
+
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT |
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   check("coherent_xfer: vis-only HOST srcStage rejected",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &dep, HK_COHERENT_XFER_ALLOW_VIS_ONLY |
+                     HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3356,6 +3451,7 @@ main(int argc, char **argv)
    test_conditional_rendering_and_clean_image_flags();
    test_non_cdm_src_only_and_att_mem_write_barriers();
    test_coherent_xfer_allow_clean_images();
+   test_coherent_xfer_allow_vis_only();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

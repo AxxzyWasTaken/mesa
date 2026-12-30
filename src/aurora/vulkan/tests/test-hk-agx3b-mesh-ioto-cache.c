@@ -218,6 +218,7 @@ fixture_fini(struct test_fixture *f)
    hk_g17p_linked_graphics_cache_finish(&f->dev, &f->obj_linked);
    util_dynarray_fini(&f->cmd.large_bos);
    free(f->cmd.retained_set);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
@@ -427,7 +428,9 @@ test_mesh_and_object_loader_caching(void)
    CHECK(cmd->ioto.programs == 10);
    CHECK(cmd->ioto.cursor == cursor_8);
 
-   /* 9th state evicts m_va1 (LRU), while the other 7 entries remain cached. */
+   /* 9th state evicts m_va1 from the 7-entry history ring while the other 7
+    * entries remain in history, and the 64-slot g17p_ioto_prog_cache still
+    * serves m_va1 with zero re-emits until invalidated. */
    const uint64_t root8 = root0 + 0x1c00;
    cmd->state.gfx.root = root8;
    cmd->state.gfx.mesh.launch = 0;
@@ -435,12 +438,27 @@ test_mesh_and_object_loader_caching(void)
       cmd, &f.mesh_s, &f.mesh_linked, false, false);
    CHECK(m_va8 != 0 && m_va8 != m_vas[7]);
    CHECK(cmd->ioto.programs == 11);
+   for (unsigned h = 0; h < cmd->state.gfx.g17p_ioto[0].history_count; ++h)
+      CHECK(cmd->state.gfx.g17p_ioto[0].history[h].loader_program != m_va1);
    const uint32_t cursor_9 = cmd->ioto.cursor;
    cmd->state.gfx.root = roots[0];
    cmd->state.gfx.mesh.launch = launches[0];
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
                                        false) == m_vas[0]);
    CHECK(cmd->ioto.programs == 11 && cmd->ioto.cursor == cursor_9);
+   /* With the multi-material prog cache active, m_va1 still hits with 0 emits. */
+   cmd->state.gfx.root = roots[1];
+   cmd->state.gfx.mesh.launch = launches[1];
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_va1);
+   CHECK(cmd->ioto.programs == 11 && cmd->ioto.cursor == cursor_9);
+   /* Returning to roots[0] and clearing the prog cache exercises the 8-entry
+    * history ring's eviction of m_va1 in isolation. */
+   cmd->state.gfx.root = roots[0];
+   cmd->state.gfx.mesh.launch = launches[0];
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_vas[0]);
+   hk_gfx_invalidate_ioto_prog_cache_stage(&cmd->state.gfx, 0);
    cmd->state.gfx.root = roots[1];
    cmd->state.gfx.mesh.launch = launches[1];
    const uint64_t m_va1_re = hk_upload_native_mesh_program(

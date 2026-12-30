@@ -521,9 +521,7 @@ TEST(RegisterCache, G18gRemovesRedundantPhysicalCopiesAllStages)
             if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
                movs++;
          }
-         const bool expected_removed =
-            chip == AGX_CHIP_G18G || stage == MESA_SHADER_FRAGMENT;
-         EXPECT_EQ(movs, expected_removed ? 1u : 2u);
+         EXPECT_EQ(movs, 1u);
       }
 
       /* Preambles remain skipped on AGX3C (M5 and G18G). */
@@ -976,8 +974,8 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
       EXPECT_TRUE(forwarded_r4);
    }
 
-   /* 4. Preambles and non-G18G AGX3C compute keep static TPS ops untouched;
-    *    non-preamble G18G compute eliminates redundant self-loads. */
+   /* 4. Preambles keep static TPS ops untouched; non-preamble AGX3C compute
+    *    (both M5/G17S and G18G) eliminates redundant self-loads. */
    for (unsigned mode = 0; mode < 3; ++mode) {
       const bool is_preamble = (mode == 0);
       const bool is_g18g = (mode == 2);
@@ -1003,7 +1001,7 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
          if (I->op == AGX_OPCODE_STACK_LOAD)
             loads++;
       }
-      EXPECT_EQ(loads, is_g18g ? 0u : 1u);
+      EXPECT_EQ(loads, is_preamble ? 1u : 0u);
    }
 
    /* 5. AGX2 inserts scoreboard waits before agx_opt_register_cache(). Back-to-

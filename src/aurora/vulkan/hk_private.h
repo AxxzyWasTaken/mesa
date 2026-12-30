@@ -23,6 +23,11 @@
 #define HK_MIN_SSBO_ALIGNMENT            4
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64
+/* Vulkan requires acceleration structures to sit on 256-byte boundaries, which
+ * also satisfies GEN1's 64-byte slot granule (LIBAGX_GEN1_AS_SLOT_BYTES). */
+#define HK_MIN_AS_STORAGE_ALIGNMENT      256
+/* Shader binding table buffers must meet shaderGroupBaseAlignment (64 B). */
+#define HK_MIN_SBT_ALIGNMENT             64
 /* A uniform buffer may start at any vec4. Keep allocation, descriptor
  * placement and robust range rounding at their existing 64-byte granule. */
 #define HK_MIN_UBO_OFFSET_ALIGNMENT      16

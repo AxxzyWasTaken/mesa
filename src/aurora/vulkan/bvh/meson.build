@@ -10,6 +10,7 @@ hk_bvh_includes = files(
   'agx3c_retained.h',
   'hk_build_interface.h',
   '../hk_bvh.h',
+  '../../libagx/agx3_as_margin.h',
   '../../libagx/agx3c_as_metadata.h',
 )
 
@@ -94,6 +95,8 @@ foreach s : [['encode.comp', 'hk_encode'], ['write.comp', 'hk_bvh_write'],
              ['agx3_plan.comp', 'hk_agx3_gen1_plan_pairs_batched', ['-DHK_AGX3_PLAN_PAIRS=1', '-DHK_AGX3_PLAN_BATCHED=1']],
              ['agx3_batch_build_leaf.comp', 'hk_agx3_range_batch_build_leaf', '-DHK_LEAF_RANGE_BATCH=1'],
              ['agx3_batch_build_leaf.comp', 'hk_agx3_gen1_range_batch_build_leaf', ['-DHK_LEAF_RANGE_BATCH=1', '-DHK_GEN1_BATCH_LEAVES=1']],
+             ['agx3_batch_build_leaf.comp', 'hk_agx3_gen1_range_batch_build_leaf_triangles', ['-DHK_LEAF_RANGE_BATCH=1', '-DHK_GEN1_BATCH_LEAVES=1', '-DVK_LEAF_FIXED_GEOMETRY_TYPE=VK_GEOMETRY_TYPE_TRIANGLES_KHR']],
+             ['agx3_batch_build_leaf.comp', 'hk_agx3_gen1_range_batch_build_leaf_instances', ['-DHK_LEAF_RANGE_BATCH=1', '-DHK_GEN1_BATCH_LEAVES=1', '-DVK_LEAF_FIXED_GEOMETRY_TYPE=VK_GEOMETRY_TYPE_INSTANCES_KHR']],
              ['agx3_batch_build_leaf.comp', 'hk_soft_range_batch_build_leaf', ['-DHK_LEAF_RANGE_BATCH=1', '-DHK_SOFT_BATCH_LEAVES=1']],
              ['agx3_leaf_morton.comp', 'hk_agx3c_leaf_morton', '-DHK_M5_LEAF_MORTON=1']]
   command = [

@@ -737,7 +737,8 @@ static void
 hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          const VkClearValue *value,
                          const VkImageSubresourceRange *range,
-                         bool render_clear, bool layout_hidden)
+                         bool render_clear, bool layout_hidden,
+                         uint8_t sync_reach)
 {
    if (vk_command_buffer_has_error(&cmd->vk) || range->baseMipLevel != 0)
       return;
@@ -747,17 +748,18 @@ hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
    if (range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
       if (layer_count <= HK_CCLEAR_LAYERS) {
          for (uint32_t l = 0; l < layer_count; ++l) {
-            hk_cclear_note_clear_layer_ex(cmd, image, range->baseArrayLayer + l,
-                                          PIPE_FORMAT_NONE, &value->color,
-                                          false, layout_hidden, false, 0,
-                                          false);
+            hk_cclear_note_clear_layer_sync(
+               cmd, image, range->baseArrayLayer + l, PIPE_FORMAT_NONE,
+               &value->color, false, layout_hidden, sync_reach, false, 0,
+               false);
          }
       }
    } else if (render_clear) {
-      hk_zclear_note_clear_aspect_ex(cmd, image, range->aspectMask,
-                                     range->baseArrayLayer, layer_count,
-                                     &value->depthStencil, false, layout_hidden,
-                                     false, 0, false);
+      hk_zclear_note_clear_aspect_sync(cmd, image, range->aspectMask,
+                                       range->baseArrayLayer, layer_count,
+                                       &value->depthStencil, false,
+                                       layout_hidden, sync_reach, false, 0,
+                                       false);
    }
 }
 
@@ -770,7 +772,13 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    hk_cclear_note_image_non_att_use(cmd, image);
    const bool layout_hidden =
-      !cmd->in_meta && hk_clear_layout_hides_storage(imageLayout);
+      !cmd->in_meta &&
+      hk_cclear_image_layout_hides_storage(image, image->vk.usage, imageLayout);
+   const uint8_t sync_reach =
+      (!cmd->in_meta && !layout_hidden &&
+       imageLayout == VK_IMAGE_LAYOUT_GENERAL)
+         ? HK_CSYNC_TRANSFER
+         : 0;
 
    for (uint32_t r = 0; r < range_count; r++) {
       VkImageSubresourceRange range = ranges[r];
@@ -787,7 +795,7 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                            true /* whole 3D */, layout_hidden);
          hk_xfer_note_image_clear(cmd, image, value, &range, false,
-                                  layout_hidden);
+                                  layout_hidden, sync_reach);
          continue;
       }
 
@@ -799,12 +807,12 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                                   range.baseMipLevel)) {
             hk_clear_image_with_render(cmd, image, value, &range);
             hk_xfer_note_image_clear(cmd, image, value, &range, true,
-                                     layout_hidden);
+                                     layout_hidden, sync_reach);
          } else {
             hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                               true /* whole 3D */, layout_hidden);
             hk_xfer_note_image_clear(cmd, image, value, &range, false,
-                                     layout_hidden);
+                                     layout_hidden, sync_reach);
          }
       }
    }

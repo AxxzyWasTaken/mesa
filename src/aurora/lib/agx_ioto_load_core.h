@@ -186,6 +186,10 @@ struct agx_ioto_load_core {
    /* Materialize every base with the fixed 8-byte LDIMM form, so a recorded
     * relocation can be rewritten with any address. */
    bool long_ldimm;
+   /* Materialize only the low 32-bit half with the fixed 8-byte LDIMM form
+    * while allowing the high 32-bit half to use the 2-byte short form when
+    * dest_half + 2 < 32 and (address >> 32) < 128 (< 2^39). */
+   bool long_ldimm_lo;
    bool gpu0_round_nops;
 };
 

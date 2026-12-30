@@ -169,7 +169,7 @@ nir_lower_vars_to_scratch_global(nir_shader *shader,
                continue;
 
             nir_variable *var = nir_deref_instr_get_variable(deref);
-            if (!var)
+            if (!var || glsl_type_contains_cmat(var->type))
                continue;
 
             /* We set pass_flags to true to indicate that a variable will be

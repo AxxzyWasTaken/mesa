@@ -50,15 +50,29 @@ is_metadata(nir_def *def, unsigned offset)
 }
 
 static bool
+is_metadata_or_masked(nir_def *def, unsigned offset)
+{
+   if (is_metadata(def, offset))
+      return true;
+   nir_alu_instr *alu = nir_src_as_alu(nir_src_for_ssa(def));
+   if (!alu || alu->op != nir_op_iand)
+      return false;
+   return is_metadata(alu->src[0].src.ssa, offset) ||
+          is_metadata(alu->src[1].src.ssa, offset);
+}
+
+static bool
 is_format_choice(nir_if *nif)
 {
    nir_alu_instr *cond = nir_src_as_alu(nif->condition);
    if (!cond || (cond->op != nir_op_ine && cond->op != nir_op_ieq))
       return false;
    int meta_src = -1;
-   if (is_metadata(cond->src[0].src.ssa, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET))
+   if (is_metadata_or_masked(cond->src[0].src.ssa,
+                             AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET))
       meta_src = 0;
-   else if (is_metadata(cond->src[1].src.ssa, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET))
+   else if (is_metadata_or_masked(cond->src[1].src.ssa,
+                                  AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET))
       meta_src = 1;
    if (meta_src < 0)
       return false;
@@ -811,7 +825,7 @@ TEST(BufferFormatGroups, ReadsLongViewsOnEitherSideOfTheChoice)
                   for (unsigned c = 0; c < 4; ++c) {
                      uint32_t expected = c < cfg.second
                         ? BufferGraphEvaluator::raw_word(word + c)
-                        : (c == 3 ? 0x3f800000u : 0u);
+                        : (c == 3 ? 1u : 0u);
                      EXPECT_EQ(eval.outputs[i][c], expected);
                   }
                }
@@ -849,15 +863,21 @@ TEST(BufferFormatGroups, GroupsIndependentReadsAndPreservesBothReadPaths)
                    fast_raw_only ? 0u : grouped);
          EXPECT_EQ(count_path(&choices[0]->else_list, true), 0u);
          EXPECT_EQ(count_path(&choices[0]->else_list, false), grouped);
-         for (bool rgb : {false, true}) {
+         for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT}) {
+            const bool rgb = mode != AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+            const uint32_t one_bits =
+               mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT ? 0x3f800000u
+                                                               : 1u;
             for (uint32_t elements : {0u, 1u, 16u, 0xfffffff0u}) {
                for (uint32_t tail : {0u, 1u, 17u, 0xfffffffcu}) {
                   for (uint32_t index : {0u, 1u, 15u, 16u, 0xfffffff0u, UINT32_MAX}) {
-                     SCOPED_TRACE(::testing::Message() << rgb << "," << elements <<
+                     SCOPED_TRACE(::testing::Message() << mode << "," << elements <<
                                    "," << tail << "," << index);
                      BufferGraphEvaluator eval;
                      eval.index = index; eval.elements = elements;
-                     eval.tail = tail; eval.rgb32 = rgb;
+                     eval.tail = tail; eval.rgb32 = mode;
                      eval.list(&nir_shader_get_entrypoint(b.shader)->body);
                      ASSERT_EQ(eval.outputs.size(), count);
                      unsigned expected_raw = 0;
@@ -889,9 +909,9 @@ TEST(BufferFormatGroups, GroupsIndependentReadsAndPreservesBothReadPaths)
                            if (raw) {
                               expected =
                                  c < 3 ? BufferGraphEvaluator::raw_word(word + c) :
-                                 type == nir_type_float32 ? 0x3f800000u : 1u;
+                                 one_bits;
                            } else if (stays_raw_oob) {
-                              expected = c == 3 ? 0x3f800000u : 0u;
+                              expected = c == 3 ? one_bits : 0u;
                            } else {
                               expected = BufferGraphEvaluator::texture_word(
                                  coord >= elements ? UINT32_MAX : adjusted, c);
@@ -1654,16 +1674,27 @@ TEST(BufferFormatGroups, SingleFetchMultiComponentRawFormats)
          lower_buffer_shader(b.shader, false, true);
          EXPECT_TRUE(format_choices(b.shader).empty());
 
-         const uint32_t one_bits = type == nir_type_float32 ? 0x3f800000u : 1u;
          for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
                                AGX_G17P_BUFFER_TEXTURE_RAW_R32,
-                               AGX_G17P_BUFFER_TEXTURE_RAW_RG32}) {
+                               AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT}) {
+            const uint32_t one_bits =
+               mode >= AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT ? 0x3f800000u
+                                                               : 1u;
             const unsigned comps =
-               mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32      ? 1u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32   ? 2u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32  ? 3u
+               (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ||
+                mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT)
+                  ? 1u
+               : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
+                  mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT)
+                  ? 2u
+               : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
+                  mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT)
+                  ? 3u
                : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 ? 4u
                                                             : 0u;
             for (uint32_t elements : {0u, 1u, 17u}) {
@@ -1827,11 +1858,17 @@ TEST(BufferFormatGroups, GroupedIndependentR32AndRg32RawPaths)
       lower_buffer_shader(b.shader);
       ASSERT_EQ(format_choices(b.shader).size(), 1u);
 
-      const uint32_t one_bits = type == nir_type_float32 ? 0x3f800000u : 1u;
       for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_R32,
-                            AGX_G17P_BUFFER_TEXTURE_RAW_RG32}) {
+                            AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
+                            AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+                            AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT}) {
+         const uint32_t one_bits =
+            mode >= AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT ? 0x3f800000u : 1u;
          const unsigned comps =
-            mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ? 1u : 2u;
+            (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ||
+             mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT)
+               ? 1u
+               : 2u;
          for (uint32_t elements : {0u, 2u, 37u}) {
             for (uint32_t idx : {0u, 1u, 35u, 37u, UINT32_MAX}) {
                BufferGraphEvaluator eval;
@@ -1891,9 +1928,11 @@ TEST(StorageTexelBufferRaw, DeclaredFormatsLoadAndStore)
    };
    const FormatCase cases[] = {
       {PIPE_FORMAT_R32_UINT, nir_type_uint32, AGX_G17P_BUFFER_TEXTURE_RAW_R32, 1},
-      {PIPE_FORMAT_R32_FLOAT, nir_type_float32, AGX_G17P_BUFFER_TEXTURE_RAW_R32, 1},
+      {PIPE_FORMAT_R32_FLOAT, nir_type_float32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT, 1},
       {PIPE_FORMAT_R32G32_UINT, nir_type_uint32, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, 2},
-      {PIPE_FORMAT_R32G32_FLOAT, nir_type_float32, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, 2},
+      {PIPE_FORMAT_R32G32_FLOAT, nir_type_float32,
+       AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT, 2},
       {PIPE_FORMAT_R32G32B32A32_UINT, nir_type_uint32,
        AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, 4},
       {PIPE_FORMAT_R32G32B32A32_FLOAT, nir_type_float32,
@@ -2054,14 +2093,22 @@ TEST(StorageTexelBufferRaw, FormatlessScalarAndMultiComponent)
 
          lower_buffer_shader(b.shader, false, true);
 
-         const uint32_t one_bits = type == nir_type_float32 ? 0x3f800000u : 1u;
          for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
                                AGX_G17P_BUFFER_TEXTURE_RAW_NONE}) {
+            const uint32_t one_bits =
+               mode >= AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT ? 0x3f800000u
+                                                               : 1u;
             const unsigned comps =
-               mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32      ? 1u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32   ? 2u
+               (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ||
+                mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT)
+                  ? 1u
+               : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
+                  mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT)
+                  ? 2u
                : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 ? 4u
                                                             : 0u;
             for (uint32_t idx_val : {0u, 6u, 16u, UINT32_MAX}) {
@@ -2427,7 +2474,7 @@ TEST(BufferFormatGroups, FastLongFloat32UniformReadsAvoidSwitchAndHandle64BitCoo
             for (unsigned c = 0; c < comps; ++c) {
                uint32_t expected = c < cfg.second
                   ? BufferGraphEvaluator::raw_word(word + c)
-                  : (c == 3 ? 0x3f800000u : 0u);
+                  : (c == 3 ? 1u : 0u);
                EXPECT_EQ(eval.outputs[0][c], expected);
             }
          }
@@ -2504,7 +2551,7 @@ TEST(BufferFormatGroups, FastLongStorageTexelBuffersAvoidSwitchAndHandle64BitCoo
          ASSERT_EQ(eval.outputs.size(), 1u);
          const uint32_t expected_words[4] = {
             0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
-         const uint32_t one = tc.type == nir_type_float32 ? 0x3f800000u : 1u;
+         const uint32_t one = 1u;
          for (unsigned c = 0; c < tc.read_comps; ++c) {
             uint32_t exp = c < tc.stride ? expected_words[c] : (c == 3 ? one : 0u);
             EXPECT_EQ(eval.outputs[0][c], exp);
@@ -2522,7 +2569,7 @@ TEST(BufferFormatGroups, FastLongStorageTexelBuffersAvoidSwitchAndHandle64BitCoo
          EXPECT_EQ(eval.storage_raw_writes, 0u);
          EXPECT_EQ(eval.storage_raw_reads, 0u);
          ASSERT_EQ(eval.outputs.size(), 1u);
-         const uint32_t one = tc.type == nir_type_float32 ? 0x3f800000u : 1u;
+         const uint32_t one = 1u;
          for (unsigned c = 0; c < tc.read_comps; ++c) {
             uint32_t exp = (c == 3 && tc.stride < 4) ? one : 0u;
             EXPECT_EQ(eval.outputs[0][c], exp);
@@ -2643,7 +2690,9 @@ TEST(BufferFormatGroups, LongStorageTexelBufferOobAlpha)
          eval.sparse = 0;
          eval.list(&nir_shader_get_entrypoint(b.shader)->body);
          ASSERT_EQ(eval.outputs.size(), 2u);
-         const uint32_t one = dtype == nir_type_float32 ? 0x3f800000u : 1u;
+         /* RAW_LONG_* views are unsigned-integer only, so missing .w is
+          * integer 1 regardless of shader access type. */
+         const uint32_t one = 1u;
          EXPECT_EQ(eval.outputs[0][0], 0u);
          EXPECT_EQ(eval.outputs[0][1], 0u);
          EXPECT_EQ(eval.outputs[0][2], 0u);
@@ -2856,15 +2905,34 @@ TEST(BufferFormatGroups, NonRgba32BatchSingleSwitchAndBranchlessOob)
             if (!cond || cond->op != nir_op_ieq)
                continue;
             for (unsigned s = 0; s < 2; ++s) {
-               if (is_metadata(cond->src[s].src.ssa,
-                               AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET)) {
+               nir_def *lhs = cond->src[s].src.ssa;
+               bool is_mod4 = false;
+               nir_alu_instr *and_alu = nir_def_as_alu_or_null(lhs);
+               if (and_alu && and_alu->op == nir_op_iand) {
+                  for (unsigned a = 0; a < 2; ++a) {
+                     nir_scalar mask =
+                        nir_scalar_resolved(and_alu->src[1 - a].src.ssa, 0);
+                     if (nir_scalar_is_const(mask) &&
+                         nir_scalar_as_uint(mask) == 3u &&
+                         is_metadata(and_alu->src[a].src.ssa,
+                                     AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET)) {
+                        is_mod4 = true;
+                        break;
+                     }
+                  }
+               }
+               if (is_mod4 ||
+                   is_metadata(lhs, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET)) {
                   nir_scalar imm =
                      nir_scalar_resolved(cond->src[1 - s].src.ssa, 0);
                   if (nir_scalar_is_const(imm)) {
                      uint64_t v = nir_scalar_as_uint(imm);
-                     if (v == AGX_G17P_BUFFER_TEXTURE_RAW_R32)
+                     if (v == (is_mod4 ? (AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u)
+                                       : AGX_G17P_BUFFER_TEXTURE_RAW_R32))
                         ++r32_cmps;
-                     else if (v == AGX_G17P_BUFFER_TEXTURE_RAW_RG32)
+                     else if (v ==
+                              (is_mod4 ? (AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u)
+                                       : AGX_G17P_BUFFER_TEXTURE_RAW_RG32))
                         ++rg32_cmps;
                   }
                }
@@ -2873,18 +2941,28 @@ TEST(BufferFormatGroups, NonRgba32BatchSingleSwitchAndBranchlessOob)
          EXPECT_EQ(r32_cmps, 1u);
          EXPECT_EQ(rg32_cmps, 1u);
 
-         const uint32_t one_bits = type == nir_type_float32 ? 0x3f800000u : 1u;
          for (uint32_t mode : {AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+                               AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
                                AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
                                AGX_G17P_BUFFER_TEXTURE_RAW_NONE}) {
+            const uint32_t one_bits =
+               (mode >= AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT &&
+                mode < AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8)
+                  ? 0x3f800000u
+                  : 1u;
             const unsigned comps =
-               mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32      ? 1u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32   ? 2u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32  ? 3u
-               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 ? 4u
-                                                            : 0u;
+               (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ||
+                mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT)      ? 1u
+               : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
+                  mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT)   ? 2u
+               : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
+                  mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT)  ? 3u
+               : mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32         ? 4u
+                                                                    : 0u;
             for (uint32_t elements : {0u, 1u, 2u, 37u}) {
                for (uint32_t index : {0u, 1u, 33u, 36u, 37u, UINT32_MAX}) {
                   BufferGraphEvaluator eval;
@@ -3569,7 +3647,9 @@ TEST(BufferResidency, SoftFaultUnmappedSkipsReadMaskingAndGuardsStorageWrites)
 TEST(BufferResidency, SingleFetchUniformClampedRawPreservesOobUnderSparseResidency)
 {
    for (nir_alu_type type : {nir_type_float32, nir_type_uint32}) {
-      const uint32_t one = type == nir_type_float32 ? 0x3f800000u : 1u;
+      /* RAW_LONG_* views are unsigned integer formats whose missing .w channel
+       * is integer 1 regardless of shader access type. */
+      const uint32_t one = 1u;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "single clamped raw sparse");
       nir_def *vid = nir_load_vertex_id(&b);
@@ -4192,9 +4272,12 @@ TEST(BufferFormatGroups, UnswitchesSingleFetchLoopFormats)
       const uint32_t modes[] = {
          AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
          AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
          AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
          AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
       };
       for (uint32_t mode : modes) {
          for (uint32_t elements : {0u, 5u, 16u}) {
@@ -4209,13 +4292,18 @@ TEST(BufferFormatGroups, UnswitchesSingleFetchLoopFormats)
             ASSERT_EQ(eval.outputs.size(), 1u);
 
             /* Verify exact per-channel sum across 6 iterations. */
-            const uint32_t one = c.is_float ? 0x3f800000u : 1u;
+            const uint32_t one =
+               mode >= AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT ? 0x3f800000u
+                                                               : 1u;
             unsigned words_per_texel = 0;
-            if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32)
+            if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32 ||
+                mode == AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT)
                words_per_texel = 1;
-            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32)
+            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
+                     mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT)
                words_per_texel = 2;
-            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
+            else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
+                     mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT)
                words_per_texel = 3;
             else if (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
                words_per_texel = 4;
@@ -4259,11 +4347,8 @@ TEST(BufferFormatGroups, UnswitchesSingleFetchLoopFormats)
                 : (c.mask & ~0x1u) == 0
                    ? mode != AGX_G17P_BUFFER_TEXTURE_RAW_NONE
                 : (c.mask & ~0x3u) == 0
-                   ? (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RG32 ||
-                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
-                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
-                   : (mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 ||
-                      mode == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32));
+                   ? (words_per_texel >= 2)
+                   : (words_per_texel >= 3));
             if (takes_raw_fast || takes_hw_fast) {
                EXPECT_EQ(eval.mode_reads, 1u)
                   << "mode=" << mode << " elements=" << elements;

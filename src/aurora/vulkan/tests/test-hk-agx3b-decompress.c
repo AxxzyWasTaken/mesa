@@ -183,8 +183,8 @@ main(void)
    }
 
    /* Verify all 6 variants of libagx_agx3_decompress (1x/2x/4x x 2D/array)
-    * on native AGX3B (G15G, G15S, G16G, G17P) and HAL300 (g17g, g18g), and
-    * exclusion from AGX2. */
+    * on native AGX3B (G15G, G15S, G16G, G17P), HAL300 (g17g, g18g), and AGX2
+    * (g13g, g13x, used by the bit-exact compressed B10G11R11 transfer path). */
    for (unsigned s = 0; s < 3; ++s) {
       for (unsigned layered = 0; layered < 2; ++layered) {
          const unsigned prog = LIBAGX_AGX3_DECOMPRESS(s, layered);
@@ -194,8 +194,8 @@ main(void)
          check_kernel(libagx_g16g[prog], "libagx_agx3_decompress (g16g)");
          check_kernel(libagx_g17g[prog], "libagx_agx3_decompress (g17g)");
          check_kernel(libagx_g18g[prog], "libagx_agx3_decompress (g18g)");
-         assert(libagx_g13g[prog] == NULL);
-         assert(libagx_g13x[prog] == NULL);
+         assert(libagx_g13g[prog] != NULL);
+         assert(libagx_g13x[prog] != NULL);
       }
    }
 

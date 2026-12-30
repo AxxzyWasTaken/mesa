@@ -49,21 +49,23 @@ main()
 #else
    uint id = gl_GlobalInvocationID.x;
 #endif
-   if (id >= args.primitive_count)
+   if (id >= args.primitive_count || args.metadata == 0ul)
       return;
    libagx_gen1_as_metadata live =
       DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
-   if (live.retained_bytes == 0ul)
+   if (live.version != LIBAGX_GEN1_AS_METADATA_VERSION ||
+       live.retained_bytes == 0ul || live.native_base == 0ul)
       return;
    uint64_t source = live.native_base + live.retained_offset;
    hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(source));
    uint leaf = args.geometry.first_id + id;
-   if (saved.job_count == 0u || leaf >= saved.active_leaves)
+   if (saved.job_count == 0u || saved.job_count > max(live.leaf_bound * 2u, 2u) ||
+       saved.active_leaves > live.leaf_bound || leaf >= saved.active_leaves)
       return;
    uint64_t slots = source +
       uint64_t(HK_AGX3_RETAINED_SLOTS(saved.job_count, saved.active_leaves));
    uint slot = DEREF(INDEX(uint32_t, slots, leaf));
-   if (slot == ~0u)
+   if (slot == ~0u || slot >= saved.active_leaves)
       return;
 
    vk_bvh_geometry_data geom = args.geometry;

@@ -762,26 +762,68 @@ main(void)
       }
    }
 
-   /* The AGX3D fGeMM forms dropped the AGX3C input-type fields: they must be
-    * refused, never re-encoded with the precision dropped. */
+   /* fGeMM16x16x16 maps f10/f21 through AGX3D groups g505/g506 (1=f16,
+    * 4=bf16 with f16=0/f27=0) at the same bit positions as AGX3C: every
+    * f16/bf16 combination (including transpose_b, zero_accumulator, and wait
+    * masks) must re-encode through the generic path and decode to the same
+    * field vector under agx3d_table. */
    {
-      const struct agx3_matrix_gemm16_desc d = {
-         .dest = 16, .a = 48, .b = 96,
-         .input_type = AGX3_MATRIX_INPUT_F16,
+      const struct agx3_matrix_gemm16_desc fgemm_cases[] = {
+         {
+            .dest = 16, .a = 48, .b = 96,
+            .input_type = AGX3_MATRIX_INPUT_F16,
+            .b_input_type = AGX3_MATRIX_INPUT_F16,
+         },
+         {
+            .dest = 32, .a = 64, .b = 128,
+            .input_type = AGX3_MATRIX_INPUT_BF16,
+            .b_input_type = AGX3_MATRIX_INPUT_BF16,
+            .transpose_b = true,
+            .zero_accumulator = true,
+            .wait_mask = 0x5,
+         },
+         {
+            .dest = 16, .a = 32, .b = 80,
+            .input_type = AGX3_MATRIX_INPUT_F16,
+            .b_input_type = AGX3_MATRIX_INPUT_BF16,
+            .preserve_a = true,
+         },
+         {
+            .dest = 16, .a = 32, .b = 80,
+            .input_type = AGX3_MATRIX_INPUT_BF16,
+            .b_input_type = AGX3_MATRIX_INPUT_F16,
+            .preserve_b = true,
+            .transpose_b = true,
+         },
       };
-      uint8_t fgemm[10], flen;
-      if (!agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C, &d, fgemm,
-                                     &flen)) {
-         fprintf(stderr, "fGeMM16x16x16 did not encode as AGX3C\n");
-         failures++;
-      } else {
+      for (unsigned i = 0; i < ARRAY_SIZE(fgemm_cases); ++i) {
+         uint8_t fgemm[10], flen;
+         if (!agx3_matrix_encode_gemm16(AGX_ISA_ENCODING_AGX3C,
+                                        &fgemm_cases[i], fgemm, &flen)) {
+            fprintf(stderr, "fGeMM16x16x16[%u] did not encode as AGX3C\n", i);
+            failures++;
+            continue;
+         }
          why = NULL;
          uint8_t mout[64];
          unsigned mlen = 0;
-         if (transcode(fgemm, flen, NULL, mout, &mlen, &why) || !why ||
-             !strstr(why, "GEMM")) {
-            fprintf(stderr, "fGeMM16x16x16 was not refused\n");
+         if (!transcode(fgemm, flen, NULL, mout, &mlen, &why)) {
+            fprintf(stderr, "fGeMM16x16x16[%u] refused: %s\n", i,
+                    why ? why : "(null)");
             failures++;
+         } else {
+            uint64_t fin[AGX3_MAX_FIELDS], fout[AGX3_MAX_FIELDS];
+            if (mlen != 10 ||
+                agx3_decode(&agx3c_table, fgemm, flen,
+                            AGX3_MN_fGeMM16x16x16, fin) < 0 ||
+                agx3_decode(&agx3d_table, mout, mlen,
+                            AGX3_MN_fGeMM16x16x16, fout) < 0 ||
+                memcmp(fin, fout, sizeof(fin))) {
+               fprintf(stderr,
+                       "fGeMM16x16x16[%u] re-encode changed the field vector\n",
+                       i);
+               failures++;
+            }
          }
       }
    }

@@ -185,8 +185,11 @@ struct wsi_wl_surface {
    struct loader_wayland_surface wayland_surface;
    struct wsi_wl_display *display;
 
+   mtx_t feedback_lock;
    struct zwp_linux_dmabuf_feedback_v1 *wl_dmabuf_feedback;
    struct dmabuf_feedback dmabuf_feedback, pending_dmabuf_feedback;
+   VkFormat scanout_alt_notified_format;
+   bool scanout_alt_notified_alpha;
    struct vk_instance *instance;
 };
 
@@ -2400,6 +2403,10 @@ wsi_wl_surface_get_capabilities2(VkIcdSurfaceBase *surface,
    return result;
 }
 
+static void
+wsi_wl_surface_prioritize_scanout_formats(struct wsi_wl_surface *wsi_wl_surface,
+                                          struct wsi_wl_display *display);
+
 static VkResult
 wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                            struct wsi_device *wsi_device,
@@ -2416,6 +2423,8 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
    if (wsi_wl_display_init(wsi, &display, surface->display, true,
                            wsi_device->sw, "mesa formats query"))
       return VK_ERROR_SURFACE_LOST_KHR;
+
+   wsi_wl_surface_prioritize_scanout_formats(wsi_wl_surface, &display);
 
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out,
                           pSurfaceFormats, pSurfaceFormatCount);
@@ -2456,6 +2465,8 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
    if (wsi_wl_display_init(wsi, &display, surface->display, true,
                            wsi_device->sw, "mesa formats2 query"))
       return VK_ERROR_SURFACE_LOST_KHR;
+
+   wsi_wl_surface_prioritize_scanout_formats(wsi_wl_surface, &display);
 
    VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out,
                           pSurfaceFormats, pSurfaceFormatCount);
@@ -2511,6 +2522,8 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
       dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
       dmabuf_feedback_fini(&wsi_wl_surface->pending_dmabuf_feedback);
    }
+
+   mtx_destroy(&wsi_wl_surface->feedback_lock);
 
    loader_wayland_surface_destroy(&wsi_wl_surface->wayland_surface);
 
@@ -2653,6 +2666,287 @@ dmabuf_feedback_filter_v6(const struct wsi_wl_display *display,
    }
 }
 
+static bool
+dmabuf_feedback_scanout_supports_format(const struct dmabuf_feedback *feedback,
+                                        VkFormat vk_format, bool alpha)
+{
+   if (!dmabuf_feedback_is_valid(feedback))
+      return false;
+
+   util_dynarray_foreach(&feedback->tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      if (!(tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT))
+         continue;
+
+      struct u_vector *mods = find_modifiers(&tranche->formats, vk_format, alpha);
+      if (mods && u_vector_length(mods) > 0)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+dmabuf_feedback_has_scanout_tranche(const struct dmabuf_feedback *feedback)
+{
+   if (!dmabuf_feedback_is_valid(feedback))
+      return false;
+
+   util_dynarray_foreach(&feedback->tranches,
+                         struct dmabuf_feedback_tranche, tranche) {
+      if (tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT)
+         return true;
+   }
+
+   return false;
+}
+
+static VkFormat
+wsi_wl_format_scanout_swizzle_sibling(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+      return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      return VK_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_B8G8R8A8_UNORM:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      return VK_FORMAT_B8G8R8A8_SRGB;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      return VK_FORMAT_R8G8B8A8_SRGB;
+   case VK_FORMAT_R5G6B5_UNORM_PACK16:
+      return VK_FORMAT_B5G6R5_UNORM_PACK16;
+   case VK_FORMAT_B5G6R5_UNORM_PACK16:
+      return VK_FORMAT_R5G6B5_UNORM_PACK16;
+   case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+      return VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+   case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+      return VK_FORMAT_R4G4B4A4_UNORM_PACK16;
+   case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
+      return VK_FORMAT_A4B4G4R4_UNORM_PACK16;
+   case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
+      return VK_FORMAT_A4R4G4B4_UNORM_PACK16;
+   case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+      return VK_FORMAT_B5G5R5A1_UNORM_PACK16;
+   case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
+      return VK_FORMAT_R5G5B5A1_UNORM_PACK16;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+static unsigned
+dmabuf_feedback_scanout_tier(const struct dmabuf_feedback *feedback,
+                             VkFormat vk_format)
+{
+   if (dmabuf_feedback_scanout_supports_format(feedback, vk_format, false))
+      return 0;
+   if (dmabuf_feedback_scanout_supports_format(feedback, vk_format, true))
+      return 1;
+   return 2;
+}
+
+static void
+dmabuf_feedback_reorder_formats_for_scanout(struct u_vector *formats,
+                                            const struct dmabuf_feedback *feedback)
+{
+   if (!dmabuf_feedback_has_scanout_tranche(feedback))
+      return;
+
+   uint32_t count = u_vector_length(formats);
+   if (count <= 1)
+      return;
+
+   struct u_vector ordered;
+   if (!u_vector_init(&ordered, 8, sizeof(struct wsi_wl_format)))
+      return;
+
+   for (unsigned tier = 0; tier < 3; tier++) {
+      struct wsi_wl_format *f;
+      u_vector_foreach(f, formats) {
+         if (dmabuf_feedback_scanout_tier(feedback, f->vk_format) != tier)
+            continue;
+
+         struct wsi_wl_format *dst = u_vector_add(&ordered);
+         if (!dst) {
+            u_vector_finish(&ordered);
+            return;
+         }
+         *dst = *f;
+      }
+   }
+
+   assert(u_vector_length(&ordered) == count);
+   u_vector_finish(formats);
+   *formats = ordered;
+}
+
+struct wsi_wl_surface_feedback_query {
+   struct wsi_wl_display *display;
+   struct dmabuf_feedback feedback;
+};
+
+static void
+query_dmabuf_feedback_format_table(void *data,
+                                   struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                   int32_t fd, uint32_t size)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   struct dmabuf_feedback *feedback = &query->feedback;
+
+   dmabuf_feedback_format_table_fini(&feedback->format_table);
+   dmabuf_feedback_format_table_init(&feedback->format_table);
+   feedback->format_table.size = size;
+   feedback->format_table.data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+   close(fd);
+}
+
+static void
+query_dmabuf_feedback_main_device(void *data,
+                                  struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                  struct wl_array *device)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   struct dmabuf_feedback *feedback = &query->feedback;
+
+   if (device->size == sizeof(feedback->main_device))
+      memcpy(&feedback->main_device, device->data, sizeof(feedback->main_device));
+}
+
+static void
+query_dmabuf_feedback_tranche_target_device(void *data,
+                                            struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                            struct wl_array *device)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   struct dmabuf_feedback *feedback = &query->feedback;
+
+   if (device->size == sizeof(feedback->pending_tranche.target_device))
+      memcpy(&feedback->pending_tranche.target_device, device->data,
+             sizeof(feedback->pending_tranche.target_device));
+}
+
+static void
+query_dmabuf_feedback_tranche_flags(void *data,
+                                    struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                    uint32_t flags)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   query->feedback.pending_tranche.flags = flags;
+}
+
+static void
+query_dmabuf_feedback_tranche_formats(void *data,
+                                      struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback,
+                                      struct wl_array *indices)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   struct dmabuf_feedback *feedback = &query->feedback;
+   uint16_t *index;
+
+   if (feedback->format_table.data == MAP_FAILED ||
+       feedback->format_table.data == NULL)
+      return;
+
+   const uint32_t max_entries =
+      feedback->format_table.size / sizeof(*feedback->format_table.data);
+
+   wl_array_for_each(index, indices) {
+      if (*index >= max_entries)
+         continue;
+      uint32_t format = feedback->format_table.data[*index].format;
+      uint64_t modifier = feedback->format_table.data[*index].modifier;
+
+      wsi_wl_display_add_drm_format_modifier(query->display,
+                                             &feedback->pending_tranche.formats,
+                                             format, modifier);
+   }
+}
+
+static void
+query_dmabuf_feedback_tranche_done(void *data,
+                                   struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback)
+{
+   struct wsi_wl_surface_feedback_query *query = data;
+   struct dmabuf_feedback *feedback = &query->feedback;
+
+   util_dynarray_append(&feedback->tranches, feedback->pending_tranche);
+   dmabuf_feedback_tranche_init(&feedback->pending_tranche);
+}
+
+static void
+query_dmabuf_feedback_done(void *data,
+                           struct zwp_linux_dmabuf_feedback_v1 *dmabuf_feedback)
+{
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener
+query_dmabuf_feedback_listener = {
+   .format_table = query_dmabuf_feedback_format_table,
+   .main_device = query_dmabuf_feedback_main_device,
+   .tranche_target_device = query_dmabuf_feedback_tranche_target_device,
+   .tranche_flags = query_dmabuf_feedback_tranche_flags,
+   .tranche_formats = query_dmabuf_feedback_tranche_formats,
+   .tranche_done = query_dmabuf_feedback_tranche_done,
+   .done = query_dmabuf_feedback_done,
+};
+
+static void
+wsi_wl_surface_prioritize_scanout_formats(struct wsi_wl_surface *wsi_wl_surface,
+                                          struct wsi_wl_display *display)
+{
+   if (display->sw)
+      return;
+
+   mtx_lock(&wsi_wl_surface->feedback_lock);
+   bool has_surface_feedback = wsi_wl_surface->wl_dmabuf_feedback != NULL;
+   if (has_surface_feedback)
+      dmabuf_feedback_reorder_formats_for_scanout(&display->formats,
+                                                  &wsi_wl_surface->dmabuf_feedback);
+   mtx_unlock(&wsi_wl_surface->feedback_lock);
+
+   if (has_surface_feedback || !wsi_wl_surface->base.surface ||
+       !display->wl_dmabuf ||
+       zwp_linux_dmabuf_v1_get_version(display->wl_dmabuf) <
+          ZWP_LINUX_DMABUF_V1_GET_SURFACE_FEEDBACK_SINCE_VERSION)
+      return;
+
+   struct loader_wayland_surface tmp_surface = { 0 };
+   if (!loader_wayland_wrap_surface(&tmp_surface, wsi_wl_surface->base.surface,
+                                    display->queue))
+      return;
+
+   struct wsi_wl_surface_feedback_query query = {
+      .display = display,
+   };
+   if (dmabuf_feedback_init(&query.feedback) < 0) {
+      loader_wayland_surface_destroy(&tmp_surface);
+      return;
+   }
+
+   struct zwp_linux_dmabuf_feedback_v1 *wl_fb =
+      zwp_linux_dmabuf_v1_get_surface_feedback(display->wl_dmabuf,
+                                               tmp_surface.wrapper);
+   if (wl_fb) {
+      zwp_linux_dmabuf_feedback_v1_add_listener(wl_fb,
+                                                &query_dmabuf_feedback_listener,
+                                                &query);
+      wl_display_roundtrip_queue(display->wl_display, display->queue);
+      zwp_linux_dmabuf_feedback_v1_destroy(wl_fb);
+
+      dmabuf_feedback_filter_v6(display, &query.feedback);
+      dmabuf_feedback_reorder_formats_for_scanout(&display->formats,
+                                                  &query.feedback);
+   }
+
+   dmabuf_feedback_fini(&query.feedback);
+   loader_wayland_surface_destroy(&tmp_surface);
+}
+
 static struct u_vector *
 pick_modifiers_from_surface_dmabuf_feedback(struct wsi_wl_surface *surface,
                                             VkFormat vk_format, bool alpha)
@@ -2770,8 +3064,10 @@ surface_dmabuf_feedback_tranche_formats(void *data,
     * Otherwise, we steal the most recent advertised format table. If we don't have
     * a most recent advertised format table, compositor did something wrong. */
    if (feedback->format_table.data == NULL) {
+      mtx_lock(&wsi_wl_surface->feedback_lock);
       feedback->format_table = wsi_wl_surface->dmabuf_feedback.format_table;
       dmabuf_feedback_format_table_init(&wsi_wl_surface->dmabuf_feedback.format_table);
+      mtx_unlock(&wsi_wl_surface->feedback_lock);
    }
    if (feedback->format_table.data == MAP_FAILED ||
        feedback->format_table.data == NULL)
@@ -2832,12 +3128,14 @@ surface_dmabuf_feedback_done(void *data,
    struct wsi_wl_surface *wsi_wl_surface = data;
    struct wsi_wl_swapchain *chain = wsi_wl_surface->chain;
 
+   mtx_lock(&wsi_wl_surface->feedback_lock);
    dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
    wsi_wl_surface->dmabuf_feedback = wsi_wl_surface->pending_dmabuf_feedback;
    dmabuf_feedback_init(&wsi_wl_surface->pending_dmabuf_feedback);
 
    dmabuf_feedback_filter_v6(wsi_wl_surface->display,
                              &wsi_wl_surface->dmabuf_feedback);
+   mtx_unlock(&wsi_wl_surface->feedback_lock);
 
    if (!chain)
       return;
@@ -2913,6 +3211,42 @@ surface_dmabuf_feedback_done(void *data,
                                                   chain->drm_modifiers))
          wsi_wl_surface->chain->suboptimal = true;
    }
+
+   /* If the compositor now offers a SCANOUT tranche that excludes the
+    * swapchain's format (for example XBGR2101010 on display planes that only
+    * scan out XRGB2101010) while offering its channel-swizzled sibling as a
+    * valid surface format, signal SUBOPTIMAL once so clients that re-query
+    * surface formats can switch to the scanout-capable format. Track the
+    * notified (format, alpha) pair on the surface so a client that keeps
+    * recreating with the same format never loops.
+    */
+   if (chain->vk_format != VK_FORMAT_UNDEFINED) {
+      bool need_alt_scanout = false;
+      if (!dmabuf_feedback_scanout_supports_format(&wsi_wl_surface->dmabuf_feedback,
+                                                   chain->vk_format,
+                                                   chain->alpha)) {
+         VkFormat alt_fmt = wsi_wl_format_scanout_swizzle_sibling(chain->vk_format);
+         if (alt_fmt != VK_FORMAT_UNDEFINED &&
+             dmabuf_feedback_scanout_supports_format(&wsi_wl_surface->dmabuf_feedback,
+                                                     alt_fmt, chain->alpha)) {
+            struct wsi_wl_format *alt_disp_fmt =
+               find_format(&wsi_wl_surface->display->formats, alt_fmt);
+            if (alt_disp_fmt && wsi_wl_format_is_surface_format(alt_disp_fmt))
+               need_alt_scanout = true;
+         }
+      }
+
+      if (need_alt_scanout) {
+         if (wsi_wl_surface->scanout_alt_notified_format != chain->vk_format ||
+             wsi_wl_surface->scanout_alt_notified_alpha != chain->alpha) {
+            wsi_wl_surface->scanout_alt_notified_format = chain->vk_format;
+            wsi_wl_surface->scanout_alt_notified_alpha = chain->alpha;
+            wsi_wl_surface->chain->suboptimal = true;
+         }
+      } else {
+         wsi_wl_surface->scanout_alt_notified_format = VK_FORMAT_UNDEFINED;
+      }
+   }
 }
 
 static const struct zwp_linux_dmabuf_feedback_v1_listener
@@ -2928,26 +3262,31 @@ surface_dmabuf_feedback_listener = {
 
 static VkResult wsi_wl_surface_bind_to_dmabuf_feedback(struct wsi_wl_surface *wsi_wl_surface)
 {
-   wsi_wl_surface->wl_dmabuf_feedback =
+   struct zwp_linux_dmabuf_feedback_v1 *wl_fb =
       zwp_linux_dmabuf_v1_get_surface_feedback(wsi_wl_surface->display->wl_dmabuf,
                                                wsi_wl_surface->wayland_surface.wrapper);
-
-   zwp_linux_dmabuf_feedback_v1_add_listener(wsi_wl_surface->wl_dmabuf_feedback,
-                                             &surface_dmabuf_feedback_listener,
-                                             wsi_wl_surface);
+   if (!wl_fb)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    if (dmabuf_feedback_init(&wsi_wl_surface->dmabuf_feedback) < 0)
       goto fail;
    if (dmabuf_feedback_init(&wsi_wl_surface->pending_dmabuf_feedback) < 0)
       goto fail_pending;
 
+   zwp_linux_dmabuf_feedback_v1_add_listener(wl_fb,
+                                             &surface_dmabuf_feedback_listener,
+                                             wsi_wl_surface);
+
+   mtx_lock(&wsi_wl_surface->feedback_lock);
+   wsi_wl_surface->wl_dmabuf_feedback = wl_fb;
+   mtx_unlock(&wsi_wl_surface->feedback_lock);
+
    return VK_SUCCESS;
 
 fail_pending:
    dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
 fail:
-   zwp_linux_dmabuf_feedback_v1_destroy(wsi_wl_surface->wl_dmabuf_feedback);
-   wsi_wl_surface->wl_dmabuf_feedback = NULL;
+   zwp_linux_dmabuf_feedback_v1_destroy(wl_fb);
    return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
@@ -3022,6 +3361,7 @@ wsi_CreateWaylandSurfaceKHR(VkInstance _instance,
    surface->display = pCreateInfo->display;
    surface->surface = pCreateInfo->surface;
 
+   mtx_init(&wsi_wl_surface->feedback_lock, mtx_plain);
    wsi_wl_surface->instance = instance;
 
    *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);

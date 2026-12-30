@@ -292,7 +292,8 @@ agx3_ioto_uniform_program_body_generate(
 
    core.relocations = workspace.relocations;
    core.relocation_capacity = workspace.relocation_capacity;
-   core.long_ldimm = desc->patchable || desc->long_ldimm;
+   core.long_ldimm = desc->long_ldimm;
+   core.long_ldimm_lo = desc->patchable;
    if (desc->preloaded_base_valid &&
        !agx_ioto_load_core_set_fixed_base(
           &core, desc->preloaded_base_address,
@@ -320,7 +321,7 @@ agx3_ioto_uniform_program_body_generate(
       size_t saved_cache_count = 0;
       size_t saved_cache_capacity = 0;
       bool saved_fixed_base_valid = false;
-      bool saved_long_ldimm = false;
+      bool saved_long_ldimm_lo = false;
       uint32_t saved_rounds = 0;
       if (range_patchable) {
          if (desc->patchable) {
@@ -335,13 +336,13 @@ agx3_ioto_uniform_program_body_generate(
             saved_cache_count = core.cache_count;
             saved_cache_capacity = core.cache_capacity;
             saved_fixed_base_valid = core.fixed_base_valid;
-            saved_long_ldimm = core.long_ldimm;
+            saved_long_ldimm_lo = core.long_ldimm_lo;
             saved_rounds = core.completed_rounds;
             core.cache = range_cache;
             core.cache_count = 0;
             core.cache_capacity = saved_cache_capacity ? 1 : 0;
             core.fixed_base_valid = false;
-            core.long_ldimm = true;
+            core.long_ldimm_lo = true;
          }
       }
       uint32_t dword = 0;
@@ -385,7 +386,7 @@ agx3_ioto_uniform_program_body_generate(
          core.cache = saved_cache;
          core.cache_capacity = saved_cache_capacity;
          core.fixed_base_valid = saved_fixed_base_valid;
-         core.long_ldimm = saved_long_ldimm;
+         core.long_ldimm_lo = saved_long_ldimm_lo;
          if (core.completed_rounds == saved_rounds) {
             core.cache_count = saved_cache_count;
          } else if (core.fixed_base_valid && core.cache_capacity > 0) {

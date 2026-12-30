@@ -200,6 +200,13 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
+   /* The vk_zero_vram option is on. */
+   bool zero_vram;
+   /* vk_zero_vram: a transition of a private color attachment out of
+    * VK_IMAGE_LAYOUT_UNDEFINED is one out of
+    * VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, which writes nothing on Gen10. Not
+    * for g17p_storage_decomp, whose reset keeps the old body. */
+   bool undefined_reads_zero;
    /* Atomic count of live entries for this image in dev_st->mem_binds. */
    uint32_t g17p_storage_mem_bind_count;
    uint32_t g17p_storage_dev_dirty;
@@ -259,6 +266,11 @@ struct hk_image {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+   /* True once hk_sync_note_image_bind() has run for this image. */
+   bool va_bind_checked;
+   /* True if this image was already aliased or ineligible during its own
+    * hk_sync_note_image_bind() (immutable after bind, race-free to read). */
+   bool bound_va_aliased;
    uint8_t has_va_alias;
    uint8_t has_buf_va_alias;
 };
@@ -656,3 +668,5 @@ void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);
 enum pipe_format hk_canonical_copy_format_pipe(enum pipe_format fmt);
+bool hk_image_is_wsi_private_swapchain(const struct hk_image *image,
+                                       const VkImageCreateInfo *pCreateInfo);

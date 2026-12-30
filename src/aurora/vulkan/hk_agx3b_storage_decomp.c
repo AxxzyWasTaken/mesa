@@ -2638,6 +2638,9 @@ emit_layout_entry(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
       if (cs && agx_chip_uses_attachment_hints(dev->dev.chip))
          hk_drm_attachment_set_add(&cs->compute_attachments, base,
                                    layout->size_B);
+      const uint64_t hi =
+         base <= UINT64_MAX - layout->size_B ? base + layout->size_B : UINT64_MAX;
+      hk_cclear_note_va_non_att_use(cmd, cs, base, hi);
       if (reset_only)
          p_atomic_inc(&dev->g17p_storage_decomp.stats.resets);
       else

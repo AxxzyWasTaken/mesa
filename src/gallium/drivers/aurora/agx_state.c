@@ -1972,13 +1972,16 @@ agx_g17g_fb_mrt_resident(const struct agx_device *dev,
  * again (agx_g17g_split_mrt, agx_g17g_layered_draw, agx_g17g_layered_clear).
  * Each of those binds ends a Z/S merge, after which the passes and the draws
  * that follow would write colour the application never bound. These are the
- * conditions under which agx_draw_vbo() and agx_clear() take those paths. */
+ * conditions under which agx_draw_vbo() and agx_clear() take those paths.
+ * agx_clear() does the same on every chip if depth/stencil has fewer layers than
+ * the colours (agx_clear_zs_apart). */
 static bool
 agx_fb_drawn_in_passes(const struct agx_device *dev,
                        const struct pipe_framebuffer_state *fb)
 {
-   return agx_chip_g17_m5(dev->chip) &&
-          (fb->nr_cbufs > 1 || util_framebuffer_get_num_layers(fb) > 1);
+   return agx_fb_zs_has_fewer_layers(fb) ||
+          (agx_chip_g17_m5(dev->chip) &&
+           (fb->nr_cbufs > 1 || util_framebuffer_get_num_layers(fb) > 1));
 }
 
 /* If the app binds a framebuffer with only a depth/stencil surface, and an
@@ -3409,11 +3412,10 @@ static void
 agx_epilog_tile_partitions(const struct agx_fs_epilog_key *epilog,
                            unsigned nr_samples, struct agx_shader_key *key)
 {
+   struct agx_fs_epilog_key layout_key = *epilog;
+   layout_key.nr_samples = nr_samples;
    const struct agx_tilebuffer_layout tib =
-      agx_build_tilebuffer_layout_with_limits(
-         epilog->rt_formats, ARRAY_SIZE(epilog->rt_formats), nr_samples, true,
-         epilog->max_sample_size_B, epilog->max_bytes_per_tile,
-         epilog->max_samples_per_tile);
+      agx_fs_epilog_tilebuffer_layout(&layout_key);
 
    BITSET_ZERO(key->g17p_tile_partitions);
    for (unsigned rt = 0; rt < ARRAY_SIZE(epilog->rt_formats); ++rt) {
@@ -3422,6 +3424,23 @@ agx_epilog_tile_partitions(const struct agx_fs_epilog_key *epilog,
    }
    if (BITSET_COUNT(key->g17p_tile_partitions) < 2)
       BITSET_ZERO(key->g17p_tile_partitions);
+}
+
+static bool
+agx_nir_has_local_pixel_load(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_local_pixel_agx)
+               return true;
+         }
+      }
+   }
+
+   return false;
 }
 
 /* Keep a fragment main's NIR and backend key as its backend compile takes
@@ -3677,15 +3696,28 @@ agx_compile_nir_tile(struct agx_device *dev, nir_shader *nir,
    /* A native AGX3 fragment main that a colour epilog follows may later be
     * compiled together with it (agx_compile_inline_blend_fs()), so keep it as
     * the backend takes it. On M5 only an untextured main without side effects
-    * can qualify (agx_m5_uniform_blend_main()). A main that runs per sample or
-    * reads the tile itself always keeps its split epilog. */
-   if (((agx_chip_native_agx3(dev->chip) &&
-         agx_dev_native_graphics_preamble(dev)) ||
-        (agx_chip_g17_m5(dev->chip) && agx_m5_uniform_blend_main(nir))) &&
-       stage == MESA_SHADER_FRAGMENT &&
-       nir->info.stage == MESA_SHADER_FRAGMENT && !terminal && !secondary &&
-       !internal_kernel && !nir->info.internal &&
-       !nir->info.fs.uses_sample_shading && !nir->info.fs.uses_fbfetch_output)
+    * qualifies for inline blending (agx_m5_uniform_blend_main()). A main that
+    * reads resident tile memory (GL_EXT_shader_framebuffer_fetch) also keeps
+    * its NIR on AGX3 so it can compile monolithically under the local-read
+    * pixel protocol, which orders every loaded and stored tile partition's
+    * pixel classes instead of letting a split main wait on pair 0 alone. */
+   const bool local_read_inline =
+      agx_chip_local_read_tilebuffer(dev->chip) &&
+      stage == MESA_SHADER_FRAGMENT &&
+      nir->info.stage == MESA_SHADER_FRAGMENT && !terminal && !secondary &&
+      !internal_kernel && !nir->info.internal &&
+      !nir->info.fs.uses_sample_shading &&
+      nir->info.fs.uses_fbfetch_output &&
+      (!agx_chip_is_agx3d(dev->chip) || MAX2(nr_samples, 1) == 1) &&
+      agx_nir_has_local_pixel_load(nir);
+   if (local_read_inline ||
+       (((agx_chip_native_agx3(dev->chip) &&
+          agx_dev_native_graphics_preamble(dev)) ||
+         (agx_chip_g17_m5(dev->chip) && agx_m5_uniform_blend_main(nir))) &&
+        stage == MESA_SHADER_FRAGMENT &&
+        nir->info.stage == MESA_SHADER_FRAGMENT && !terminal && !secondary &&
+        !internal_kernel && !nir->info.internal &&
+        !nir->info.fs.uses_sample_shading && !nir->info.fs.uses_fbfetch_output))
       agx_keep_inline_blend_nir(compiled, nir, &key);
 
    /* G17P vertex, fragment and compute constant programs, mirroring Borealis:
@@ -7057,15 +7089,25 @@ agx_inline_blend_epilog_admitted(nir_shader *epilog)
 static bool
 agx_inline_blend_fs_launchable(enum agx_chip chip,
                                const struct agx_compiled_shader *main,
-                               const struct agx_shader_part *part)
+                               const struct agx_shader_part *part,
+                               bool local_read)
 {
    const struct agx_shader_info *a = &main->b.info, *m = &part->info;
 
-   /* An M5 program launches only with its constant program, untextured
-    * (agx_build_native_g17g_graphics_program()), and in the one pixel
-    * transaction its compile proved (m5_uniform_blend), as Borealis's
+   /* A monolithic local-read program (agx3_local_read) must prove its pixel
+    * transaction entry and colour-class set, matching Borealis's
+    * hk_g17p_local_read_part_refusal(). */
+   if (local_read &&
+       (!m->agx3_colour_link.entry_emitted ||
+        m->agx3_colour_link.colour_classes == 0 ||
+        m->agx3_colour_link.rt_query_write_acquired))
+      return false;
+
+   /* An M5 inline-blend program launches only with its constant program,
+    * untextured (agx_build_native_g17g_graphics_program()), and in the one
+    * pixel transaction its compile proved (m5_uniform_blend), as Borealis's
     * (hk_uniform_blend_part()). */
-   if (agx_chip_g17_m5(chip) &&
+   if (agx_chip_g17_m5(chip) && !local_read &&
        (!agx_g17p_fs_cprog_qualified(m) || a->texture_state_count ||
         a->sampler_state_count || a->uses_sampler_heap ||
         !m->agx3_colour_link.entry_emitted ||
@@ -7086,14 +7128,17 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
         (m->agx3_preamble_tps_inputs &&
          m->preamble_scratch_size < m->agx3_preamble_inputs.storage_bytes)))
       return false;
-   if (m->rodata.size_16 != a->rodata.size_16 ||
-       (m->rodata.size_16 && ((m->rodata.base_uniform & 1) ||
-                              !agx_g17p_fs_rodata_qualified(m))))
+   if ((!local_read && m->rodata.size_16 != a->rodata.size_16) ||
+       (m->rodata.size_16 &&
+        ((m->rodata.base_uniform & 1) || (m->rodata.size_16 & 1) ||
+         (agx_chip_native_agx3(chip) && !agx_g17p_fs_rodata_qualified(m)))))
       return false;
 
-   /* A program that spills where the main does not runs slower than the
-    * split link. */
-   if (m->scratch_size > a->scratch_size)
+   /* An inline-blend program that spills where the main does not runs slower
+    * than the split link. For local-read, keep the monolithic program for
+    * correctness unless G18G would introduce scratch where the main had none. */
+   if ((!local_read || agx_chip_is_agx3d(chip)) &&
+       m->scratch_size > a->scratch_size)
       return false;
 
    return m->texture_state_count == a->texture_state_count &&
@@ -7107,7 +7152,8 @@ agx_inline_blend_fs_launchable(enum agx_chip chip,
           m->needs_quad_derivatives == a->needs_quad_derivatives &&
           m->depth_layout == a->depth_layout &&
           !memcmp(&m->varyings.fs, &a->varyings.fs, sizeof(m->varyings.fs)) &&
-          (agx_chip_g17_m5(chip) || agx3_fragment_pixel_protocol_proven(part));
+          (local_read || agx_chip_g17_m5(chip) ||
+           agx3_fragment_pixel_protocol_proven(part));
 }
 
 /*
@@ -7147,13 +7193,20 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * hk_g17p_inline_epilog_part()): single-sample, uniform colour.
     */
    const bool m5 = agx_chip_g17_m5(dev->chip);
-   if (!((agx_chip_native_agx3(dev->chip) &&
+   const bool local_read =
+      agx_chip_local_read_tilebuffer(dev->chip) &&
+      main->so && main->so->info.uses_fbfetch &&
+      (!agx_chip_is_agx3d(dev->chip) || MAX2(ekey->nr_samples, 1) == 1);
+   if (!(local_read ||
+         (agx_chip_native_agx3(dev->chip) &&
           agx_dev_native_graphics_preamble(dev)) ||
          (m5 && MAX2(ekey->nr_samples, 1) == 1)) ||
        !main->inline_blend_nir ||
-       main->failed || main->g17g_samples_unrolled ||
-       (main->so && main->so->info.writes_memory) ||
-       key->nr_samples_shaded || ekey->link.sample_shading ||
+       main->failed ||
+       (!local_read && (main->g17g_samples_unrolled ||
+                        (main->so && main->so->info.writes_memory) ||
+                        ekey->link.sample_shading)) ||
+       key->nr_samples_shaded ||
        ekey->native_spills || ekey->link.rt_spill_base ||
        MAX2(ekey->nr_samples, 1) !=
           MAX2(main->inline_blend_key.fs.nr_samples, 1) ||
@@ -7169,7 +7222,8 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    blob_reader_init(&reader, main->inline_blend_nir,
                     main->inline_blend_nir_size);
    nir_shader *nir = nir_deserialize(mem, &agx_nir_options, &reader);
-   if (!nir || reader.overrun || (m5 && !agx_fs_exports_uniform(nir)))
+   if (!nir || reader.overrun ||
+       (m5 && !local_read && !agx_fs_exports_uniform(nir)))
       goto out;
 
    /* The epilog exactly as the split link builds and compiles it
@@ -7180,9 +7234,11 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    nir_builder eb = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "AGX inline blend epilog");
    ralloc_steal(mem, eb.shader);
-   build_g17p_fs_epilog(&eb, &inline_ekey);
+   const meta_shader_builder_t epilog_builder =
+      agx_chip_is_agx3d(dev->chip) ? agx_nir_fs_epilog : build_g17p_fs_epilog;
+   epilog_builder(&eb, &inline_ekey);
    const unsigned samples = agx_prepare_meta_nir(
-      dev, eb.shader, build_g17p_fs_epilog, &inline_ekey, false,
+      dev, eb.shader, epilog_builder, &inline_ekey, false,
       inline_ekey.nr_samples);
    NIR_PASS(_, eb.shader, agx_nir_lower_interpolation,
             agx_chip_uses_indexed_sampler_path(dev->chip));
@@ -7200,9 +7256,11 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
     * tile partitions. */
    struct agx_shader_key bkey = main->inline_blend_key;
    bkey.no_stop = false;
-   bkey.fs.generated_blend = !main->b.info.reads_tib;
+   bkey.fs.generated_blend = !local_read && !main->b.info.reads_tib;
    agx_epilog_tile_partitions(ekey, samples, &bkey);
-   if (m5) {
+   if (local_read) {
+      bkey.agx3_local_read = true;
+   } else if (m5) {
       /* The M5 main compiles without a preamble: this program forms its own
        * constant program, and its pixel transaction must be proven. */
       bkey.no_preamble = false;
@@ -7214,15 +7272,34 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
    if (!fs)
       goto out;
 
-   if (!agx_compile_shader_nir(nir, &bkey, &fs->b) ||
-       !fs->b.info.binary_size ||
-       !agx_inline_blend_fs_launchable(dev->chip, main, &fs->b))
+   bool compiled = false;
+   const bool retry_no_preamble = local_read && !bkey.no_preamble;
+   nir_shader *fallback_nir =
+      retry_no_preamble ? nir_shader_clone(mem, nir) : NULL;
+   if (agx_compile_shader_nir(nir, &bkey, &fs->b) &&
+       fs->b.info.binary_size &&
+       agx_inline_blend_fs_launchable(dev->chip, main, &fs->b, local_read)) {
+      compiled = true;
+   } else if (fallback_nir) {
+      free(fs->b.binary);
+      memset(&fs->b, 0, sizeof(fs->b));
+      bkey.no_preamble = true;
+      bkey.g17p_native_uniforms = false;
+      bkey.promote_constants = false;
+      compiled =
+         agx_compile_shader_nir(fallback_nir, &bkey, &fs->b) &&
+         fs->b.info.binary_size &&
+         agx_inline_blend_fs_launchable(dev->chip, main, &fs->b, local_read);
+   }
+   if (!compiled)
       goto fail;
 
    fs->so = main->so;
    fs->stage = main->stage;
    fs->g17p_texture_resources = main->g17p_texture_resources;
+   fs->g17p_storage_write = main->g17p_storage_write;
    fs->g17p_custom_border_emulation = main->g17p_custom_border_emulation;
+   fs->g17g_samples_unrolled = main->g17g_samples_unrolled;
    fs->push_range_count = main->push_range_count;
    memcpy(fs->push, main->push, sizeof(fs->push[0]) * main->push_range_count);
    fs->stage_uniforms_upload_size = main->stage_uniforms_upload_size;
@@ -9635,11 +9712,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
             tex->base.swizzle_g == PIPE_SWIZZLE_Y &&
             tex->base.swizzle_b == PIPE_SWIZZLE_Z &&
             tex->base.swizzle_a == PIPE_SWIZZLE_W;
-         const uint32_t rgb32 = is_rgb32    ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                                : is_rgba32 ? AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
-                                : is_r32    ? AGX_G17P_BUFFER_TEXTURE_RAW_R32
-                                : is_rg32   ? AGX_G17P_BUFFER_TEXTURE_RAW_RG32
-                                            : AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+         const bool is_float = util_format_is_float(tex->format);
+         const uint32_t rgb32 =
+            is_rgb32    ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
+            : is_rgba32 ? AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
+            : is_r32    ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_R32)
+            : is_rg32   ? (is_float ? AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT
+                                    : AGX_G17P_BUFFER_TEXTURE_RAW_RG32)
+                        : AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
          memcpy(entry, &tex->desc, descriptor_size);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_SIZE_OFFSET, &elements, 4);
          memcpy(entry + AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, &address, 8);
@@ -16196,6 +16278,10 @@ agx_try_absorb_whole_clear_batch(struct agx_batch *batch, struct agx_batch *w)
           util_framebuffer_get_num_samples(&batch->key))
       return 0;
 
+   /* The render of batch may not have all layers that w clears (agx_cmdbuf). */
+   if (agx_fb_zs_has_fewer_layers(&batch->key))
+      return 0;
+
    /* Refuse absorption if w bound any uncleared attachment or owns any BO in
     * ctx->writers that batch will not immediately reclaim via agx_batch_writes().
     * Otherwise discarding w would clear ctx->writers[bo] to NULL and hide a
@@ -16693,7 +16779,11 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
    const struct agx_cf_binding *color = NULL;
    bool cf_flat = false, cf_interp = false, cf_persp = false, cf_linear = false;
    unsigned point_coords = 0;
-   if (cf && cf->nr_bindings >= 1 && cf->nr_bindings <= 16) {
+
+   /* Sixteen smooth vec4s use all the advertised varying vectors and
+    * need a seventeenth coefficient binding for position W. */
+   if (cf && cf->nr_bindings >= 1 &&
+       cf->nr_bindings <= AGX_PPP_HAL300_MAX_CF_BINDINGS) {
       for (unsigned i = 0; i < cf->nr_bindings; ++i) {
          if (cf->bindings[i].slot == VARYING_SLOT_POS)
             continue;
@@ -16781,9 +16871,8 @@ agx_encode_native_g17g_state(struct agx_batch *batch, uint8_t *out)
        * linker interpolates convergent inputs, a GS's uniform mat3, as
        * noperspective). */
       color_varying &= coefficient_count == cf->nr_cf &&
-         (color->perspective ? (cf->nr_bindings >= 2 &&
-                               cf->bindings[0].slot == VARYING_SLOT_POS)
-                             : cf->nr_bindings <= 16);
+         (!color->perspective || (cf->nr_bindings >= 2 &&
+                                  cf->bindings[0].slot == VARYING_SLOT_POS));
       /* Record 3's word total follows 4 + components past eight (Apple's
        * stream, ten components); alacritty's text shader has a position
        * binding and three smooth ones, 4 + 4 + 2 components. */
@@ -21447,7 +21536,14 @@ agx_batch_note_draw_prims(struct agx_batch *batch,
    if (batch->prims_unknown)
       return;
 
-   if (info->primitive_restart ||
+   /* Restart indices can only reduce the number of complete triangle
+    * lists. Bound the count without reading the index buffer. Leave other
+    * topologies and counts outside the small direct-draw case conservative.
+    */
+   if ((info->primitive_restart &&
+        (info->mode != MESA_PRIM_TRIANGLES || !info->index_size ||
+         draw->count < 3 ||
+         draw->count > 3 * AGX_NO_OVERFLOW_PRIMITIVES + 2)) ||
        info->instance_count > AGX_NO_OVERFLOW_PRIMITIVES) {
       batch->prims_unknown = true;
       return;

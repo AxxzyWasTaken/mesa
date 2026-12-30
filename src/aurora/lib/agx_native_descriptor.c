@@ -503,7 +503,7 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
       array_multisample;
    const bool interchange = legacy->layout == AGX_LAYOUT_INTERCHANGE;
    /* The extension of a linear image holds its layer count and stride. */
-   const bool linear_array = gen9 && array && legacy->extended &&
+   const bool linear_array = (gen9 || gen10) && array && legacy->extended &&
                              legacy->layout == AGX_LAYOUT_LINEAR;
    const bool compressed_gen9 =
       legacy->compressed && gen9 &&

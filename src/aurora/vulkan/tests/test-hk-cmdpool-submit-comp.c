@@ -241,6 +241,8 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
          list_inithead(&pool->free_spans[t][b]);
    }
+   for (unsigned b = 0; b < HK_CMD_LARGE_BUCKETS; ++b)
+      list_inithead(&pool->free_large_bos[b]);
    list_inithead(&pool->free_ioto_spans);
    list_inithead(&pool->free_vdm_spans);
    list_inithead(&pool->free_cs);

@@ -8,14 +8,81 @@
 #define AGX_PPP_HAL300_GRAPHICS_RECORDS 9u
 #define AGX_PPP_HAL300_GRAPHICS_BYTES 172u
 
+/* Seven-bit CF binding count in the fragment shader record (cmdbuf.xml). */
+#define AGX_PPP_HAL300_MAX_CF_BINDINGS 127u
+
+/* Fields are ordered by descending alignment with an explicit tail _pad so
+ * there are zero unnamed padding holes: hk_m5_ppp_pack_memo and
+ * cs->m5_ppp_emitted hash and compare this struct as raw bytes. */
 struct agx_ppp_hal300_graphics_fields {
    uint64_t fragment_program;
    uint64_t varying_table;
-   unsigned cf_binding_count;
 
+   unsigned cf_binding_count;
    uint32_t fragment_ti_spill_B;
    uint32_t fragment_ti_staging_B;
    unsigned cull_mode;
+   /* What is drawn of a triangle: 0 all of it, 1 its edges, 2 its corners */
+   unsigned polygon_mode;
+   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. The
+    * corners of triangles (polygon_mode 2) are this big too. */
+   unsigned line_width;
+   /* ISP pass type: 0 opaque, 1 translucent, 2 punch through, and on G18G
+    * 3 translucent punch through. Binding the fragment program sets all
+    * three pass bits in the primary ISP word, and the secondary ISP word
+    * keeps them unchanged. */
+   unsigned fragment_pass;
+   /* Native conservative-depth mode after early-test/side-effect policy. */
+   unsigned fragment_depth_mode;
+   unsigned clip_distance_words;
+
+   enum agx_ppp_hal300_object_type {
+      AGX_PPP_HAL300_TRIANGLES = 0,
+      AGX_PPP_HAL300_POINTS = 1,
+      AGX_PPP_HAL300_LINES = 2,
+      /* Point sprite with UV=10 (lower-left origin, object type 2): OpenGL
+       * offscreen FBOs and GL_POINT_SPRITE_COORD_ORIGIN == GL_LOWER_LEFT. */
+      AGX_PPP_HAL300_POINTS_LOWER_LEFT = 3,
+   } object_type;
+
+   unsigned vertex_varying_components;
+   unsigned fragment_varying_components;
+
+   enum agx_ppp_hal300_interpolation {
+      AGX_PPP_HAL300_SMOOTH = 0,
+      AGX_PPP_HAL300_FLAT = 1,
+      AGX_PPP_HAL300_LINEAR = 2,
+   } interpolation;
+
+   uint32_t front_stencil;
+   uint32_t back_stencil;
+   unsigned cf_register_count;
+   uint32_t varying_counts_32;
+   uint32_t varying_counts_16;
+   uint32_t output_select;
+   uint32_t uvs_words;
+
+   /* G18G only (the G17G-family parts use visibility_mode/index below):
+    * Metal's setVisibilityResultMode:offset: on G18 writes mode 0/2/3 into
+    * primary ISP bits 14..15 and the 15-bit query slot into the primary
+    * record's last word, bits 17..31. Slot units are uint64_t results; the
+    * largest query offset is 0x3fff8. Each draw carries both fields as set.
+    * Zero defaults preserve the non-query path.
+    */
+   unsigned occlusion_query_mode;
+   unsigned occlusion_query_index;
+
+   /* Cull word bits 7..8 hold the provoking vertex selector plus one: 0 first,
+    * 2 last (the J873 captures carry 0x480 for first and 0x580 for last, gears
+    * 0x10582). */
+   unsigned flat_shading_vertex;
+
+   /* Zero retains the single-viewport default for standalone builders. */
+   unsigned viewport_count;
+
+   /* Visibility (occlusion) result: 64-bit slot index in the render's result
+    * buffer (paired with visibility_mode below). */
+   uint16_t visibility_index;
 
    /* On G18, primary ISP control bit 16 is set when the draw uses the
     * separately bound scissor buffer. */
@@ -24,13 +91,7 @@ struct agx_ppp_hal300_graphics_fields {
     * record itself is separately bound by the depth-bias/scissor block. */
    bool depth_bias_enable;
    bool depth_clip_disable;
-   /* What is drawn of a triangle: 0 all of it, 1 its edges, 2 its corners */
-   unsigned polygon_mode;
    bool primitive_msaa;
-   /* Encoded 4:4 fixed-point line width, with the hardware off-by-one. The
-    * corners of triangles (polygon_mode 2) are this big too. */
-   unsigned line_width;
-
    bool no_color_attachment;
    bool no_color_writes;
    /*
@@ -48,34 +109,14 @@ struct agx_ppp_hal300_graphics_fields {
     * neither placement.
     */
    bool fragment_writes_nothing;
-
-   /* ISP pass type: 0 opaque, 1 translucent, 2 punch through, and on G18G
-    * 3 translucent punch through. Binding the fragment program sets all
-    * three pass bits in the primary ISP word, and the secondary ISP word
-    * keeps them unchanged. */
-   unsigned fragment_pass;
    bool disable_tri_merging;
-
    bool fragment_writes_depth;
-   /* Native conservative-depth mode after early-test/side-effect policy. */
-   unsigned fragment_depth_mode;
    bool fragment_reads_depth;
    /* 1/W uses the existing position coefficient, with no user UVS word. */
    bool fragment_reads_reciprocal_w;
    bool front_face_ccw;
    bool point_size_output;
    bool layer_output;
-
-   unsigned clip_distance_words;
-
-   enum agx_ppp_hal300_object_type {
-      AGX_PPP_HAL300_TRIANGLES = 0,
-      AGX_PPP_HAL300_POINTS = 1,
-      AGX_PPP_HAL300_LINES = 2,
-      /* Point sprite with UV=10 (lower-left origin, object type 2): OpenGL
-       * offscreen FBOs and GL_POINT_SPRITE_COORD_ORIGIN == GL_LOWER_LEFT. */
-      AGX_PPP_HAL300_POINTS_LOWER_LEFT = 3,
-   } object_type;
 
    /* G18G's J873 "lines" render (sessions 20260925-a/b) against its colour
     * render in the same session moves exactly the words points move, except
@@ -89,15 +130,6 @@ struct agx_ppp_hal300_graphics_fields {
     * the edges or the corners are drawn (polygon_mode). */
    bool line_width_valid;
 
-   unsigned vertex_varying_components;
-   unsigned fragment_varying_components;
-
-   enum agx_ppp_hal300_interpolation {
-      AGX_PPP_HAL300_SMOOTH = 0,
-      AGX_PPP_HAL300_FLAT = 1,
-      AGX_PPP_HAL300_LINEAR = 2,
-   } interpolation;
-
    /* G18 requires 0xc0000 in the primary ISP control whenever stencil is
     * active, even with depth testing enabled. Setting the stencil reference
     * value, for both faces or for each face separately, replaces exactly
@@ -106,11 +138,8 @@ struct agx_ppp_hal300_graphics_fields {
    uint8_t depth_compare;
    bool depth_write;
    bool stencil_active;
-
    uint8_t front_stencil_reference;
    uint8_t back_stencil_reference;
-   uint32_t front_stencil;
-   uint32_t back_stencil;
 
    /*
     * GL_RASTERIZER_DISCARD, as Metal's rasterizationEnabled = NO with a
@@ -124,7 +153,6 @@ struct agx_ppp_hal300_graphics_fields {
    /* FRAGMENT_CONTROL bit 21 of the linked fragment: no part writes the
     * tile, so the fragment must not take the visibility tag. */
    bool tag_write_disable;
-
    /* Checked all-f32 shared VIT/UVS layout, including mixed interpolation.
     *
     * G18G general varyings: R1, R2 and R4 take the linker's words unchanged.
@@ -134,38 +162,13 @@ struct agx_ppp_hal300_graphics_fields {
     * vertex/fragment_varying_components, interpolation, point_size_output and
     * clip_distance_words are ignored. */
    bool general_varyings;
-   unsigned cf_register_count;
-   uint32_t varying_counts_32;
-   uint32_t varying_counts_16;
-   uint32_t output_select;
-   uint32_t uvs_words;
-
    /* Cull-2 bit 12: the fragment shader reads a hardware primitive ID
     * (a type-7 iteration in the fragment program sets it). */
    bool needs_primitive_id;
-
    /* Visibility (occlusion) result: AGX_VISIBILITY_MODE_* (0, 2 counting, 3
-    * boolean) and the 64-bit slot index in the render's result buffer. */
+    * boolean). */
    uint8_t visibility_mode;
-   uint16_t visibility_index;
-
-   /* G18G only (the G17G-family parts use visibility_mode/index above):
-    * Metal's setVisibilityResultMode:offset: on G18 writes mode 0/2/3 into
-    * primary ISP bits 14..15 and the 15-bit query slot into the primary
-    * record's last word, bits 17..31. Slot units are uint64_t results; the
-    * largest query offset is 0x3fff8. Each draw carries both fields as set.
-    * Zero defaults preserve the non-query path.
-    */
-   unsigned occlusion_query_mode;
-   unsigned occlusion_query_index;
-
-   /* Cull word bits 7..8 hold the provoking vertex selector plus one: 0 first,
-    * 2 last (the J873 captures carry 0x480 for first and 0x580 for last, gears
-    * 0x10582). */
-   unsigned flat_shading_vertex;
-
-   /* Zero retains the single-viewport default for standalone builders. */
-   unsigned viewport_count;
+   uint8_t _pad[4];
 };
 
 #define AGX_PPP_HAL300_STENCIL_KEEP_ALWAYS UINT32_C(0x0e000000)

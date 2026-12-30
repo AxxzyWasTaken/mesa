@@ -982,6 +982,45 @@ check_draw_elision(void)
          pctx->flush(pctx, NULL, 0);
       }
 
+      /* A restart marker can only reduce the number of triangles. Track the
+       * upper bound across instances and draws, even when restart is enabled.
+       */
+      {
+         const uint16_t idx[] = {0, 1, 2, 0xffff, 0, 2, 3};
+         struct pipe_resource *ibo = pipe_buffer_create(
+            screen, PIPE_BIND_INDEX_BUFFER, PIPE_USAGE_IMMUTABLE, sizeof(idx));
+         CHECK(ibo);
+         pipe_buffer_write(pctx, ibo, 0, sizeof(idx), idx);
+
+         struct pipe_draw_info info = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .index_size = 2,
+            .primitive_restart = true,
+            .restart_index = 0xffff,
+            .index.resource = ibo,
+            .instance_count = AGX_NO_OVERFLOW_PRIMITIVES / 2,
+         };
+         struct pipe_draw_start_count_bias d = {.count = ARRAY_SIZE(idx)};
+         pctx->draw_vbo(pctx, &info, 0, NULL, &d, 1);
+         struct agx_batch *batch = agx_get_batch(agx_context(pctx));
+         CHECK(!batch->prims_unknown);
+         CHECK(batch->known_prims == AGX_NO_OVERFLOW_PRIMITIVES);
+
+         info.instance_count = 1;
+         d.count = 3;
+         pctx->draw_vbo(pctx, &info, 0, NULL, &d, 1);
+         CHECK(agx_get_batch(agx_context(pctx)) == batch);
+         CHECK(batch->known_prims > AGX_NO_OVERFLOW_PRIMITIVES);
+         pctx->flush(pctx, NULL, 0);
+
+         info.mode = MESA_PRIM_TRIANGLE_STRIP;
+         d.count = ARRAY_SIZE(idx);
+         pctx->draw_vbo(pctx, &info, 0, NULL, &d, 1);
+         CHECK(agx_get_batch(agx_context(pctx))->prims_unknown);
+         pctx->flush(pctx, NULL, 0);
+         pipe_resource_reference(&ibo, NULL);
+      }
+
       /* Negative: partial VBO quad keeps COLOR0 reload. */
       const float half_mvp[16] = {
           1.0f,  0.0f,  0.0f, 0.0f,

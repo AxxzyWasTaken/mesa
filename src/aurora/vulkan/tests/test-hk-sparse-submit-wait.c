@@ -11,6 +11,8 @@
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "vk_alloc.h"
 #include "vk_sync.h"
@@ -24,6 +26,7 @@
    } while (0)
 
 static int entered, complete, expire, binds;
+static int bind_entered, bind_release, bind_fail_errno;
 static bool wait_error;
 
 static int timeline_wait_calls;
@@ -374,6 +377,191 @@ run_shared_lock_case(enum agx_chip chip, unsigned case_id)
    free(hk_dev);
 }
 
+static int
+bo_bind_blocking(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
+                 uint32_t count)
+{
+   CHECK(count == 2);
+   set(&bind_entered);
+   await(&bind_release);
+   if (bind_fail_errno) {
+      errno = bind_fail_errno;
+      return -1;
+   }
+   p_atomic_inc(&binds);
+   return 0;
+}
+
+struct bind_lock_fixture {
+   struct hk_device *dev;
+   struct hk_queue *real;
+   struct vk_queue_submit submit;
+   VkResult result;
+   bool inputs_waited;
+   bool bound_done;
+   bool sstt_updated;
+};
+
+static int
+bind_under_backing_lock(void *data)
+{
+   struct bind_lock_fixture *f = data;
+   /* Match vk_queue_submit_final(): hold real_queue->lock across driver_submit. */
+   simple_mtx_lock(&f->real->vk.lock);
+   f->result = hk_queue_bind_sparse_for_submit(
+      f->dev, f->real, &f->submit, &f->inputs_waited, &f->bound_done,
+      &f->sstt_updated);
+   simple_mtx_assert_locked(&f->real->vk.lock);
+   simple_mtx_unlock(&f->real->vk.lock);
+   return 0;
+}
+
+/* Verify that hk_queue_bind_sparse_for_submit() releases real_queue->lock
+ * across BOTH the input completion wait and the synchronous VM_BIND ioctl
+ * batch when distinct logical queues share a backing kernel queue, while
+ * preserving serialization for internally_synchronized / AGX_DBG_1QUEUE. */
+static void
+run_shared_bind_lock_case(enum agx_chip chip, unsigned case_id)
+{
+   struct hk_instance *inst = calloc(1, sizeof(*inst));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *hk_dev = calloc(1, sizeof(*hk_dev));
+   struct hk_queue *real = calloc(1, sizeof(*real));
+   struct hk_queue *alias = calloc(1, sizeof(*alias));
+   CHECK(inst && pdev && hk_dev && real && alias);
+   inst->vk.base.client_visible = true;
+   list_inithead(&inst->vk.debug_utils.callbacks);
+   list_inithead(&inst->vk.debug_report.callbacks);
+   pdev->vk.instance = &inst->vk;
+   struct vk_device *dev = &hk_dev->vk;
+   dev->physical = &pdev->vk;
+   vk_object_base_init(dev, &dev->base, VK_OBJECT_TYPE_DEVICE);
+   dev->alloc = *vk_default_allocator();
+   dev->submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   dev->timeline_mode = VK_DEVICE_TIMELINE_MODE_NATIVE;
+   dev->_lost.reported = true;
+   CHECK(vk_device_queue_list_init(dev) == VK_SUCCESS);
+   hk_dev->dev.chip = chip;
+   hk_dev->dev.ops.bo_bind = bo_bind_blocking;
+   hk_dev->dev.sparse_ro_offset = 1ull << 38;
+   if (case_id == 4)
+      hk_dev->dev.debug = AGX_DBG_1QUEUE;
+
+   const VkDeviceQueueCreateInfo real_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .flags = case_id == 3
+                  ? VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR
+                  : 0,
+      .queueFamilyIndex = 1,
+      .queueCount = 2,
+   };
+   const VkDeviceQueueCreateInfo alias_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .flags = real_ci.flags,
+      .queueFamilyIndex = 1,
+      .queueCount = 2,
+   };
+   CHECK(vk_queue_init(&real->vk, dev, &real_ci, 0) == VK_SUCCESS);
+   CHECK(vk_queue_init(&alias->vk, dev, &alias_ci, 1) == VK_SUCCESS);
+   vk_queue_set_emulated(&alias->vk, &real->vk);
+
+   struct agx_va va = {.addr = 0x10000};
+   struct hk_buffer buffer = {.va = &va};
+   struct agx_bo bo = {.uapi_handle = 42};
+   struct hk_device_memory memory = {.bo = &bo};
+   simple_mtx_init(&memory.shader_reach.lock, mtx_plain);
+   vk_object_base_init(dev, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
+   vk_object_base_init(dev, &memory.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   VkSparseMemoryBind bind = {
+      .size = 0x4000,
+      .memory = hk_device_memory_to_handle(&memory),
+   };
+   VkSparseBufferMemoryBindInfo info = {
+      .buffer = hk_buffer_to_handle(&buffer),
+      .bindCount = 1,
+      .pBinds = &bind,
+   };
+
+   struct vk_sync sync;
+   CHECK(vk_sync_init(dev, &sync, &sync_type, VK_SYNC_IS_TIMELINE, 0) ==
+         VK_SUCCESS);
+   struct vk_sync_wait wait = {.sync = &sync, .wait_value = 7};
+   const bool with_wait = (case_id == 1 || case_id == 3 || case_id == 4);
+   struct bind_lock_fixture f = {
+      .dev = hk_dev,
+      .real = real,
+      .submit = {
+         .wait_count = with_wait ? 1 : 0,
+         .waits = with_wait ? &wait : NULL,
+         .buffer_bind_count = 1,
+         .buffer_binds = &info,
+      },
+   };
+   entered = complete = expire = binds = 0;
+   bind_entered = bind_release = 0;
+   bind_fail_errno = (case_id == 2) ? ENOMEM : 0;
+   wait_error = false;
+
+   thrd_t thread;
+   CHECK(thrd_create(&thread, bind_under_backing_lock, &f) == thrd_success);
+
+   if (case_id == 0 || case_id == 1 || case_id == 2) {
+      if (with_wait) {
+         await(&entered);
+         /* Sibling logical queue acquires real->vk.lock during input wait. */
+         simple_mtx_lock(&real->vk.lock);
+         simple_mtx_unlock(&real->vk.lock);
+         set(&complete);
+      }
+      await(&bind_entered);
+      /* Sibling logical queue MUST also acquire real->vk.lock immediately
+       * while the VM_BIND ioctl batch is executing. */
+      simple_mtx_lock(&real->vk.lock);
+      simple_mtx_unlock(&real->vk.lock);
+      set(&bind_release);
+      CHECK(thrd_join(thread, NULL) == thrd_success);
+      if (case_id == 2) {
+         CHECK(f.result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         CHECK(!f.bound_done);
+         CHECK(p_atomic_read(&binds) == 0);
+      } else {
+         CHECK(f.result == VK_SUCCESS);
+         CHECK(f.inputs_waited);
+         CHECK(f.bound_done);
+         CHECK(p_atomic_read(&binds) == 1);
+      }
+   } else {
+      /* internally_synchronized or AGX_DBG_1QUEUE: backing lock stays held
+       * across the wait, and VM_BIND is deferred to queue_submit(). */
+      await(&entered);
+      CHECK(p_atomic_read(&real->vk.lock.val) != 0);
+      set(&complete);
+      CHECK(thrd_join(thread, NULL) == thrd_success);
+      CHECK(f.result == VK_SUCCESS);
+      CHECK(f.inputs_waited);
+      CHECK(!f.bound_done);
+      CHECK(p_atomic_read(&binds) == 0);
+   }
+
+   /* Lock must be cleanly unlocked after bind_under_backing_lock returns. */
+   simple_mtx_lock(&real->vk.lock);
+   simple_mtx_unlock(&real->vk.lock);
+
+   simple_mtx_destroy(&memory.shader_reach.lock);
+   vk_sync_finish(dev, &sync);
+   vk_object_base_finish(&memory.vk.base);
+   vk_object_base_finish(&buffer.vk.base);
+   vk_queue_finish(&alias->vk);
+   vk_queue_finish(&real->vk);
+   vk_device_queue_list_finish(dev);
+   vk_object_base_finish(&dev->base);
+   free(alias);
+   free(real);
+   free(hk_dev);
+   free(pdev);
+   free(inst);
+}
+
 static void
 test_wait_sparse_bind_inputs(void)
 {
@@ -474,8 +662,10 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(lock_chips); i++) {
       for (unsigned case_id = 0; case_id < 4; case_id++)
          run_shared_lock_case(lock_chips[i], case_id);
+      for (unsigned case_id = 0; case_id < 5; case_id++)
+         run_shared_bind_lock_case(lock_chips[i], case_id);
    }
-   puts("shared-queue sparse wait lock release: PASS");
+   puts("shared-queue sparse wait & VM_BIND lock release: PASS");
    test_wait_sparse_bind_inputs();
    cnd_destroy(&cond);
    mtx_destroy(&lock);
