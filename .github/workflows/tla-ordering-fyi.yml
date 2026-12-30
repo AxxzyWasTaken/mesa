@@ -8,10 +8,11 @@ name: tla-ordering-fyi
 # new ordering hazards are detected.
 #
 # Security boundary:
-# - evaluate runs with read-only permissions (no pull-requests:write) and executes
-#   record.sh + LD_PRELOAD + PR libvulkan_aurora.so strictly inside an isolated
-#   Docker container (--network=none, --read-only, --cap-drop=ALL, zero secrets,
-#   and zero .tla/.cfg files mounted).
+# - evaluate runs with minimal permissions (contents/pull-requests read-only,
+#   actions:write only for Actions cache saves) and executes record.sh +
+#   LD_PRELOAD + PR libvulkan_aurora.so strictly inside an isolated Docker
+#   container (--init, --network=none, --read-only, --cap-drop=ALL, zero
+#   secrets, and zero .tla/.cfg files mounted).
 # - comment runs separately with pull-requests:write and executes no repo code.
 
 on:
@@ -40,7 +41,7 @@ jobs:
     continue-on-error: true
     permissions:
       contents: read
-      actions: read
+      actions: write
       pull-requests: read
     outputs:
       should_comment: ${{ steps.compare.outputs.should_comment }}
@@ -376,7 +377,7 @@ jobs:
           HEAD_SHA: ${{ steps.resolve.outputs.head_sha }}
           BASE_SHA: ${{ steps.resolve.outputs.base_sha }}
           MODEL_SHA: ${{ steps.fp.outputs.model_sha }}
-          JOBS: '4'
+          JOBS: '2'
         run: |
           set -euo pipefail
           rec_bundle="$RUNNER_TEMP/rec-bundle"
@@ -399,13 +400,14 @@ jobs:
           trap cleanup EXIT
 
           docker run -d \
+            --init \
             --name "$sandbox_name" \
             --network=none \
             --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=512m \
             --cap-drop=ALL \
             --security-opt=no-new-privileges \
-            --pids-limit=256 \
+            --pids-limit=1024 \
             --memory=4g \
             --user "$(id -u):$(id -g)" \
             -e ACCESS_LAYER=/rec/build \
