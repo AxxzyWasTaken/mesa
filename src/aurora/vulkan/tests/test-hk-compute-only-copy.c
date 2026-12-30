@@ -4634,9 +4634,10 @@ test_gen10_compressed_compute_upload_and_blit(void)
    }
 }
 
-/* A large compressed colour image is copied with one tile pass, which moves
- * the compressed bytes only. Everything the pass cannot copy exactly, or that
- * is too small to pay for a render, keeps the raw compute copy. */
+/* Large compressed colour copies stay on the native tile pass for formats
+ * without a compute block-copy encoding (such as R10G10B10A2), move to the
+ * compute block-copy path on native AGX3B (G15G / G16G / G17P), and keep raw
+ * 128-bit copies where too small or not eligible for compressed copy. */
 static void
 test_large_compressed_copy_uses_tile_pass(void)
 {
@@ -4656,39 +4657,40 @@ test_large_compressed_copy_uses_tile_pass(void)
       bool compressed;
       VkQueueFlags queue;
       unsigned tile_passes;
+      bool block_copy;
       VkFormat view;
    } cases[] = {
-      /* Every channel is copied through one integer view. */
+      /* Native AGX3B (G15G / G16G / G17P) uses the compute block-copy path. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_R8G8B8A8_UINT },
+        gfx_queue, 0, true, VK_FORMAT_UNDEFINED },
       { AGX_CHIP_G15G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_R8G8B8A8_UINT },
+        gfx_queue, 0, true, VK_FORMAT_UNDEFINED },
       { AGX_CHIP_G17P, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_R8G8B8A8_UINT },
+        gfx_queue, 0, true, VK_FORMAT_UNDEFINED },
       { AGX_CHIP_G16G, rgba8, srgba8, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_R8G8B8A8_UINT },
+        gfx_queue, 0, true, VK_FORMAT_UNDEFINED },
       { AGX_CHIP_G16G, rgba16f, rgba16f, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_R16G16B16A16_UINT },
+        gfx_queue, 0, true, VK_FORMAT_UNDEFINED },
       { AGX_CHIP_G16G, rgb10a2, rgb10a2, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 1, VK_FORMAT_A2B10G10R10_UINT_PACK32 },
+        gfx_queue, 1, false, VK_FORMAT_A2B10G10R10_UINT_PACK32 },
 
       /* No integer view of the compression class: NaNs would change. */
       { AGX_CHIP_G16G, r11g11b10f, r11g11b10f, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 0 },
+        gfx_queue, 0, false },
       /* Too small to pay for a render. */
       { AGX_CHIP_G16G, rgba8, rgba8, 512, 512, 1, 1, 1, true,
-        gfx_queue, 0 },
+        gfx_queue, 0, false },
       /* Nothing to save without compression. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, false,
-        gfx_queue, 0 },
+        gfx_queue, 0, false },
       /* A compute queue does not get a render. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
-        async_queue, 0 },
+        async_queue, 0, false },
       /* More than one render: layers, levels. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 2, 1, true,
-        gfx_queue, 0 },
+        gfx_queue, 0, false },
       { AGX_CHIP_G16G, rgba8, rgba8, 2048, 2048, 2, 1, 2, true,
-        gfx_queue, 0 },
+        gfx_queue, 0, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -4709,6 +4711,7 @@ test_large_compressed_copy_uses_tile_pass(void)
       pdev->dev.params.num_clusters_total = 1;
       pdev->vk.properties.maxImageDimension3D = 2048;
       pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
       pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
       pdev->queue_families[0].queue_flags = cases[i].queue;
       pdev->queue_families[0].queue_count = 1;
@@ -4791,6 +4794,12 @@ test_large_compressed_copy_uses_tile_pass(void)
       if (cases[i].tile_passes) {
          assert(precomp_dispatches == 0 && agx2_compute_dispatches == 0);
          assert(last_copy_image_dst_props.color.view_format == cases[i].view);
+      } else if (cases[i].block_copy) {
+         assert(precomp_dispatches == 0 && agx2_compute_dispatches == 1);
+         assert(last_meta_key_equals("hk-g17p-block-copy-image-layout"));
+         assert(last_dispatch_groups[0] == DIV_ROUND_UP(cases[i].w, 32u));
+         assert(last_dispatch_groups[1] == DIV_ROUND_UP(cases[i].h, 32u));
+         assert(last_dispatch_groups[2] == 1);
       } else {
          assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
       }
@@ -6682,6 +6691,345 @@ test_clear_image_rect_subrect(void)
    free(pdev);
 }
 
+static void
+test_g17p_block_copy_image(void)
+{
+   /* Pure planner contract: supported modes, tile strides, and 32x32 tile
+    * overlap checks. */
+   const struct {
+      enum hk_g17p_comp_src_copy_mode mode;
+      bool supported;
+      uint32_t stride_B;
+   } mode_cases[] = {
+      { HK_G17P_COMP_SRC_COPY_UNSUPPORTED, false, 0 },
+      { HK_G17P_COMP_SRC_COPY_R8, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R8G8, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R16, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R8G8B8A8, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R16G16, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R32, true, 4 },
+      { HK_G17P_COMP_SRC_COPY_R10G10B10A2, false, 0 },
+      { HK_G17P_COMP_SRC_COPY_R16G16B16A16, true, 8 },
+      { HK_G17P_COMP_SRC_COPY_R32G32, true, 8 },
+      { HK_G17P_COMP_SRC_COPY_R32G32B32A32, true, 16 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(mode_cases); ++i) {
+      uint32_t stride = 99;
+      assert(hk_g17p_block_copy_dst_mode_supported(mode_cases[i].mode,
+                                                   &stride) ==
+             mode_cases[i].supported);
+      assert(stride == mode_cases[i].stride_B);
+   }
+
+   const struct hk_g17p_block_tile_rect r0 = { 0, 0, 1, 0, 0, 32, 32 };
+   const struct hk_g17p_block_tile_rect r1 = { 0, 0, 1, 32, 0, 32, 32 };
+   const struct hk_g17p_block_tile_rect r2 = { 0, 0, 1, 16, 0, 32, 32 };
+   const struct hk_g17p_block_tile_rect r3 = { 0, 1, 1, 0, 0, 32, 32 };
+   const struct hk_g17p_block_tile_rect r4 = { 1, 0, 1, 0, 0, 32, 32 };
+   assert(!hk_g17p_block_tile_rects_overlap(&r0, &r1));
+   assert(hk_g17p_block_tile_rects_overlap(&r0, &r2));
+   assert(!hk_g17p_block_tile_rects_overlap(&r0, &r3));
+   assert(!hk_g17p_block_tile_rects_overlap(&r0, &r4));
+
+   const enum agx_chip chips[] = { AGX_CHIP_G17P, AGX_CHIP_G16G };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      assert(pdev && dev && pool && cmd);
+
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+      pdev->dev.chip = chips[c];
+      pdev->dev.params.num_clusters_total = 1;
+      pdev->vk.properties.maxImageDimension3D = 2048;
+      pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+      pdev->queue_families[0].queue_flags =
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      pdev->queue_families[0].queue_count = 1;
+      pdev->queue_family_count = 1;
+
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+      dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushDescriptorSetKHR =
+         stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+      dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      vk_object_base_init(&dev->vk, &pool->vk.base,
+                          VK_OBJECT_TYPE_COMMAND_POOL);
+      assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+      /* All 9 supported compressed format classes (including STORAGE_BIT UAV+RT
+       * targets and cross-class bitwise reinterpretations). */
+      const struct {
+         VkFormat src_fmt;
+         VkFormat dst_fmt;
+         uint32_t w, h, layers;
+         bool src_linear;
+         bool src_3d;
+      } pass_cases[] = {
+         { VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, 1920, 1080, 1, false, false },
+         { VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, 1280, 720, 1, false, false },
+         { VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_SFLOAT, 1280, 720, 1, false, false },
+         { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB, 1920, 1080, 1, false, false },
+         { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, 1920, 1080, 1, false, false },
+         { VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, 1280, 720, 1, false, false },
+         { VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, 1280, 720, 1, false, false },
+         { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 1920, 1080, 1, false, false },
+         { VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, 1024, 1024, 1, false, false },
+         { VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, 1024, 768, 1, false, false },
+         /* Cross-class bitwise copies. */
+         { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT, 1280, 720, 1, false, false },
+         { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32_UINT, 1280, 720, 1, false, false },
+         { VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UINT, 512, 512, 1, false, false },
+         /* Multi-layer cubemap UAV+RT copy. */
+         { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 512, 512, 6, false, false },
+         /* Linear -> compressed 2D copy. */
+         { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, 1920, 1080, 1, true, false },
+         /* 3D slice -> compressed 2D array copy. */
+         { VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 128, 4, false, true },
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(pass_cases); ++i) {
+         struct hk_image src = {0}, dst = {0};
+         src.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         src.vk.format = pass_cases[i].src_fmt;
+         src.vk.image_type =
+            pass_cases[i].src_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+         src.vk.extent = (VkExtent3D){
+            pass_cases[i].w, pass_cases[i].h,
+            pass_cases[i].src_3d ? pass_cases[i].layers : 1,
+         };
+         src.vk.mip_levels = 1;
+         src.vk.array_layers = pass_cases[i].src_3d ? 1 : pass_cases[i].layers;
+         src.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         src.vk.tiling = pass_cases[i].src_linear ? VK_IMAGE_TILING_LINEAR
+                                                  : VK_IMAGE_TILING_OPTIMAL;
+         src.vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT;
+         src.plane_count = 1;
+         src.planes[0].layout = (struct ail_layout){
+            .width_px = pass_cases[i].w,
+            .height_px = pass_cases[i].h,
+            .depth_px = pass_cases[i].layers,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = pass_cases[i].src_linear ? AIL_TILING_LINEAR
+                                               : AIL_TILING_GPU,
+            .compressed = !pass_cases[i].src_linear && !pass_cases[i].src_3d,
+            .format = hk_format_to_pipe_format(pass_cases[i].src_fmt),
+         };
+         ail_make_miptree(&src.planes[0].layout);
+         src.planes[0].addr = 0x40000000ull;
+
+         dst.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         dst.vk.format = pass_cases[i].dst_fmt;
+         dst.vk.image_type = VK_IMAGE_TYPE_2D;
+         dst.vk.extent = (VkExtent3D){ pass_cases[i].w, pass_cases[i].h, 1 };
+         dst.vk.mip_levels = 1;
+         dst.vk.array_layers = pass_cases[i].layers;
+         dst.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         dst.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         dst.vk.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT;
+         dst.plane_count = 1;
+         dst.planes[0].layout = (struct ail_layout){
+            .width_px = pass_cases[i].w,
+            .height_px = pass_cases[i].h,
+            .depth_px = pass_cases[i].layers,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = AIL_TILING_GPU,
+            .compressed = true,
+            .format = hk_format_to_pipe_format(pass_cases[i].dst_fmt),
+         };
+         ail_make_miptree(&dst.planes[0].layout);
+         assert(dst.planes[0].layout.compressed);
+         dst.planes[0].addr = 0x80000000ull;
+
+         const VkImageCopy2 region = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+            .srcSubresource = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = 0,
+               .baseArrayLayer = 0,
+               .layerCount = pass_cases[i].src_3d ? 1 : pass_cases[i].layers,
+            },
+            .dstSubresource = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = 0,
+               .baseArrayLayer = 0,
+               .layerCount = pass_cases[i].layers,
+            },
+            .extent = {
+               pass_cases[i].w, pass_cases[i].h,
+               pass_cases[i].src_3d ? pass_cases[i].layers : 1,
+            },
+         };
+         const VkCopyImageInfo2 copy_info = {
+            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+            .srcImage = hk_image_to_handle(&src),
+            .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstImage = hk_image_to_handle(&dst),
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &region,
+         };
+
+         reset_counters();
+         init_cmd(cmd, pool, dev);
+         hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         assert(vk_meta_copy_image_gfx_calls == 0);
+         assert(precomp_dispatches == 0);
+         assert(agx2_compute_dispatches == pass_cases[i].layers);
+         assert(last_meta_key_equals("hk-g17p-block-copy-image-layout"));
+         assert(last_dispatch_groups[0] == DIV_ROUND_UP(pass_cases[i].w, 32u));
+         assert(last_dispatch_groups[1] == DIV_ROUND_UP(pass_cases[i].h, 32u));
+         assert(last_dispatch_groups[2] == 1);
+      }
+
+      /* 32x32 aligned sub-rect + disjoint multi-region pass; unaligned,
+       * overlapping multi-region, demoted storage_decomp, and self-overlap
+       * fall back to the graphics path. */
+      struct hk_image src = {0}, dst = {0};
+      struct hk_image *imgs[2] = { &src, &dst };
+      for (unsigned j = 0; j < 2; ++j) {
+         imgs[j]->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         imgs[j]->vk.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+         imgs[j]->vk.image_type = VK_IMAGE_TYPE_2D;
+         imgs[j]->vk.extent = (VkExtent3D){ 256, 256, 1 };
+         imgs[j]->vk.mip_levels = 1;
+         imgs[j]->vk.array_layers = 1;
+         imgs[j]->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         imgs[j]->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+         imgs[j]->vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_STORAGE_BIT;
+         imgs[j]->plane_count = 1;
+         imgs[j]->planes[0].layout = (struct ail_layout){
+            .width_px = 256,
+            .height_px = 256,
+            .depth_px = 1,
+            .levels = 1,
+            .sample_count_sa = 1,
+            .tiling = AIL_TILING_GPU,
+            .compressed = true,
+            .format = PIPE_FORMAT_R16G16B16A16_FLOAT,
+         };
+         ail_make_miptree(&imgs[j]->planes[0].layout);
+         imgs[j]->planes[0].addr = 0x40000000ull + (uint64_t)j * 0x20000000ull;
+      }
+
+      const VkImageCopy2 disjoint[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffset = { 0, 0, 0 },
+            .dstOffset = { 32, 64, 0 },
+            .extent = { 64, 96, 1 },
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffset = { 64, 0, 0 },
+            .dstOffset = { 96, 64, 0 },
+            .extent = { 64, 96, 1 },
+         },
+      };
+      VkCopyImageInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = hk_image_to_handle(&src),
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = hk_image_to_handle(&dst),
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 2,
+         .pRegions = disjoint,
+      };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 2);
+      assert(last_meta_key_equals("hk-g17p-block-copy-image-layout"));
+
+      /* Overlapping destination tiles fall back. */
+      VkImageCopy2 overlap[2] = { disjoint[0], disjoint[0] };
+      info.pRegions = overlap;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 2);
+      assert(agx2_compute_dispatches == 0);
+
+      /* Unaligned sub-rect falls back. */
+      VkImageCopy2 unaligned = disjoint[0];
+      unaligned.dstOffset.x = 16;
+      info.regionCount = 1;
+      info.pRegions = &unaligned;
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+
+      /* Demoted g17p_storage_decomp falls back. */
+      dst.g17p_storage_decomp = true;
+      dst.g17p_storage_demoted = 1;
+      info.pRegions = &disjoint[0];
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+
+      /* Self-copy on the same slice falls back. */
+      dst.g17p_storage_demoted = 0;
+      info.srcImage = hk_image_to_handle(&dst);
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 1);
+      assert(agx2_compute_dispatches == 0);
+
+      vk_meta_device_finish(&dev->vk, &dev->meta);
+      vk_object_base_finish(&cmd->vk.base);
+      vk_object_base_finish(&pool->vk.base);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(cmd);
+      free(pool);
+      free(dev);
+      free(pdev);
+   }
+}
+
 int
 main(void)
 {
@@ -6719,6 +7067,7 @@ main(void)
    test_m5_compressed_copy_avoids_raw_cdm();
    test_gen10_compressed_compute_upload_and_blit();
    test_large_compressed_copy_uses_tile_pass();
+   test_g17p_block_copy_image();
    test_gen10_compressed_transfer_pixel_crossover();
    test_explicit_barriers_blit_and_resolve();
    test_explicit_barriers_agx2_copy_and_fill();

@@ -1183,6 +1183,7 @@ test_comp_src_copy_g17p(void)
       struct hk_image *dst_comp =
          make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 64, 64,
                     1, 1, 1, false, true, 0x660000000ull);
+      /* 32x32-aligned compressed copy takes AGX3B compressed block-copy. */
       const VkCopyImageInfo2 copy_comp_dst = {
          .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
          .srcImage = hk_image_to_handle(src),
@@ -1195,6 +1196,17 @@ test_comp_src_copy_g17p(void)
       reset_cmd(&env);
       reset_counters();
       hk_CmdCopyImage2(hk_cmd_buffer_to_handle(env.cmd), &copy_comp_dst);
+      CHECK(vk_meta_copy_image_gfx_calls == 0);
+      CHECK(compute_dispatches == 1);
+
+      /* Unaligned sub-rect into compressed dst falls back to graphics. */
+      VkImageCopy2 unaligned_copy_region = region;
+      unaligned_copy_region.dstOffset.x = 16;
+      VkCopyImageInfo2 copy_comp_unaligned = copy_comp_dst;
+      copy_comp_unaligned.pRegions = &unaligned_copy_region;
+      reset_cmd(&env);
+      reset_counters();
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(env.cmd), &copy_comp_unaligned);
       CHECK(vk_meta_copy_image_gfx_calls == 1);
       CHECK(compute_dispatches == 0);
 

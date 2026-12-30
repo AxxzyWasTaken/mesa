@@ -1414,3 +1414,59 @@ hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
 
    return true;
 }
+
+bool
+hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
+                                 const struct hk_g17p_block_tile_rect *b)
+{
+   if (!a || !b || a->level != b->level || !a->layer_count || !b->layer_count ||
+       !a->width || !a->height || !b->width || !b->height)
+      return false;
+
+   const uint64_t a_layer_end = (uint64_t)a->base_layer + a->layer_count;
+   const uint64_t b_layer_end = (uint64_t)b->base_layer + b->layer_count;
+   if (a->base_layer >= b_layer_end || b->base_layer >= a_layer_end)
+      return false;
+
+   const uint64_t ax0 = a->x0 & ~UINT64_C(31);
+   const uint64_t ay0 = a->y0 & ~UINT64_C(31);
+   const uint64_t ax1 = ((uint64_t)a->x0 + a->width + 31u) & ~UINT64_C(31);
+   const uint64_t ay1 = ((uint64_t)a->y0 + a->height + 31u) & ~UINT64_C(31);
+
+   const uint64_t bx0 = b->x0 & ~UINT64_C(31);
+   const uint64_t by0 = b->y0 & ~UINT64_C(31);
+   const uint64_t bx1 = ((uint64_t)b->x0 + b->width + 31u) & ~UINT64_C(31);
+   const uint64_t by1 = ((uint64_t)b->y0 + b->height + 31u) & ~UINT64_C(31);
+
+   return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+bool
+hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
+                                      uint32_t *tile_stride_B_out)
+{
+   uint32_t stride_B = 0;
+   switch (mode) {
+   case HK_G17P_COMP_SRC_COPY_R8:
+   case HK_G17P_COMP_SRC_COPY_R8G8:
+   case HK_G17P_COMP_SRC_COPY_R16:
+   case HK_G17P_COMP_SRC_COPY_R8G8B8A8:
+   case HK_G17P_COMP_SRC_COPY_R16G16:
+   case HK_G17P_COMP_SRC_COPY_R32:
+      stride_B = 4;
+      break;
+   case HK_G17P_COMP_SRC_COPY_R16G16B16A16:
+   case HK_G17P_COMP_SRC_COPY_R32G32:
+      stride_B = 8;
+      break;
+   case HK_G17P_COMP_SRC_COPY_R32G32B32A32:
+      stride_B = 16;
+      break;
+   default:
+      break;
+   }
+
+   if (tile_stride_B_out)
+      *tile_stride_B_out = stride_B;
+   return stride_B != 0;
+}

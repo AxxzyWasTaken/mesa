@@ -609,3 +609,25 @@ bool hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
 bool hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
                                         uint32_t dst_pitch_B, uint32_t width,
                                         uint32_t height);
+
+/* Destination subresource tile footprint for AGX3B 32x32 compute imageblock
+ * transfers. Regions on the same (level, layer) whose 32x32 tile boxes overlap
+ * must not execute concurrently without a barrier. */
+struct hk_g17p_block_tile_rect {
+   uint32_t level;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   uint32_t x0;
+   uint32_t y0;
+   uint32_t width;
+   uint32_t height;
+};
+
+bool hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
+                                      const struct hk_g17p_block_tile_rect *b);
+
+/* Whether an AGX3B compressed compute block-copy destination mode is supported
+ * through the 32x32 compute imageblock + compressed PBE (imgwblk), and its
+ * imageblock pixel stride in bytes (4, 8, or 16). */
+bool hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
+                                           uint32_t *tile_stride_B_out);
