@@ -23,6 +23,7 @@
 #include "aurora/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
+#include "gallium/auxiliary/util/u_framebuffer.h"
 #include "gallium/auxiliary/util/u_threaded_context.h"
 #include "gallium/include/pipe/p_context.h"
 #include "gallium/include/pipe/p_screen.h"
@@ -1807,6 +1808,21 @@ void agx_g17g_split_mrt_clear(struct agx_context *ctx, unsigned buffers,
                               const union pipe_color_union *color,
                               double depth, unsigned stencil);
 bool agx_g17g_mrt_resident(struct agx_context *ctx);
+
+/* A render loads and stores depth and stencil for each of its layers, also for
+ * the ones that the attachment doesn't have. */
+static inline unsigned
+agx_fb_zs_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.last_layer - fb->zsbuf.first_layer + 1;
+}
+
+static inline bool
+agx_fb_zs_has_fewer_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.texture &&
+          agx_fb_zs_layers(fb) < util_framebuffer_get_num_layers(fb);
+}
 
 static inline void
 agx_dirty_all(struct agx_context *ctx)
