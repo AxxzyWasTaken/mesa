@@ -78,6 +78,10 @@ typedef enum {
    nir_divergence_uniform_load_tears = (1 << 7),
    /* If used, this allows phis for divergent merges with undef and a uniform source to be considered uniform */
    nir_divergence_ignore_undef_if_phi_srcs = (1 << 8),
+   /* Writable ACCESS_ATOMIC / ACCESS_VOLATILE loads from uniform addresses can
+    * observe concurrent writes differently across subgroup invocations and
+    * must be treated as divergent without penalizing ordinary writable loads. */
+   nir_divergence_uniform_atomic_volatile_load_tears = (1 << 9),
 
    /* Whether to compute vertex divergence (meaning between vertices
     * of the same primitive) instead of subgroup invocation divergence
