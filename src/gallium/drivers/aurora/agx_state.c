@@ -6234,12 +6234,14 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          nir->info.clip_distance_array_size > 0;
       so->info.writes_point_size =
          nir->info.outputs_written & VARYING_BIT_PSIZ;
+      so->info.clip_distance_size = nir->info.clip_distance_array_size;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       so->info.writes_point_size =
          nir->info.outputs_written & VARYING_BIT_PSIZ;
       so->info.writes_viewport =
          nir->info.outputs_written & VARYING_BIT_VIEWPORT;
+      so->info.clip_distance_size = nir->info.clip_distance_array_size;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    }
 
