@@ -5984,3 +5984,58 @@ TEST_F(Optimizer, CentroidCoverageOrderedAcrossSampleMaskAndZsEmit)
       ralloc_free(nb.shader);
    }
 }
+
+/* On G18G (AGX3D), 32-bit register-count SRL (BFEIL with zero base,
+ * bfi_mask == 0, imm == 0, and a non-immediate 32-bit register shift count)
+ * natively zero-extends a 16-bit value source (agx3_alu_srl_reg, f24 = 1).
+ * Constant shift counts, non-zero bfi_mask/base, and non-G18G targets must
+ * keep the explicit 16-to-32 widening move. */
+TEST_F(Optimizer, G18GFoldsZeroExtendedHalfIntoRegisterShiftRight)
+{
+   enum Case {
+      CASE_G18G_FOLD = 0,
+      CASE_G18G_IMM_SHIFT,
+      CASE_G18G_NONZERO_MASK,
+      CASE_G17P_KEEP,
+   };
+   for (unsigned tc = CASE_G18G_FOLD; tc <= CASE_G17P_KEEP; ++tc) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, tc == CASE_G17P_KEEP ? AGX_CHIP_G17P
+                                                               : AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index shift =
+         tc == CASE_G18G_IMM_SHIFT
+            ? agx_mov_imm(b, 32, 4)
+            : agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, wide, h);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *bf = agx_bfeil_to(b, out, agx_zero(), wide, shift, 0);
+      if (tc == CASE_G18G_NONZERO_MASK)
+         bf->bfi_mask = 0xf;
+      agx_unit_test(b, out);
+
+      agx_optimizer_backward(b->shader);
+      agx_optimizer_forward(b->shader);
+      agx_validate(b->shader, "g18g zext srl");
+
+      bool saw_bfeil = false;
+      enum agx_size val_size = AGX_SIZE_32;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BFEIL) {
+            saw_bfeil = true;
+            val_size = I->src[1].size;
+         }
+      }
+      ASSERT_TRUE(saw_bfeil);
+      EXPECT_EQ(val_size,
+                tc == CASE_G18G_FOLD ? AGX_SIZE_16 : AGX_SIZE_32);
+      ralloc_free(mem);
+   }
+}
