@@ -21337,6 +21337,276 @@ agx3_space_fetch_groups(agx_context *ctx)
 }
 
 static bool
+agx3_postra_operands_valid(const agx_instr *I)
+{
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].memory)
+         return false;
+      if (I->dest[d].type == AGX_INDEX_REGISTER) {
+         if (I->dest[d].value == 0)
+            return false;
+      } else if (I->dest[d].type != AGX_INDEX_NULL) {
+         return false;
+      }
+   }
+
+   agx_foreach_src(I, s) {
+      if (I->src[s].memory)
+         return false;
+      if (I->src[s].type == AGX_INDEX_REGISTER) {
+         if (I->src[s].value == 0)
+            return false;
+      } else if (I->src[s].type != AGX_INDEX_UNIFORM &&
+                 I->src[s].type != AGX_INDEX_IMMEDIATE &&
+                 I->src[s].type != AGX_INDEX_NULL) {
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static bool
+agx3_instrs_reg_hazard(const agx_instr *A, const agx_instr *B)
+{
+   agx_foreach_dest(A, d1) {
+      agx_foreach_dest(B, d2) {
+         if (agx3_registers_overlap(A->dest[d1], B->dest[d2]))
+            return true;
+      }
+      agx_foreach_src(B, s2) {
+         if (agx3_registers_overlap(A->dest[d1], B->src[s2]))
+            return true;
+      }
+   }
+
+   agx_foreach_src(A, s1) {
+      agx_foreach_dest(B, d2) {
+         if (agx3_registers_overlap(A->src[s1], B->dest[d2]))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx3_matmad_hoistable_load(const agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_DEVICE_LOAD && I->op != AGX_OPCODE_LOCAL_LOAD)
+      return false;
+
+   return !I->coherent && !I->agx3_tex_coords_staged && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_REGISTER &&
+          agx3_postra_operands_valid(I);
+}
+
+static bool
+agx3_matmad_hoistable_alu(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_SIGNEXT:
+   case AGX_OPCODE_ICMPSEL:
+      break;
+   default:
+      return false;
+   }
+
+   const struct agx_opcode_info info = agx_opcodes_info[I->op];
+   return info.can_eliminate && info.can_reorder &&
+          info.schedule_class == AGX_SCHEDULE_CLASS_NONE &&
+          !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+          !I->agx3_tex_coord_start && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_REGISTER &&
+          agx3_postra_operands_valid(I);
+}
+
+static void
+agx3_bitset_set_index(BITSET_WORD *bits, agx_index idx)
+{
+   if (idx.memory || idx.type != AGX_INDEX_REGISTER)
+      return;
+
+   const unsigned nr = agx_index_size_16(idx);
+   if (idx.value + nr <= AGX_NUM_REGS)
+      BITSET_SET_COUNT(bits, idx.value, nr);
+}
+
+static void
+agx3_bitset_clear_index(BITSET_WORD *bits, agx_index idx)
+{
+   if (idx.memory || idx.type != AGX_INDEX_REGISTER)
+      return;
+
+   const unsigned nr = agx_index_size_16(idx);
+   if (idx.value + nr <= AGX_NUM_REGS)
+      BITSET_CLEAR_RANGE(bits, idx.value, idx.value + nr - 1);
+}
+
+static bool
+agx3_writes_bitset(const agx_instr *I, const BITSET_WORD *bits)
+{
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].memory || I->dest[d].type != AGX_INDEX_REGISTER)
+         continue;
+
+      const unsigned nr = agx_index_size_16(I->dest[d]);
+      if (I->dest[d].value + nr <= AGX_NUM_REGS &&
+          BITSET_TEST_RANGE(bits, I->dest[d].value, I->dest[d].value + nr - 1))
+         return true;
+   }
+
+   return false;
+}
+
+/* After register allocation, consecutive matmad16/8 steps often already write
+ * their next tile's device_loads (and companion local_loads) into a disjoint
+ * ping-pong register bank while leaving them stranded behind the preceding
+ * matmad. Hoisting those loads (and their minimal address-calculation slice)
+ * across the preceding matmad overlaps global-memory latency with matrix math
+ * without adding any GPRs or changing occupancy.
+ *
+ * On G18G, a matmad keeps reading its input operand banks for several cycles
+ * after issue (the same cooldown modeled by RA's matmad_cool_cur). Track the
+ * immediately preceding matmad's still-cooling source registers (clearing any
+ * register already overwritten by an unhoisted instruction in between) and
+ * never hoist a write into that cooling bank.
+ */
+bool
+agx3_hoist_matmad_loads(agx_context *ctx)
+{
+   const unsigned max_window = 48;
+   bool progress = false;
+
+   agx_foreach_block(ctx, block) {
+      BITSET_DECLARE(cool_regs, AGX_NUM_REGS);
+      BITSET_ZERO(cool_regs);
+
+      for (struct list_head *p = block->instructions.next;
+           p != &block->instructions; p = p->next) {
+         agx_instr *M = list_entry(p, agx_instr, link);
+         if (M->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
+             M->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+            BITSET_ZERO(cool_regs);
+            continue;
+         }
+         if (M->op != AGX_OPCODE_MATMAD16_AGX3 &&
+             M->op != AGX_OPCODE_MATMAD8_AGX3) {
+            if (M->op == AGX_OPCODE_DEVICE_LOAD)
+               BITSET_ZERO(cool_regs);
+            else
+               agx_foreach_dest(M, d)
+                  agx3_bitset_clear_index(cool_regs, M->dest[d]);
+            continue;
+         }
+
+         BITSET_DECLARE(prev_cool, AGX_NUM_REGS);
+         BITSET_COPY(prev_cool, cool_regs);
+         BITSET_ZERO(cool_regs);
+         for (unsigned s = 0; s < 2 && s < M->nr_srcs; ++s)
+            agx3_bitset_set_index(cool_regs, M->src[s]);
+
+         if (!agx3_postra_operands_valid(M))
+            continue;
+
+         agx_instr *W[48];
+         unsigned n = 0;
+         for (struct list_head *q = M->link.next;
+              q != &block->instructions && n < max_window; q = q->next) {
+            agx_instr *J = list_entry(q, agx_instr, link);
+            if (!agx3_matmad_hoistable_load(J) && !agx3_matmad_hoistable_alu(J))
+               break;
+            W[n++] = J;
+         }
+
+         if (!n)
+            continue;
+
+         bool hoist[48] = {false};
+         bool any_dev_load = false;
+
+         for (unsigned k = 0; k < n; ++k) {
+            const bool is_dev = W[k]->op == AGX_OPCODE_DEVICE_LOAD;
+            const bool is_loc = W[k]->op == AGX_OPCODE_LOCAL_LOAD;
+            if (!is_dev && !(any_dev_load && is_loc))
+               continue;
+
+            bool cand[48] = {false};
+            cand[k] = true;
+
+            for (unsigned j = k; j-- > 0;) {
+               if (hoist[j])
+                  continue;
+               for (unsigned m = j + 1; m <= k; ++m) {
+                  if (cand[m] && agx3_instrs_reg_hazard(W[j], W[m])) {
+                     cand[j] = true;
+                     break;
+                  }
+               }
+            }
+
+            bool ok = true;
+            for (unsigned m = 0; m <= k; ++m) {
+               if (cand[m] &&
+                   (agx3_instrs_reg_hazard(W[m], M) ||
+                    agx3_writes_bitset(W[m], prev_cool))) {
+                  ok = false;
+                  break;
+               }
+            }
+
+            if (ok) {
+               for (unsigned m = 0; m <= k; ++m)
+                  hoist[m] |= cand[m];
+               if (is_dev)
+                  any_dev_load = true;
+            }
+         }
+
+         if (!any_dev_load)
+            continue;
+
+         /* Do not hoist away the device_loads buffering M from an unhoisted
+          * load that immediately overwrites M's own source operand bank
+          * (cool_regs), which would expose M to a WAR operand-cooldown stall. */
+         bool exposes_m_cool = false;
+         for (unsigned i = 0; i < n; ++i) {
+            if (hoist[i])
+               continue;
+            if (W[i]->op == AGX_OPCODE_DEVICE_LOAD)
+               break;
+            if (W[i]->op == AGX_OPCODE_LOCAL_LOAD &&
+                agx3_writes_bitset(W[i], cool_regs)) {
+               exposes_m_cool = true;
+               break;
+            }
+         }
+         if (exposes_m_cool)
+            continue;
+
+         for (unsigned i = 0; i < n; ++i) {
+            if (hoist[i]) {
+               list_del(&W[i]->link);
+               list_addtail(&W[i]->link, &M->link);
+               progress = true;
+            }
+         }
+      }
+   }
+
+   return progress;
+}
+
+static bool
 agx3_loads_independent(const agx_instr *A, const agx_instr *B)
 {
    if (agx3_registers_overlap(A->dest[0], B->dest[0]))
@@ -26742,6 +27012,15 @@ after_schedule:
       else if (ctx->stage == MESA_SHADER_COMPUTE &&
                profile->kind == AGX_PROFILE_LIGHT)
          agx3_space_allocated_reads(ctx, 3);
+
+      /* At high occupancy (>= 704 threads / <= 144 GPRs), 22+ warps per core
+       * already hide global-load latency and doubling strided matmad loads in
+       * flight exceeds per-core L1D/MSHR headroom (regressing hsk=128 f16
+       * kv=4608 by ~20%). At <= 640 threads, warps have lower TLP and ample
+       * per-warp headroom, so overlapping next-tile loads across matmad pays. */
+      if (ctx->stage == MESA_SHADER_COMPUTE && key->dev.emit_agx3d &&
+          agx_occupancy_for_register_count(ctx->max_reg + 1).max_threads <= 640)
+         agx3_hoist_matmad_loads(ctx);
 
       if (ctx->stage == MESA_SHADER_FRAGMENT) {
          agx3_space_sample_offsets(ctx);

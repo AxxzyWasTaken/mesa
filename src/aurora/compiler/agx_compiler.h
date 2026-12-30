@@ -1861,6 +1861,7 @@ bool agx_compile_shader_nir_without_select_shifted_half(
    nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
 void agx_lower_spill(agx_context *ctx);
 void agx3_schedule_static_fills(agx_context *ctx);
+bool agx3_hoist_matmad_loads(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(enum agx_isa_encoding enc,
