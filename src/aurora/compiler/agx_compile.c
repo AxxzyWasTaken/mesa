@@ -28474,6 +28474,9 @@ agx_opt_agx3_normflt_fold_sad_255(agx_context *ctx)
              I->nr_srcs == 2 && I->src[0].type == AGX_INDEX_IMMEDIATE) {
             if (I->src[0].value == AGX_CONVERT_F_TO_U32 && !I->saturate &&
                 I->round == AGX_ROUND_RTZ &&
+                /* Match the live-use walk: dead roots contribute no uses. */
+                I->dest[0].type == AGX_INDEX_NORMAL &&
+                I->dest[0].value < nalloc && uses[I->dest[0].value] > 0 &&
                 I->src[1].type == AGX_INDEX_NORMAL &&
                 I->src[1].size == AGX_SIZE_32 &&
                 agx_channels(I->src[1]) == 1 && !I->src[1].neg &&
