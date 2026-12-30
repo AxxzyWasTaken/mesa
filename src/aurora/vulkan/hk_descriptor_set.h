@@ -207,6 +207,17 @@ struct hk_descriptor_set {
     * copy into this set, so command-buffer root retention detects in-place
     * descriptor updates. */
    uint32_t update_seq;
+   /* Unique non-zero allocation ID assigned on allocation/recycle and cleared
+    * to 0 on destroy or UAB pool reset so submit-time UAB bloom resolution
+    * rejects recycled or invalidated sets. */
+   uint64_t alloc_id;
+   /* Monotonic compute-visible image bloom and seqlock-style writer/generation
+    * counters for UPDATE_AFTER_BIND descriptor sets, read at submit time with
+    * SEQ_CST bracketing to prove disjointness from kept clear-only VDMs. */
+   uint64_t uab_cs_img_bloom;
+   uint64_t uab_cs_img_gen;
+   uint32_t uab_cs_img_writers;
+   bool uab_cs_img_unsafe;
 
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of
@@ -218,11 +229,15 @@ struct hk_descriptor_set {
     * memory; graphics-visible ALIAS_BIT images always set gfx_img_unsafe. */
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
+   uint64_t gfx_img_alias_bloom;
    uint64_t cs_img_bloom;
    uint64_t cs_storage_img_bloom;
    uint64_t vs_img_alias_state;
+   uint64_t gfx_img_alias_state;
+   uint64_t cs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   bool gfx_img_alias_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Allocated element capacity of storage_backings for reuse across pool resets. */
@@ -250,6 +265,10 @@ struct hk_descriptor_set {
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
+   /* Atomic monotonic flag: true if any writable SPARSE_RESIDENCY_BIT storage
+    * or storage-texel buffer descriptor has been written or copied into this
+    * set. */
+   bool has_sparse_residency_writable_buf;
    /* Atomic monotonic flag: true if any sampler requiring software MIN/MAX
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
@@ -353,11 +372,15 @@ struct hk_push_descriptor_set {
    bool data_dirty;
    uint64_t vs_img_bloom;
    uint64_t gfx_img_bloom;
+   uint64_t gfx_img_alias_bloom;
    uint64_t cs_img_bloom;
    uint64_t cs_storage_img_bloom;
    uint64_t vs_img_alias_state;
+   uint64_t gfx_img_alias_state;
+   uint64_t cs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   bool gfx_img_alias_unsafe;
    bool cs_img_unsafe;
    bool cs_storage_img_unsafe;
    /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
@@ -368,6 +391,7 @@ struct hk_push_descriptor_set {
    uint8_t gfx_att_img_count;
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
+   bool has_sparse_residency_writable_buf;
    bool has_minmax_sampler;
    uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];

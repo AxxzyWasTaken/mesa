@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx3_matrix_core.h"
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -4696,4 +4697,118 @@ TEST_F(HoistLoads, Agx3NarrowFirstHoistsNarrowBeforeWideWithinCap)
    /* Narrow load fits <= 32h and hoists above ALU; wide vec4 stays below ALU. */
    EXPECT_LT(p_narrow, p_alu);
    EXPECT_GT(p_wide, p_alu);
+}
+
+/* On G18G (emit_agx3d) cooperative-matrix compute blocks where at least half of
+ * local_stores copy device_load results directly to shared memory (f16/bf16
+ * GEMMs), agx_hoist_loads must not hoist later device_loads past earlier
+ * local_stores. ALU-converted (f32), minority-direct (<50%, quantized), and
+ * non-G18G (M5/AGX3C) blocks must continue hoisting past local_stores. */
+TEST_F(HoistLoads, G18GMatmadDirectLocalStoreBlocksHoist)
+{
+   auto run_case = [](bool emit_agx3d, unsigned pre_stores,
+                      unsigned pre_direct, bool final_direct,
+                      bool expect_blocked) {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17G;
+      key.dev.emit_agx3d = emit_agx3d;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index laddr = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index off0 = agx_mov_imm(b, AGX_SIZE_32, 0);
+      agx_index off1 = agx_mov_imm(b, AGX_SIZE_32, 16);
+
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_device_load_to(b, v0, agx_uniform(0, AGX_SIZE_64), off0,
+                         AGX_FORMAT_I32, 0x3, 0, false);
+      agx_instr *sp0 = agx_split(b, 2, v0);
+      sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp0->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_instr *st0 = NULL;
+      for (unsigned i = 0; i < pre_stores; i++) {
+         agx_index val = sp0->dest[i & 1];
+         if (i >= pre_direct)
+            val = agx_fadd(b, val, agx_mov_imm(b, AGX_SIZE_32, 0x3f800000));
+         agx_instr *st = agx_local_store(
+            b, val, agx_immediate(i * 4), laddr, AGX_FORMAT_I32, 0x1);
+         if (i == 0)
+            st0 = st;
+      }
+
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *ld1 = agx_device_load_to(
+         b, v1, agx_uniform(0, AGX_SIZE_64), off1, AGX_FORMAT_I32, 0x3, 0,
+         false);
+      agx_instr *sp1 = agx_split(b, 2, v1);
+      sp1->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp1->dest[1] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index final_val = sp1->dest[0];
+      if (!final_direct)
+         final_val =
+            agx_fadd(b, final_val, agx_mov_imm(b, AGX_SIZE_32, 0x3f800000));
+      agx_local_store(b, final_val, agx_immediate(pre_stores * 4), laddr,
+                      AGX_FORMAT_I32, 0x1);
+
+      auto load_mat8 = [&](unsigned off_a, unsigned off_b) -> agx_index {
+         agx_index lo = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+         agx_index hi = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+         agx_local_load_to(b, lo, agx_immediate(off_a), laddr, AGX_FORMAT_I16,
+                           0xf);
+         agx_local_load_to(b, hi, agx_immediate(off_b), laddr, AGX_FORMAT_I16,
+                           0xf);
+         agx_instr *s0 = agx_split(b, 4, lo);
+         agx_instr *s1 = agx_split(b, 4, hi);
+         agx_index mat = agx_vec_temp(b->shader, AGX_SIZE_16, 8);
+         agx_instr *col = agx_collect_to(b, mat, 8);
+         for (unsigned i = 0; i < 4; i++) {
+            s0->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+            s1->dest[i] = agx_temp(b->shader, AGX_SIZE_16);
+            col->src[i] = s0->dest[i];
+            col->src[i + 4] = s1->dest[i];
+         }
+         return mat;
+      };
+      agx_index mat_a = load_mat8(0, 8);
+      agx_index mat_b = load_mat8(16, 24);
+      agx_index acc = agx_vec_temp(b->shader, AGX_SIZE_32, 8);
+      agx_matmad16_agx3_to(b, acc, mat_a, mat_b, agx_null(),
+                           AGX3_MATRIX_INPUT_F16 | AGX3_MATRIX_ZERO_ACCUM);
+      agx_instr *acc_sp = agx_split(b, 8, acc);
+      for (unsigned i = 0; i < 8; i++)
+         acc_sp->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_unit_test(b, acc_sp->dest[0]);
+      agx_unit_test(b, sp1->dest[1]);
+
+      agx_validate(b->shader, "before g18g matmad direct local_store hoist");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "after g18g matmad direct local_store hoist");
+
+      unsigned pos = 0, p_st0 = ~0u, p_ld1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == st0) p_st0 = pos;
+         else if (I == ld1) p_ld1 = pos;
+         pos++;
+      }
+      ASSERT_NE(p_st0, ~0u);
+      ASSERT_NE(p_ld1, ~0u);
+      if (expect_blocked)
+         EXPECT_GT(p_ld1, p_st0);
+      else
+         EXPECT_LT(p_ld1, p_st0);
+      ralloc_free(local);
+   };
+
+   /* G18G bf16-like (2/2 direct) and f16-like (2/4 direct) block hoisting. */
+   run_case(true, 1, 1, true, true);    /* 2/2 direct (100%, bf16-like) */
+   run_case(true, 3, 1, true, true);    /* 2/4 direct (50%, f16-like) */
+
+   /* Contrasting cases must still hoist ld1 past st0. */
+   run_case(true, 1, 0, false, false);  /* 0/2 direct (0%, f32-like) */
+   run_case(true, 3, 0, true, false);   /* 1/4 direct (25%, quantized-like) */
+   run_case(false, 1, 1, true, false);  /* Non-G18G (M5 / AGX3C): unaffected */
 }

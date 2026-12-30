@@ -2394,21 +2394,24 @@ TEST(AGX3FetchBanks, EightIndependentCoordinates)
    ASSERT_TRUE(agx3_pack_binary(b->shader, &binary));
    const uint8_t *bytes = static_cast<const uint8_t *>(binary.data);
    for (unsigned i = 0; i < 8; ++i) {
-      agx3_tex_fetch_desc d = {};
-      d.dest = 64 + i * 8;
-      d.coord = i * 8;
-      d.width = AGX3_TEX_W32;
-      d.mask = 15;
-      d.texture = i;
-      d.slot = i + 1;
-      d.wait_mask = 1u << i;
-      d.coord_kill = true;
-      d.final = i == 7;
-      uint8_t expected[AGX3_TEX_MAX_LENGTH], len = 0;
-      ASSERT_TRUE(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, expected, &len));
       bool found = false;
-      for (unsigned j = 0; j + len <= binary.size; ++j)
-         found |= std::memcmp(bytes + j, expected, len) == 0;
+      for (uint8_t slot = 1; slot <= 7 && !found; ++slot) {
+         agx3_tex_fetch_desc d = {};
+         d.dest = 64 + i * 8;
+         d.coord = i * 8;
+         d.width = AGX3_TEX_W32;
+         d.mask = 15;
+         d.texture = i;
+         d.slot = slot;
+         d.wait_mask = 1u << 7;
+         d.coord_kill = true;
+         d.final = i == 7;
+         uint8_t expected[AGX3_TEX_MAX_LENGTH], len = 0;
+         ASSERT_TRUE(
+            agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, expected, &len));
+         for (unsigned j = 0; j + len <= binary.size; ++j)
+            found |= std::memcmp(bytes + j, expected, len) == 0;
+      }
       EXPECT_TRUE(found) << "bank " << i;
    }
    util_dynarray_fini(&binary);

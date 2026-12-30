@@ -362,6 +362,43 @@ TEST(PressureCSE, BoundedMultiBlockPressureReuse)
    ralloc_free(mem);
 }
 
+/* The initial heads are the consumers. Choosing the first one makes its
+ * shared source live, decreasing the delta of the other half of the pair.
+ * It must jump ahead of older heads without changing the FIFO order of ties.
+ */
+TEST(PressureSchedule, WideReadyListRefreshesSharedSources)
+{
+   for (unsigned count : {15u, 16u, 128u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->key = &key;
+
+      std::vector<agx_index> values;
+      for (unsigned i = 0; i < count; ++i)
+         values.push_back(agx_mov_imm(b, 32, i));
+
+      for (unsigned copy = 0; copy < 2; ++copy) {
+         for (agx_index value : values)
+            agx_unit_test(b, value);
+      }
+
+      agx_pressure_schedule(b->shader);
+      unsigned i = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_UNIT_TEST)
+            continue;
+         ASSERT_LT(i, 2 * count);
+         EXPECT_EQ(I->src[0].value, values[count - 1 - i / 2].value);
+         ++i;
+      }
+      EXPECT_EQ(i, 2 * count);
+      EXPECT_EQ(peak_pressure(b->shader), 2u);
+      ralloc_free(mem);
+   }
+}
+
 /* Note: the incremental-vs-reference delta cross-check inside
  * agx_pressure_schedule() is compiled under #ifndef NDEBUG, so this test
  * verifies exact delta equivalence in assert builds and non-regressing peak

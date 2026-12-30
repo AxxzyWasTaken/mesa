@@ -59,11 +59,27 @@ static bool fail_bo_create;
 static enum agx_bo_flags last_bo_flags;
 static uint32_t last_bind_flags;
 static unsigned bind_calls;
+static bool vdm_lock_live;
+static struct hk_device dev;
+
+static void
+assert_vdm_lock_not_held(void)
+{
+   if (!vdm_lock_live)
+      return;
+#if UTIL_FUTEX_SUPPORTED
+   assert(p_atomic_read(&dev.vdm.lock.val) == 0);
+#else
+   assert(mtx_trylock(&dev.vdm.lock.mtx) == thrd_success);
+   mtx_unlock(&dev.vdm.lock.mtx);
+#endif
+}
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
                      enum agx_bo_flags flags, const char *label)
 {
+   assert_vdm_lock_not_held();
    /* The GPU writes these slabs: no cached CPU mapping may alias them. */
    assert(!(flags & AGX_BO_WRITEBACK));
    assert(size <= HK_CMD_SLAB_MAX_SIZE);
@@ -89,6 +105,7 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
 void
 __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 {
+   assert_vdm_lock_not_held();
    if (bo && --bo->refcnt == 0) {
       live_bos--;
       free(container_of(bo, struct fake_bo, bo));
@@ -99,6 +116,7 @@ int
 __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                    size_t size_B, uint64_t offset_B, uint32_t flags)
 {
+   assert_vdm_lock_not_held();
    if (bo) {
       last_bind_flags = flags;
       bind_calls++;
@@ -126,7 +144,6 @@ struct recorder {
 
 static struct hk_instance inst;
 static struct hk_physical_device pdev;
-static struct hk_device dev;
 static struct recorder rec[2];
 
 static void
@@ -164,6 +181,7 @@ setup(enum agx_chip chip)
    simple_mtx_init(&dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&dev.dev.vma_lock, mtx_plain);
    simple_mtx_init(&dev.vdm.lock, mtx_plain);
+   vdm_lock_live = true;
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev.vdm.slabs[class]);
       list_inithead(&dev.vdm.full[class]);
@@ -223,6 +241,7 @@ teardown(void)
       util_vma_heap_finish(&dev.dev.g17p_vdm_alias_heap);
    }
    hk_cmd_pending_finish(&dev);
+   vdm_lock_live = false;
    simple_mtx_destroy(&dev.cmd_pending_lock);
    simple_mtx_destroy(&dev.vdm.lock);
    simple_mtx_destroy(&dev.dev.vma_lock);

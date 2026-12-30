@@ -67,6 +67,24 @@ hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
    (void)hi;
 }
 
+static void
+reset_test_context(void)
+{
+   ralloc_free(test_context);
+   test_context = ralloc_context(NULL);
+   if (!test_context) {
+      fputs("Failed to allocate synchronization test fixture\n", stderr);
+      exit(EXIT_FAILURE);
+   }
+}
+
+static void
+run_test(void (*fn)(void))
+{
+   reset_test_context();
+   fn();
+}
+
 /* Fixtures need only the recorded synchronization fields, not a Vulkan device.
  * Keep all fixture allocations under one owner, including the overflow case. */
 static void *
@@ -116,10 +134,8 @@ test_submit_stream_count(void)
      !hk_sync_submit_stream_count_fits(wrapped_64));
 }
 
-/* On an exact-prior queue, a tile hazard against a possibly still running
- * earlier submission names everything before the submission by its starting
- * ordinal, in both halves of a render, and no relative barrier: a relative
- * zero would name everything before a later ioctl of a split submission. */
+/* Both halves of the render must name this exact earlier ordinal. A
+ * relative zero would also include unrelated work in a split submission. */
 static bool
 waits_on_history(const struct hk_cs *cs, unsigned sq, uint64_t start)
 {
@@ -147,7 +163,7 @@ new_cmd(void)
     * give each fixture a zeroed device. */
    c->vk.base.device = test_alloc(sizeof(struct hk_device));
    list_inithead(&c->control_streams);
-   util_dynarray_init(&c->sync_pass_records, NULL);
+   util_dynarray_init(&c->sync_pass_records, c);
    return c;
 }
 static struct hk_cs *
@@ -2709,6 +2725,7 @@ test_g17p_tiling_order(void)
    /* Staging for the tiling render prefix alone. */
    const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
    const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+   const uint64_t ordered_pr = DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    T("a narrower tiling render prefix is staged when ta does not wait prev",
      hk_drm_g17p_stage_render_prefix(v2, false, true, 41, 40));
    T("an unsplit or equal tiling render prefix is not staged",
@@ -2718,6 +2735,13 @@ test_g17p_tiling_order(void)
      !hk_drm_g17p_stage_render_prefix(0, false, true, 41, 40));
    T("no staged render where only fragment barriers let tiling overlap",
      !hk_drm_g17p_stage_render_prefix(v2 | retired, false, true, 41, 40));
+   T("Classic ordered partial renders stages partial VDM prefix despite retired stamps",
+     hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 40));
+   T("Classic ordered partial renders still respects ta_waits_previous",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, true, true, 41, 40));
+   T("Classic ordered partial renders does not stage unsplit or equal prefix",
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2 | retired | ordered_pr, false, true, 41, 41));
    T("no staged render when ta_waits_previous holds on HAL200",
      !hk_drm_g17p_stage_render_prefix(v2, true, true, 41, 40));
 
@@ -5360,6 +5384,7 @@ test_all_graphics_chains(void)
       const char *const chip_name = agx_chip_name(chip);
 
       for (unsigned i = 0; i < 2 * 2 * ARRAY_SIZE(links); ++i) {
+         reset_test_context();
          const enum chain_work first_work = i & 1 ? CHAIN_RENDER : CHAIN_COPY;
          const enum chain_work next_work = i & 2 ? CHAIN_DISPATCH : CHAIN_COPY;
          const unsigned l = i / 4;
@@ -6882,6 +6907,7 @@ test_vertex_half_chains(void)
    for (unsigned c = 0; c < ARRAY_SIZE(chains); ++c) {
       unsigned bad_frag = 0, bad_vertex[2] = {0};
       for (unsigned i = 0; i < PATHS * MODES * SHADERS * 2; ++i) {
+         reset_test_context();
          const bool writes = i & 1;
          const unsigned path = i / 2 % PATHS;
          const unsigned mode = i / (2 * PATHS) % MODES;
@@ -7133,6 +7159,7 @@ test_barrier_chain_stages(void)
    static const char *const paths[] = {"G17C", "G16G", "AGX2"};
 
    for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      reset_test_context();
       unsigned wrong = 0;
       /* The first command buffer has this many of the four commands. */
       for (unsigned split = 1; split <= 4; ++split) {
@@ -9803,13 +9830,14 @@ test_color_att_only_barrier_narrowing(void)
         cmd->sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
            last_r);
 
-      /* (e) ALIAS_BIT image and execution-only (dstAccessMask == 0) barriers
-       * are NOT deferred. */
+      /* (e) Aliased ALIAS_BIT image and execution-only (dstAccessMask == 0)
+       * barriers are NOT deferred. */
       q = new_queue(true);
       cmd = color_att_cmd();
       struct hk_image alias_sky = sky_cube;
       alias_sky.vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
       alias_sky.va_bind_tracked = true;
+      alias_sky.has_va_alias = 1;
       hk_sync_begin_rendering(cmd, false);
       hk_sync_pass_footprint_va_spans(
          cmd, &alias_sky.vk, 0, 0, 1, 32, 32, area_32, false, false, true, true,
@@ -16665,10 +16693,11 @@ test_hal200_vdm_bloom_and_ta_fast_copy(void)
       simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);
 
       struct agx_va va = {.addr = 0x60000000ULL, .size_B = 1ULL << 40};
-      struct agx_bo bo = {.size = 1ULL << 40, .va = &va};
+      struct agx_bo bo = {.size = (size_t)MIN2(va.size_B, (uint64_t)SIZE_MAX),
+                          .va = &va};
       struct hk_device_memory mem = {0};
       mem.bo = &bo;
-      mem.vk.size = bo.size;
+      mem.vk.size = va.size_B;
 
       enum { N = 48 };
       static struct hk_image img[N];
@@ -18388,9 +18417,8 @@ test_split_plane_tile_hazard(void)
       hk_sync_end_rendering(s3, false);
       q2->drm.timeline_value = 3;
       T("cross-submit depth load resolves", submit(q2, s3));
-      T("cross-submit depth load waits on prior depth write",
-        rs3->sync.resolved.prior[HK_SYNC_VDM] == 2 &&
-        rs3->sync.resolved.prior_ta[HK_SYNC_VDM] == 2);
+      T("cross-submit depth load waits on depth write, skips intervening stencil",
+        waits_on_history(rs3, HK_SYNC_VDM, 1));
    }
 }
 
@@ -21970,7 +21998,7 @@ test_agx2_aurora_v2_overlap(void)
         r1->sync.resolved.ta_split);
    }
 
-   /* Non-HAL300 staged tiling prefix helper allows AGX2 drm/aurora to emit
+   /* Non-HAL300 staged tiling prefix helper allows AGX2/AGX3 drm/aurora to emit
     * g17p_staged when vertex < whole and !ta_waits_prev. */
    struct hk_drm_tiling_prefix_state st = {0};
    uint64_t ta_cover = 0, ta_cover_at = 0, ta_waited = 0;
@@ -21985,6 +22013,89 @@ test_agx2_aurora_v2_overlap(void)
       &st, &ta_cover, &ta_cover_at, &ta_waited);
    T("non-HAL300 staged tiling prefix upgrades partial TA split to g17p_staged",
      st.g17p_staged && ta_cover == 1 && ta_cover_at == 3);
+
+   /* Classic 27.2 (G15/G16) sets RETIRED_RENDER_STAMPS alongside
+    * ORDERED_PARTIAL_RENDERS: partial VDM TA prefix (ta=v1, bar=v2, no CDM
+    * split) must upgrade to g17p_staged while preserving FRAGMENT_BARRIERS
+    * promotion for covered/zero vertex prefixes and keeping legacy retired
+    * kernels without ORDERED_PARTIAL_RENDERS unstaged. */
+   const uint64_t classic_feats = feats |
+                                  DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS |
+                                  DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+   {
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 partial VDM TA prefix upgrades to g17p_staged",
+        cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        cst.ta_vdm_barrier == 1 && cst.ta_vdm_prior == 0 &&
+        c_cover == 1 && c_cover_at == 3);
+   }
+   {
+      /* Already-covered vertex prefix still promotes to FRAGMENT_BARRIERS. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 1, c_cover_at = 2, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 covered partial VDM TA prefix still takes FRAGMENT_BARRIERS",
+        !cst.g17p_staged &&
+        (cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) != 0);
+   }
+   {
+      /* keep_ta_render_prefix (vertex TPS) stays unstaged and raises cover to whole. */
+      struct hk_drm_tiling_prefix_state cst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t c_cover = 0, c_cover_at = 0, c_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         classic_feats, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/true,
+         /*load_hazard_frag=*/true, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/true, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &cst, &c_cover, &c_cover_at, &c_waited);
+      T("Classic 27.2 keep_ta_render_prefix stays unstaged",
+        !cst.g17p_staged &&
+        !(cst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        c_cover == 2 && c_cover_at == 3);
+   }
+   {
+      /* Legacy Classic / Tier 3 (RETIRED_RENDER_STAMPS without
+       * ORDERED_PARTIAL_RENDERS) stays unstaged and raises cover to whole. */
+      const uint64_t legacy_retired =
+         feats | DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
+      struct hk_drm_tiling_prefix_state lst = {
+         .ta_vdm_barrier = 1,
+      };
+      uint64_t l_cover = 0, l_cover_at = 0, l_waited = 0;
+      hk_drm_agx3_resolve_tiling_prefix(
+         legacy_retired, /*non_hal300_staged_cap=*/true, /*ta_split=*/true,
+         /*cdm_stage_split=*/false, /*partial_ordered=*/false,
+         /*load_hazard_frag=*/false, /*ta_waits_prev=*/false,
+         /*keep_ta_render_prefix=*/false, /*cur_ord=*/3, /*whole=*/2,
+         /*vertex=*/1, /*ta_cdm=*/2, /*ta_cdm_cover=*/0, /*ta_cdm_cover_at=*/0,
+         &lst, &l_cover, &l_cover_at, &l_waited);
+      T("retired render stamps without ordered partial renders stays unstaged",
+        !lst.g17p_staged &&
+        !(lst.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        l_cover == 2 && l_cover_at == 3);
+   }
 }
 
 static void
@@ -23375,58 +23486,272 @@ test_compute_ta_barriers(void)
    }
 }
 
+static void
+test_uab_set_mask_and_cdm_write_bloom_ta(void)
+{
+   const uint64_t bloom_a = UINT64_C(1) << 3;
+   const uint64_t bloom_b = UINT64_C(1) << 9;
+   const uint64_t bloom_c = UINT64_C(1) << 17;
+
+   struct hk_api_shader *vs_2d_set1 = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_external_memory = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_images = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_external_images_only = true;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.reads_img_dims = HK_IMG_DIM_2D;
+   vs_2d_set1->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask =
+      BITFIELD_BIT(1);
+
+   struct hk_api_shader *vs_2d_set0 = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_set0->variants[HK_VS_VARIANT_HW].info =
+      vs_2d_set1->variants[HK_VS_VARIANT_HW].info;
+   vs_2d_set0->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask =
+      BITFIELD_BIT(0);
+
+   struct hk_api_shader *vs_2d_unknown = test_api_shader(MESA_SHADER_VERTEX);
+   vs_2d_unknown->variants[HK_VS_VARIANT_HW].info =
+      vs_2d_set1->variants[HK_VS_VARIANT_HW].info;
+   vs_2d_unknown->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask = 0;
+
+   struct hk_descriptor_set_layout uab_vs_layout = {
+      .has_uab_vs_images = true,
+   };
+   struct hk_descriptor_set_layout static_vs_layout = {
+      .has_uab_vs_images = false,
+   };
+   struct hk_descriptor_set set0_uab = {
+      .layout = &uab_vs_layout,
+      .vs_img_bloom = bloom_c,
+   };
+   struct hk_descriptor_set set1_static = {
+      .layout = &static_vs_layout,
+      .vs_img_bloom = bloom_a,
+   };
+
+   const VkMemoryBarrier2 mb_cs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+   };
+   const VkDependencyInfo dep_cs = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb_cs,
+   };
+
+   /* 1. UAB Set 0 VS isolation via img_read_sets_mask (positive + negative). */
+   {
+      struct hk_cmd_buffer *c = timestamp_cmd(AGX_CHIP_G17S, true);
+      c->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      c->state.gfx.descriptors.sets[0] = &set0_uab;
+      c->state.gfx.descriptors.sets[1] = &set1_static;
+
+      struct hk_cs *r_ok = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(c, r_ok);
+      T("VS img_read_sets_mask=BIT(1) ignores unrelated UAB Set 0",
+        r_ok->sync.vtx_images && !r_ok->sync.vtx_img_unsafe &&
+        r_ok->sync.vtx_img_bloom == bloom_a);
+
+      struct hk_cs *r_uab = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set0;
+      hk_note_pre_raster_images(c, r_uab);
+      T("VS img_read_sets_mask=BIT(0) accessing UAB Set 0 fails closed",
+        r_uab->sync.vtx_images && r_uab->sync.vtx_img_unsafe);
+
+      struct hk_cs *r_unk = add_pass_dims(c, bloom_c, HK_IMG_DIM_2D);
+      c->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_unknown;
+      hk_note_pre_raster_images(c, r_unk);
+      T("VS img_read_sets_mask=0 with UAB Set 0 fails closed",
+        r_unk->sync.vtx_images && r_unk->sync.vtx_img_unsafe);
+   }
+
+   /* 2. Intra-CB 2D pure-opt-img CDM (bloom B) -> 2D VS (bloom A, UAB Set 0
+    *    bound & ignored) skips C1 in TA to land on buffer C0; FRAG keeps C1. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17S, true);
+      cmd->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cmd->state.gfx.descriptors.sets[0] = &set0_uab;
+      cmd->state.gfx.descriptors.sets[1] = &set1_static;
+
+      struct hk_cs *c0 = add(cmd, true);
+      c0->stats.cmds = 1;
+      struct hk_cs *c1 = add_pure_opt_img_cdm(cmd, HK_IMG_DIM_2D);
+      c1->sync.cdm_write_img_bloom = bloom_b;
+      hk_sync_pipeline_barrier_info(cmd, &dep_cs, true);
+      struct hk_cs *r1 = add_pass_dims(cmd, bloom_c, HK_IMG_DIM_2D);
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(cmd, r1);
+
+      T("intra-CB 2D VS (bloom A) skips 2D pure-opt-img CDM (bloom B) in TA",
+        submit(q, cmd) && r1->sync.resolved.ta_split &&
+        c0->sync.resolved.index == 1 && c1->sync.resolved.index == 2 &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == 2);
+   }
+
+   /* 3. Cross-submit 2D pure-opt-img CDM (bloom B) -> 2D VS (bloom A) skips
+    *    CDM 1 in TA (prior_ta=0, prior=1), stays sound with 3d_2d_compat=1,
+    *    and fails closed on overlapping bloom, unknown/UINT64_MAX write bloom,
+    *    stale image_va_alias_gen, and vtx_img_unsafe. */
+   {
+      struct hk_queue *qx = new_queue(true);
+      struct hk_cmd_buffer *sc = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *dev = hk_cmd_buffer_device(sc);
+      struct hk_cs *c1 = add_pure_opt_img_cdm(sc, HK_IMG_DIM_2D);
+      c1->sync.cdm_write_img_bloom = bloom_b;
+      T("cross-submit 2D pure-opt-img CDM (bloom B) resolves", submit(qx, sc));
+
+      struct hk_cmd_buffer *sr = timestamp_cmd(AGX_CHIP_G17S, true);
+      sr->vk.base.device = &dev->vk;
+      sr->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      sr->state.gfx.descriptors.sets[0] = &set0_uab;
+      sr->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sr, &dep_cs, true);
+      struct hk_cs *rx = add_pass_dims(sr, bloom_c, HK_IMG_DIM_2D);
+      sr->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sr, rx);
+
+      T("cross-submit 2D VS (bloom A) skips 2D pure-opt-img CDM (bloom B) in TA",
+        submit(qx, sr) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
+
+      /* Same-VkImage bloom stays sound even under live_3d_image_2d_view_compat. */
+      dev->live_3d_image_2d_view_compat = 1;
+      T("cross-submit 2D bloom skip stays sound with live_3d_image_2d_view_compat",
+        submit(qx, sr) && rx->sync.resolved.ta_split &&
+        rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 0 &&
+        rx->sync.resolved.prior[HK_SYNC_CDM] == 1);
+      dev->live_3d_image_2d_view_compat = 0;
+
+      /* Negative: bumping image_va_alias_gen invalidates recent_cdm bloom. */
+      dev->image_va_alias_gen = 1;
+      T("stale write_img_alias_gen fails closed for CDM write-bloom TA skip",
+        submit(qx, sr) && rx->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+      dev->image_va_alias_gen = 0;
+
+      /* Negative: overlapping bloom (A vs A) MUST wait in TA. */
+      struct hk_queue *qo = new_queue(true);
+      struct hk_cmd_buffer *sco = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *devo = hk_cmd_buffer_device(sco);
+      struct hk_cs *co = add_pure_opt_img_cdm(sco, HK_IMG_DIM_2D);
+      co->sync.cdm_write_img_bloom = bloom_a;
+      T("overlapping CDM resolves", submit(qo, sco));
+      struct hk_cmd_buffer *sro = timestamp_cmd(AGX_CHIP_G17S, true);
+      sro->vk.base.device = &devo->vk;
+      sro->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(1);
+      sro->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sro, &dep_cs, true);
+      struct hk_cs *ro = add_pass_dims(sro, bloom_c, HK_IMG_DIM_2D);
+      sro->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sro, ro);
+      T("overlapping 2D CDM write bloom (A) & 2D VS bloom (A) keeps TA wait",
+        submit(qo, sro) && ro->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: UINT64_MAX CDM write bloom fails closed. */
+      struct hk_queue *qu = new_queue(true);
+      struct hk_cmd_buffer *scu = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_device *devu = hk_cmd_buffer_device(scu);
+      struct hk_cs *cu = add_pure_opt_img_cdm(scu, HK_IMG_DIM_2D);
+      cu->sync.cdm_write_img_bloom = UINT64_MAX;
+      T("UINT64_MAX CDM resolves", submit(qu, scu));
+      struct hk_cmd_buffer *sru = timestamp_cmd(AGX_CHIP_G17S, true);
+      sru->vk.base.device = &devu->vk;
+      sru->state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(1);
+      sru->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sru, &dep_cs, true);
+      struct hk_cs *ru = add_pass_dims(sru, bloom_c, HK_IMG_DIM_2D);
+      sru->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set1;
+      hk_note_pre_raster_images(sru, ru);
+      T("UINT64_MAX CDM write bloom keeps TA wait",
+        submit(qu, sru) && ru->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+
+      /* Negative: vtx_img_unsafe (VS accesses UAB Set 0) fails closed. */
+      struct hk_cmd_buffer *sru_vs = timestamp_cmd(AGX_CHIP_G17S, true);
+      sru_vs->vk.base.device = &dev->vk;
+      sru_vs->state.gfx.descriptors.bound_sets_mask =
+         BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      sru_vs->state.gfx.descriptors.sets[0] = &set0_uab;
+      sru_vs->state.gfx.descriptors.sets[1] = &set1_static;
+      hk_sync_pipeline_barrier_info(sru_vs, &dep_cs, true);
+      struct hk_cs *ru_vs = add_pass_dims(sru_vs, bloom_c, HK_IMG_DIM_2D);
+      sru_vs->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_2d_set0;
+      hk_note_pre_raster_images(sru_vs, ru_vs);
+      T("vtx_img_unsafe fails closed against 2D pure-opt-img CDM bloom",
+        submit(qx, sru_vs) && ru_vs->sync.resolved.prior_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* 4. hk_sync_merge fails closed on unknown cdm_write_img_bloom (0). */
+   {
+      struct hk_cmd_buffer *cm = timestamp_cmd(AGX_CHIP_G17S, true);
+      struct hk_cs *a = add_pure_opt_img_cdm(cm, HK_IMG_DIM_2D);
+      a->sync.cdm_write_img_bloom = bloom_b;
+      struct hk_cs *b = add_pure_opt_img_cdm(cm, HK_IMG_DIM_2D);
+      b->sync.cdm_write_img_bloom = 0;
+      hk_sync_merge(cm, a, b);
+      list_del(&b->node);
+      T("hk_sync_merge poisons cdm_write_img_bloom to UINT64_MAX when unknown",
+        a->sync.cdm_write_img_bloom == UINT64_MAX);
+   }
+}
+
 int
 main(void)
 {
-   test_context = ralloc_context(NULL);
-   test_classic_submission_order();
-   if (!test_context)
-      return EXIT_FAILURE;
-   test_submit_stream_count();
-   test_host_copy_tails();
-   test_retired_history();
-   test_precise_tile_evictions();
-   test_direct_single_footprints();
-   test_xfer_write_order();
-   test_xfer_bounds_and_fast_reject();
-   test_draw_indirect_scope();
-   test_all_graphics_indirect_scope();
-   test_m5_as_update_barrier();
-   test_barrier_chains_without_work();
-   test_barrier_chains_across_command_buffers();
-   test_all_graphics_chains();
-   test_multiview_layer_preservation();
-   test_compute_clear_layer_preservation();
-   test_compute_clear_complete_writes();
-   test_compute_clear_fill_streams();
-   test_compute_clear_fill_layers();
-   test_deferred_clear_fill();
-   test_resume_after_compute_clear();
-   test_loaded_color_preservation();
-   test_history_tile_hazard_split();
-   test_load_hazard_frag();
-   test_pass_software_graphics_dependencies();
-   test_image_barrier_vertex_class();
-   test_discard_transition();
-   test_discard_transition_carry();
-   test_g17p_vertex_after_memory_writers();
-   test_g17p_tiling_order();
-   test_g17p_tiling_waited();
-   test_agx3_tiling_prefix_resolution();
-   test_sibling_prefix();
-   test_chain_first_skips_empty_buffers();
-   test_timestamp_carrier_with_lowered_wait();
-   test_repeated_recording();
-   test_simultaneous_recording();
-   test_rt_kernel_gate();
-   test_timestamp_execution_scopes();
-   test_timestamp_reused_compute();
-   test_timestamp_top_in_pass();
-   test_timestamp_leading_top();
-   test_stamp_kind_isolation();
-   test_cdm_overlap_splits();
-   test_compute_self_cut();
-   test_multi_channel_stamp();
+   run_test(test_classic_submission_order);
+   run_test(test_submit_stream_count);
+   run_test(test_host_copy_tails);
+   run_test(test_retired_history);
+   run_test(test_precise_tile_evictions);
+   run_test(test_direct_single_footprints);
+   run_test(test_xfer_write_order);
+   run_test(test_xfer_bounds_and_fast_reject);
+   run_test(test_draw_indirect_scope);
+   run_test(test_all_graphics_indirect_scope);
+   run_test(test_m5_as_update_barrier);
+   run_test(test_barrier_chains_without_work);
+   run_test(test_barrier_chains_across_command_buffers);
+   run_test(test_all_graphics_chains);
+   run_test(test_multiview_layer_preservation);
+   run_test(test_compute_clear_layer_preservation);
+   run_test(test_compute_clear_complete_writes);
+   run_test(test_compute_clear_fill_streams);
+   run_test(test_compute_clear_fill_layers);
+   run_test(test_deferred_clear_fill);
+   run_test(test_resume_after_compute_clear);
+   run_test(test_loaded_color_preservation);
+   run_test(test_history_tile_hazard_split);
+   run_test(test_load_hazard_frag);
+   run_test(test_pass_software_graphics_dependencies);
+   run_test(test_image_barrier_vertex_class);
+   run_test(test_discard_transition);
+   run_test(test_discard_transition_carry);
+   run_test(test_g17p_vertex_after_memory_writers);
+   run_test(test_g17p_tiling_order);
+   run_test(test_g17p_tiling_waited);
+   run_test(test_agx3_tiling_prefix_resolution);
+   run_test(test_sibling_prefix);
+   run_test(test_chain_first_skips_empty_buffers);
+   run_test(test_timestamp_carrier_with_lowered_wait);
+   run_test(test_repeated_recording);
+   run_test(test_simultaneous_recording);
+   run_test(test_rt_kernel_gate);
+   run_test(test_timestamp_execution_scopes);
+   run_test(test_timestamp_reused_compute);
+   run_test(test_timestamp_top_in_pass);
+   run_test(test_timestamp_leading_top);
+   run_test(test_stamp_kind_isolation);
+   run_test(test_cdm_overlap_splits);
+   run_test(test_compute_self_cut);
+   run_test(test_multi_channel_stamp);
+   reset_test_context();
    {
       /* A submission longer than the 16-bit barrier field: a wait on a
        * command past it is named by its ordinal (that command went in an
@@ -23443,6 +23768,7 @@ main(void)
       T("far wait becomes an ordinal",
         g->sync.resolved.barrier[1] == DRM_ASAHI_BARRIER_NONE && g->sync.resolved.prior[1] == n);
    }
+   reset_test_context();
 
    /* Each matching destination retains the exact old source prefix, including
     * reuse of a recording and independent physical destinations on the queue. */
@@ -23627,6 +23953,7 @@ main(void)
       add(a, true);
    T("relative overflow resolves", submit(q, a));
    T("relative overflow counted", q->sync.submitted[1] == 65535);
+   reset_test_context();
    /* Legacy packet prefixes retain all original bytes, extensions are omitted.
     */
    struct drm_asahi_cmd_render lr;
@@ -24244,10 +24571,11 @@ main(void)
       T("wait_tails compute: subsequent compute waits on VDM 1",
         c_comp->sync.resolved.prior[HK_SYNC_VDM] == 1);
    }
-   test_depth_only_pre_graphics();
-   test_vertex_image_bloom();
-   test_vertex_image_excl();
-   test_evicted_footprint_subqueues();
+   run_test(test_depth_only_pre_graphics);
+   run_test(test_vertex_image_bloom);
+   run_test(test_vertex_image_excl);
+   run_test(test_evicted_footprint_subqueues);
+   reset_test_context();
    /* Forgetting a singleton render pass (such as an absorbed deferred-clear
     * VDM render) drops its pass footprint instead of rebinding it to an
     * earlier unrelated render on the subqueue. */
@@ -24377,12 +24705,13 @@ main(void)
       /* 11 live preserving footprints (<= 16 -> live_recent fast path). */
       tq->drm.timeline_value = 40;
       struct hk_cmd_buffer *live11 = new_cmd();
-      render_pass(live11, img_hit, 1, true);
+      const uint64_t live_base = tq->sync.submitted[HK_SYNC_VDM];
+      struct hk_cs *hit = render_pass(live11, img_hit, 1, true);
       for (unsigned i = 0; i < 10; ++i)
          render_pass(live11, (const void *)(uintptr_t)(0x50000 + i * 0x100), 1, true);
       T("recent-fast live11",
         hk_sync_resolve_submit(tq, &live11, 1, false, false, 39, NULL));
-      const uint64_t expected_ord = tq->sync.submitted[HK_SYNC_VDM];
+      const uint64_t expected_ord = live_base + hit->sync.resolved.index;
 
       /* Matching footprint at completed=39 hits live_recent fast path. */
       tq->drm.timeline_value = 41;
@@ -24390,8 +24719,10 @@ main(void)
       struct hk_cs *ph = render_pass(probe_hit, img_hit, 1, true);
       T("recent-fast probe hit",
         hk_sync_resolve_submit(tq, &probe_hit, 1, false, false, 39, NULL));
-      T("recent-fast detects live conflict",
-        ph->sync.resolved.prior[HK_SYNC_VDM] == expected_ord);
+      T("recent-fast waits on the matching producer, skips ten unrelated renders",
+        expected_ord == live_base + 1 &&
+        waits_on_history(ph, HK_SYNC_VDM, expected_ord));
+      const uint64_t probe_ord = tq->sync.submitted[HK_SYNC_VDM];
 
       /* Non-matching footprint at completed=39 sees no conflict. */
       tq->drm.timeline_value = 42;
@@ -24409,15 +24740,14 @@ main(void)
          render_pass(live20, (const void *)(uintptr_t)(0x60000 + i * 0x100), 1, true);
       T("recent-fast live20",
         hk_sync_resolve_submit(tq, &live20, 1, false, false, 39, NULL));
-      const uint64_t expected_ord2 = tq->sync.submitted[HK_SYNC_VDM];
 
       tq->drm.timeline_value = 44;
       struct hk_cmd_buffer *probe_spill = new_cmd();
       struct hk_cs *ps = render_pass(probe_spill, img_hit, 1, true);
       T("recent-fast spill probe",
         hk_sync_resolve_submit(tq, &probe_spill, 1, false, false, 39, NULL));
-      T("recent-fast spill detects conflict",
-        ps->sync.resolved.prior[HK_SYNC_VDM] == expected_ord2);
+      T("recent-fast spill selects the latest matching producer after hashing",
+        probe_ord > expected_ord && waits_on_history(ps, HK_SYNC_VDM, probe_ord));
 
       /* Non-monotonic timeline point falls back to full scan safely. */
       tq->drm.timeline_value = 41;
@@ -25427,47 +25757,48 @@ main(void)
            hr_q->sync.resolved.index == 1 && copy->sync.resolved.index == 2);
       }
    }
-   test_color_att_only_barrier_narrowing();
-   test_explicit_barrier_narrowing();
-   test_barrier_chain_stages();
-   test_vertex_half_chains();
-   test_chain_after_left_out_work();
-   test_compute_stream_stages();
-   test_image_barrier_execution_scope();
-   test_usc_inval_elision();
-   test_xfer_mem_vdm_provenance();
-   test_false_gfx_mem_alias_split();
-   test_pass_merge_unrelated_barrier_vdm_wait();
-   test_ta_img_sync_tight();
-   test_ta_gfx_mem_gate();
-   test_cdm_general_to_ro_frag_sync();
-   test_robust_index_pre_gfx_sync();
-   test_pre_gfx_wait_all_clears_narrowing();
-   test_pre_gfx_unbarriered_write();
-   test_alias_bit_exact_va_bloom();
-   test_hal200_vdm_bloom_and_ta_fast_copy();
-   test_m5_fs2cs_compute_coalesce();
-   test_fs2cs_deferred_waits();
-   test_pass_footprints_reverse_scan();
-   test_g18g_native_barrier_narrowing();
-   test_split_plane_tile_hazard();
-   test_vtx_img_mem_barrier_narrowing();
-   test_vtx_img_dims_and_pure_opt_img_cdm_narrowing();
-   test_xfb_stage_barrier_narrowing();
-   test_buffer_barrier_overlap_and_va_deferral();
-   test_as_and_micromap_access_narrowing();
-   test_split_render_chain();
-   test_split_compute_image_chain();
-   test_split_chain_writer();
-   test_split_copy_compute_chain();
-   test_split_random();
-   test_ta_split_preserved_with_leading_chain();
-   test_mixed_stage_image_barrier_bloom_narrowing();
-   test_vulkan_stage_access_narrowing();
-   test_xfer_render_ta_split();
-   test_agx2_aurora_v2_overlap();
-   test_general_cdm_ro_and_att_vdm_narrowing();
-   test_compute_ta_barriers();
+   run_test(test_color_att_only_barrier_narrowing);
+   run_test(test_explicit_barrier_narrowing);
+   run_test(test_barrier_chain_stages);
+   run_test(test_vertex_half_chains);
+   run_test(test_chain_after_left_out_work);
+   run_test(test_compute_stream_stages);
+   run_test(test_image_barrier_execution_scope);
+   run_test(test_usc_inval_elision);
+   run_test(test_xfer_mem_vdm_provenance);
+   run_test(test_false_gfx_mem_alias_split);
+   run_test(test_pass_merge_unrelated_barrier_vdm_wait);
+   run_test(test_ta_img_sync_tight);
+   run_test(test_ta_gfx_mem_gate);
+   run_test(test_cdm_general_to_ro_frag_sync);
+   run_test(test_robust_index_pre_gfx_sync);
+   run_test(test_pre_gfx_wait_all_clears_narrowing);
+   run_test(test_pre_gfx_unbarriered_write);
+   run_test(test_alias_bit_exact_va_bloom);
+   run_test(test_hal200_vdm_bloom_and_ta_fast_copy);
+   run_test(test_m5_fs2cs_compute_coalesce);
+   run_test(test_fs2cs_deferred_waits);
+   run_test(test_pass_footprints_reverse_scan);
+   run_test(test_g18g_native_barrier_narrowing);
+   run_test(test_split_plane_tile_hazard);
+   run_test(test_vtx_img_mem_barrier_narrowing);
+   run_test(test_vtx_img_dims_and_pure_opt_img_cdm_narrowing);
+   run_test(test_xfb_stage_barrier_narrowing);
+   run_test(test_buffer_barrier_overlap_and_va_deferral);
+   run_test(test_as_and_micromap_access_narrowing);
+   run_test(test_split_render_chain);
+   run_test(test_split_compute_image_chain);
+   run_test(test_split_chain_writer);
+   run_test(test_split_copy_compute_chain);
+   run_test(test_split_random);
+   run_test(test_ta_split_preserved_with_leading_chain);
+   run_test(test_mixed_stage_image_barrier_bloom_narrowing);
+   run_test(test_vulkan_stage_access_narrowing);
+   run_test(test_xfer_render_ta_split);
+   run_test(test_agx2_aurora_v2_overlap);
+   run_test(test_general_cdm_ro_and_att_vdm_narrowing);
+   run_test(test_compute_ta_barriers);
+   run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

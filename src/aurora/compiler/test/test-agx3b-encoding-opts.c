@@ -6,7 +6,8 @@
 /* Encoding-independent NIR lowerings run consistently across AGX2 and AGX3B:
  * G13G, M3 (G15), M4 (G16G), and A18 Pro (G17P) compile a 64-bit division with
  * the normalized loop (agx_nir_lower_divmod64) and relax fp32 min/max flushes
- * unless DenormFlushToZero(32) is set. */
+ * unless DenormFlushToZero(32) is set. AGX3B reverses bits with one
+ * instruction. */
 
 #include "agx_compile.h"
 #include "nir_builder.h"
@@ -87,6 +88,33 @@ fmin32(enum agx_isa_encoding encoding, enum agx_chip chip, bool ftz)
    return compile(b.shader, encoding, chip);
 }
 
+/* A loaded word, its bits reversed `count` times with an add between, stored */
+static unsigned
+bitrev32(enum agx_chip chip, unsigned count)
+{
+   nir_builder b = compute_shader("bit reversal of a loaded value");
+   nir_def *input = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *output = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *x = nir_load_global(&b, 1, 32, input, .align_mul = 4);
+   nir_def *y =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, input, 4), .align_mul = 4);
+   for (unsigned i = 0; i < count; ++i)
+      x = nir_iadd(&b, nir_bitfield_reverse(&b, x), y);
+   nir_store_global(&b, x, output, .align_mul = 4);
+   return compile(b.shader, AGX_ISA_ENCODING_AGX3B, chip);
+}
+
+/* The bits of a uniform reversed: `rev` reads registers only. */
+static unsigned
+bitrev_uniform(enum agx_chip chip)
+{
+   nir_builder b = compute_shader("bit reversal of a uniform");
+   nir_def *output = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_store_global(&b, nir_bitfield_reverse(&b, x), output, .align_mul = 4);
+   return compile(b.shader, AGX_ISA_ENCODING_AGX3B, chip);
+}
+
 int
 main(void)
 {
@@ -117,6 +145,18 @@ main(void)
          flushed);
    CHECK(fmin32(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false) == relaxed,
          "G17P and G16G relax the fmin flush differently");
+
+   /* bitfield_reverse is one instruction, so each adds that and its add. */
+   static const enum agx_chip agx3b[] = {AGX_CHIP_G15G, AGX_CHIP_G15S,
+                                         AGX_CHIP_G16G, AGX_CHIP_G17P};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b); ++i) {
+      const unsigned one = bitrev32(agx3b[i], 1), five = bitrev32(agx3b[i], 5);
+      CHECK(one && five == one + 4 * 2,
+            "chip %u: 1 bit reversal is %u instructions, 5 are %u", agx3b[i],
+            one, five);
+      CHECK(bitrev_uniform(agx3b[i]),
+            "chip %u: a uniform's bit reversal did not compile", agx3b[i]);
+   }
 
    const unsigned agx2_relaxed =
       fmin32(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false);

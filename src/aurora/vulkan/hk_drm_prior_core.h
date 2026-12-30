@@ -340,19 +340,27 @@ hk_drm_g17p_tiling_cdm_covered(uint64_t whole, uint64_t vertex, uint64_t ta_cdm,
 
 /* Whether a render goes as a staged render for its tiling render prefix alone
  * (vertex, narrower than whole), with the compute prefix the same for both
- * halves. Both DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS and
+ * halves. Both DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS (without
+ * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) and
  * hk_sync_queue::ta_waits_previous mean that tiling naming any render still
- * waits for the previous render on the queue. There a staged render that names
- * a render tiles no earlier than one sent unstaged with its whole prefix, loses
- * direct publication, and only raises the cover through `vertex`. Sent unstaged
- * with its whole prefix, it raises the cover through `whole` so following
- * renders can take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
+ * waits for the previous render on the queue. Classic 27.2 kernels that
+ * advertise DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS alongside
+ * !ta_waits_previous (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) carry fragment
+ * render priors on the FS ring and can honor a narrower tiling render prefix
+ * directly, even though RETIRED_RENDER_STAMPS stays set for host-published
+ * stage timestamps. Where tiling naming any render still waits for the
+ * previous render, a staged render that names a render tiles no earlier than
+ * one sent unstaged with its whole prefix, loses direct publication, and only
+ * raises the cover through `vertex`; sent unstaged with its whole prefix, it
+ * raises the cover through `whole` so following renders can take
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
 static inline bool
 hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_waits_previous,
                                 bool ta_split, uint64_t whole, uint64_t vertex)
 {
    return (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) &&
+          (!(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) ||
+           (features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS)) &&
           !ta_waits_previous && ta_split && vertex < whole;
 }
 

@@ -548,6 +548,80 @@ TEST_F(Optimizer, G17PFoldsAConstantCompare)
    }
 }
 
+/* A not or imad of constants is a constant: AGX3 has no encoding for one with
+ * every source inlined (PengVIn's `bitop d, #0, #0` and
+ * `imad d, #0, #72, #48`). A constant half sign-extends into the word. */
+TEST_F(Optimizer, AGX3FoldsConstantNotAndImad)
+{
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   agx_builder *expected = agx_test_builder(mem_ctx);
+   struct agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   actual->shader->key = &key;
+   expected->shader->key = &key;
+
+   agx_index zero = agx_mov_imm(actual, 32, 0);
+   agx_unit_test(actual, agx_not(actual, zero));
+
+   agx_index a = agx_mov_imm(actual, 32, 0);
+   agx_index b = agx_mov_imm(actual, 32, 72);
+   agx_index c = agx_mov_imm(actual, 32, 48);
+   agx_unit_test(actual, agx_imad(actual, a, b, c, 0));
+
+   agx_index minus_one = agx_mov_imm(actual, 16, 0xffff);
+   b = agx_mov_imm(actual, 32, 72);
+   c = agx_mov_imm(actual, 32, 48);
+   agx_index word = agx_temp(actual->shader, AGX_SIZE_32);
+   agx_imad_to(actual, word, minus_one, b, c, 0);
+   agx_unit_test(actual, word);
+
+   /* Zero-extended (.abs) 16-bit half in imad: 65535 * 72 + 48 = 0x0047ffe8 */
+   agx_index zext_word = agx_temp(actual->shader, AGX_SIZE_32);
+   agx_imad_to(actual, zext_word, agx_abs(minus_one), b, c, 0);
+   agx_unit_test(actual, zext_word);
+
+   /* Bitop of two constants (XOR: 0x0f0f00ff ^ 0x00ff0f0f = 0x0ff00ff0) */
+   agx_index x0 = agx_mov_imm(actual, 32, 0x0f0f00ff);
+   agx_index x1 = agx_mov_imm(actual, 32, 0x00ff0f0f);
+   agx_unit_test(actual, agx_xor(actual, x0, x1));
+
+   agx_index t[14];
+   for (unsigned i = 0; i < 14; ++i)
+      t[i] = agx_temp(expected->shader, i == 6 ? AGX_SIZE_16 : AGX_SIZE_32);
+   agx_mov_imm_to(expected, t[1], 0xffffffff);
+   agx_unit_test(expected, t[1]);
+   agx_unit_test(expected, agx_immediate(48));
+   agx_mov_imm_to(expected, t[9], 0xffffffe8);
+   agx_unit_test(expected, t[9]);
+   agx_mov_imm_to(expected, t[10], 0x0047ffe8);
+   agx_unit_test(expected, t[10]);
+   agx_mov_imm_to(expected, t[13], 0x0ff00ff0);
+   agx_unit_test(expected, t[13]);
+
+   agx_optimize_and_dce(actual->shader);
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
+
+/* AGX3's bit reverse has no immediate form, so its constant stays put. */
+TEST_F(Optimizer, AGX3BitReverseKeepsAConstantInARegister)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
+
+      for (agx_builder *b : {actual, expected})
+         agx_unit_test(b, agx_bitrev(b, agx_mov_imm(b, 32, 5)));
+
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 /* Constant popcount folds into mov_imm (zero-extending 16-bit inputs without
  * sign extension), and AGX3 keeps constants in registers for bitrev and ffs
  * because AGX3 unary integer ops have no immediate operand encoding. */

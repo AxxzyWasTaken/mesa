@@ -31,6 +31,7 @@
 #define PLATFORM_DISPLAY_DEV makedev(226, 0)
 #define FOREIGN_PCI_DEV     makedev(226, 200)
 #define TEST_COMPRESSED_MOD 0x0c00000000000003ULL
+#define TEST_SAMPLING_MOD   0x0c00000000000002ULL
 
 static void
 require(bool condition, const char *message)
@@ -41,16 +42,28 @@ require(bool condition, const char *message)
    }
 }
 
+struct mock_format_table_entry {
+   uint32_t format;
+   uint32_t pad;
+   uint64_t modifier;
+};
+
 struct mock_tranche {
    dev_t target_device;
    uint32_t flags;
+   unsigned num_indices;
+   const uint16_t *indices;
 };
 
 struct mock_server_config {
    int dmabuf_version;
    dev_t main_device;
+   unsigned num_format_entries;
+   const struct mock_format_table_entry *format_entries;
    unsigned num_tranches;
    struct mock_tranche tranches[4];
+   unsigned num_surface_tranches;
+   struct mock_tranche surface_tranches[4];
    bool advertise_fifo;
    bool advertise_tearing;
 };
@@ -58,14 +71,12 @@ struct mock_server_config {
 struct mock_server {
    struct wl_display *display;
    pthread_t thread;
-   const struct mock_server_config *cfg;
+   pthread_mutex_t lock;
+   struct mock_server_config cfg;
+   struct wl_resource *surface_feedback_res;
+   int wakeup_pipe[2];
+   struct wl_event_source *wakeup_source;
    int num_resources;
-};
-
-struct mock_format_table_entry {
-   uint32_t format;
-   uint32_t pad;
-   uint64_t modifier;
 };
 
 static int
@@ -76,6 +87,10 @@ static void
 server_resource_destroyed(struct wl_resource *resource)
 {
    struct mock_server *srv = wl_resource_get_user_data(resource);
+   pthread_mutex_lock(&srv->lock);
+   if (srv->surface_feedback_res == resource)
+      srv->surface_feedback_res = NULL;
+   pthread_mutex_unlock(&srv->lock);
    p_atomic_dec(&srv->num_resources);
 }
 
@@ -95,53 +110,72 @@ server_create_resource(struct mock_server *srv, struct wl_client *client,
 }
 
 static void
-server_send_dmabuf_feedback(struct mock_server *srv, struct wl_resource *fb_res)
+server_send_dmabuf_feedback(struct mock_server *srv, struct wl_resource *fb_res,
+                            bool is_surface)
 {
-   const struct mock_server_config *cfg = srv->cfg;
-   const struct mock_format_table_entry entries[] = {
+   pthread_mutex_lock(&srv->lock);
+   struct mock_server_config cfg = srv->cfg;
+   pthread_mutex_unlock(&srv->lock);
+
+   static const struct mock_format_table_entry default_entries[] = {
       { DRM_FORMAT_XRGB8888, 0, TEST_COMPRESSED_MOD },
       { DRM_FORMAT_XRGB8888, 0, DRM_FORMAT_MOD_LINEAR },
    };
+   const struct mock_format_table_entry *entries =
+      cfg.num_format_entries ? cfg.format_entries : default_entries;
+   const size_t entries_size =
+      (cfg.num_format_entries ? cfg.num_format_entries : ARRAY_SIZE(default_entries)) *
+      sizeof(*entries);
 
-   int fd = os_create_anonymous_file(sizeof(entries), "wsi-wl-feedback-test");
+   int fd = os_create_anonymous_file(entries_size, "wsi-wl-feedback-test");
    require(fd >= 0, "cannot create anonymous format table file");
-   require(write(fd, entries, sizeof(entries)) == (ssize_t)sizeof(entries),
+   require(write(fd, entries, entries_size) == (ssize_t)entries_size,
            "cannot write format table");
 
    /* zwp_linux_dmabuf_feedback_v1 event 1: format_table(fd, size) */
-   wl_resource_post_event(fb_res, 1, fd, (uint32_t)sizeof(entries));
+   wl_resource_post_event(fb_res, 1, fd, (uint32_t)entries_size);
    close(fd);
 
-   if (cfg->dmabuf_version < 6) {
+   if (cfg.dmabuf_version < 6) {
       struct wl_array dev_arr;
       wl_array_init(&dev_arr);
       void *dst = wl_array_add(&dev_arr, sizeof(dev_t));
       require(dst != NULL, "wl_array_add main_device failed");
-      memcpy(dst, &cfg->main_device, sizeof(dev_t));
+      memcpy(dst, &cfg.main_device, sizeof(dev_t));
       /* event 2: main_device(array) */
       wl_resource_post_event(fb_res, 2, &dev_arr);
       wl_array_release(&dev_arr);
    }
 
-   for (unsigned i = 0; i < cfg->num_tranches; i++) {
+   const struct mock_tranche *tranches =
+      (is_surface && cfg.num_surface_tranches > 0) ? cfg.surface_tranches : cfg.tranches;
+   const unsigned num_tranches =
+      (is_surface && cfg.num_surface_tranches > 0) ? cfg.num_surface_tranches : cfg.num_tranches;
+
+   for (unsigned i = 0; i < num_tranches; i++) {
       struct wl_array tdev_arr;
       wl_array_init(&tdev_arr);
       void *dst = wl_array_add(&tdev_arr, sizeof(dev_t));
       require(dst != NULL, "wl_array_add target_device failed");
-      memcpy(dst, &cfg->tranches[i].target_device, sizeof(dev_t));
+      memcpy(dst, &tranches[i].target_device, sizeof(dev_t));
       /* event 4: tranche_target_device(array) */
       wl_resource_post_event(fb_res, 4, &tdev_arr);
       wl_array_release(&tdev_arr);
 
       /* event 6: tranche_flags(uint) */
-      wl_resource_post_event(fb_res, 6, cfg->tranches[i].flags);
+      wl_resource_post_event(fb_res, 6, tranches[i].flags);
 
-      const uint16_t indices[] = { 0, 1 };
+      static const uint16_t default_indices[] = { 0, 1 };
+      const uint16_t *indices =
+         tranches[i].num_indices ? tranches[i].indices : default_indices;
+      const size_t indices_size =
+         (tranches[i].num_indices ? tranches[i].num_indices : ARRAY_SIZE(default_indices)) *
+         sizeof(uint16_t);
       struct wl_array idx_arr;
       wl_array_init(&idx_arr);
-      dst = wl_array_add(&idx_arr, sizeof(indices));
+      dst = wl_array_add(&idx_arr, indices_size);
       require(dst != NULL, "wl_array_add tranche_formats failed");
-      memcpy(dst, indices, sizeof(indices));
+      memcpy(dst, indices, indices_size);
       /* event 5: tranche_formats(array) */
       wl_resource_post_event(fb_res, 5, &idx_arr);
       wl_array_release(&idx_arr);
@@ -152,6 +186,23 @@ server_send_dmabuf_feedback(struct mock_server *srv, struct wl_resource *fb_res)
 
    /* event 0: done() */
    wl_resource_post_event(fb_res, 0);
+}
+
+static int
+server_wakeup_cb(int fd, uint32_t mask, void *data)
+{
+   struct mock_server *srv = data;
+   char byte;
+   while (read(fd, &byte, 1) == 1) {
+      pthread_mutex_lock(&srv->lock);
+      struct wl_resource *fb_res = srv->surface_feedback_res;
+      pthread_mutex_unlock(&srv->lock);
+      if (fb_res) {
+         server_send_dmabuf_feedback(srv, fb_res, true);
+         wl_display_flush_clients(srv->display);
+      }
+   }
+   return 0;
 }
 
 static int
@@ -179,10 +230,13 @@ server_dispatch(const void *implementation, void *target, uint32_t opcode,
       arg++;
    }
 
-   if (created &&
-       (!strcmp(message->name, "get_default_feedback") ||
-        !strcmp(message->name, "get_surface_feedback"))) {
-      server_send_dmabuf_feedback(srv, created);
+   if (created && !strcmp(message->name, "get_default_feedback")) {
+      server_send_dmabuf_feedback(srv, created, false);
+   } else if (created && !strcmp(message->name, "get_surface_feedback")) {
+      pthread_mutex_lock(&srv->lock);
+      srv->surface_feedback_res = created;
+      pthread_mutex_unlock(&srv->lock);
+      server_send_dmabuf_feedback(srv, created, true);
    }
 
    if (!strcmp(message->name, "destroy"))
@@ -241,6 +295,12 @@ mock_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                      DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
    if (mod_list) {
       static const VkDrmFormatModifierPropertiesEXT props[] = {
+         {
+            .drmFormatModifier = TEST_SAMPLING_MOD,
+            .drmFormatModifierPlaneCount = 1,
+            .drmFormatModifierTilingFeatures =
+               VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+         },
          {
             .drmFormatModifier = TEST_COMPRESSED_MOD,
             .drmFormatModifierPlaneCount = 1,
@@ -452,9 +512,18 @@ static void
 test_env_init(struct test_env *env, const struct mock_server_config *cfg)
 {
    memset(env, 0, sizeof(*env));
-   env->srv.cfg = cfg;
+   pthread_mutex_init(&env->srv.lock, NULL);
+   env->srv.cfg = *cfg;
    env->srv.display = wl_display_create();
    require(env->srv.display != NULL, "cannot create Wayland server");
+
+   require(!pipe2(env->srv.wakeup_pipe, O_CLOEXEC | O_NONBLOCK),
+           "cannot create server wakeup pipe");
+   env->srv.wakeup_source =
+      wl_event_loop_add_fd(wl_display_get_event_loop(env->srv.display),
+                           env->srv.wakeup_pipe[0], WL_EVENT_READABLE,
+                           server_wakeup_cb, &env->srv);
+   require(env->srv.wakeup_source != NULL, "cannot add wakeup source");
 
    unsigned g = 0;
    env->gctx[g] = (struct mock_global_ctx){ &env->srv, &wl_compositor_interface };
@@ -569,8 +638,29 @@ test_env_fini(struct test_env *env)
    wl_display_disconnect(env->client_display);
    wl_display_terminate(env->srv.display);
    pthread_join(env->srv.thread, NULL);
+   wl_event_source_remove(env->srv.wakeup_source);
+   close(env->srv.wakeup_pipe[0]);
+   close(env->srv.wakeup_pipe[1]);
+   pthread_mutex_destroy(&env->srv.lock);
    wl_display_destroy_clients(env->srv.display);
    wl_display_destroy(env->srv.display);
+}
+
+static void
+server_push_surface_feedback(struct test_env *env,
+                             const struct mock_tranche *tranches,
+                             unsigned num_tranches)
+{
+   pthread_mutex_lock(&env->srv.lock);
+   env->srv.cfg.num_surface_tranches = num_tranches;
+   if (num_tranches > 0)
+      memcpy(env->srv.cfg.surface_tranches, tranches,
+             num_tranches * sizeof(*tranches));
+   pthread_mutex_unlock(&env->srv.lock);
+
+   char byte = 1;
+   require(write(env->srv.wakeup_pipe[1], &byte, 1) == 1,
+           "failed to signal mock server wakeup");
 }
 
 static void
@@ -802,14 +892,443 @@ test_v6_platform_fallback_when_no_exact_match(void)
 }
 #endif
 
+static int
+find_vk_format_index(const VkSurfaceFormatKHR *fmts, uint32_t count,
+                     VkFormat format)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+          fmts[i].format == format)
+         return (int)i;
+   }
+   return -1;
+}
+
+static int
+find_vk_format2_index(const VkSurfaceFormat2KHR *fmts, uint32_t count,
+                      VkFormat format)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (fmts[i].surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+          fmts[i].surfaceFormat.format == format)
+         return (int)i;
+   }
+   return -1;
+}
+
+static const struct mock_format_table_entry scanout_test_table[] = {
+   /* Intentionally advertise XBGR2101010/ABGR2101010 (XB30/AB30) before
+    * XRGB2101010/ARGB2101010 (XR30/AR30) in default sampling order. */
+   [0]  = { DRM_FORMAT_XBGR2101010, 0, TEST_SAMPLING_MOD },
+   [1]  = { DRM_FORMAT_ABGR2101010, 0, TEST_SAMPLING_MOD },
+   [2]  = { DRM_FORMAT_XRGB2101010, 0, TEST_SAMPLING_MOD },
+   [3]  = { DRM_FORMAT_ARGB2101010, 0, TEST_SAMPLING_MOD },
+   [4]  = { DRM_FORMAT_XBGR8888,    0, TEST_SAMPLING_MOD },
+   [5]  = { DRM_FORMAT_ABGR8888,    0, TEST_SAMPLING_MOD },
+   [6]  = { DRM_FORMAT_XRGB8888,    0, TEST_SAMPLING_MOD },
+   [7]  = { DRM_FORMAT_ARGB8888,    0, TEST_SAMPLING_MOD },
+   /* Scanout-capable Interchange entries (DCP primary: XR24, XB24, XR30, AR30; NO XB30) */
+   [8]  = { DRM_FORMAT_XRGB2101010, 0, TEST_COMPRESSED_MOD },
+   [9]  = { DRM_FORMAT_ARGB2101010, 0, TEST_COMPRESSED_MOD },
+   [10] = { DRM_FORMAT_XBGR8888,    0, TEST_COMPRESSED_MOD },
+   [11] = { DRM_FORMAT_XRGB8888,    0, TEST_COMPRESSED_MOD },
+   /* Also allow GPU sampling of Interchange modifiers for v6 cross-device filtering */
+   [12] = { DRM_FORMAT_XBGR2101010, 0, DRM_FORMAT_MOD_LINEAR },
+   [13] = { DRM_FORMAT_XRGB2101010, 0, DRM_FORMAT_MOD_LINEAR },
+};
+
+static const uint16_t all_sampling_indices[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+static const uint16_t dcp_primary_scanout_indices[] = { 8, 9, 10, 11, 13 };
+static const uint16_t dcp_opaque_x_scanout_indices[] = { 9, 10, 11 };
+
+static void
+test_scanout_tranche_prioritizes_surface_formats_before_swapchain(void)
+{
+   const struct mock_server_config cfg = {
+      .dmabuf_version = 4,
+      .main_device = PLATFORM_DISPLAY_DEV,
+      .num_format_entries = ARRAY_SIZE(scanout_test_table),
+      .format_entries = scanout_test_table,
+      .num_tranches = 1,
+      .tranches = {
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = 0,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+      .num_surface_tranches = 2,
+      .surface_tranches = {
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+            .num_indices = ARRAY_SIZE(dcp_primary_scanout_indices),
+            .indices = dcp_primary_scanout_indices,
+         },
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = 0,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+   };
+   struct test_env env;
+   test_env_init(&env, &cfg);
+   env.wsi.force_bgra8_unorm_first = true;
+
+   const VkWaylandSurfaceCreateInfoKHR surf_info = {
+      .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = env.client_display,
+      .surface = env.wl_surface,
+   };
+   VkSurfaceKHR surface;
+   require(wsi_CreateWaylandSurfaceKHR(vk_instance_to_handle(&env.instance),
+                                       &surf_info, NULL, &surface) == VK_SUCCESS,
+           "wsi_CreateWaylandSurfaceKHR failed");
+
+   struct wsi_interface *iface = env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
+   VkSurfaceFormatKHR fmts[32];
+   uint32_t count = ARRAY_SIZE(fmts);
+   require(iface->get_formats(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                              &count, fmts) == VK_SUCCESS,
+           "get_formats failed");
+
+   int idx_bgra = find_vk_format_index(fmts, count, VK_FORMAT_B8G8R8A8_UNORM);
+   int idx_rgba = find_vk_format_index(fmts, count, VK_FORMAT_R8G8B8A8_UNORM);
+   int idx_xr30 = find_vk_format_index(fmts, count, VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+   int idx_xb30 = find_vk_format_index(fmts, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+   require(idx_bgra == 0, "force_bgra8_unorm_first must stay at index 0 when scanout-capable");
+   require(idx_rgba >= 0 && idx_xr30 >= 0 && idx_xb30 >= 0,
+           "all surface formats must remain advertised");
+   require(idx_xr30 < idx_xb30,
+           "SCANOUT-tranche A2R10G10B10 must precede sampling-only A2B10G10R10 in get_formats");
+
+   VkSurfaceFormat2KHR fmts2[32];
+   uint32_t count2 = ARRAY_SIZE(fmts2);
+   for (uint32_t i = 0; i < count2; i++)
+      fmts2[i] = (VkSurfaceFormat2KHR){ .sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR };
+   require(iface->get_formats2(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                               NULL, &count2, fmts2) == VK_SUCCESS,
+           "get_formats2 failed");
+   require(find_vk_format2_index(fmts2, count2, VK_FORMAT_B8G8R8A8_UNORM) == 0,
+           "get_formats2 must preserve BGRA8 first");
+   require(find_vk_format2_index(fmts2, count2, VK_FORMAT_A2R10G10B10_UNORM_PACK32) <
+           find_vk_format2_index(fmts2, count2, VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+           "SCANOUT-tranche A2R10G10B10 must precede A2B10G10R10 in get_formats2");
+
+   wsi_DestroySurfaceKHR(vk_instance_to_handle(&env.instance), surface, NULL);
+   test_env_fini(&env);
+}
+
+static void
+test_scanout_tranche_sibling_marks_suboptimal_once_and_recovers(void)
+{
+   /* Start windowed (no SCANOUT tranche). */
+   const struct mock_server_config cfg = {
+      .dmabuf_version = 4,
+      .main_device = PLATFORM_DISPLAY_DEV,
+      .num_format_entries = ARRAY_SIZE(scanout_test_table),
+      .format_entries = scanout_test_table,
+      .num_tranches = 1,
+      .tranches = {
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = 0,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+      .advertise_fifo = true,
+   };
+   struct test_env env;
+   test_env_init(&env, &cfg);
+
+   const VkAllocationCallbacks *alloc = vk_default_allocator();
+   const VkWaylandSurfaceCreateInfoKHR surf_info = {
+      .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = env.client_display,
+      .surface = env.wl_surface,
+   };
+   VkSurfaceKHR surface;
+   require(wsi_CreateWaylandSurfaceKHR(vk_instance_to_handle(&env.instance),
+                                       &surf_info, NULL, &surface) == VK_SUCCESS,
+           "wsi_CreateWaylandSurfaceKHR failed");
+
+   struct wsi_interface *iface = env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
+   VkSurfaceFormatKHR fmts[32];
+   uint32_t count = ARRAY_SIZE(fmts);
+   require(iface->get_formats(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                              &count, fmts) == VK_SUCCESS,
+           "initial get_formats failed");
+   require(find_vk_format_index(fmts, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32) <
+           find_vk_format_index(fmts, count, VK_FORMAT_A2R10G10B10_UNORM_PACK32),
+           "without SCANOUT tranche default format order must be preserved");
+
+   VkSwapchainCreateInfoKHR sc_info = {
+      .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+      .surface = surface,
+      .minImageCount = 3,
+      .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+      .imageExtent = { 64, 64 },
+      .imageArrayLayers = 1,
+      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+   };
+
+   struct wsi_swapchain *chain = NULL;
+   require(iface->create_swapchain(VkIcdSurfaceBase_from_handle(surface),
+                                   vk_device_to_handle(&env.device), &env.wsi,
+                                   &sc_info, alloc, &chain) == VK_SUCCESS,
+           "initial XB30 swapchain creation failed");
+   struct wsi_wl_swapchain *wl_chain = (struct wsi_wl_swapchain *)chain;
+   struct wsi_wl_surface *wl_surf = wl_chain->wsi_wl_surface;
+   require(!wl_chain->suboptimal, "new XB30 swapchain must not start suboptimal");
+
+   /* Surface enters fullscreen: compositor sends SCANOUT tranche with XR30 (no XB30). */
+   const struct mock_tranche fullscreen_tranches[2] = {
+      {
+         .target_device = PLATFORM_DISPLAY_DEV,
+         .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+         .num_indices = ARRAY_SIZE(dcp_primary_scanout_indices),
+         .indices = dcp_primary_scanout_indices,
+      },
+      {
+         .target_device = PLATFORM_DISPLAY_DEV,
+         .flags = 0,
+         .num_indices = ARRAY_SIZE(all_sampling_indices),
+         .indices = all_sampling_indices,
+      },
+   };
+   server_push_surface_feedback(&env, fullscreen_tranches, 2);
+   wl_display_roundtrip_queue(wl_surf->display->wl_display,
+                              wl_surf->display->queue);
+   require(wl_chain->suboptimal,
+           "SCANOUT tranche with XR30 sibling must mark XB30 swapchain suboptimal");
+
+   /* Re-querying surface formats must now put XR30 ahead of XB30 via cached surface feedback. */
+   count = ARRAY_SIZE(fmts);
+   require(iface->get_formats(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                              &count, fmts) == VK_SUCCESS,
+           "post-scanout get_formats failed");
+   require(find_vk_format_index(fmts, count, VK_FORMAT_A2R10G10B10_UNORM_PACK32) <
+           find_vk_format_index(fmts, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+           "cached surface SCANOUT tranche must prioritize A2R10G10B10 over A2B10G10R10");
+
+   /* Stubborn client recreates with XB30 again: repeated identical SCANOUT feedback
+    * must NOT trigger a second SUBOPTIMAL recreation loop. */
+   chain->destroy(chain, alloc);
+   chain = NULL;
+   require(iface->create_swapchain(VkIcdSurfaceBase_from_handle(surface),
+                                   vk_device_to_handle(&env.device), &env.wsi,
+                                   &sc_info, alloc, &chain) == VK_SUCCESS,
+           "recreated XB30 swapchain failed");
+   wl_chain = (struct wsi_wl_swapchain *)chain;
+   server_push_surface_feedback(&env, fullscreen_tranches, 2);
+   wl_display_roundtrip_queue(wl_surf->display->wl_display,
+                              wl_surf->display->queue);
+   require(!wl_chain->suboptimal,
+           "stubborn client recreating with XB30 must not loop on SUBOPTIMAL");
+
+   /* Well-behaved client switches to XR30: must allocate with Interchange modifier
+    * from SCANOUT tranche and stay optimal. */
+   chain->destroy(chain, alloc);
+   chain = NULL;
+   sc_info.imageFormat = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+   last_created_image_modifier = DRM_FORMAT_MOD_INVALID;
+   require(iface->create_swapchain(VkIcdSurfaceBase_from_handle(surface),
+                                   vk_device_to_handle(&env.device), &env.wsi,
+                                   &sc_info, alloc, &chain) == VK_SUCCESS,
+           "XR30 swapchain creation failed");
+   wl_chain = (struct wsi_wl_swapchain *)chain;
+   require(last_created_image_modifier == TEST_COMPRESSED_MOD,
+           "XR30 swapchain must pick Interchange modifier from SCANOUT tranche");
+   server_push_surface_feedback(&env, fullscreen_tranches, 2);
+   wl_display_roundtrip_queue(wl_surf->display->wl_display,
+                              wl_surf->display->queue);
+   require(!wl_chain->suboptimal,
+           "XR30 swapchain matching SCANOUT tranche must remain optimal");
+
+   chain->destroy(chain, alloc);
+   wsi_DestroySurfaceKHR(vk_instance_to_handle(&env.instance), surface, NULL);
+   test_env_fini(&env);
+}
+
+static void
+test_scanout_tranche_alpha_only_does_not_trigger_opaque_suboptimal(void)
+{
+   /* Models DCP opaque_x primary planes where AR30 (alpha) is offered without XR30 (opaque). */
+   const struct mock_server_config cfg = {
+      .dmabuf_version = 4,
+      .main_device = PLATFORM_DISPLAY_DEV,
+      .num_format_entries = ARRAY_SIZE(scanout_test_table),
+      .format_entries = scanout_test_table,
+      .num_tranches = 1,
+      .tranches = {
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = 0,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+      .advertise_fifo = true,
+   };
+   struct test_env env;
+   test_env_init(&env, &cfg);
+
+   const VkAllocationCallbacks *alloc = vk_default_allocator();
+   const VkWaylandSurfaceCreateInfoKHR surf_info = {
+      .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = env.client_display,
+      .surface = env.wl_surface,
+   };
+   VkSurfaceKHR surface;
+   require(wsi_CreateWaylandSurfaceKHR(vk_instance_to_handle(&env.instance),
+                                       &surf_info, NULL, &surface) == VK_SUCCESS,
+           "wsi_CreateWaylandSurfaceKHR failed");
+
+   struct wsi_interface *iface = env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
+   const VkSwapchainCreateInfoKHR sc_info = {
+      .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+      .surface = surface,
+      .minImageCount = 3,
+      .imageFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+      .imageExtent = { 64, 64 },
+      .imageArrayLayers = 1,
+      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+   };
+
+   struct wsi_swapchain *chain = NULL;
+   require(iface->create_swapchain(VkIcdSurfaceBase_from_handle(surface),
+                                   vk_device_to_handle(&env.device), &env.wsi,
+                                   &sc_info, alloc, &chain) == VK_SUCCESS,
+           "XB30 swapchain creation failed");
+   struct wsi_wl_swapchain *wl_chain = (struct wsi_wl_swapchain *)chain;
+   struct wsi_wl_surface *wl_surf = wl_chain->wsi_wl_surface;
+
+   const struct mock_tranche alpha_only_tranches[2] = {
+      {
+         .target_device = PLATFORM_DISPLAY_DEV,
+         .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+         .num_indices = ARRAY_SIZE(dcp_opaque_x_scanout_indices),
+         .indices = dcp_opaque_x_scanout_indices,
+      },
+      {
+         .target_device = PLATFORM_DISPLAY_DEV,
+         .flags = 0,
+         .num_indices = ARRAY_SIZE(all_sampling_indices),
+         .indices = all_sampling_indices,
+      },
+   };
+   server_push_surface_feedback(&env, alpha_only_tranches, 2);
+   wl_display_roundtrip_queue(wl_surf->display->wl_display,
+                              wl_surf->display->queue);
+   require(!wl_chain->suboptimal,
+           "alpha-only AR30 in SCANOUT tranche must not flag opaque XB30 swapchain suboptimal");
+
+   /* Tier 0 (opaque XR24/XB24) < Tier 1 (alpha-only AR30) < Tier 2 (sampling-only XB30). */
+   VkSurfaceFormatKHR fmts[32];
+   uint32_t count = ARRAY_SIZE(fmts);
+   require(iface->get_formats(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                              &count, fmts) == VK_SUCCESS,
+           "get_formats failed");
+   int idx_xr24 = find_vk_format_index(fmts, count, VK_FORMAT_B8G8R8A8_UNORM);
+   int idx_ar30 = find_vk_format_index(fmts, count, VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+   int idx_xb30 = find_vk_format_index(fmts, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+   require(idx_xr24 >= 0 && idx_ar30 >= 0 && idx_xb30 >= 0,
+           "all formats must remain listed");
+   require(idx_xr24 < idx_ar30 && idx_ar30 < idx_xb30,
+           "tier order must be opaque-scanout < alpha-scanout < sampling-only");
+
+   chain->destroy(chain, alloc);
+   wsi_DestroySurfaceKHR(vk_instance_to_handle(&env.instance), surface, NULL);
+   test_env_fini(&env);
+}
+
+#ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
+static void
+test_v6_cross_device_scanout_tranche_prioritizes_formats(void)
+{
+   const struct mock_server_config cfg = {
+      .dmabuf_version = ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION,
+      .num_format_entries = ARRAY_SIZE(scanout_test_table),
+      .format_entries = scanout_test_table,
+      .num_tranches = 1,
+      .tranches = {
+         {
+            .target_device = GPU_RENDER_DEV,
+            .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+      .num_surface_tranches = 2,
+      .surface_tranches = {
+         {
+            .target_device = PLATFORM_DISPLAY_DEV,
+            .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+            .num_indices = ARRAY_SIZE(dcp_primary_scanout_indices),
+            .indices = dcp_primary_scanout_indices,
+         },
+         {
+            .target_device = GPU_RENDER_DEV,
+            .flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING,
+            .num_indices = ARRAY_SIZE(all_sampling_indices),
+            .indices = all_sampling_indices,
+         },
+      },
+   };
+   struct test_env env;
+   test_env_init(&env, &cfg);
+
+   const VkWaylandSurfaceCreateInfoKHR surf_info = {
+      .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = env.client_display,
+      .surface = env.wl_surface,
+   };
+   VkSurfaceKHR surface;
+   require(wsi_CreateWaylandSurfaceKHR(vk_instance_to_handle(&env.instance),
+                                       &surf_info, NULL, &surface) == VK_SUCCESS,
+           "wsi_CreateWaylandSurfaceKHR failed");
+
+   struct wsi_interface *iface = env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND];
+   VkSurfaceFormatKHR fmts[32];
+   uint32_t count = ARRAY_SIZE(fmts);
+   require(iface->get_formats(VkIcdSurfaceBase_from_handle(surface), &env.wsi,
+                              &count, fmts) == VK_SUCCESS,
+           "v6 get_formats failed");
+   require(find_vk_format_index(fmts, count, VK_FORMAT_A2R10G10B10_UNORM_PACK32) <
+           find_vk_format_index(fmts, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+           "v6 split-device SCANOUT tranche must prioritize A2R10G10B10 over A2B10G10R10");
+
+   wsi_DestroySurfaceKHR(vk_instance_to_handle(&env.instance), surface, NULL);
+   test_env_fini(&env);
+}
+#endif
+
 int
 main(void)
 {
    test_v4_kmsro_same_gpu_and_uncapped_group();
    test_v4_foreign_pci_uses_prime();
+   test_scanout_tranche_prioritizes_surface_formats_before_swapchain();
+   test_scanout_tranche_sibling_marks_suboptimal_once_and_recovers();
+   test_scanout_tranche_alpha_only_does_not_trigger_opaque_suboptimal();
 #ifdef ZWP_LINUX_BUFFER_PARAMS_V1_SET_SAMPLING_DEVICE_SINCE_VERSION
    test_v6_exact_match_preferred_over_fallback();
    test_v6_platform_fallback_when_no_exact_match();
+   test_v6_cross_device_scanout_tranche_prioritizes_formats();
 #endif
    return 0;
 }

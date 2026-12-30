@@ -1725,7 +1725,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          const bool split_ta =
             (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
             ta_render_exact > 1 &&
-            (frag_render_exact == 0 || ta_render_exact > frag_render_exact);
+            (frag_render_exact == 0 || ta_render_exact > frag_render_exact ||
+             ((r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) &&
+              ta_render_exact >= frag_render_exact));
          pkt.body.ta_prior_render =
             (split_ta || (render_prior_narrow && ta_render_exact == frag_render_exact))
                ? ta_render_exact

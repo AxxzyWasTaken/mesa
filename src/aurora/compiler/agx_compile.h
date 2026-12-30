@@ -632,6 +632,12 @@ struct agx_fs_shader_key {
     * late Z/S or coverage epilog). The epilog omits waits on these classes.
     */
    uint8_t main_pixel_held;
+
+   /* The shader may read the depth or stencil attachment it writes. The new
+    * values can reach memory as soon as they are emitted, so the reads that
+    * come before the emit must stay there.
+    */
+   bool reads_own_zs;
 };
 
 struct agx_device_key {
@@ -1278,7 +1284,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .support_indirect_outputs =
+      (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES) |
+      BITFIELD_BIT(MESA_SHADER_MESH),
    /* Compiler range bound covers M5's native eight-sample path. Device
     * properties retain each chip's supported sample counts. */
    .max_samples = 8,

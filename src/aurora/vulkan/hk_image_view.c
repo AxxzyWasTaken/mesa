@@ -718,24 +718,29 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       /* M5 parts without a native layer operand (G17G/G17D) write a layered
        * image as 3D, with the layer in the z coordinate (agx3_pack_binary.c);
        * G17S and G17C take a layer operand (agx_chip_m5_layer_operand()).
-       * Describe those stores as 3D, as Gallium does: a slice of a 3D image
-       * is a layer of the 2D array.
+       * Describe tiled stores as 3D, as Gallium does: a slice of a 3D image
+       * is a layer of the 2D array. Linear images have no 3D PBE descriptor,
+       * so one-layer linear array storage views take the 2D redirect below
+       * and multi-layer linear modifier views take a linear store window.
        * End-of-tile stores use block access and keep their own dimension.
        */
-      const bool layers_as_3d =
+      const bool m5_no_layer_array =
          generation == 10 && agx_chip_g17_m5(dev->dev.chip) &&
          !agx_chip_m5_layer_operand(dev->dev.chip) && !eot &&
-         layout->tiling != AIL_TILING_LINEAR &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      const bool layers_as_3d =
+         m5_no_layer_array && layout->tiling != AIL_TILING_LINEAR;
 
-      /* A one-layer array storage view of a compressed image gets the image's
-       * 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D), which works
-       * across mip chains as well. Multi-layer single-level compressed views
-       * take the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
+      /* A one-layer array storage view of a compressed or linear image gets
+       * the image's 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D):
+       * compressed views work across mip chains as well, and linear views have
+       * no 3D PBE descriptor. Multi-layer single-level compressed views take
+       * the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
        */
       const bool store_2d =
-         layers_as_3d && store_window_out &&
-         usage == HK_DESC_USAGE_STORAGE && layout->compressed &&
+         m5_no_layer_array && store_window_out &&
+         usage == HK_DESC_USAGE_STORAGE &&
+         (layout->compressed || layout->tiling == AIL_TILING_LINEAR) &&
          layers == 1 && !msaa && denom.x == 1 && denom.y == 1 &&
          hk_pack_m5_store_2d(u_minify(layout->width_px, level),
                              u_minify(layout->height_px, level),
@@ -751,9 +756,12 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * that is more, describe a linear window over the level instead, which
        * hk_nir_lower_descriptors() stores through at the texel's tiled
        * element index (hk_native_descriptor.h), with the tiled arithmetic of
-       * image atomics. Arrays of a 3D image and compressed (one-layer views:
-       * the 2D description above), block-compressed or interchange layouts
-       * keep their description.
+       * image atomics. Multi-layer linear modifier storage views likewise
+       * take a linear window (HK_M5_STORE_LINEAR) because G17G/G17D lack a
+       * native array layer operand and have no linear 3D PBE descriptor.
+       * Arrays of a 3D image and compressed (one-layer views: the 2D
+       * description above), block-compressed or interchange layouts keep their
+       * description.
        */
       const unsigned window_element_B = util_format_get_blocksize(p_format);
       uint32_t window_rows = 0;
@@ -772,6 +780,15 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             u_minify(layout->height_px, level),
             layout->tilesize_el[level].width_el,
             layout->tilesize_el[level].height_el, layers, store_window_out);
+      } else if (m5_no_layer_array && !store_2d && store_window_out &&
+                 usage == HK_DESC_USAGE_STORAGE && !msaa &&
+                 layout->tiling == AIL_TILING_LINEAR &&
+                 denom.x == 1 && denom.y == 1 &&
+                 window_element_B == util_format_get_blocksize(layout->format)) {
+         window_rows = hk_pack_m5_store_linear_window(
+            layout->layer_stride_B, ail_get_linear_stride_B(layout, level),
+            window_element_B, u_minify(layout->width_px, level),
+            u_minify(layout->height_px, level), layers, store_window_out);
       }
       if (window_rows)
          store_window_bit = HK_STORE_WINDOW_TILED;
@@ -867,10 +884,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          /* A single-layer BG/EOT descriptor is 2D even when the API view
           * is an array. It does not need the linear array-stride extension.
           * A spilled render target is an array even when the API view is 2D,
-          * and Gen9 has linear arrays only with the extension. */
+          * and Gen9/Gen10 have linear arrays only with the extension. */
          if (layout->tiling == AIL_TILING_LINEAR &&
              cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
-             (generation == AGX_DESCRIPTOR_GENERATION_9 ||
+             (agx_descriptor_generation_is_agx3(generation) ||
               hk_image_view_type_is_array(view->vk.view_type))) {
 
             cfg.depth_linear = layers;

@@ -432,3 +432,61 @@ TEST_F(nir_deserialize_malformed_test, cmat_decode_stride_roundtrip)
 
    ralloc_free(b.shader);
 }
+
+TEST_F(nir_deserialize_malformed_test, var_data_node_name_roundtrip)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &options, "node_name");
+   const struct glsl_struct_field fields[2] = {
+      glsl_struct_field(glsl_uint_type(), "a"),
+      glsl_struct_field(glsl_uint_type(), "b"),
+   };
+   const struct glsl_type *struct_type =
+      glsl_struct_type(fields, 2, "payload_t", false);
+   nir_variable *local =
+      nir_local_variable_create(b.impl, struct_type, "payload");
+   char node_name[] = "enqueue_target";
+   local->data.node_name = node_name;
+   local->num_members = 2;
+   local->members =
+      rzalloc_array(b.shader, nir_variable::nir_variable_data, 2);
+   local->members[0].location = 3;
+   local->members[1].node_name = "member_target";
+   nir_deref_instr *deref = nir_build_deref_var(&b, local);
+   nir_store_deref(&b, nir_build_deref_struct(&b, deref, 0),
+                   nir_imm_int(&b, 7), 1);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize_function(&blob, b.impl->function);
+   ASSERT_FALSE(blob.out_of_memory);
+
+   /* Mutate source buffer before deserializing to verify node_name was
+    * serialized as a string rather than a raw host pointer.
+    */
+   node_name[0] = 'X';
+   ralloc_free(b.shader);
+
+   void *mem = ralloc_context(NULL);
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   nir_function *fxn = nir_deserialize_function(mem, &options, &reader);
+   ASSERT_NE(fxn, nullptr);
+   EXPECT_FALSE(reader.overrun);
+   EXPECT_EQ(reader.current, reader.end);
+   ASSERT_NE(fxn->impl, nullptr);
+   ASSERT_EQ(exec_list_length(&fxn->impl->locals), 1u);
+
+   nir_variable *out = exec_node_data(
+      nir_variable, exec_list_get_head(&fxn->impl->locals), node);
+   ASSERT_NE(out->data.node_name, nullptr);
+   EXPECT_STREQ(out->data.node_name, "enqueue_target");
+   ASSERT_EQ(out->num_members, 2u);
+   EXPECT_EQ(out->members[0].location, 3);
+   EXPECT_EQ(out->members[0].node_name, nullptr);
+   ASSERT_NE(out->members[1].node_name, nullptr);
+   EXPECT_STREQ(out->members[1].node_name, "member_target");
+   ralloc_free(mem);
+
+   blob_finish(&blob);
+}

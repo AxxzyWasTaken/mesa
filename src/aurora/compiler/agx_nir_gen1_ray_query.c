@@ -157,8 +157,9 @@ gen1_block_is_single_break(const struct exec_list *cf_list)
 
 /* Match a canonical `while (rq_proceed(var)) { ... }` loop immediately
  * following `init` (after optional pure instructions in `init`'s block) whose
- * false branch exits immediately via `break` with no side effects and no
- * post-loop PHIs, so the entire loop can be guarded by `if (active)`. */
+ * false branch exits immediately via `break` with no side effects and whose
+ * post-loop PHIs (if any) have a known 0-iteration value, so the entire loop
+ * can be guarded by `if (active)` or fused with candidate traversal. */
 static nir_loop *
 gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
                                 nir_intrinsic_instr **proceed_out)
@@ -179,9 +180,6 @@ gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
    if (!after_node || after_node->type != nir_cf_node_block)
       return NULL;
    nir_block *after_loop = nir_cf_node_as_block(after_node);
-   nir_instr *after_first = nir_block_first_instr(after_loop);
-   if (after_first && after_first->type == nir_instr_type_phi)
-      return NULL;
 
    nir_block *hdr = nir_loop_first_block(loop);
    if (nir_block_ends_in_jump(hdr))
@@ -245,6 +243,30 @@ gen1_rq_proceed_loop_after_init(nir_intrinsic_instr *init, nir_variable *var,
    const struct exec_list *exit_list = invert ? &nif->then_list : &nif->else_list;
    if (!gen1_block_is_single_break(exit_list))
       return NULL;
+   nir_block *exit_blk = nir_cf_node_as_block(
+      exec_node_data(nir_cf_node, exec_list_get_head_const(exit_list), node));
+
+   /* Allow post-loop PHIs (e.g. from loops with an iteration-cap early break)
+    * when every predecessor is inside `loop` and the header-break (`exit_blk`)
+    * value is either a header PHI with a `preheader` source or defined outside
+    * `loop`, giving an exact 0-iteration value for the `if (active)` else arm. */
+   nir_foreach_phi(phi, after_loop) {
+      nir_phi_src *exit_src = nir_phi_get_src_from_block(phi, exit_blk);
+      if (!exit_src)
+         return NULL;
+      nir_def *edef = exit_src->src.ssa;
+      nir_instr *einstr = nir_def_instr(edef);
+      if (einstr->type == nir_instr_type_phi && einstr->block == hdr) {
+         if (!nir_phi_get_src_from_block(nir_instr_as_phi(einstr), preheader))
+            return NULL;
+      } else if (gen1_cf_node_inside(&einstr->block->cf_node, &loop->cf_node)) {
+         return NULL;
+      }
+      nir_foreach_phi_src(src, phi) {
+         if (!gen1_cf_node_inside(&src->pred->cf_node, &loop->cf_node))
+            return NULL;
+      }
+   }
 
    if (proceed_out)
       *proceed_out = proceed;
@@ -256,10 +278,24 @@ struct gen1_rq_hdr_phi {
    nir_def *pre_val;
 };
 
+struct gen1_rq_after_phi_src {
+   nir_block *pred;
+   nir_def *val;
+};
+
+struct gen1_rq_after_phi {
+   nir_def *placeholder;
+   nir_def *pre_val;
+   unsigned num_components;
+   unsigned bit_size;
+   struct util_dynarray srcs;
+};
+
 /* Wrap `loop` in `if (active) { active = true; loop }`, repairing any loop
- * header PHIs used outside `loop` with `nir_if_phi`. Opaque warps skip the
- * entire proceed loop in one branch and NIR folds `if (active)` inside the
- * loop whenever the loop body cannot deactivate `active`. */
+ * header PHIs and post-loop PHIs used outside `loop` with `nir_if_phi`.
+ * Opaque warps skip the entire proceed loop in one branch and NIR folds
+ * `if (active)` inside the loop whenever the loop body cannot deactivate
+ * `active`. */
 static void
 gen1_rq_guard_proceed_loop(nir_builder *b, nir_loop *loop,
                            nir_deref_instr *active)
@@ -267,6 +303,47 @@ gen1_rq_guard_proceed_loop(nir_builder *b, nir_loop *loop,
    nir_block *preheader =
       nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
    nir_block *hdr = nir_loop_first_block(loop);
+   nir_block *after_loop =
+      nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_if *hdr_if = nir_cf_node_as_if(nir_cf_node_next(&hdr->cf_node));
+   nir_block *exit_blk = gen1_block_is_single_break(&hdr_if->then_list)
+      ? nir_if_first_then_block(hdr_if)
+      : nir_if_first_else_block(hdr_if);
+
+   struct util_dynarray after_phis = UTIL_DYNARRAY_INIT;
+   nir_foreach_phi_safe(phi, after_loop) {
+      nir_phi_src *exit_src = nir_phi_get_src_from_block(phi, exit_blk);
+      assert(exit_src != NULL);
+      nir_def *edef = exit_src->src.ssa;
+      nir_instr *einstr = nir_def_instr(edef);
+      nir_def *pre_val = edef;
+      if (einstr->type == nir_instr_type_phi && einstr->block == hdr) {
+         nir_phi_src *ps =
+            nir_phi_get_src_from_block(nir_instr_as_phi(einstr), preheader);
+         assert(ps != NULL);
+         pre_val = ps->src.ssa;
+      }
+      b->cursor = nir_after_block_before_jump(preheader);
+      nir_def *placeholder =
+         nir_undef(b, phi->def.num_components, phi->def.bit_size);
+      struct gen1_rq_after_phi entry = {
+         .placeholder = placeholder,
+         .pre_val = pre_val,
+         .num_components = phi->def.num_components,
+         .bit_size = phi->def.bit_size,
+         .srcs = UTIL_DYNARRAY_INIT,
+      };
+      nir_foreach_phi_src(src, phi) {
+         struct gen1_rq_after_phi_src ps = {
+            .pred = src->pred,
+            .val = src->src.ssa,
+         };
+         util_dynarray_append(&entry.srcs, ps);
+      }
+      nir_def_rewrite_uses(&phi->def, placeholder);
+      nir_instr_remove(&phi->instr);
+      util_dynarray_append(&after_phis, entry);
+   }
 
    struct util_dynarray ext_phis = UTIL_DYNARRAY_INIT;
    nir_foreach_phi(phi, hdr) {
@@ -287,7 +364,35 @@ gen1_rq_guard_proceed_loop(nir_builder *b, nir_loop *loop,
    nir_if *guard = nir_push_if(b, nir_load_deref(b, active));
    nir_store_deref(b, active, nir_imm_true(b), 1);
    nir_cf_reinsert(&extracted, b->cursor);
+
+   nir_block *then_after = nir_if_last_then_block(guard);
+   struct util_dynarray inner_defs = UTIL_DYNARRAY_INIT;
+   util_dynarray_foreach(&after_phis, struct gen1_rq_after_phi, entry) {
+      nir_phi_instr *inner = nir_phi_instr_create(b->shader);
+      nir_def_init(&inner->instr, &inner->def, entry->num_components,
+                   entry->bit_size);
+      util_dynarray_foreach(&entry->srcs, struct gen1_rq_after_phi_src, ps) {
+         nir_phi_instr_add_src(inner, ps->pred, ps->val);
+      }
+      nir_instr_insert(nir_before_block(then_after), &inner->instr);
+      nir_def *idef = &inner->def;
+      util_dynarray_append(&inner_defs, idef);
+   }
    nir_pop_if(b, guard);
+
+   for (unsigned i = 0;
+        i < util_dynarray_num_elements(&after_phis, struct gen1_rq_after_phi);
+        ++i) {
+      struct gen1_rq_after_phi *entry =
+         util_dynarray_element(&after_phis, struct gen1_rq_after_phi, i);
+      nir_def *idef = *util_dynarray_element(&inner_defs, nir_def *, i);
+      nir_def *merged = nir_if_phi(b, idef, entry->pre_val);
+      nir_def_rewrite_uses(entry->placeholder, merged);
+      nir_instr_remove(nir_def_instr(entry->placeholder));
+      util_dynarray_fini(&entry->srcs);
+   }
+   util_dynarray_fini(&inner_defs);
+   util_dynarray_fini(&after_phis);
 
    util_dynarray_foreach(&ext_phis, struct gen1_rq_hdr_phi, entry) {
       nir_def *merged = nir_if_phi(b, &entry->phi->def, entry->pre_val);
@@ -301,6 +406,585 @@ gen1_rq_guard_proceed_loop(nir_builder *b, nir_loop *loop,
       }
    }
    util_dynarray_fini(&ext_phis);
+}
+
+static bool gen1_cf_list_has_direct_continue(struct exec_list *cf_list);
+
+static const struct glsl_type *
+gen1_rq_glsl_type_for_def(const nir_def *def)
+{
+   if (def->num_components < 1 || def->num_components > 4)
+      return NULL;
+
+   enum glsl_base_type base;
+   switch (def->bit_size) {
+   case 1:
+      base = GLSL_TYPE_BOOL;
+      break;
+   case 8:
+      base = GLSL_TYPE_UINT8;
+      break;
+   case 16:
+      base = GLSL_TYPE_UINT16;
+      break;
+   case 32:
+      base = GLSL_TYPE_UINT;
+      break;
+   case 64:
+      base = GLSL_TYPE_UINT64;
+      break;
+   default:
+      return NULL;
+   }
+   return glsl_vector_type(base, def->num_components);
+}
+
+static bool
+gen1_rq_match_proceed_if(nir_if *nif, nir_block *prev_blk,
+                         nir_intrinsic_instr **proceed_out,
+                         nir_alu_instr **cond_alu_out,
+                         bool *invert_out, nir_variable **var_out)
+{
+   nir_def *cond = nif->condition.ssa;
+   nir_instr *ci = nir_def_instr(cond);
+   if (ci->block != prev_blk)
+      return false;
+
+   nir_intrinsic_instr *proceed = NULL;
+   nir_alu_instr *cond_alu = NULL;
+   bool invert = false;
+
+   if (ci->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ci);
+      if (intr->intrinsic != nir_intrinsic_rq_proceed)
+         return false;
+      if (!list_is_singular(&intr->def.uses))
+         return false;
+      proceed = intr;
+   } else if (ci->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(ci);
+      if (!list_is_singular(&alu->def.uses))
+         return false;
+      nir_def *pdef = NULL;
+      if (alu->op == nir_op_inot) {
+         pdef = alu->src[0].src.ssa;
+         invert = true;
+      } else if (alu->op == nir_op_ieq || alu->op == nir_op_ine) {
+         if (nir_src_is_const(alu->src[1].src) &&
+             nir_src_as_uint(alu->src[1].src) == 0) {
+            pdef = alu->src[0].src.ssa;
+            invert = (alu->op == nir_op_ieq);
+         } else if (nir_src_is_const(alu->src[0].src) &&
+                    nir_src_as_uint(alu->src[0].src) == 0) {
+            pdef = alu->src[1].src.ssa;
+            invert = (alu->op == nir_op_ieq);
+         }
+      }
+      if (!pdef)
+         return false;
+      nir_instr *pi = nir_def_instr(pdef);
+      if (pi->block != prev_blk || pi->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(pi);
+      if (intr->intrinsic != nir_intrinsic_rq_proceed ||
+          !list_is_singular(&intr->def.uses))
+         return false;
+      proceed = intr;
+      cond_alu = alu;
+   } else {
+      return false;
+   }
+
+   nir_deref_instr *deref = nir_src_as_deref(proceed->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_var ||
+       !deref->var->data.ray_query)
+      return false;
+
+   for (nir_instr *i = nir_instr_next(&proceed->instr); i;
+        i = nir_instr_next(i)) {
+      if (cond_alu && i == &cond_alu->instr)
+         continue;
+      if (!agx_nir_rq_instr_is_pure(i, deref->var))
+         return false;
+   }
+
+   *proceed_out = proceed;
+   *cond_alu_out = cond_alu;
+   *invert_out = invert;
+   *var_out = deref->var;
+   return true;
+}
+
+static bool
+gen1_rq_instr_is_pure_value(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_undef ||
+          instr->type == nir_instr_type_deref ||
+          instr->type == nir_instr_type_alu;
+}
+
+static bool
+gen1_rq_block_is_pure_break(const struct exec_list *cf_list,
+                            nir_block **blk_out)
+{
+   if (!exec_list_is_singular(cf_list))
+      return false;
+   nir_cf_node *n =
+      exec_node_data(nir_cf_node, exec_list_get_head_const(cf_list), node);
+   if (n->type != nir_cf_node_block)
+      return false;
+   nir_block *blk = nir_cf_node_as_block(n);
+   nir_instr *last = nir_block_last_instr(blk);
+   if (!last || last->type != nir_instr_type_jump ||
+       nir_instr_as_jump(last)->type != nir_jump_break)
+      return false;
+   nir_foreach_instr(instr, blk) {
+      if (instr == last)
+         break;
+      if (!gen1_rq_instr_is_pure_value(instr))
+         return false;
+   }
+   if (blk_out)
+      *blk_out = blk;
+   return true;
+}
+
+static bool
+gen1_rq_block_is_empty_list(const struct exec_list *cf_list)
+{
+   if (!exec_list_is_singular(cf_list))
+      return false;
+   nir_cf_node *n =
+      exec_node_data(nir_cf_node, exec_list_get_head_const(cf_list), node);
+   return n->type == nir_cf_node_block &&
+          exec_list_is_empty(&nir_cf_node_as_block(n)->instr_list);
+}
+
+struct gen1_rq_unpeel_hdr_phi {
+   nir_phi_instr *phi;
+   nir_variable *var;
+   nir_variable *out_var;
+   nir_def *pre_val;
+   nir_def *in_val;
+};
+
+struct gen1_rq_unpeel_exit_phi {
+   nir_phi_instr *phi;
+   nir_variable *var;
+};
+
+struct gen1_rq_unpeel_ext_def {
+   nir_def *def;
+   nir_variable *var;
+};
+
+/* Un-rotate DXC/LLVM loop-rotated ray-query loops of the form:
+ *
+ *    if (rq_proceed(q)) {
+ *       do {
+ *          body();
+ *       } while (rq_proceed(q));
+ *       post();
+ *    } else {
+ *       else_body();
+ *    }
+ *
+ * back into a canonical single-proceed `while (rq_proceed(q))` loop:
+ *
+ *    bool ran = false;
+ *    while (rq_proceed(q)) {
+ *       ran = true;
+ *       body();
+ *    }
+ *    if (ran) {
+ *       post();
+ *    } else {
+ *       else_body();
+ *    }
+ *
+ * Folding the peeled head `rq_proceed` back into the loop header halves
+ * candidate/refill loop codegen and lets `gen1_rq_proceed_loop_after_init`
+ * guard the loop with `if (active)` and fuse the outer/inner proceed loops. */
+static bool
+gen1_rq_try_unpeel_if(nir_function_impl *impl, nir_if *outer_if)
+{
+   nir_cf_node *prev_node = nir_cf_node_prev(&outer_if->cf_node);
+   if (!prev_node || prev_node->type != nir_cf_node_block)
+      return false;
+   nir_block *outer_pre_blk = nir_cf_node_as_block(prev_node);
+   if (nir_block_ends_in_jump(outer_pre_blk))
+      return false;
+
+   nir_intrinsic_instr *p0 = NULL;
+   nir_alu_instr *cond0_alu = NULL;
+   bool outer_invert = false;
+   nir_variable *var = NULL;
+   if (!gen1_rq_match_proceed_if(outer_if, outer_pre_blk, &p0, &cond0_alu,
+                                 &outer_invert, &var))
+      return false;
+
+   struct exec_list *then_list =
+      outer_invert ? &outer_if->else_list : &outer_if->then_list;
+   nir_cf_node *first_then =
+      exec_node_data(nir_cf_node, exec_list_get_head(then_list), node);
+   if (!first_then || first_then->type != nir_cf_node_block)
+      return false;
+   nir_block *pre_blk = nir_cf_node_as_block(first_then);
+
+   nir_foreach_instr(instr, pre_blk) {
+      if (!gen1_rq_instr_is_pure_value(instr))
+         return false;
+   }
+
+   nir_cf_node *loop_node = nir_cf_node_next(&pre_blk->cf_node);
+   if (!loop_node || loop_node->type != nir_cf_node_loop)
+      return false;
+   nir_loop *loop = nir_cf_node_as_loop(loop_node);
+   if (nir_loop_has_continue_construct(loop) ||
+       gen1_cf_list_has_direct_continue(&loop->body))
+      return false;
+
+   nir_cf_node *after_node = nir_cf_node_next(&loop->cf_node);
+   if (!after_node || after_node->type != nir_cf_node_block)
+      return false;
+   nir_block *after_loop_blk = nir_cf_node_as_block(after_node);
+
+   nir_block *tail_blk = nir_loop_last_block(loop);
+   if (!exec_list_is_empty(&tail_blk->instr_list))
+      return false;
+   nir_cf_node *latch_if_node = nir_cf_node_prev(&tail_blk->cf_node);
+   if (!latch_if_node || latch_if_node->type != nir_cf_node_if)
+      return false;
+   nir_if *latch_if = nir_cf_node_as_if(latch_if_node);
+   nir_cf_node *latch_pre_node = nir_cf_node_prev(&latch_if->cf_node);
+   if (!latch_pre_node || latch_pre_node->type != nir_cf_node_block)
+      return false;
+   nir_block *latch_pre_blk = nir_cf_node_as_block(latch_pre_node);
+   if (nir_block_ends_in_jump(latch_pre_blk))
+      return false;
+
+   nir_intrinsic_instr *p1 = NULL;
+   nir_alu_instr *cond1_alu = NULL;
+   bool latch_invert = false;
+   nir_variable *var1 = NULL;
+   if (!gen1_rq_match_proceed_if(latch_if, latch_pre_blk, &p1, &cond1_alu,
+                                 &latch_invert, &var1) ||
+       var1 != var)
+      return false;
+
+   struct exec_list *cont_list =
+      latch_invert ? &latch_if->else_list : &latch_if->then_list;
+   struct exec_list *break_list =
+      latch_invert ? &latch_if->then_list : &latch_if->else_list;
+   nir_block *latch_break_blk = NULL;
+   if (!gen1_rq_block_is_empty_list(cont_list) ||
+       !gen1_rq_block_is_pure_break(break_list, &latch_break_blk))
+      return false;
+
+   nir_block *hdr_blk = nir_loop_first_block(loop);
+   nir_foreach_phi(phi, hdr_blk) {
+      if (!gen1_rq_glsl_type_for_def(&phi->def) ||
+          exec_list_length(&phi->srcs) != 2 ||
+          !nir_phi_get_src_from_block(phi, pre_blk) ||
+          !nir_phi_get_src_from_block(phi, tail_blk))
+         return false;
+   }
+
+   nir_foreach_phi(phi, after_loop_blk) {
+      if (!gen1_rq_glsl_type_for_def(&phi->def))
+         return false;
+      nir_foreach_phi_src(src, phi) {
+         if (!gen1_cf_node_inside(&src->pred->cf_node, &loop->cf_node))
+            return false;
+      }
+   }
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (block == hdr_blk && instr->type == nir_instr_type_phi)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         if (!def || !gen1_def_used_outside_cf_node(def, &loop->cf_node))
+            continue;
+         if (instr->type == nir_instr_type_deref ||
+             !gen1_rq_glsl_type_for_def(def))
+            return false;
+      }
+   }
+
+   struct exec_list *else_list =
+      outer_invert ? &outer_if->then_list : &outer_if->else_list;
+   nir_cf_node *after_outer_node = nir_cf_node_next(&outer_if->cf_node);
+   nir_block *after_outer_blk =
+      (after_outer_node && after_outer_node->type == nir_cf_node_block)
+         ? nir_cf_node_as_block(after_outer_node)
+         : NULL;
+   bool after_outer_has_phi = after_outer_blk &&
+      nir_block_first_instr(after_outer_blk) &&
+      nir_block_first_instr(after_outer_blk)->type == nir_instr_type_phi;
+   bool need_ran =
+      !exec_list_is_empty(&after_loop_blk->instr_list) ||
+      nir_cf_node_next(&after_loop_blk->cf_node) != NULL ||
+      !gen1_rq_block_is_empty_list(else_list) ||
+      after_outer_has_phi;
+
+   nir_builder b = nir_builder_create(impl);
+
+   nir_foreach_instr_safe(instr, pre_blk) {
+      nir_instr_move(nir_before_cf_node(&outer_if->cf_node), instr);
+   }
+   nir_foreach_instr_safe(instr, latch_break_blk) {
+      if (instr->type == nir_instr_type_jump)
+         continue;
+      nir_instr_move(nir_after_block(latch_pre_blk), instr);
+   }
+
+   nir_variable *ran = NULL;
+   if (need_ran) {
+      b.cursor = nir_before_cf_node(&outer_if->cf_node);
+      ran = nir_local_variable_create(impl, glsl_bool_type(), "rq_unpeel_ran");
+      nir_store_var(&b, ran, nir_imm_false(&b), 1);
+   }
+
+   struct util_dynarray hdr_phis = UTIL_DYNARRAY_INIT;
+   nir_foreach_phi(phi, hdr_blk) {
+      const struct glsl_type *type = gen1_rq_glsl_type_for_def(&phi->def);
+      nir_phi_src *pre_src = nir_phi_get_src_from_block(phi, pre_blk);
+      bool used_outside_non_exit_phi = false;
+      nir_foreach_use_including_if(use, &phi->def) {
+         if (gen1_src_inside_cf_node(use, &loop->cf_node))
+            continue;
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->type == nir_instr_type_phi && ui->block == after_loop_blk)
+               continue;
+         }
+         used_outside_non_exit_phi = true;
+         break;
+      }
+      nir_variable *v =
+         nir_local_variable_create(impl, type, "rq_unpeel_hdr");
+      nir_variable *v_out = used_outside_non_exit_phi
+         ? nir_local_variable_create(impl, type, "rq_unpeel_hdr_out")
+         : NULL;
+      struct gen1_rq_unpeel_hdr_phi entry = {
+         .phi = phi,
+         .var = v,
+         .out_var = v_out,
+         .pre_val = pre_src->src.ssa,
+      };
+      util_dynarray_append(&hdr_phis, entry);
+   }
+
+   b.cursor = nir_before_cf_node(&outer_if->cf_node);
+   util_dynarray_foreach(&hdr_phis, struct gen1_rq_unpeel_hdr_phi, entry) {
+      unsigned mask = nir_component_mask(entry->phi->def.num_components);
+      nir_store_var(&b, entry->var, entry->pre_val, mask);
+      if (entry->out_var) {
+         nir_store_var(&b, entry->out_var,
+                       nir_undef(&b, entry->phi->def.num_components,
+                                 entry->phi->def.bit_size),
+                       mask);
+      }
+   }
+
+   b.cursor = nir_after_phis(hdr_blk);
+   util_dynarray_foreach(&hdr_phis, struct gen1_rq_unpeel_hdr_phi, entry) {
+      entry->in_val = nir_load_var(&b, entry->var);
+      if (entry->out_var) {
+         nir_store_var(&b, entry->out_var, entry->in_val,
+                       nir_component_mask(entry->phi->def.num_components));
+      }
+   }
+
+   util_dynarray_foreach(&hdr_phis, struct gen1_rq_unpeel_hdr_phi, entry) {
+      nir_foreach_use_including_if_safe(use, &entry->phi->def) {
+         if (gen1_src_inside_cf_node(use, &loop->cf_node)) {
+            nir_src_rewrite(use, entry->in_val);
+         } else if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->type == nir_instr_type_phi && ui->block == after_loop_blk)
+               nir_src_rewrite(use, entry->in_val);
+         }
+      }
+   }
+
+   b.cursor = nir_after_block(latch_pre_blk);
+   util_dynarray_foreach(&hdr_phis, struct gen1_rq_unpeel_hdr_phi, entry) {
+      nir_phi_src *back_src = nir_phi_get_src_from_block(entry->phi, tail_blk);
+      nir_store_var(&b, entry->var, back_src->src.ssa,
+                    nir_component_mask(entry->phi->def.num_components));
+   }
+
+   struct util_dynarray exit_phis = UTIL_DYNARRAY_INIT;
+   nir_foreach_phi(phi, after_loop_blk) {
+      const struct glsl_type *type = gen1_rq_glsl_type_for_def(&phi->def);
+      nir_variable *v =
+         nir_local_variable_create(impl, type, "rq_unpeel_exit");
+      struct gen1_rq_unpeel_exit_phi entry = {
+         .phi = phi,
+         .var = v,
+      };
+      util_dynarray_append(&exit_phis, entry);
+   }
+
+   b.cursor = nir_before_cf_node(&outer_if->cf_node);
+   util_dynarray_foreach(&exit_phis, struct gen1_rq_unpeel_exit_phi, entry) {
+      unsigned mask = nir_component_mask(entry->phi->def.num_components);
+      nir_store_var(&b, entry->var,
+                    nir_undef(&b, entry->phi->def.num_components,
+                              entry->phi->def.bit_size),
+                    mask);
+   }
+
+   util_dynarray_foreach(&exit_phis, struct gen1_rq_unpeel_exit_phi, entry) {
+      unsigned mask = nir_component_mask(entry->phi->def.num_components);
+      nir_foreach_phi_src(src, entry->phi) {
+         if (src->pred == latch_break_blk)
+            b.cursor = nir_after_block(latch_pre_blk);
+         else
+            b.cursor = nir_after_block_before_jump(src->pred);
+         nir_store_var(&b, entry->var, src->src.ssa, mask);
+      }
+   }
+
+   b.cursor = nir_after_phis(after_loop_blk);
+   util_dynarray_foreach(&exit_phis, struct gen1_rq_unpeel_exit_phi, entry) {
+      nir_def *ev = nir_load_var(&b, entry->var);
+      nir_def_rewrite_uses(&entry->phi->def, ev);
+   }
+   util_dynarray_foreach(&exit_phis, struct gen1_rq_unpeel_exit_phi, entry) {
+      nir_instr_remove(&entry->phi->instr);
+   }
+   util_dynarray_fini(&exit_phis);
+
+   b.cursor = nir_before_block(after_loop_blk);
+   util_dynarray_foreach(&hdr_phis, struct gen1_rq_unpeel_hdr_phi, entry) {
+      if (entry->out_var) {
+         nir_def *ov = nir_load_var(&b, entry->out_var);
+         nir_def_rewrite_uses(&entry->phi->def, ov);
+      }
+      nir_instr_remove(&entry->phi->instr);
+   }
+   util_dynarray_fini(&hdr_phis);
+
+   struct util_dynarray ext_defs = UTIL_DYNARRAY_INIT;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def || !gen1_def_used_outside_cf_node(def, &loop->cf_node))
+            continue;
+         const struct glsl_type *type = gen1_rq_glsl_type_for_def(def);
+         nir_variable *v =
+            nir_local_variable_create(impl, type, "rq_unpeel_ext");
+         struct gen1_rq_unpeel_ext_def entry = {
+            .def = def,
+            .var = v,
+         };
+         util_dynarray_append(&ext_defs, entry);
+      }
+   }
+
+   b.cursor = nir_before_cf_node(&outer_if->cf_node);
+   util_dynarray_foreach(&ext_defs, struct gen1_rq_unpeel_ext_def, entry) {
+      unsigned mask = nir_component_mask(entry->def->num_components);
+      nir_store_var(&b, entry->var,
+                    nir_undef(&b, entry->def->num_components,
+                              entry->def->bit_size),
+                    mask);
+   }
+
+   util_dynarray_foreach(&ext_defs, struct gen1_rq_unpeel_ext_def, entry) {
+      nir_instr *di = nir_def_instr(entry->def);
+      b.cursor = (di->type == nir_instr_type_phi)
+         ? nir_after_phis(di->block)
+         : nir_after_instr(di);
+      nir_store_var(&b, entry->var, entry->def,
+                    nir_component_mask(entry->def->num_components));
+   }
+
+   b.cursor = nir_before_block(after_loop_blk);
+   util_dynarray_foreach(&ext_defs, struct gen1_rq_unpeel_ext_def, entry) {
+      nir_def *dv = nir_load_var(&b, entry->var);
+      nir_foreach_use_including_if_safe(use, entry->def) {
+         if (!gen1_src_inside_cf_node(use, &loop->cf_node))
+            nir_src_rewrite(use, dv);
+      }
+   }
+   util_dynarray_fini(&ext_defs);
+
+   nir_cf_node_remove(&latch_if->cf_node);
+   if (cond1_alu)
+      nir_instr_remove(&cond1_alu->instr);
+   nir_instr_remove(&p1->instr);
+
+   b.cursor = nir_before_block(nir_loop_first_block(loop));
+   nir_deref_instr *q_deref = nir_build_deref_var(&b, var);
+   nir_def *p = nir_rq_proceed(&b, 1, &q_deref->def);
+   nir_break_if(&b, nir_inot(&b, p));
+   if (ran)
+      nir_store_var(&b, ran, nir_imm_true(&b), 1);
+
+   nir_cf_list loop_cf;
+   nir_cf_extract(&loop_cf, nir_before_cf_node(&loop->cf_node),
+                  nir_after_cf_node(&loop->cf_node));
+   nir_cf_reinsert(&loop_cf, nir_before_cf_node(&outer_if->cf_node));
+
+   if (ran) {
+      b.cursor = nir_before_cf_node(&outer_if->cf_node);
+      nir_def *ran_val = nir_load_var(&b, ran);
+      nir_src_rewrite(&outer_if->condition,
+                      outer_invert ? nir_inot(&b, ran_val) : ran_val);
+   } else {
+      nir_cf_node_remove(&outer_if->cf_node);
+   }
+   if (cond0_alu)
+      nir_instr_remove(&cond0_alu->instr);
+   nir_instr_remove(&p0->instr);
+
+   return true;
+}
+
+static bool
+gen1_rq_unpeel_cf_list(nir_function_impl *impl, struct exec_list *cf_list)
+{
+   bool progress = false;
+   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= gen1_rq_unpeel_cf_list(impl, &nif->then_list);
+         progress |= gen1_rq_unpeel_cf_list(impl, &nif->else_list);
+         progress |= gen1_rq_try_unpeel_if(impl, nif);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= gen1_rq_unpeel_cf_list(impl, &loop->body);
+         if (nir_loop_has_continue_construct(loop))
+            progress |= gen1_rq_unpeel_cf_list(impl, &loop->continue_list);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool
+gen1_rq_unpeel_proceed_loops(nir_shader *shader)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   bool progress = gen1_rq_unpeel_cf_list(impl, &impl->body);
+   if (progress) {
+      nir_progress(true, impl, nir_metadata_none);
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, shader, nir_opt_dead_cf);
+      NIR_PASS(_, shader, nir_opt_dce);
+   }
+   return progress;
 }
 
 static const struct glsl_type *
@@ -1898,8 +2582,15 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
                            (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0,
                            state->layout->payload_uniform);
    nir_if *refill_active_if = nir_push_if(b, nir_load_deref(b, active));
-   nir_store_deref(b, ctrl_deref,
-      nir_load_scs_indexed_agx(b, 1, 32, query, lane, .base = 1792, .component = 2), 1);
+   nir_def *new_ctrl = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
+                                                .base = 1792, .component = 2);
+   nir_store_deref(b, ctrl_deref, new_ctrl, 1);
+   /* Retiring the SCS control load here (before the loop footer break_if)
+    * avoids a loop-carried scoreboard drain on every candidate iteration and
+    * exits immediately when refill finished with neither candidates nor
+    * pending traversal. */
+   nir_store_deref(b, active,
+      nir_ine_imm(b, nir_iand_imm(b, new_ctrl, 0x01e00001u), 0), 1);
    nir_store_deref(b, cursor, nir_imm_intN_t(b, 0, 16), 1);
    nir_pop_if(b, refill_active_if);
    nir_pop_if(b, done_if);
@@ -2165,20 +2856,19 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
       }
    }
 
-   /* Reject if any header PHI cannot be demoted to a GLSL local variable. */
+   /* Reject if any header or post-loop PHI cannot be demoted to a GLSL local
+    * variable. */
    nir_foreach_phi(phi, hdr) {
-      if (phi->def.num_components > 4)
+      if (!gen1_rq_glsl_type_for_def(&phi->def))
          return false;
-      switch (phi->def.bit_size) {
-      case 1:
-      case 8:
-      case 16:
-      case 32:
-      case 64:
-         break;
-      default:
+   }
+   nir_block *preheader =
+      nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *after_loop =
+      nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   nir_foreach_phi(phi, after_loop) {
+      if (!gen1_rq_glsl_type_for_def(&phi->def))
          return false;
-      }
    }
 
    struct exec_list *cont_list = invert ? &nif->else_list : &nif->then_list;
@@ -2256,6 +2946,56 @@ gen1_rq_fuse_proceed_loop(nir_builder *b, nir_loop *loop,
    }
 
    const bool has_continue = gen1_cf_list_has_direct_continue(&loop->body);
+
+   /* Demote post-loop PHIs to local variables before deleting `nif` and
+    * wrapping `loop` in `if (active)` so the rewritten break edges keep valid
+    * SSA. Any header PHI referenced by an inside-loop store is rewritten below
+    * when loop header PHIs are demoted. */
+   nir_block *exit_blk =
+      invert ? nir_if_first_then_block(nif) : nir_if_first_else_block(nif);
+   struct util_dynarray after_demoted = UTIL_DYNARRAY_INIT;
+   nir_foreach_phi(phi, after_loop) {
+      nir_variable *var = nir_local_variable_create(
+         b->impl, gen1_rq_glsl_type_for_def(&phi->def), "rq_loop_exit_phi");
+      struct gen1_rq_demoted_phi entry = {
+         .phi = phi,
+         .var = var,
+      };
+      util_dynarray_append(&after_demoted, entry);
+   }
+   util_dynarray_foreach(&after_demoted, struct gen1_rq_demoted_phi, entry) {
+      nir_phi_instr *phi = entry->phi;
+      const unsigned mask = nir_component_mask(phi->def.num_components);
+      nir_phi_src *exit_src = nir_phi_get_src_from_block(phi, exit_blk);
+      assert(exit_src != NULL);
+      nir_def *edef = exit_src->src.ssa;
+      nir_instr *einstr = nir_def_instr(edef);
+      if (einstr->type == nir_instr_type_phi && einstr->block == hdr) {
+         nir_phi_instr *hphi = nir_instr_as_phi(einstr);
+         nir_foreach_phi_src(hsrc, hphi) {
+            b->cursor = nir_after_block_before_jump(hsrc->pred);
+            nir_store_var(b, entry->var, hsrc->src.ssa, mask);
+         }
+      } else {
+         b->cursor = nir_after_block_before_jump(preheader);
+         nir_store_var(b, entry->var, edef, mask);
+      }
+      nir_foreach_phi_src(src, phi) {
+         if (src->pred == exit_blk)
+            continue;
+         b->cursor = nir_after_block_before_jump(src->pred);
+         nir_store_var(b, entry->var, src->src.ssa, mask);
+      }
+   }
+   b->cursor = nir_after_phis(after_loop);
+   util_dynarray_foreach(&after_demoted, struct gen1_rq_demoted_phi, entry) {
+      nir_def *out_val = nir_load_var(b, entry->var);
+      nir_def_rewrite_uses(&entry->phi->def, out_val);
+   }
+   util_dynarray_foreach(&after_demoted, struct gen1_rq_demoted_phi, entry) {
+      nir_instr_remove(&entry->phi->instr);
+   }
+   util_dynarray_fini(&after_demoted);
 
    /* Demote loop header PHIs to local variables in two passes so cyclic PHIs
     * preserve exact parallel-copy semantics across refill and body edges. */
@@ -4159,6 +4899,31 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    if (!util_dynarray_num_elements(&queries, struct gen1_rq_state))
       GEN1_RQ_UNSUPPORTED();
 
+   /* Once all ray-query intrinsics in this shader are validated for Gen1
+    * lowering, un-rotate DXC/LLVM peeled proceed loops back into canonical
+    * `while (rq_proceed(q))` loops and refresh the op list so analysis,
+    * eager-launch detection, `if (active)` guarding, and proceed-loop fusion
+    * see the single-proceed form. */
+   if (gen1_rq_unpeel_proceed_loops(shader)) {
+      util_dynarray_clear(&ops);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!nir_intrinsic_is_ray_query(intr->intrinsic))
+               continue;
+            nir_deref_instr *root = nir_src_as_deref(intr->src[0]);
+            while (root->deref_type == nir_deref_type_array)
+               root = nir_deref_instr_parent(root);
+            unsigned query_idx =
+               gen1_rq_find_or_add_query(&queries, &query_map, root->var);
+            struct gen1_rq_op op = { .intr = intr, .query_idx = query_idx };
+            util_dynarray_append(&ops, op);
+         }
+      }
+   }
+
    if (query_map) {
       _mesa_hash_table_destroy(query_map, NULL);
       query_map = NULL;
@@ -4456,36 +5221,63 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
    nir_builder b = nir_builder_create(impl);
 
    /* Hoist the warp-uniform SCS init (0x6000..0x6068 + savebase 256..288) once
-    * when all launches share a dominating AS and either sit inside a loop
-    * (pulling warp-init out of the loop) or have multiple launch sites
-    * (deduplicating 2-6 copies). Guard with `common_as != 0` so null-AS
-    * shaders still emit zero SCS writes. */
+    * when launches sit inside a loop or occur at multiple sites. When all
+    * launches share one dominating AS, also hoist its root-bounds header load;
+    * when a shader traces multiple dominating ASes (e.g. near + far TLAS),
+    * still hoist the AS-independent warp init guarded by `(as0 | as1 | ...) != 0`
+    * so null-AS shaders emit zero SCS writes. */
    nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_dominance_lca);
    nir_index_instrs(impl);
    nir_def *common_as_def = NULL;
    uint64_t common_as_const = 0;
    bool has_init = false;
+   bool common_as_seen = false;
    bool common_as_is_const = false;
    bool common_as_ok = true;
+   nir_def *distinct_as[8];
+   unsigned num_distinct_as = 0;
+   bool distinct_as_ok = true;
+   bool any_nonzero_const_as = false;
    unsigned num_launch_ops = 0;
    nir_block *lca = NULL;
    util_dynarray_foreach(&ops, struct gen1_rq_op, op) {
       nir_intrinsic_instr *intr = op->intr;
       const struct gen1_rq_state *state = &queries_data[op->query_idx];
       if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+         has_init = true;
          bool is_const = nir_src_is_const(intr->src[1]);
          uint64_t cval = is_const ? nir_src_as_uint(intr->src[1]) : 0;
          if (is_const && cval == 0) {
             common_as_ok = false;
-         } else if (!has_init) {
-            has_init = true;
-            common_as_is_const = is_const;
-            common_as_const = cval;
-            common_as_def = intr->src[1].ssa;
-         } else if (common_as_is_const != is_const ||
-                    (is_const ? (cval != common_as_const)
-                              : (intr->src[1].ssa != common_as_def))) {
-            common_as_ok = false;
+         } else {
+            if (is_const) {
+               any_nonzero_const_as = true;
+            } else {
+               nir_def *as_def = intr->src[1].ssa;
+               bool found = false;
+               for (unsigned i = 0; i < num_distinct_as; ++i) {
+                  if (distinct_as[i] == as_def) {
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found) {
+                  if (num_distinct_as < ARRAY_SIZE(distinct_as))
+                     distinct_as[num_distinct_as++] = as_def;
+                  else
+                     distinct_as_ok = false;
+               }
+            }
+            if (!common_as_seen) {
+               common_as_seen = true;
+               common_as_is_const = is_const;
+               common_as_const = cval;
+               common_as_def = intr->src[1].ssa;
+            } else if (common_as_is_const != is_const ||
+                       (is_const ? (cval != common_as_const)
+                                 : (intr->src[1].ssa != common_as_def))) {
+               common_as_ok = false;
+            }
          }
       }
       const bool is_launch = state->eager_launch
@@ -4497,7 +5289,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
       }
    }
 
-   if (has_init && common_as_ok && num_launch_ops > 0 && lca) {
+   if (has_init && num_launch_ops > 0 && lca) {
       nir_loop *outermost_loop = NULL;
       for (nir_cf_node *n = lca->cf_node.parent; n; n = n->parent) {
          if (n->type == nir_cf_node_loop)
@@ -4541,7 +5333,7 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
             }
          }
 
-         if (have_cursor) {
+         if (have_cursor && common_as_ok && common_as_seen) {
             bool as_dominates = common_as_is_const;
             if (!as_dominates) {
                nir_instr *as_instr = nir_def_instr(common_as_def);
@@ -4629,6 +5421,40 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
                      .valid_bounds = h_vb,
                   };
                }
+               warp_init_hoisted = true;
+            }
+         } else if (have_cursor &&
+                    (any_nonzero_const_as ||
+                     (distinct_as_ok && num_distinct_as > 0))) {
+            bool all_dominate = true;
+            if (!any_nonzero_const_as) {
+               for (unsigned i = 0; i < num_distinct_as; ++i) {
+                  nir_instr *as_instr = nir_def_instr(distinct_as[i]);
+                  nir_block *as_block = as_instr->block;
+                  bool dom = false;
+                  if (as_block != hoist_block) {
+                     dom = nir_block_dominates(as_block, hoist_block);
+                  } else if (!first_launch_in_lca ||
+                             as_instr->index < first_launch_in_lca->instr.index) {
+                     dom = true;
+                  }
+                  if (!dom) {
+                     all_dominate = false;
+                     break;
+                  }
+               }
+            }
+            if (any_nonzero_const_as || all_dominate) {
+               b.cursor = hoist_cursor;
+               if (!any_nonzero_const_as) {
+                  nir_def *any_as = distinct_as[0];
+                  for (unsigned i = 1; i < num_distinct_as; ++i)
+                     any_as = nir_ior(&b, any_as, distinct_as[i]);
+                  nir_push_if(&b, nir_ine_imm(&b, any_as, 0));
+               }
+               gen1_rq_emit_warp_init(&b, layout, fragment);
+               if (!any_nonzero_const_as)
+                  nir_pop_if(&b, NULL);
                warp_init_hoisted = true;
             }
          }

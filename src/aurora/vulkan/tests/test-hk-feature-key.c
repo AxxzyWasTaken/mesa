@@ -257,6 +257,7 @@ check_tier1_fs_key_canonical(struct hk_device *dev)
    key_a.fs.output_interface_later = key_b.fs.output_interface_later = false;
    key_a.fs.default_layer = key_b.fs.default_layer = false;
    key_a.fs.depth_no_signed_zero = key_b.fs.depth_no_signed_zero = false;
+   key_a.fs.static_full_sample_mask = key_b.fs.static_full_sample_mask = false;
    key_a.fs.color_no_signed_zero = key_b.fs.color_no_signed_zero = 0x3;
 
    cache_key base, padded;
@@ -295,6 +296,7 @@ check_tier1_fs_key_canonical(struct hk_device *dev)
    CHECK_FS_FIELD_CHANGES(k.fs.output_interface_later = true);
    CHECK_FS_FIELD_CHANGES(k.fs.default_layer = true);
    CHECK_FS_FIELD_CHANGES(k.fs.depth_no_signed_zero = true);
+   CHECK_FS_FIELD_CHANGES(k.fs.static_full_sample_mask = true);
    CHECK_FS_FIELD_CHANGES(k.fs.color_no_signed_zero = 0x7);
 #undef CHECK_FS_FIELD_CHANGES
 

@@ -159,7 +159,7 @@ hk_nir_lower_small_readonly_temp_arrays(nir_shader *shader,
    nir_foreach_function_temp_variable(var, impl) {
       if (var->data.mode != nir_var_function_temp ||
           var->data.ray_query || var->data.hit_object ||
-          glsl_type_is_cmat(var->type))
+          glsl_type_contains_cmat(var->type))
          continue;
       unsigned size = 0, align = 0;
       glsl_get_natural_size_align_bytes(var->type, &size, &align);

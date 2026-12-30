@@ -180,7 +180,36 @@ TEST_F(G17PMSAAEpilog, SharedEdgeTriangleMergingHal300AndAgx2)
 
       /* Invariant multisample shaders keep triangle merging unless sample
        * shading or Z/S export forces per-primitive shading. */
-      linked.msaa_tri_merge_safe = true;
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "hal300 msaa merge");
+         nir_def *c = nir_imm_float(&b, 0.5f);
+         nir_store_output(&b, nir_vec4(&b, c, c, c, c), nir_imm_int(&b, 0),
+                          .write_mask = 15, .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                           .num_slots = 1});
+         b.shader->info.io_lowered = true;
+         nir_shader_gather_info(b.shader, b.impl);
+         if (agx_chip_is_agx3d(chip))
+            agx_preprocess_nir_g18g(b.shader);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+         agx_nir_lower_discard_zs_emit(b.shader);
+         agx_fs_epilog_link_info elink = {};
+         agx_nir_lower_fs_output_to_epilog_for_device(b.shader, chip, &elink);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.no_stop = true;
+         key.fs.nr_samples = 4;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_TRUE(part.info.msaa_tri_merge_safe);
+         linked.msaa_tri_merge_safe = part.info.msaa_tri_merge_safe;
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
       base.disable_tri_merging = agx_msaa_tri_merge_disable(4, &linked, &link);
       EXPECT_FALSE(base.disable_tri_merging);
       ASSERT_TRUE(agx_ppp_hal300_graphics_core_pack(chip, &base, &out));
@@ -933,6 +962,170 @@ TEST_F(G17PMSAAEpilog, SingleSampleCollapsePreservesHelperCoverage)
    EXPECT_EQ(active, 0u);
    EXPECT_EQ(coverage, 1u);
    ralloc_free(b.shader);
+}
+
+TEST_F(G17PMSAAEpilog, DeferredApiMaskGuardsLateHelperWrites)
+{
+   /* 1. Per-pixel late-test fragment with load_helper_invocation (as emitted
+    * by agx_nir_lower_frag_sidefx + nir_lower_is_helper_invocation):
+    * load_helper_invocation must become (load_sample_mask & api_mask) == 0 so
+    * edge pixels whose covered samples are all masked out by a deferred
+    * partial pSampleMask suppress memory writes. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "deferred-api-mask per-pixel");
+      nir_def *helper = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, helper));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      nir_validate_shader(b.shader, "after deferred helper mask (per-pixel)");
+
+      unsigned helpers = 0, cov = 0, api = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_helper_invocation:
+                  helpers++;
+                  break;
+               case nir_intrinsic_load_sample_mask:
+                  cov++;
+                  break;
+               case nir_intrinsic_load_api_sample_mask_agx:
+                  api++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(helpers, 0u);
+      EXPECT_EQ(cov, 1u);
+      EXPECT_EQ(api, 1u);
+
+      /* Replace load_api_sample_mask_agx with a uniform preamble load (as
+       * hk_lower_uvs_index() does) and verify clean AGX3B compilation across
+       * M3, M4 and A18 Pro with zero spills. */
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_builder lb = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_api_sample_mask_agx)
+                  continue;
+               lb.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def,
+                               nir_load_preamble(&lb, 1, 16, .base = 0));
+            }
+         }
+      }
+      for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+         for (unsigned samples : {2u, 4u}) {
+            nir_shader *clone = nir_shader_clone(NULL, b.shader);
+            clone->info.io_lowered = true;
+            struct agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+            key.dev.chip = chip;
+            key.fs.nr_samples = samples;
+            struct agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(clone, &key, &part))
+               << agx_last_compile_refusal();
+            EXPECT_EQ(part.info.scratch_size, 0u);
+            free(part.binary);
+            ralloc_free(clone);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Sample-shaded late-test fragment: both pre-lowered
+    * agx_nir_lower_sample_intrinsics() coverage reads and any remaining
+    * load_helper_invocation must intersect load_api_sample_mask_agx. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "deferred-api-mask sample-shaded");
+      b.shader->info.fs.uses_sample_shading = true;
+      nir_def *h1 = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, h1));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_lower_sample_intrinsics(b.shader, false));
+      /* Simulate a late-synthesized helper check (e.g. 64-bit atomic lowering
+       * running after agx_nir_lower_sample_intrinsics). */
+      b.cursor = nir_after_impl(b.impl);
+      nir_def *h2 = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, h2));
+      nir_store_global(&b, nir_imm_int(&b, 2),
+                       nir_imm_int64(&b, 0x100000004ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      ASSERT_TRUE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      nir_validate_shader(b.shader,
+                          "after deferred helper mask (sample-shaded)");
+
+      unsigned helpers = 0, cov = 0, api = 0, active = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_load_helper_invocation:
+                  helpers++;
+                  break;
+               case nir_intrinsic_load_sample_mask:
+                  cov++;
+                  break;
+               case nir_intrinsic_load_api_sample_mask_agx:
+                  api++;
+                  break;
+               case nir_intrinsic_load_active_samples_agx:
+                  active++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      }
+      EXPECT_EQ(helpers, 0u);
+      EXPECT_EQ(cov, 2u);
+      EXPECT_EQ(api, 2u);
+      EXPECT_EQ(active, 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Early fragment tests already apply pSampleMask ahead of main
+    * (agx_nir_apply_api_mask_to_force_early): must remain untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "deferred-api-mask early-tests");
+      b.shader->info.fs.early_fragment_tests = true;
+      nir_def *helper = nir_load_helper_invocation(&b, 1);
+      nir_push_if(&b, nir_inot(&b, helper));
+      nir_store_global(&b, nir_imm_int(&b, 1),
+                       nir_imm_int64(&b, 0x100000000ull), .write_mask = 1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_apply_api_mask_to_deferred_helper(b.shader));
+      ralloc_free(b.shader);
+   }
 }
 
 TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
@@ -3655,4 +3848,218 @@ TEST_F(G17PMSAAEpilog, SingleSampleSpillBit0HelperPredicateAndA2C)
          ralloc_free(b.shader);
       }
    }
+}
+
+TEST(G17PMsaaEpilog, FeedbackLoopMaskedDepthWritesPrecedeColour)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 masked depth writes");
+   const unsigned api_mask = 0x03;
+   for (unsigned s = 0; s < 8; ++s) {
+      const unsigned covered = (1u << s) & api_mask;
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, covered, 16),
+                       nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+      if (covered)
+         equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes_after_reads(b.shader));
+   nir_validate_shader(b.shader, "masked depth before colour");
+
+   unsigned at = 0, writes = 0, written_samples = 0;
+   unsigned last_write = 0, first_colour = 0;
+   nir_foreach_instr(instr, nir_start_block(b.impl)) {
+      ++at;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_store_zs_agx) {
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+         written_samples |= nir_src_as_uint(intr->src[0]);
+         last_write = at;
+         ++writes;
+      } else if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx &&
+                 !first_colour) {
+         first_colour = at;
+      }
+   }
+   EXPECT_EQ(writes, 2u);
+   EXPECT_EQ(written_samples, api_mask);
+   EXPECT_LT(last_write, first_colour);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+/* Why a read of a feedback loop shader cannot run first. */
+enum class FeedbackRead {
+   Movable,
+   TileValue,
+   Conditional,
+   MemoryWrite,
+   Interlock
+};
+
+/* The unrolled copies of an eight-sample shader that reads the depth attachment
+ * it writes. Each kills, samples, writes its depth and stores its colour. */
+static nir_shader *
+build_feedback_loop_copies(FeedbackRead last)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "feedback loop copies");
+   b.shader->info.writes_memory = last == FeedbackRead::MemoryWrite;
+   b.shader->info.fs.sample_interlock_ordered = last == FeedbackRead::Interlock;
+   nir_def *zero = nir_imm_intN_t(&b, 0, 16);
+
+   for (unsigned s = 0; s < 8; ++s) {
+      nir_def *mask = nir_imm_intN_t(&b, 1u << s, 16);
+      nir_sample_mask_agx(&b, mask, zero);
+
+      nir_def *xy = nir_u2f32(&b, nir_load_pixel_coord(&b));
+      if (s == 7 && last == FeedbackRead::TileValue) {
+         nir_def *tile = equiv_test_load_pixel(&b, 0, 0);
+         xy = nir_fadd(&b, xy, nir_trim_vector(&b, tile, 2));
+      }
+      if (s == 7 && last == FeedbackRead::Conditional)
+         nir_push_if(&b, nir_load_helper_invocation(&b, 1));
+      if (last == FeedbackRead::Interlock)
+         nir_begin_invocation_interlock(&b);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, xy);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      if (last == FeedbackRead::Interlock)
+         nir_end_invocation_interlock(&b);
+      if (s == 7 && last == FeedbackRead::Conditional)
+         nir_pop_if(&b, NULL);
+
+      nir_store_zs_agx(&b, mask, nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+
+      equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+   return b.shader;
+}
+
+/* Where the reads, depth operations and colour accesses of a shader are. */
+struct FeedbackOrder {
+   unsigned reads = 0, first_read = 0, last_read = 0;
+   unsigned first_depth = 0, last_depth = 0, first_colour = 0;
+};
+
+static FeedbackOrder
+feedback_order(nir_shader *s)
+{
+   FeedbackOrder o;
+   unsigned at = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      nir_foreach_instr(instr, block) {
+         ++at;
+         const bool read = instr->type == nir_instr_type_tex;
+         bool depth = false, colour = false;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_sample_mask_agx:
+            case nir_intrinsic_store_zs_agx:
+               depth = true;
+               break;
+            case nir_intrinsic_load_local_pixel_agx:
+            case nir_intrinsic_store_local_pixel_agx:
+               colour = true;
+               break;
+            default:
+               break;
+            }
+         }
+         if (read) {
+            o.reads++;
+            o.first_read = o.first_read ? o.first_read : at;
+            o.last_read = at;
+         }
+         if (depth) {
+            o.first_depth = o.first_depth ? o.first_depth : at;
+            o.last_depth = at;
+         }
+         if (colour && !o.first_colour)
+            o.first_colour = at;
+      }
+   }
+   return o;
+}
+
+TEST(G17PMsaaEpilog, FeedbackLoopReadsPrecedeHoistedDepthWrites)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_shader *s = build_feedback_loop_copies(FeedbackRead::Movable);
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes_after_reads(s));
+   nir_validate_shader(s, "reads before depth writes");
+   const FeedbackOrder o = feedback_order(s);
+   EXPECT_EQ(o.reads, 8u);
+   EXPECT_LT(o.last_read, o.first_depth);
+   EXPECT_LT(o.last_depth, o.first_colour);
+   ralloc_free(s);
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, DepthHoistWithoutFeedbackLoopLeavesReadsInPlace)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_shader *s = build_feedback_loop_copies(FeedbackRead::Movable);
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(s));
+   const FeedbackOrder o = feedback_order(s);
+   EXPECT_EQ(o.reads, 8u);
+   EXPECT_GT(o.first_read, o.last_depth);
+   ralloc_free(s);
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, FeedbackLoopReadThatCannotMoveKeepsDepthWritesInPlace)
+{
+   glsl_type_singleton_init_or_ref();
+   for (FeedbackRead last :
+        {FeedbackRead::TileValue, FeedbackRead::Conditional,
+         FeedbackRead::MemoryWrite, FeedbackRead::Interlock}) {
+      SCOPED_TRACE((int)last);
+      /* Two clones, so that both print the same SSA indices. */
+      nir_shader *copies = build_feedback_loop_copies(last);
+      nir_shader *before = nir_shader_clone(NULL, copies);
+      nir_shader *after = nir_shader_clone(NULL, copies);
+      EXPECT_FALSE(agx_nir_hoist_m5_zs_writes_after_reads(after));
+      EXPECT_STREQ(nir_shader_as_str(after, after),
+                   nir_shader_as_str(before, before));
+      ralloc_free(before);
+      ralloc_free(after);
+      ralloc_free(copies);
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(G17PMsaaEpilog, M5MaskedDepthWritesPrecedeColour)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "M5 masked depth writes");
+   const unsigned api_mask = 0x03;
+   for (unsigned s = 0; s < 8; ++s) {
+      const unsigned covered = (1u << s) & api_mask;
+      nir_store_zs_agx(&b, nir_imm_intN_t(&b, covered, 16),
+                       nir_channel(&b, nir_load_frag_coord(&b), 2),
+                       nir_undef(&b, 1, 16), .base = 1);
+      if (covered)
+         equiv_test_store_pixel(&b, nir_imm_vec4(&b, 1, 0, 0, 1), 0, 0);
+   }
+
+   ASSERT_TRUE(agx_nir_hoist_m5_zs_writes(b.shader));
+   nir_validate_shader(b.shader, "masked depth before colour");
+   const FeedbackOrder o = feedback_order(b.shader);
+   EXPECT_LT(o.last_depth, o.first_colour);
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
 }

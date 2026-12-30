@@ -30,7 +30,8 @@ drop_image(struct hk_undef_contents *u, const struct hk_image *image)
 /* Images whose memory only this device's recorded work writes. A barrier may
  * discard single slices of a 3D image, and the driver splits the planes of a
  * YCbCr one. Presentable images are left alone: what is on the screen after an
- * application presents an image it never drew should not change. */
+ * application presents an image it never drew should not change. With
+ * vk_zero_vram a load after the transition has to read zero. */
 static bool
 image_ok(const struct hk_image *image)
 {
@@ -39,7 +40,7 @@ image_ok(const struct hk_image *image)
           image->vk.image_type == VK_IMAGE_TYPE_2D &&
           image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
           !image->vk.external_handle_types && !image->swapchain_memory &&
-          !vk_format_get_ycbcr_info(image->vk.format) &&
+          !image->zero_vram && !vk_format_get_ycbcr_info(image->vk.format) &&
           !hk_image_va_unknown_or_external(image);
 }
 

@@ -3217,7 +3217,7 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    struct test_env *e = create_env(chip, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
 
-   const uint32_t mode_batches[2][4] = {
+   const uint32_t mode_batches[3][4] = {
       {
          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
          AGX_G17P_BUFFER_TEXTURE_RAW_R32,
@@ -3229,6 +3229,12 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          AGX_G17P_BUFFER_TEXTURE_RAW_R32,
          AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+      },
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
       },
    };
 
@@ -3300,8 +3306,8 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
          assert(meta_s.address == e->bviews[i].buffer_metadata.address);
          const uint32_t expected_storage_mode =
-            e->bviews[i].buffer_metadata.rgb32 ==
-                  AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+            AGX_G17P_BUFFER_TEXTURE_RAW_IS_RGB32(
+               e->bviews[i].buffer_metadata.rgb32)
                ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
                : e->bviews[i].buffer_metadata.rgb32;
          assert(meta_s.rgb32 == expected_storage_mode);

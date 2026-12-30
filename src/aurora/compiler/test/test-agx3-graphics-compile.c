@@ -1081,6 +1081,52 @@ test_g17p_discard_word(void)
               const_part.info.stats.instrs, const_part.info.binary_size,
               dyn_part.info.stats.instrs, dyn_part.info.binary_size);
    }
+   ok &= !zero_part.info.writes_sample_mask;
+
+   /* An explicit-early fragment whose discards fold away ends with
+    * sample_mask(0, 0) (or another target whose low 8 sample bits are 0).
+    * Every AGX3 encoding drops it cleanly instead of emitting a MOVMSK with an
+    * immediate zero target that the AGX3B packer refuses. */
+   const enum agx_chip empty_chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   const unsigned empty_samples[] = {1, 4};
+   const uint16_t empty_targets[] = {0, 0x100};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(empty_chips); ++ci) {
+      for (unsigned si = 0; si < ARRAY_SIZE(empty_samples); ++si) {
+         for (unsigned ti = 0; ti < ARRAY_SIZE(empty_targets); ++ti) {
+            nir_builder eb = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "AGX3 empty-target sample_mask FS");
+            nir_sample_mask_agx(&eb, nir_imm_intN_t(&eb, empty_targets[ti], 16),
+                                nir_imm_intN_t(&eb, 0, 16));
+            fs_store_colour(&eb, nir_imm_vec4(&eb, 0.25f, 0.5f, 0.75f, 1.0f));
+            nir_shader *empty_nir = fs_finish(&eb);
+            struct agx_shader_key ekey = {
+               .no_preamble = true,
+               .fs.nr_samples = empty_samples[si],
+            };
+            agx_device_key_set_target(&ekey.dev, empty_chips[ci]);
+            struct agx_shader_part epart = {0};
+            const bool compiled =
+               agx_compile_shader_nir(empty_nir, &ekey, &epart);
+            if (!compiled || epart.binary == NULL ||
+                epart.info.writes_sample_mask) {
+               fprintf(stderr,
+                       "AGX3 empty sample_mask failed: chip=%u samples=%u "
+                       "target=0x%x compiled=%u writes_sm=%u\n",
+                       empty_chips[ci], empty_samples[si], empty_targets[ti],
+                       compiled, epart.info.writes_sample_mask);
+               ok = false;
+            }
+            free(epart.binary);
+            ralloc_free(empty_nir);
+         }
+      }
+   }
+
    free(const_part.binary);
    free(dyn_part.binary);
    free(zero_part.binary);

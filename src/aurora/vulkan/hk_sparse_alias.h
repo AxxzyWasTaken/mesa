@@ -51,8 +51,7 @@ struct hk_sparse_direct_bind {
  *
  * Lock order: buffer->ro_shadow_lock (if any) -> sparse_alias.lock.
  * sparse_alias.lock is never held across hk_device_alias_began(),
- * hk_device_ro_shadow_began(), hk_device_opt_img_alias_began(), or
- * dev->dev.ops.bo_bind().
+ * hk_device_opt_img_alias_began(), or dev->dev.ops.bo_bind().
  */
 struct hk_sparse_alias {
    bool initialized;
@@ -86,8 +85,9 @@ struct hk_sparse_alias {
    uint64_t opt_img_alias_events;
    /* Sum of strictly read-only doubly-mapped BO pages (total >= 2 && rw == 0)
     * created by read-only sampled sparse images (e.g. shared fallback/clear
-    * tiles). Raises dev->ro_shadow_live rather than dev->alias_live; transfer
-    * writes to read-only sparse images emit FLUSH_MEMORY explicitly. */
+    * tiles). Raises dev->sparse_ro_img_alias_live rather than dev->alias_live
+    * or dev->ro_shadow_writable_live; transfer writes to read-only sparse
+    * images self-flush explicitly via sparse_ro_xfer_write. */
    uint64_t ro_alias_events;
    /* Number of in-flight vkQueueBindSparse transactions that unbound or
     * replaced sparse VA slots and have not yet finished kernel VM_BIND. */

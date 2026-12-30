@@ -18,6 +18,7 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/agx3_as_margin.h"
 #include "libagx/agx3c_as_metadata.h"
 #include "libagx/gen1_as.h"
 #include "util/macros.h"
@@ -70,6 +71,9 @@ static const uint32_t batch_leaf_spv[] = {
 };
 static const uint32_t gen1_node_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
+};
+static const uint32_t gen1_node_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_leaf_instances.spv.h"
 };
 static const uint32_t gen1_batch_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
@@ -156,7 +160,8 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, gen1_node;
+   VkPipeline plan[PLAN_COUNT], node, node_pairs, envelope, gen1_node,
+      gen1_node_instances;
    VkPipeline leaves[LEAF_PASS_COUNT];
    uint8_t *map;
    uint64_t address;
@@ -476,6 +481,8 @@ init(struct context *ctx)
       ctx->leaves[GEN1_FUSED] = make_special_pipeline(
          ctx, gen1_leaf_morton_spv, sizeof(gen1_leaf_morton_spv), &special);
       ctx->gen1_node = make_pipeline(ctx, gen1_node_spv, sizeof(gen1_node_spv));
+      ctx->gen1_node_instances = make_pipeline(ctx, gen1_node_instances_spv,
+                                               sizeof(gen1_node_instances_spv));
       ctx->node = make_pipeline(ctx, node_spv, sizeof(node_spv));
       ctx->node_pairs =
          make_pipeline(ctx, node_pairs_spv, sizeof(node_pairs_spv));
@@ -492,6 +499,7 @@ fini(struct context *ctx)
    for (unsigned i = 0; i < LEAF_PASS_COUNT; ++i)
       vkDestroyPipeline(ctx->device, ctx->leaves[i], NULL);
    vkDestroyPipeline(ctx->device, ctx->gen1_node, NULL);
+   vkDestroyPipeline(ctx->device, ctx->gen1_node_instances, NULL);
    vkDestroyPipeline(ctx->device, ctx->node, NULL);
    vkDestroyPipeline(ctx->device, ctx->node_pairs, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
@@ -2251,8 +2259,8 @@ trace_bruteforce(const struct tree *t, const float o[3], const float d[3],
 
 static uint8_t *
 encode_native_image(struct context *ctx, const struct tree *t,
-                    enum planner planner, uint32_t flags, uint32_t *jobs_out,
-                    uint32_t *end_slot_out)
+                    enum planner planner, uint32_t flags, bool top_level,
+                    uint32_t *jobs_out, uint32_t *end_slot_out)
 {
    struct hk_agx3_as_layout layout;
    assert(hk_agx3_as_layout_init(t->leaves, &layout));
@@ -2306,6 +2314,7 @@ encode_native_image(struct context *ctx, const struct tree *t,
       .job_count = jobs,
       .counts = p.args.state,
       .leaf_bound = t->leaves,
+      .flags = top_level ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
    };
    begin(ctx, has_pairs(planner) ? ctx->node_pairs : ctx->node);
    vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -2358,9 +2367,10 @@ check_end_to_end_native(struct context *ctx, const char *label,
    const size_t mark = ctx->used;
    uint32_t sah_jobs = 0, sah_end = 0, bin_jobs = 0, bin_end = 0;
    uint8_t *sah_img =
-      encode_native_image(ctx, &t, planner, flags, &sah_jobs, &sah_end);
+      encode_native_image(ctx, &t, planner, flags, type == INSTANCES, &sah_jobs,
+                          &sah_end);
    uint8_t *bin_img = encode_native_image(ctx, &t, base_planner, base_flags,
-                                          &bin_jobs, &bin_end);
+                                          type == INSTANCES, &bin_jobs, &bin_end);
 
    /* Decode both native GPU BVH8 images, verify 7-bit quantized child bounds
     * tightly enclose every leaf and every primitive is reached exactly once. */
@@ -3414,7 +3424,7 @@ check_build_quality(struct context *ctx)
          if (!ctx->can_encode)
             continue;
          uint32_t jobs, end;
-         image[n] = encode_native_image(ctx, &t, PLAN_PAIRS, 0, &jobs, &end);
+         image[n] = encode_native_image(ctx, &t, PLAN_PAIRS, 0, false, &jobs, &end);
          bool *seen = calloc(COUNT, sizeof(*seen));
          assert(seen);
          float lo[3], hi[3];
@@ -3802,7 +3812,7 @@ run_presplit_scene(struct context *ctx, VkPipeline analyze, VkPipeline split,
 
    if (ctx->can_encode) {
       uint32_t jobs = 0, end_slot = 0;
-      uint8_t *image = encode_native_image(ctx, &t, planner, 0, &jobs, &end_slot);
+      uint8_t *image = encode_native_image(ctx, &t, planner, 0, false, &jobs, &end_slot);
       bool *seen_orig = calloc(orig_count, sizeof(*seen_orig));
       assert(seen_orig);
       validate_presplit_image(image, end_slot, 0, orig_count, tris,
@@ -4050,6 +4060,731 @@ check_triangle_presplit_bvh(struct context *ctx)
    vkDestroyPipeline(ctx->device, hploc, NULL);
 }
 
+/* The margin that a ray brings for the boxes of a structure, as
+ * agx_nir_gen1_ray_core_words() and hk_m5_rt_setup() compute it but for the
+ * last ulp. They count bounds up to `near` from the world's origin; with an
+ * infinite `near`, up to the farthest bound. */
+static float
+ray_margin(bool m5, const float o[3], unsigned major, const float lo[3],
+           const float hi[3], float near)
+{
+   float far[3], origin = 0, farthest = 0;
+   for (unsigned a = 0; a < 3; ++a) {
+      far[a] = fmaxf(fabsf(o[a] - lo[a]), fabsf(o[a] - hi[a]));
+      farthest = fmaxf(farthest, far[a]);
+      origin = fmaxf(origin, fabsf(o[a]));
+      far[a] = fminf(far[a], fabsf(o[a]) + near);
+   }
+   if (m5)
+      return fminf(farthest, origin + near) * 0x1p-20f;
+   return (far[major] + fmaxf(far[(major + 1) % 3], far[(major + 2) % 3])) * 0x1.4p-22f;
+}
+
+/* A box test that rounds as hardware may: planes are steps from the node's
+ * base, which is relative to the ray, and only the two minor axes of the
+ * direction get the ray's margin. */
+static bool
+ray_grid_hit(const float o[3], const float inv_d[3], unsigned major,
+             float margin, const float base[3], const float step[3],
+             uint64_t word, float tmax, float *t)
+{
+   float tn = 0, tf = tmax;
+   for (unsigned a = 0; a < 3; ++a) {
+      const float qlo = (word >> (57 - 7 * a)) & 127, qhi = (word >> (36 - 7 * a)) & 127;
+      const float widen = a == major ? 0 : margin, from = base[a] - o[a];
+      const float t0 = (from + qlo * step[a] - widen) * inv_d[a];
+      const float t1 = (from + qhi * step[a] + widen) * inv_d[a];
+      tn = fmaxf(tn, fminf(t0, t1));
+      tf = fminf(tf, fmaxf(t0, t1));
+   }
+   *t = tn;
+   return tn <= tf;
+}
+
+/* The first face of a hollow box, which rays can start in. */
+static bool
+ray_shell_hit(const float o[3], const float inv_d[3], const float box[6], float *t)
+{
+   float tn = -INFINITY, tf = INFINITY;
+   for (unsigned a = 0; a < 3; ++a) {
+      const float t0 = (box[a] - o[a]) * inv_d[a], t1 = (box[a + 3] - o[a]) * inv_d[a];
+      tn = fmaxf(tn, fminf(t0, t1));
+      tf = fminf(tf, fmaxf(t0, t1));
+   }
+   *t = tn >= 0 ? tn : tf;
+   return tn <= tf && tf >= 0;
+}
+
+/* Trace a structure of hollow boxes. Counts the instances that the ray enters. */
+static struct ray_hit
+trace_instances(const uint8_t *image, float (*boxes)[6], const float o[3],
+                const float d[3], unsigned major, float margin, uint64_t *entered)
+{
+   const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+   struct ray_hit hit = {.prim = NONE, .t = INFINITY};
+   struct {
+      uint32_t slot;
+      float t;
+   } stack[256] = {{0}};
+   for (uint32_t sp = 1; sp > 0;) {
+      const uint32_t slot = stack[--sp].slot;
+      if (stack[sp].t > hit.t)
+         continue;
+      ++hit.visits;
+      const uint64_t *node = (const uint64_t *)(image + (size_t)slot * 64u);
+      uint32_t kind, count, child_slot;
+      float base[3], step[3];
+      decode_node_header(node, &kind, &count, &child_slot, base, step);
+      assert(kind == HK_AGX3_NODE_INNER || kind == HK_AGX3_NODE_INSTANCES);
+      const uint32_t first = sp;
+      for (uint32_t c = 0; c < count; ++c) {
+         float t;
+         if (!ray_grid_hit(o, inv_d, major, margin, base, step, node[c], hit.t, &t))
+            continue;
+         if (kind == HK_AGX3_NODE_INSTANCES) {
+            const uint32_t id =
+               ((const uint32_t *)(image + (size_t)(child_slot + 2 * c) * 64u))[25];
+            ++*entered;
+            if (ray_shell_hit(o, inv_d, boxes[id], &t) &&
+                (t < hit.t || (t == hit.t && id < hit.prim))) {
+               hit.t = t;
+               hit.prim = id;
+            }
+            continue;
+         }
+         /* The nearest child comes off the stack first. */
+         uint32_t i = sp++;
+         assert(sp <= ARRAY_SIZE(stack));
+         for (; i > first && stack[i - 1].t < t; --i)
+            stack[i] = stack[i - 1];
+         stack[i].slot = child_slot + c;
+         stack[i].t = t;
+      }
+   }
+   return hit;
+}
+
+/* What the encoder adds to each side of a top-level box (agx3_as_margin.h). */
+static float
+box_slack(const float box[6])
+{
+   float beyond[3];
+   for (unsigned a = 0; a < 3; ++a) {
+      const float reach = fmaxf(fabsf(box[a]), fabsf(box[a + 3]));
+      beyond[a] = fmaxf(fminf(reach, AGX3_AS_BOX_FAR) - AGX3_AS_BOX_NEAR, 0);
+   }
+   return AGX3_AS_BOX_SLACK * fmaxf(beyond[0] + beyond[1],
+                                    beyond[2] + fmaxf(beyond[0], beyond[1]));
+}
+
+/* Whether the nodes at two slots have the same boxes and the same instances below
+ * them. The plan hands out slots in no fixed order, so those can differ. */
+static bool
+same_boxes(const uint8_t *const image[2], uint32_t slot0, uint32_t slot1)
+{
+   const uint32_t slot[2] = {slot0, slot1};
+   const uint64_t *node[2];
+   uint32_t kind[2], count[2], child_slot[2];
+   float base[2][3], step[2][3];
+   for (unsigned i = 0; i < 2; ++i) {
+      node[i] = (const uint64_t *)(image[i] + (size_t)slot[i] * 64u);
+      decode_node_header(node[i], &kind[i], &count[i], &child_slot[i], base[i], step[i]);
+   }
+   if (kind[0] != kind[1] || count[0] != count[1] ||
+       memcmp(base[0], base[1], sizeof(base[0])) || memcmp(step[0], step[1], sizeof(step[0])))
+      return false;
+   for (uint32_t c = 0; c < count[0]; ++c) {
+      /* The bounds are the upper 42 bits. */
+      if (node[0][c] >> 22 != node[1][c] >> 22)
+         return false;
+      if (kind[0] == HK_AGX3_NODE_INNER) {
+         if (!same_boxes(image, child_slot[0] + c, child_slot[1] + c))
+            return false;
+      } else {
+         uint32_t id[2];
+         for (unsigned i = 0; i < 2; ++i)
+            id[i] = ((const uint32_t *)(image[i] + (size_t)(child_slot[i] + 2 * c) * 64u))[25];
+         if (id[0] != id[1])
+            return false;
+      }
+   }
+   return true;
+}
+
+/* One instance that reaches far out must not make rays enter the others, and no
+ * ray may lose a hit: neither near the world's origin, nor far out on the long
+ * instance. Compared with boxes without slack and rays whose margin covers the
+ * farthest bound, which is what the paper does, and what the driver did. */
+static void
+check_long_instances(struct context *ctx)
+{
+   enum { COUNT = 4096, RAYS = 2000 };
+   static const struct {
+      const char *name;
+      float long_half[3];  /* half the size of the first instance */
+      float offset;        /* of all the others, along each axis */
+      float max_entered;   /* against the old margins */
+   } scenes[] = {
+      {"cube", {4, 4, 4}, 0, 1},
+      {"cube at 3e4", {4, 4, 4}, 3e4, 1},
+      {"cube at 1e6", {4, 4, 4}, 1e6, 1.5},
+      {"x 1e6", {1e6, 4, 4}, 0, 1},
+      {"x 1e7", {1e7, 4, 4}, 0, 1},
+      {"x 1e8", {1e8, 4, 4}, 0, 0.2},
+      {"y 1e8", {4, 1e8, 4}, 0, 0.2},
+      {"x and z 1e8", {1e8, 4, 1e8}, 0, 0.2},
+      {"all 1e8", {1e8, 1e8, 1e8}, 0, 0.2},
+      {"x 1e38", {1e38, 4, 4}, 0, 0.2},
+   };
+   const VkPipeline sort =
+      make_runtime_pipeline(ctx, morton_sort_spv, sizeof(morton_sort_spv), 0);
+   const VkPipeline hploc = make_runtime_pipeline(ctx, hploc_spv, sizeof(hploc_spv),
+                                                  VK_BUILD_FLAG_HPLOC_MERGE_CREDIT);
+   float (*boxes)[6] = calloc(COUNT, sizeof(*boxes));
+   assert(boxes);
+   unsigned failures = 0;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(scenes); ++s) {
+      ctx->used = 0;
+      struct tree t;
+      make_spatial_tree(ctx, &t, INSTANCES, COUNT);
+      float reach = 0;
+      for (uint32_t i = 0; i < COUNT; ++i) {
+         for (unsigned a = 0; a < 3; ++a) {
+            float centre = scenes[s].offset + 1000 * (hash(i * 6 + a) * 0x1p-32f);
+            float half = 1 + 5 * (hash(i * 6 + 3 + a) * 0x1p-32f);
+            if (i == 0) {
+               half = scenes[s].long_half[a];
+               if (half > 1000)
+                  centre = 0;
+            }
+            boxes[i][a] = centre - half;
+            boxes[i][a + 3] = centre + half;
+            reach = fmaxf(reach, fmaxf(fabsf(boxes[i][a]), fabsf(boxes[i][a + 3])));
+         }
+         struct vk_ir_node *ir = (struct vk_ir_node *)(t.ir_map + node_offset(&t, i));
+         memcpy(&ir->aabb, boxes[i], sizeof(boxes[i]));
+         memcpy(t.nodes[i].lo, boxes[i], sizeof(t.nodes[i].lo));
+         memcpy(t.nodes[i].hi, boxes[i] + 3, sizeof(t.nodes[i].hi));
+      }
+      build_hploc(ctx, &t, sort, hploc);
+      float root[6];
+      memcpy(root, t.nodes[root_id(&t)].lo, 3 * sizeof(float));
+      memcpy(root + 3, t.nodes[root_id(&t)].hi, 3 * sizeof(float));
+
+      const size_t mark = ctx->used;
+      uint8_t *image[2];
+      for (unsigned fixed = 0; fixed < 2; ++fixed) {
+         ctx->used = mark;
+         uint32_t jobs, end;
+         const uint8_t *encoded =
+            encode_native_image(ctx, &t, PLAN, 0, fixed, &jobs, &end);
+         /* The boxes of the second one have the slack, up to rounding it. */
+         for (uint32_t i = 0; i < COUNT && fixed; ++i) {
+            const float slack = 0.999f * box_slack(boxes[i]);
+            for (unsigned a = 0; a < 3; ++a) {
+               t.nodes[i].lo[a] = boxes[i][a] - slack;
+               t.nodes[i].hi[a] = boxes[i][a + 3] + slack;
+            }
+         }
+         bool *seen = calloc(COUNT, sizeof(*seen));
+         assert(seen);
+         float lo[3], hi[3];
+         validate_native_subtree(&t, encoded, end, 0, seen, lo, hi);
+         for (uint32_t i = 0; i < COUNT; ++i)
+            assert(seen[i]);
+         free(seen);
+         image[fixed] = malloc((size_t)end * 64u);
+         assert(image[fixed]);
+         memcpy(image[fixed], encoded, (size_t)end * 64u);
+      }
+
+      /* Structures close to the origin stay as they are. */
+      const bool ordinary = reach <= AGX3_AS_BOX_NEAR;
+      assert(!ordinary || same_boxes((const uint8_t *const *)image, 0, 0));
+
+      /* Together, a ray and a box have at least the margin of the paper for
+       * that box: 5 * 2^-24 of the distances along the major and a minor axis. */
+      for (uint32_t i = 0; i < COUNT; i += i ? 37 : 1) {
+         const float added = box_slack(boxes[i]);
+         double slack = INFINITY;
+         for (unsigned a = 0; a < 3; ++a) {
+            const float lo = boxes[i][a] - added, hi = boxes[i][a + 3] + added;
+            assert(isfinite(lo) && isfinite(hi));
+            slack = fmin(slack, fmin((double)boxes[i][a] - lo, (double)hi - boxes[i][a + 3]));
+         }
+         assert(slack >= 0);
+         for (unsigned k = 0; k < 8 && reach < AGX3_AS_BOX_FAR; ++k) {
+            float o[3];
+            double far[3];
+            for (unsigned a = 0; a < 3; ++a) {
+               o[a] = random_float(i * 24 + k * 3 + a, k * 4);
+               far[a] = fmax(fabs((double)o[a] - boxes[i][a]),
+                             fabs((double)o[a] - boxes[i][a + 3]));
+            }
+            for (unsigned major = 0; major < 3; ++major) {
+               const double paper =
+                  0x1.4p-22 * (far[major] + fmax(far[(major + 1) % 3], far[(major + 2) % 3]));
+               for (unsigned m5 = 0; m5 < 2; ++m5) {
+                  const float margin = ray_margin(m5, o, major, root, root + 3, AGX3_AS_NEAR);
+                  assert(margin + slack >= paper * (1 - 0x1p-20));
+                  if (ordinary)
+                     assert(margin == ray_margin(m5, o, major, root, root + 3, INFINITY));
+               }
+            }
+         }
+      }
+
+      uint64_t visits[2][2] = {{0}}, entered[2][2] = {{0}};
+      uint32_t hits = 0, long_hits = 0, lost[2][2] = {{0}};
+      for (uint32_t r = 0; r < RAYS; ++r) {
+         /* Half of the rays have random directions. The others aim at the edge
+          * of an instance, or far out along that of the long one. */
+         const uint32_t h = (s * RAYS + r) * 16;
+         const bool aimed = r & 1, at_long = (r & 3) == 3;
+         const uint32_t target = at_long ? 0 : hash(h) % COUNT;
+         const unsigned along = hash(h + 1) % 3;
+         float o[3], d[3], length = 0;
+         unsigned major = 0;
+         for (unsigned a = 0; a < 3; ++a) {
+            const float u = hash(h + 2 + a) * 0x1p-32f, v = hash(h + 5 + a) * 0x1p-32f;
+            o[a] = scenes[s].offset + 1000 * u;
+            d[a] = 2 * v - 1;
+            if (aimed) {
+               const float *box = boxes[target];
+               const bool is_long = box[a + 3] - box[a] > 1000;
+               const float edge = v < 0.5f ? box[a] : box[a + 3];
+               /* From the origin of the ray to 1e8 out, on a log scale. */
+               const float out = o[a] + (v < 0.5f ? -1 : 1) * exp2f(26.5f * u);
+               d[a] = (is_long ? CLAMP(out, box[a], box[a + 3])
+                       : a == along ? box[a] + (box[a + 3] - box[a]) * v : edge) - o[a];
+            }
+            if (d[a] == 0)
+               d[a] = 1e-6f;
+            length += d[a] * d[a];
+         }
+         for (unsigned a = 0; a < 3; ++a) {
+            d[a] /= sqrtf(length);
+            if (fabsf(d[a]) > fabsf(d[major]))
+               major = a;
+         }
+
+         const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+         struct ray_hit reference = {.prim = NONE, .t = INFINITY};
+         for (uint32_t i = 0; i < COUNT; ++i) {
+            float th;
+            if (ray_shell_hit(o, inv_d, boxes[i], &th) && th < reference.t) {
+               reference.t = th;
+               reference.prim = i;
+            }
+         }
+         hits += reference.prim != NONE;
+         long_hits += reference.prim == 0;
+         for (unsigned m5 = 0; m5 < 2; ++m5) {
+            for (unsigned fixed = 0; fixed < 2; ++fixed) {
+               const float margin = ray_margin(m5, o, major, root, root + 3,
+                                               fixed ? AGX3_AS_NEAR : INFINITY);
+               uint64_t n = 0;
+               const struct ray_hit hit =
+                  trace_instances(image[fixed], boxes, o, d, major, margin, &n);
+               lost[m5][fixed] += hit.prim != reference.prim || hit.t != reference.t;
+               if (!aimed) {
+                  visits[m5][fixed] += hit.visits;
+                  entered[m5][fixed] += n;
+               }
+            }
+         }
+      }
+      for (unsigned m5 = 0; m5 < 2; ++m5) {
+         const bool ok = !lost[m5][0] && !lost[m5][1] && hits > RAYS / 8 && long_hits > 0 &&
+                         entered[m5][1] <= scenes[s].max_entered * entered[m5][0] &&
+                         visits[m5][1] <= 1.1 * visits[m5][0];
+         printf("long instances, %s margin, %s: a random ray visits %.1f to %.1f nodes "
+                "and enters %.2f to %.2f instances; %u hits, %u of the long one, "
+                "%u and %u lost%s\n",
+                m5 ? "M5" : "GEN1", scenes[s].name, visits[m5][0] / (RAYS / 2.0),
+                visits[m5][1] / (RAYS / 2.0), entered[m5][0] / (RAYS / 2.0),
+                entered[m5][1] / (RAYS / 2.0), hits, long_hits, lost[m5][0], lost[m5][1],
+                ok ? "" : ": FAILED");
+         failures += !ok;
+         if (ordinary)
+            assert(visits[m5][0] == visits[m5][1] && entered[m5][0] == entered[m5][1]);
+      }
+      free(image[0]);
+      free(image[1]);
+      free_tree(&t);
+   }
+   fflush(stdout);
+   assert(!failures);
+   free(boxes);
+   vkDestroyPipeline(ctx->device, sort, NULL);
+   vkDestroyPipeline(ctx->device, hploc, NULL);
+}
+
+/* A node that reaches far out has a base far from its other children. When a
+ * bound of theirs is on the node's grid, rounding the base relative to the ray
+ * moves the bound across the ray, so top-level nodes take the next step. */
+static void
+check_far_nodes(struct context *ctx)
+{
+   static const float children[2][3][6] = {
+      /* The base is -2^27, and 64 steps of 2^21 end at zero. The slack of the
+       * first box, 48, fits before the base. */
+      {{-0x1p27 + 64, 0, 0, 0x1p26, 1000, 1000}, {-10, 10, 0, 0, 20, 1000},
+       {0, 30, 0, 10, 40, 1000}},
+      /* All bounds are on the grid, close to the origin. */
+      {{-512, 0, 0, 256, 1000, 1000}, {-8, 10, 0, 0, 20, 1000}, {0, 30, 0, 8, 40, 1000}},
+   };
+   static const struct {
+      const char *name;
+      bool gen1, instances;
+   } encoders[] = {
+      {"M5", false, false}, {"M5, top level", false, true},
+      {"GEN1", true, false}, {"GEN1, instances", true, true},
+   };
+   enum { CHILDREN = 3 };
+   for (unsigned far = 0; far < 2; ++far) {
+      const float (*boxes)[6] = children[!far];
+      uint64_t words[ARRAY_SIZE(encoders)][8];
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         ctx->used = 0;
+         uint64_t ir_gpu, job_gpu, node_gpu, status_gpu, state_gpu;
+         struct vk_ir_instance_node *ir =
+            alloc_arena(ctx, CHILDREN * sizeof(*ir), 64, &ir_gpu);
+         struct hk_agx3_leaf_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+         uint64_t *node = alloc_arena(ctx, 1024, 1024, &node_gpu);
+         uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+         struct hk_agx3_plan_state *state =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+         *state = (struct hk_agx3_plan_state){.job_count = 1};
+         memset(ir, 0, CHILDREN * sizeof(*ir));
+         memset(node, 0xee, 1024);
+         *status = NONE;
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = ir_gpu, .output_bvh = node_gpu,
+            .child_slot = 3, .child_count = CHILDREN, .node_kind = HK_AGX3_NODE_INNER,
+         };
+         for (unsigned c = 0; c < CHILDREN; ++c) {
+            memcpy(&ir[c].base.aabb, boxes[c], sizeof(boxes[c]));
+            job->triangle_offsets[c] = c * sizeof(*ir);
+         }
+         const struct hk_agx3_leaf_args args = {
+            .jobs = job_gpu, .status = status_gpu, .job_count = 1, .counts = state_gpu,
+            .flags = !encoders[e].gen1 && encoders[e].instances
+                        ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
+         };
+         dispatch(ctx,
+                  !encoders[e].gen1        ? ctx->node
+                  : encoders[e].instances ? ctx->gen1_node_instances
+                                          : ctx->gen1_node,
+                  &args, sizeof(args), 1);
+         assert(*status == HK_AGX3_LEAF_SUCCESS);
+         memcpy(words[e], node, sizeof(words[e]));
+      }
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         if (!far) {
+            /* No change close to the origin. */
+            assert(!memcmp(words[e], words[e & ~1u], sizeof(words[e])));
+            continue;
+         }
+         uint32_t kind, count, child_slot, lost = 0, hits = 0;
+         float base[3], step[3];
+         decode_node_header(words[e], &kind, &count, &child_slot, base, step);
+         assert(kind == HK_AGX3_NODE_INNER && count == CHILDREN);
+         assert(base[0] == -0x1p27f && step[0] == 0x1p21f);
+         for (unsigned c = 0; c < CHILDREN; ++c) {
+            float lo[3], hi[3];
+            decode_child_bounds(words[e][c], base, step, lo, hi);
+            const float next = encoders[e].instances ? step[0] : 0;
+            if (c == 1)
+               assert(hi[0] == next);
+            else if (c == 2)
+               assert(lo[0] == -next);
+            for (unsigned a = 0; a < 3; ++a)
+               assert(lo[a] <= boxes[c][a] && hi[a] >= boxes[c][a + 3]);
+         }
+         /* Rays that start within a rounding error of the bound. */
+         for (uint32_t r = 0; r < 4000; ++r) {
+            const unsigned c = 1 + r % 2;
+            const float side = c == 1 ? -1 : 1;
+            const float o[3] = {side * 8 * (hash(r * 4) * 0x1p-32f), 0,
+                                300 + 400 * (hash(r * 4 + 1) * 0x1p-32f)};
+            const float d[3] = {0.4f * (hash(r * 4 + 2) * 0x1p-32f) - 0.2f, 1,
+                                0.4f * (hash(r * 4 + 3) * 0x1p-32f) - 0.2f};
+            const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+            const float *box = boxes[c];
+            float t;
+            if (!d[0] || !d[2] || !ray_shell_hit(o, inv_d, box, &t))
+               continue;
+            const float root[6] = {-0x1p27, 0, 0, 0x1p26, 1000, 1000};
+            const float margin =
+               ray_margin(!encoders[e].gen1, o, 1, root, root + 3, AGX3_AS_NEAR);
+            ++hits;
+            lost += !ray_grid_hit(o, inv_d, 1, margin, base, step, words[e][c],
+                                  INFINITY, &t);
+         }
+         printf("far node, %s: %u of %u hits lost\n", encoders[e].name, lost, hits);
+         fflush(stdout);
+         assert(hits > 1000 && (encoders[e].instances ? lost == 0 : lost > 0));
+      }
+   }
+
+   /* One-sided far-negative instance, symmetric far-positive, and high-exponent
+    * FLT_MAX boundary cases. When a far base puts the last grid line on or
+    * within AGX3_AS_STEP_SLACK of a child's upper bound, top-level nodes must
+    * take the next exponent so clamping to `last` does not drop the slack. */
+   static const struct {
+      const char *name;
+      float boxes[2][6];
+      float expect_base_x;
+      float base_step_x;
+      bool expect_bump;
+      unsigned near_child; /* child index to test rays against, or UINT32_MAX */
+      bool check_exact_ray;
+      bool plain_misses_ray;
+      float ray_o[3], ray_d[3];
+      bool sweep_rays;
+      bool plain_loses_sweep;
+   } edge_cases[] = {
+      {
+         /* Exact counterexample: base = -127 * 2^20 = -133169152, step = 2^20,
+          * last = 0 sits right on near_hi.x = 0. */
+         .name = "one-sided last=0",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Strictly below last=0, within unit * AGX3_AS_STEP_SLACK (64.0). */
+         .name = "one-sided within slack",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, -1.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-4.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = true,
+      },
+      {
+         /* Exact boundary: near_hi.x + 64 == 0 == last; full slack fits on
+          * line 127 without bumping the exponent. */
+         .name = "one-sided exact boundary (-64)",
+         .boxes = {{-133000000.0f, 0.0f, 0.0f, -1000.0f, 10.0f, 10.0f},
+                   {-100.0f, 10.0f, 0.0f, -64.0f, 20.0f, 10.0f}},
+         .expect_base_x = -133169152.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-67.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Symmetric one-sided far-positive with near box at origin: base = 0
+          * (<= AGX3_AS_BOX_NEAR), so base - o is exact and no bump is needed. */
+         .name = "one-sided far-positive near origin",
+         .boxes = {{0.0f, 10.0f, 0.0f, 10.0f, 20.0f, 10.0f},
+                   {1000.0f, 0.0f, 0.0f, 133000000.0f, 10.0f, 10.0f}},
+         .expect_base_x = 0.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = false,
+         .near_child = 0,
+         .check_exact_ray = false,
+         .sweep_rays = true,
+         .plain_loses_sweep = false,
+      },
+      {
+         /* Far-positive base > AGX3_AS_BOX_NEAR (65280) with widened node_hi
+          * landing on last = 65280 + 127 * 2^20 = 133234432. */
+         .name = "far-positive base > near at last",
+         .boxes = {{65281.0f, 0.0f, 0.0f, 65546.0f, 10.0f, 10.0f},
+                   {100000.0f, 0.0f, 0.0f, 133234384.0f, 10.0f, 10.0f}},
+         .expect_base_x = 65280.0f,
+         .base_step_x = 0x1p20f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* High-exponent one-sided far-negative: base = -127 * 2^121, e = 248,
+          * last = 0. Top-level bumps e = 248 -> 249 cleanly without overflow. */
+         .name = "far-negative e=248->249",
+         .boxes = {{-3.37e38f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fcp127f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = true,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+      {
+         /* Near-FLT_MAX finite last at e = 248: base = 0x7bff0000,
+          * last = 0x7f7ffe00 < FLT_MAX. Top-level bumps e = 248 -> 249. */
+         .name = "far-positive near-FLT_MAX e=248->249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, 0x1.fffcp127f, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p121f,
+         .expect_bump = true,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* FLT_MAX upper bound: fit_root already selects e = 249 (last = +inf,
+          * hi + slack = +inf). Must stay at e = 249 with no overflow. */
+         .name = "far-positive FLT_MAX e=249",
+         .boxes = {{0x1.fep120f, 0.0f, 0.0f, 0x1p121f, 10.0f, 10.0f},
+                   {0x1.ep127f, 0.0f, 0.0f, FLT_MAX, 10.0f, 10.0f}},
+         .expect_base_x = 0x1.fep120f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = UINT32_MAX,
+      },
+      {
+         /* Most negative valid bf16 base (-0x1.fep127f): fit_root selects
+          * e = 249 (last = +inf). Must stay at e = 249 and hit cleanly. */
+         .name = "far-negative most-negative base e=249",
+         .boxes = {{-0x1.fep127f, 0.0f, 0.0f, -1e24f, 10.0f, 10.0f},
+                   {-10.0f, 10.0f, 0.0f, 0.0f, 20.0f, 10.0f}},
+         .expect_base_x = -0x1.fep127f,
+         .base_step_x = 0x1p122f,
+         .expect_bump = false,
+         .near_child = 1,
+         .check_exact_ray = true,
+         .plain_misses_ray = false,
+         .ray_o = {-3.0f, 0.0f, 5.0f},
+         .ray_d = {0.2f, 1.0f, 0.0f},
+      },
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(edge_cases); ++s) {
+      float root[6];
+      for (unsigned a = 0; a < 3; ++a) {
+         root[a] = fminf(edge_cases[s].boxes[0][a], edge_cases[s].boxes[1][a]);
+         root[a + 3] = fmaxf(edge_cases[s].boxes[0][a + 3], edge_cases[s].boxes[1][a + 3]);
+      }
+      for (unsigned e = 0; e < ARRAY_SIZE(encoders); ++e) {
+         ctx->used = 0;
+         uint64_t ir_gpu, job_gpu, node_gpu, status_gpu, state_gpu;
+         struct vk_ir_instance_node *ir =
+            alloc_arena(ctx, 2 * sizeof(*ir), 64, &ir_gpu);
+         struct hk_agx3_leaf_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+         uint64_t *node = alloc_arena(ctx, 1024, 1024, &node_gpu);
+         uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+         struct hk_agx3_plan_state *state =
+            alloc_arena(ctx, HK_AGX3_M5_PLAN_TAIL_B, 64, &state_gpu);
+         *state = (struct hk_agx3_plan_state){.job_count = 1};
+         memset(ir, 0, 2 * sizeof(*ir));
+         memset(node, 0xee, 1024);
+         *status = NONE;
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = ir_gpu, .output_bvh = node_gpu,
+            .child_slot = 3, .child_count = 2, .node_kind = HK_AGX3_NODE_INNER,
+         };
+         for (unsigned c = 0; c < 2; ++c) {
+            memcpy(&ir[c].base.aabb, edge_cases[s].boxes[c], sizeof(edge_cases[s].boxes[c]));
+            job->triangle_offsets[c] = c * sizeof(*ir);
+         }
+         const struct hk_agx3_leaf_args args = {
+            .jobs = job_gpu, .status = status_gpu, .job_count = 1, .counts = state_gpu,
+            .flags = !encoders[e].gen1 && encoders[e].instances
+                        ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0,
+         };
+         dispatch(ctx,
+                  !encoders[e].gen1        ? ctx->node
+                  : encoders[e].instances ? ctx->gen1_node_instances
+                                          : ctx->gen1_node,
+                  &args, sizeof(args), 1);
+         assert(*status == HK_AGX3_LEAF_SUCCESS);
+
+         uint32_t kind, count, child_slot;
+         float base[3], step[3];
+         decode_node_header(node, &kind, &count, &child_slot, base, step);
+         assert(kind == HK_AGX3_NODE_INNER && count == 2);
+         assert(base[0] == edge_cases[s].expect_base_x);
+         assert(isfinite(step[0]));
+         for (unsigned c = 0; c < 2; ++c) {
+            float lo[3], hi[3];
+            decode_child_bounds(node[c], base, step, lo, hi);
+            for (unsigned a = 0; a < 3; ++a)
+               assert(lo[a] <= edge_cases[s].boxes[c][a] &&
+                      hi[a] >= edge_cases[s].boxes[c][a + 3]);
+         }
+
+         if (edge_cases[s].check_exact_ray) {
+            const unsigned c = edge_cases[s].near_child;
+            const float inv_d0[3] = {
+               1.0f / edge_cases[s].ray_d[0],
+               1.0f / edge_cases[s].ray_d[1],
+               1.0f / edge_cases[s].ray_d[2],
+            };
+            float t = 0.0f;
+            assert(ray_shell_hit(edge_cases[s].ray_o, inv_d0, edge_cases[s].boxes[c], &t));
+            const float margin0 =
+               ray_margin(!encoders[e].gen1, edge_cases[s].ray_o, 1, root, root + 3, AGX3_AS_NEAR);
+            const bool hit0 = ray_grid_hit(edge_cases[s].ray_o, inv_d0, 1, margin0,
+                                           base, step, node[c], INFINITY, &t);
+            const bool want_hit = encoders[e].instances || !edge_cases[s].plain_misses_ray;
+            assert(hit0 == want_hit);
+         }
+
+         const float want_step =
+            edge_cases[s].expect_bump && encoders[e].instances
+               ? edge_cases[s].base_step_x * 2.0f
+               : edge_cases[s].base_step_x;
+         assert(step[0] == want_step);
+
+         if (edge_cases[s].sweep_rays) {
+            const unsigned c = edge_cases[s].near_child;
+            const float *box = edge_cases[s].boxes[c];
+            uint32_t lost = 0, hits = 0;
+            for (uint32_t r = 0; r < 4000; ++r) {
+               const float o[3] = {
+                  box[3] - 8.0f * (hash(r * 4) * 0x1p-32f), 0.0f,
+                  1.0f + 8.0f * (hash(r * 4 + 1) * 0x1p-32f),
+               };
+               const float d[3] = {
+                  0.4f * (hash(r * 4 + 2) * 0x1p-32f) - 0.2f, 1.0f,
+                  0.4f * (hash(r * 4 + 3) * 0x1p-32f) - 0.2f,
+               };
+               const float inv_d[3] = {1.0f / d[0], 1.0f / d[1], 1.0f / d[2]};
+               float t;
+               if (!d[0] || !d[2] || !ray_shell_hit(o, inv_d, box, &t))
+                  continue;
+               const float margin =
+                  ray_margin(!encoders[e].gen1, o, 1, root, root + 3, AGX3_AS_NEAR);
+               ++hits;
+               lost += !ray_grid_hit(o, inv_d, 1, margin, base, step, node[c],
+                                     INFINITY, &t);
+            }
+            printf("far node (%s), %s: %u of %u hits lost\n",
+                   edge_cases[s].name, encoders[e].name, lost, hits);
+            fflush(stdout);
+            const bool expect_lost = !encoders[e].instances && edge_cases[s].plain_loses_sweep;
+            assert(hits > 500 && (expect_lost ? lost > 0 : lost == 0));
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -4165,8 +4900,12 @@ main(void)
              "alias 24 KiB of shared memory\n");
    }
 
+   if (ctx.can_encode)
+      check_far_nodes(&ctx);
    if (ctx.can_build) {
       check_build_quality(&ctx);
+      if (ctx.can_encode)
+         check_long_instances(&ctx);
       check_triangle_presplit_bvh(&ctx);
    } else {
       printf("Skipping the common builder: no subgroup of eight lanes with "

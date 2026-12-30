@@ -660,8 +660,8 @@ int main(void)
       const unsigned char native[] = {0x27, 0, 0, 0x1a, 0x2e, 0, 0xa9, 2, 8, 0};
       unsigned char bytes[AGX3_ALU_MAX_LENGTH];
       uint8_t length;
-      if (!agx3_alu_bitrev_m5(0, 0, false, AGX3_ALU_HINT_DISCARD, true, 0,
-                              bytes, &length) ||
+      if (!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, true, 0, bytes, &length) ||
           length != sizeof(native) || memcmp(bytes, native, length))
          return 1;
       puts("M5_BIT_REVERSE_NATIVE_PASS");

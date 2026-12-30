@@ -452,7 +452,7 @@ static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_j
                  offsetof(struct hk_agx3_leaf_job, root_slot),
               "plan_forest budgets/links must not overlap job words written in classify");
 static_assert(sizeof(struct hk_agx3_plan_state) == 32, "native planner state ABI");
-static_assert(sizeof(struct hk_agx3_plan_args) == 120, "native planner push ABI");
+static_assert(sizeof(struct hk_agx3_plan_args) == 128, "native planner push ABI");
 /* The M5 layout: the plan state, then the node encoding dispatch arguments
  * the plan writes for the indirect encode (bvh/agx3_m5_legacy_plan.comp),
  * 48-byte bounding-box records within the 64-byte child slots, 1 KiB images,
@@ -1128,7 +1128,12 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
          .job_count = args->node_bound,
          .counts = args->state,
          .leaf_bound = args->leaf_bound,
-         .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
+         .flags = (agx_chip_is_agx3d(dev->dev.chip)
+                      ? (HK_M5_LEAF_FLAG_G18_AABB |
+                         HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS)
+                      : 0u) |
+                  (args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                      ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0u),
       };
       vk_common_CmdPushConstants(command_buffer, layout[stage],
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1675,7 +1680,7 @@ static_assert(offsetof(struct vk_ir_header, driver_internal) ==
 static_assert(sizeof(struct hk_m5_envelope_args) == 48, "M5 envelope push ABI");
 static_assert(sizeof(struct libagx_m5_as_metadata) == LIBAGX_M5_AS_METADATA_BYTES,
               "M5 trailer ABI");
-static_assert(sizeof(struct hk_m5_leaf_task) == 16, "M5 node task ABI");
+static_assert(sizeof(struct hk_m5_leaf_task) == 24, "M5 node task ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "M5 envelope job ABI");
 static_assert(sizeof(struct hk_m5_retained_job) == sizeof(struct hk_agx3_leaf_job),
               "M5 retained job ABI");
@@ -2253,6 +2258,9 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                               sizeof(struct vk_ir_header);
       tasks[u] = (struct hk_m5_leaf_task){
          .jobs = encode + as_layout.jobs, .status = encode + as_layout.node_status,
+         .flags = vk_get_as_geometry_type(state->build_info) ==
+                        VK_GEOMETRY_TYPE_INSTANCES_KHR
+                     ? HK_M5_LEAF_FLAG_TOP_LEVEL : 0u,
       };
       if (state->build_info->srcAccelerationStructure !=
           state->build_info->dstAccelerationStructure)
@@ -2262,7 +2270,10 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    const struct hk_m5_leaf_batch_args nodes = {
       .tasks = hk_pool_upload(cmd, tasks, count * sizeof(*tasks), 8),
       .bases = bases.gpu, .count = count,
-      .flags = agx_chip_is_agx3d(dev->dev.chip) ? HK_M5_LEAF_FLAG_G18_AABB : 0u,
+      .flags = agx_chip_is_agx3d(dev->dev.chip)
+                  ? (HK_M5_LEAF_FLAG_G18_AABB |
+                     HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS)
+                  : 0u,
    };
    free(tasks);
    result = nodes.tasks ? get_pipeline_spv(dev, "hk-agx3-node-encode-batched",
@@ -3292,7 +3303,8 @@ hk_m5_as_build_collect_call_intervals(
          info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
          first_geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
       const bool layout_ok = dev->g17p_native_as
-         ? hk_gen1_as_layout_init(primitives, &layout)
+         ? hk_gen1_as_layout_init_no_qtb(
+              primitives, dev->gen1_records_first && !instances, &layout)
          : hk_agx3_as_layout_init(primitives, &layout);
       if (!compatible || (!triangles && !instances) ||
           primitives > UINT32_MAX || !layout_ok) {

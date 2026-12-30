@@ -214,6 +214,16 @@ agx_g17p_vdm_alias_compact_inline(uint64_t addr, uint32_t *offset)
 /* G17P HAL200 VDM payload fields are offsets from the render-context base. */
 bool agx_g17p_vdm_payload_compact(uint64_t addr, uint64_t *compact);
 static inline bool
+agx_g17p_vdm_payload_compact_inline(uint64_t addr, uint64_t *compact)
+{
+   if (unlikely(!compact || addr < AGX_G17P_VDM_USER_BASE ||
+                addr >= AGX_G17P_VDM_USER_LIMIT || (addr & 3)))
+      return false;
+
+   *compact = addr - AGX_G17P_VDM_USER_BASE;
+   return true;
+}
+static inline bool
 agx_g17p_vdm_payload_expand(uint64_t compact, uint64_t size, uint64_t *addr)
 {
    if (!addr || size == 0 || compact >= AGX_G17P_VDM_USER_SIZE ||

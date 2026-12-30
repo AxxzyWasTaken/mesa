@@ -788,6 +788,12 @@ check_timestamp_copies(void)
                         dst | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0, 72,
                         wait, true, true);
    check_timestamp_copy("copy to vkd3d", VKD3D_USAGE, 0, 72, wait, true, true);
+   check_timestamp_copy(
+      "copy to vkd3d dxr",
+      VKD3D_USAGE |
+         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+         VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR,
+      0, 72, wait, true, true);
    check_timestamp_copy("copy to shared", dst, src, 72, wait, true, true);
    check_timestamp_copy("copy to shared vkd3d", dst, VKD3D_USAGE, 72, wait,
                         true, true);

@@ -86,8 +86,10 @@ struct hk_host_qcopy_worker {
    uint64_t next_point;
    uint64_t completed_point;
    int32_t inflight;
+   /* Active jobs that write application VkBuffers (op_count > 0). */
+   int32_t op_inflight;
    /* Active jobs that write VkBuffers (op_count > 0) or own deferred user
-    * output signals (signal_count > 0), requiring subsequent signal-bearing
+    * output signals (signal_count > 0), requiring subsequent deferred-signal
     * submissions on this queue to FIFO-defer their signals behind the worker.
     * Pure ts_alias jobs with signal_count == 0 do not increment this counter. */
    int32_t signal_barrier_inflight;
@@ -133,6 +135,15 @@ struct hk_host_qcopy_worker {
    uint64_t unpublished_bda_seq;
    uint64_t unpublished_bda_flush_point;
    uint64_t unpublished_bda_flush_seq;
+   /* This queue's slot in struct hk_qcopy_clock, and the number of VkBuffer
+    * copy jobs it has enqueued (hk_host_qcopy_job::op_seq of the last). */
+   uint32_t clock_slot;
+   uint64_t op_seq;
+   /* Copy jobs that happen-before this queue's next submission through the
+    * semaphores it waited on (hk_gpu_waits.h). The second scope of a wait holds
+    * all later submissions, so this only grows. Guarded by the queue lock. */
+   bool has_causal;
+   struct hk_qcopy_clock causal;
    /* True after a submission on this queue waited on any semaphore without
     * emitting a memory-scoped CDM host flush; prevents host_flush elision from
     * dropping a flush required for another queue's writes. */
@@ -337,10 +348,19 @@ struct hk_queue {
 
       /* The same for any unsignalled wait not proven pure device-internal GPU
        * work, whether or not the kernel had its fence. While live,
-       * cover_inputs_ready stays off on every device queue. */
+       * cover_inputs_ready stays off on dependent submissions. When
+       * ext_wait_syncobj tracks a materialized external wait directly,
+       * unsignalled_ext_wait_point observes the wait fence itself without
+       * waiting for the GPU submission to retire; uncovered waits fall back to
+       * unsignalled_uncovered_wait_point. */
       uint64_t unsignalled_wait_point;
+      uint64_t unsignalled_uncovered_wait_point;
+      uint64_t unsignalled_ext_wait_point;
       uint64_t unsignalled_empty_wait_point;
       uint64_t unsignalled_sparse_wait_point;
+      bool last_submit_ext_wait_tracked;
+      bool last_submit_ext_wait_uncovered;
+      uint64_t last_submit_ext_wait_point;
    } drm;
 
    /* Host-CPU async query copy worker state for this queue. */
@@ -402,6 +422,7 @@ struct hk_queue {
    bool waits_classified_active;
    struct hk_cover_shadow *cover_pending;
    const struct vk_queue_submit *cover_submit;
+   struct hk_cover_wait_points cover_wait_points;
    bool cover_inputs_ready; /* No pending host or external dependencies. */
    bool clear_bindings_ready; /* No late sparse bind can precede the clears. */
    /* AGX2: unresolved host/external wait with may_alias_memory; force full
@@ -409,8 +430,13 @@ struct hk_queue {
    bool force_full_agx2_barriers;
    /* Sparse bind inputs (and any pending earlier-batch sparse waits) were
     * already waited to completion before re-acquiring the backing queue lock
-    * in hk_queue_submit(). */
+    * in hk_queue_submit(). When sparse_bound_done is also true, the VM_BIND
+    * batch and sparse residency metadata updates already completed outside the
+    * shared backing-queue lock as well, and sparse_bound_sstt_updated carries
+    * whether an SSTT flush is required. */
    bool sparse_inputs_waited;
+   bool sparse_bound_done;
+   bool sparse_bound_sstt_updated;
    uint32_t waits_known_internal_wait_count;
    const struct vk_sync_wait *waits_known_internal_waits;
    uint64_t waits_internal_mask;
@@ -677,12 +703,13 @@ hk_queue_kernel_cumulative_supported(const struct agx_device *dev,
 /* gpu_waits_token is what hk_gpu_waits_begin_submit() returned before the
  * submit ioctl on the direct path; with forward it is unused. */
 static inline VkResult
-hk_queue_finish_submit_signals(
+hk_queue_finish_submit_signals_ext(
    struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
    uint64_t gpu_waits_token, VkResult result, unsigned ordered,
    uint64_t queue_point,
    VkResult (*forward)(struct hk_device *, struct hk_queue *,
-                       struct vk_queue_submit *))
+                       struct vk_queue_submit *),
+   struct hk_gpu_wait_ext_source ext)
 {
    /* With fallback transfers, this is where the payload becomes visible.
     * The direct path began before the submit ioctl. */
@@ -699,9 +726,23 @@ hk_queue_finish_submit_signals(
          result = signal_result;
    }
 
-   hk_gpu_waits_end_submit(dev, queue, gpu_waits_token, submit->signal_count,
-                           submit->signals, result, ordered, queue_point);
+   hk_gpu_waits_end_submit_ext(dev, queue, gpu_waits_token,
+                               submit->signal_count, submit->signals, result,
+                               ordered, queue_point, ext);
    return result;
+}
+
+static inline VkResult
+hk_queue_finish_submit_signals(
+   struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
+   uint64_t gpu_waits_token, VkResult result, unsigned ordered,
+   uint64_t queue_point,
+   VkResult (*forward)(struct hk_device *, struct hk_queue *,
+                       struct vk_queue_submit *))
+{
+   return hk_queue_finish_submit_signals_ext(
+      dev, queue, submit, gpu_waits_token, result, ordered, queue_point,
+      forward, (struct hk_gpu_wait_ext_source){0});
 }
 
 /* Give the scheduler a cost class only for a single known grid. A
@@ -885,6 +926,9 @@ void hk_device_wait_host_qcopy_range(struct hk_device *dev,
 void hk_device_flush_ready_host_ts_aliases(struct hk_device *dev,
                                            uint32_t pool_handle,
                                            uint64_t start_B, uint64_t end_B);
+void hk_device_flush_ready_host_qcopies(struct hk_device *dev);
+void hk_device_wait_host_qcopy_clock(struct hk_device *dev,
+                                     const struct hk_qcopy_clock *clock);
 void hk_device_wait_host_qcopy_dst_bo(struct hk_device *dev,
                                       const struct agx_bo *bo);
 bool hk_device_host_qcopy_overlaps_resets(
@@ -954,6 +998,11 @@ VkResult hk_queue_wait_sparse_bind_inputs_for_submit(
    struct hk_device *device, struct hk_queue *queue,
    struct vk_queue_submit *submission);
 
+VkResult hk_queue_bind_sparse_for_submit(
+   struct hk_device *device, struct hk_queue *queue,
+   struct vk_queue_submit *submission, bool *inputs_waited_out,
+   bool *bound_out, bool *sstt_updated_out);
+
 VkResult hk_queue_wait_sparse_bind_inputs(struct vk_queue *vk_queue,
                                           uint64_t abs_timeout_ns);
 
@@ -987,6 +1036,8 @@ bool hk_submit_forces_full_lazy_twins(struct hk_device *dev,
                                       bool *submit_has_external_wait_out);
 bool hk_queue_has_pending_external_wait_for_qreset(struct hk_device *dev,
                                                    struct hk_queue *queue);
+bool hk_queue_has_pending_external_wait_for_pure_gpu(struct hk_device *dev,
+                                                     struct hk_queue *queue);
 bool hk_queue_track_external_waits(struct hk_device *dev,
                                    struct hk_queue *queue,
                                    const struct vk_queue_submit *submit,

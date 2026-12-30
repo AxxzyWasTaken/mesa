@@ -500,3 +500,222 @@ TEST_F(IlpCprogCap, Agx3bFragmentSfuPreserves96HalfGranule)
    }
    EXPECT_GE(checked, 15u);
 }
+
+/* Constant programs with multiple independent pointer-chase descriptor chains
+ * must drop false RAR edges between non-coherent device loads so all depth-1
+ * outer loads issue before depth-2 descriptor loads, and all depth-2 loads
+ * issue before depth-3 UBO loads. */
+TEST_F(IlpCprogCap, PreambleParallelizesIndependentLoadChains)
+{
+   struct target_case {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   };
+   const target_case cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_VERTEX},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_VERTEX},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_VERTEX},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, MESA_SHADER_VERTEX},
+   };
+
+   for (const target_case &tc : cases) {
+      void *local = ralloc_context(NULL);
+      agx_shader_key k = {};
+      k.dev.encoding = tc.enc;
+      k.dev.chip = tc.chip;
+      agx_builder *b = agx_test_builder(local);
+      agx_context *ctx = b->shader;
+      ctx->key = &k;
+      ctx->stage = tc.stage;
+      ctx->is_preamble = true;
+
+      agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_index root = agx_uniform(0, AGX_SIZE_64);
+
+      std::vector<agx_instr *> depth1, depth2, depth3;
+      for (unsigned c = 0; c < 4; ++c) {
+         agx_index l1 = agx_temp(ctx, AGX_SIZE_64);
+         agx_instr *i1 = agx_device_load_to(
+            b, l1, root, agx_immediate(c * 2), AGX_FORMAT_I32, 0x3, 0, 0);
+         depth1.push_back(i1);
+
+         agx_index l2 = agx_temp(ctx, AGX_SIZE_64);
+         agx_instr *i2 = agx_device_load_to(
+            b, l2, l1, agx_immediate(0), AGX_FORMAT_I32, 0x3, 0, 0);
+         depth2.push_back(i2);
+
+         agx_index l3 = agx_temp(ctx, AGX_SIZE_32);
+         agx_instr *i3 = agx_device_load_to(
+            b, l3, l2, agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+         depth3.push_back(i3);
+
+         agx_uniform_store(b, l3, agx_immediate(8 + c * 2), 0x1);
+      }
+
+      agx_validate(ctx, "before preamble schedule");
+      agx_pressure_schedule(ctx);
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after preamble schedule");
+
+      unsigned pos = 0;
+      unsigned max_d1 = 0, min_d2 = UINT32_MAX, max_d2 = 0,
+               min_d3 = UINT32_MAX;
+      agx_foreach_instr_in_block(blk, I) {
+         for (agx_instr *x : depth1)
+            if (I == x)
+               max_d1 = MAX2(max_d1, pos);
+         for (agx_instr *x : depth2)
+            if (I == x) {
+               min_d2 = MIN2(min_d2, pos);
+               max_d2 = MAX2(max_d2, pos);
+            }
+         for (agx_instr *x : depth3)
+            if (I == x)
+               min_d3 = MIN2(min_d3, pos);
+         pos++;
+      }
+
+      EXPECT_LT(max_d1, min_d2)
+         << "depth-1 loads must all issue before depth-2 loads (chip="
+         << tc.chip << ")";
+      EXPECT_LT(max_d2, min_d3)
+         << "depth-2 loads must all issue before depth-3 loads (chip="
+         << tc.chip << ")";
+
+      ralloc_free(local);
+   }
+}
+
+/* Coherent device loads in a constant program must remain ordered with respect
+ * to surrounding non-coherent loads (no hoisting across a coherent load). */
+TEST_F(IlpCprogCap, PreambleRespectsCoherentLoadOrdering)
+{
+   void *local = ralloc_context(NULL);
+   agx_shader_key k = {};
+   k.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   k.dev.chip = AGX_CHIP_G15S;
+   agx_builder *b = agx_test_builder(local);
+   agx_context *ctx = b->shader;
+   ctx->key = &k;
+   ctx->stage = MESA_SHADER_VERTEX;
+   ctx->is_preamble = true;
+
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_index root = agx_uniform(0, AGX_SIZE_64);
+
+   agx_index l1 = agx_temp(ctx, AGX_SIZE_64);
+   agx_instr *before_coh = agx_device_load_to(
+      b, l1, root, agx_immediate(0), AGX_FORMAT_I32, 0x3, 0, 0);
+   agx_index l2 = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *coh = agx_device_load_to(
+      b, l2, l1, agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+   coh->coherent = true;
+
+   agx_index l3 = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *after_coh = agx_device_load_to(
+      b, l3, root, agx_immediate(4), AGX_FORMAT_I32, 0x1, 0, 0);
+
+   agx_uniform_store(b, l2, agx_immediate(8), 0x1);
+   agx_uniform_store(b, l3, agx_immediate(10), 0x1);
+
+   agx_pressure_schedule(ctx);
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after coherent preamble schedule");
+
+   unsigned p_before = UINT32_MAX, p_coh = UINT32_MAX, p_after = UINT32_MAX;
+   unsigned pos = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I == before_coh)
+         p_before = pos;
+      else if (I == coh)
+         p_coh = pos;
+      else if (I == after_coh)
+         p_after = pos;
+      pos++;
+   }
+
+   EXPECT_LT(p_before, p_coh);
+   EXPECT_LT(p_coh, p_after);
+   ralloc_free(local);
+}
+
+/* On AGX3C's 252-half register file, constant-program ILP scales cprog_cap to
+ * agx3_register_budget(ctx) - 64 (184h) so wide preambles (>128h live) still
+ * parallelize independent load chains without spilling, while AGX3B's 192-half
+ * file stays bounded at 128h. */
+TEST_F(IlpCprogCap, PreambleScalesCapWithPhysicalRegisterFile)
+{
+   auto run_wide = [&](enum agx_isa_encoding enc, enum agx_chip chip) {
+      void *local = ralloc_context(NULL);
+      agx_shader_key k = {};
+      k.dev.encoding = enc;
+      k.dev.chip = chip;
+      agx_builder *b = agx_test_builder(local);
+      agx_context *ctx = b->shader;
+      ctx->key = &k;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+      ctx->is_preamble = true;
+
+      agx_block *b0 = list_first_entry(&ctx->blocks, agx_block, link);
+      /* 48 x 32-bit = 96 halves live across the middle block, leaving 32h
+       * headroom under AGX3B's 128h cap vs 88h under AGX3C's 184h cap. */
+      std::vector<agx_index> across;
+      for (unsigned i = 0; i < 48; ++i)
+         across.push_back(agx_mov_imm(b, 32, i + 1));
+
+      agx_block *b1 = agx_test_block(ctx);
+      b0->successors[0] = b1;
+      util_dynarray_append(&b1->predecessors, b0);
+      b->cursor = agx_after_block(b1);
+
+      agx_index root = agx_uniform(0, AGX_SIZE_64);
+      std::vector<agx_instr *> depth1, depth2;
+      /* 12 independent 2-hop 64-bit chains need ~48 halves in flight in b1
+       * (96 + 48 = 144h total: > 128h on AGX3B, <= 184h on AGX3C). */
+      for (unsigned c = 0; c < 12; ++c) {
+         agx_index l1 = agx_temp(ctx, AGX_SIZE_64);
+         depth1.push_back(agx_device_load_to(
+            b, l1, root, agx_immediate(c * 2), AGX_FORMAT_I32, 0x3, 0, 0));
+         agx_index l2 = agx_temp(ctx, AGX_SIZE_32);
+         depth2.push_back(agx_device_load_to(
+            b, l2, l1, agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0));
+         agx_uniform_store(b, l2, agx_immediate(16 + c * 2), 0x1);
+      }
+
+      agx_block *b2 = agx_test_block(ctx);
+      b1->successors[0] = b2;
+      util_dynarray_append(&b2->predecessors, b1);
+      b->cursor = agx_after_block(b2);
+      for (agx_index v : across)
+         agx_unit_test(b, v);
+
+      agx_validate(ctx, "before wide preamble schedule");
+      agx_pressure_schedule(ctx);
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after wide preamble schedule");
+
+      unsigned pos = 0, max_d1 = 0, min_d2 = UINT32_MAX;
+      agx_foreach_instr_in_block(b1, I) {
+         for (agx_instr *x : depth1)
+            if (I == x)
+               max_d1 = MAX2(max_d1, pos);
+         for (agx_instr *x : depth2)
+            if (I == x)
+               min_d2 = MIN2(min_d2, pos);
+         pos++;
+      }
+
+      bool parallelized = max_d1 < min_d2;
+      ralloc_free(local);
+      return parallelized;
+   };
+
+   EXPECT_TRUE(run_wide(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S));
+   EXPECT_FALSE(run_wide(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G));
+}

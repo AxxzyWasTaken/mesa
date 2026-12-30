@@ -3261,6 +3261,65 @@ test_deferred_lead_ts_detach_and_vdm_absorb(void)
         scs_buf[2].sync.dep[HK_SYNC_CDM].cut == &scs_buf[0] &&
         scs_buf[2].sync.dep_ta[HK_SYNC_CDM].cut == &scs_buf[0]);
       util_dynarray_fini(&swrap.sync_pass_records);
+
+      /* Detached wrapper must remap per-stream fallback/anchor pointers into
+       * cs_storage and preserve deferred carried requirements so submit-time
+       * stale-alias fallback resolves against the wrapper's copies instead of
+       * dangling into source->control_streams. */
+      struct hk_cmd_buffer *fcb = new_cmd(AGX_CHIP_G17P, true);
+      stamp_all(fcb, 45);
+      struct hk_cs *fr1 = begin_render_draws(fcb, 64);
+      fcb->render_pack.head = true;
+      fcb->render_pack.head_ended = true;
+      fcb->render_pack.head_stream = fr1;
+      fcb->render_pack.head_pass.color_count = 1;
+      fcb->render_pack.head_pass.att[0].iview = dummy_iv;
+      fcb->render_pack.head_pass.att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      end_render(fcb);
+      struct hk_cs *fr2 = render(fcb);
+      fr2->sync.dep[HK_SYNC_VDM].cut = NULL;
+      fr2->sync.dep_ta[HK_SYNC_VDM].cut = NULL;
+      fr2->sync.att_barrier_fallback = fr1;
+      fr2->sync.skip_fallback[HK_SYNC_VDM] = fr1;
+      fr2->sync.usc_inval_anchor = fr1;
+      fr2->sync.usc_inval_elided = true;
+      fcb->sync.att_barrier_vdm = fr1;
+      fcb->sync.buf_barrier_skipped_gfx_img = true;
+      fcb->sync.req_vtx_indirect[HK_SYNC_VDM].cut = fr1;
+      fcb->sync.used_alias_att_bloom = true;
+      fcb->sync.alias_att_bloom_gen = 1;
+      hk_cmd_buffer_device(fcb)->image_va_alias_gen = 2;
+
+      struct hk_cmd_buffer fwrap = {0};
+      util_dynarray_init(&fwrap.sync_pass_records, NULL);
+      struct hk_cs fcs_buf[3];
+      unsigned fbuilt = 0;
+      const bool fbuilt_ok = hk_sync_build_lead_ts_detached_cb(
+         &fwrap, fcs_buf, fcb, fr1, carrier_addr, carrier_bytes,
+         sizeof(carrier_bytes), &fbuilt);
+      T("detached wrapper remaps fallback/anchor pointers and carried reqs",
+        fbuilt_ok && fbuilt == 3 &&
+        fcs_buf[2].sync.att_barrier_fallback == &fcs_buf[1] &&
+        fcs_buf[2].sync.skip_fallback[HK_SYNC_VDM] == &fcs_buf[1] &&
+        fcs_buf[2].sync.usc_inval_anchor == &fcs_buf[1] &&
+        fwrap.sync.buf_barrier_skipped_gfx_img &&
+        fwrap.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+           &fcs_buf[1] &&
+        fwrap.sync.req_vtx_indirect[HK_SYNC_VDM].cut == &fcs_buf[1] &&
+        fwrap.sync.req_vtx_indirect[HK_SYNC_CDM].cut == &fcs_buf[0]);
+
+      /* Simulate higher source seq so any stale pointer back to fr1 would
+       * trigger a forward-wait mismatch at resolve time. */
+      fr1->sync.seq = 11;
+      fr1->sync.submit_slot = 99;
+      struct hk_queue *fq = new_queue(true);
+      struct hk_cmd_buffer *fcmds[] = {&fwrap};
+      struct hk_sync_resolved fres[3] = {0};
+      T("detached wrapper resolves stale-alias fallback cleanly",
+        hk_sync_resolve_submit_ex(fq, fcmds, 1, false, false, 0, fres, NULL) &&
+        fres[1].index == 1 && fres[2].index == 2 &&
+        fres[2].barrier[HK_SYNC_VDM] == 1);
+      util_dynarray_fini(&fwrap.sync_pass_records);
    }
 
    /* 8. Compute-only bare timestamp carrier (cs_vdm_abs == 0) after an

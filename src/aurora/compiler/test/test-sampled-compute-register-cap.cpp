@@ -1597,6 +1597,45 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillMultiTierLadder)
    base144.nr_gprs = 144;
    EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 128));
    EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 136));
+
+   /* Tight budgets (< 128h, e.g. 104h = 1024t, +23% over 128h = 832t) require
+    * zero innermost-loop RA spills and no increase in total loop RA spills. */
+   agx_shader_info base128 = base;
+   base128.nr_gprs = 128; /* 832 threads */
+   base128.loop_ra_spill_ops = 0;
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base128, 104));
+
+   agx_shader_info cand104 = base128;
+   cand104.nr_gprs = 104; /* 1024 threads (+23.1%) */
+   cand104.ra_spill_ops = 48;
+   cand104.ra_spill_bytes = 96;
+   cand104.loop_ra_spill_ops = 0;
+   cand104.innermost_loop_ra_spill_ops = 0;
+   EXPECT_TRUE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base128, &cand104, 104));
+
+   agx_shader_info bad_inner = cand104;
+   bad_inner.innermost_loop_ra_spill_ops = 1;
+   bad_inner.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base128, &bad_inner, 104));
+
+   agx_shader_info bad_outer = cand104;
+   bad_outer.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base128, &bad_outer, 104));
+
+   /* Never regress loop texture/sample overlap to force a tier lift. */
+   agx_shader_info base128_lso = base128;
+   base128_lso.loop_sample_overlaps = 4;
+   agx_shader_info cand104_lso_ok = cand104;
+   cand104_lso_ok.loop_sample_overlaps = 4;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile_for_budget(
+      &base128_lso, &cand104_lso_ok, 104));
+   agx_shader_info cand104_lso_bad = cand104;
+   cand104_lso_bad.loop_sample_overlaps = 3;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile_for_budget(
+      &base128_lso, &cand104_lso_bad, 104));
 }
 
 /* End-to-end compile check: a high-pressure RT compute kernel with straight-line

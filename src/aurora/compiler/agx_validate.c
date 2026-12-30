@@ -147,6 +147,16 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
                                 agx_channels(src) == 1);
+         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
+                    ((I->op == AGX_OPCODE_LOCAL_LOAD && s == 0) ||
+                     (I->op == AGX_OPCODE_LOCAL_STORE && s == 1))) {
+            /* AGX3B fixed 14-byte ldtg/sttg carries a 16-bit byte offset in
+             * the immediate base operand (capped at 32767 for 32 KiB shared
+             * memory). */
+            agx_validate_assert(src.size == AGX_SIZE_16 && !src.abs &&
+                                !src.neg && !src.memory &&
+                                agx_channels(src) == 1 &&
+                                src.value <= 32767u);
          } else {
             agx_validate_assert(src.size ==
                                 (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));

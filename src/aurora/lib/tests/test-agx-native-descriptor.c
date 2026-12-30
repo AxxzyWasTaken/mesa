@@ -244,6 +244,30 @@ test_pbe_reconciled_profiles(void)
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed,
                                &unverified_fmt));
 
+   /* Gen10 linear 2D array PBE packs layers and 28-bit stride in word2. */
+   struct AGX_PBE lin_arr = {
+      AGX_PBE_header,
+      .dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY,
+      .layout = AGX_LAYOUT_LINEAR,
+      .channels = AGX_CHANNELS_R8G8B8A8,
+      .type = AGX_TEXTURE_TYPE_UNORM,
+      .swizzle_r = AGX_CHANNEL_R,
+      .swizzle_g = AGX_CHANNEL_G,
+      .swizzle_b = AGX_CHANNEL_B,
+      .swizzle_a = AGX_CHANNEL_A,
+      .width = 64,
+      .height = 64,
+      .stride = 256 - 4,
+      .buffer = UINT64_C(0x10000018000),
+      .extended = true,
+      .depth_linear = 4,
+      .layer_stride_linear = 16384 - 0x80,
+   };
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &lin_arr));
+   lin_arr.extended = false;
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed,
+                               &lin_arr));
+
    /* Gen10 admits single-sample 2D compressed Interchange scanout targets, and
     * rejects uncompressed/mipmapped/zero-stride Interchange shapes. */
    struct AGX_PBE ix = {

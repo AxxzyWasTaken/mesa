@@ -1460,6 +1460,38 @@ test_fold(bool exact)
         cs->fragment_attachments.list[1].pointer == 0x20000 &&
         cs->fragment_attachments.complete);
 
+   /* 3-member pack: union middle member's fragment_attachments (not just
+    * first and last) and fail closed on middle-member incomplete sets. */
+   {
+      struct hk_cmd_buffer *p0 = split(4), *p1 = split(6), *p2 = split(8);
+      struct hk_cs *s0 = first_cs(p0), *s1 = first_cs(p1), *s2 = first_cs(p2);
+      hk_drm_attachment_set_init(&s0->fragment_attachments);
+      hk_drm_attachment_set_init(&s1->fragment_attachments);
+      hk_drm_attachment_set_init(&s2->fragment_attachments);
+      hk_drm_attachment_set_add(&s0->fragment_attachments, 0x10000, 0x4000);
+      hk_drm_attachment_set_add(&s1->fragment_attachments, 0x20000, 0x4000);
+      hk_drm_attachment_set_add(&s2->fragment_attachments, 0x30000, 0x4000);
+      struct hk_cmd_buffer *p012[] = {p0, p1, p2};
+      packet = pack(p012, 3, &cs);
+      bool saw0 = false, saw1 = false, saw2 = false;
+      for (unsigned i = 0; i < cs->fragment_attachments.count; ++i) {
+         if (cs->fragment_attachments.list[i].pointer == 0x10000)
+            saw0 = true;
+         if (cs->fragment_attachments.list[i].pointer == 0x20000)
+            saw1 = true;
+         if (cs->fragment_attachments.list[i].pointer == 0x30000)
+            saw2 = true;
+      }
+      T(N("3-member pack unions middle member fragment_attachments"),
+        cs->fragment_attachments.complete &&
+           cs->fragment_attachments.count == 3 && saw0 && saw1 && saw2);
+
+      s1->fragment_attachments.complete = false;
+      packet = pack(p012, 3, &cs);
+      T(N("3-member pack fails closed when middle member fragment_attachments is incomplete"),
+        !cs->fragment_attachments.complete);
+   }
+
    /* A clear that a member doesn't store has to survive a hardware split of
     * the packed render, whichever member it is. */
    for (unsigned i = 0; i < 4; ++i) {
@@ -6678,6 +6710,84 @@ test_slice_propagates_summary_flags(void)
 }
 
 static void
+test_slice_remaps_fallback_pointers(void)
+{
+   /* A suffix slice starting after earlier streams must remap in-slice
+    * fallback/coverage pointers into cs_storage (avoiding stale source seq
+    * numbers that trigger self/forward wait clamps) and demote pre-slice
+    * fallbacks to prior waits when alias generations are stale. */
+   struct hk_cmd_buffer *src = new_cmd();
+   struct hk_device *dev = hk_cmd_buffer_device(src);
+   p_atomic_set(&dev->buffer_alias_mem_gen, 2);
+   __atomic_store_n(&dev->image_va_alias_gen, 2, __ATOMIC_RELEASE);
+   src->sync.has_alias_image_render = true;
+   src->sync.buffer_alias_mem_gen = 1;
+   src->sync.used_alias_att_bloom = true;
+   src->sync.alias_att_bloom_gen = 1;
+
+   struct hk_cs *v0 = test_alloc(sizeof(*v0));
+   v0->type = HK_CS_VDM;
+   v0->cmd = src;
+   v0->sync.seq = 1;
+   v0->sync.kind = HK_SYNC_GFX_MEM;
+   list_addtail(&v0->node, &src->control_streams);
+
+   struct hk_cs *v1 = test_alloc(sizeof(*v1));
+   v1->type = HK_CS_VDM;
+   v1->cmd = src;
+   v1->sync.seq = 10;
+   v1->sync.kind = HK_SYNC_GFX;
+   v1->sync.vtx_images = true;
+   v1->sync.att_barrier_fallback = v0;
+   v1->sync.skip_fallback[HK_SYNC_VDM] = v0;
+   v1->sync.vtx_dim_vdm_fallback = v0;
+   v1->sync.prev_mem = v0;
+   list_addtail(&v1->node, &src->control_streams);
+
+   struct hk_cs *v2 = test_alloc(sizeof(*v2));
+   v2->type = HK_CS_VDM;
+   v2->cmd = src;
+   v2->sync.seq = 11;
+   v2->sync.kind = HK_SYNC_GFX;
+   v2->sync.vtx_images = true;
+   v2->sync.att_barrier_fallback = v1;
+   v2->sync.skip_fallback[HK_SYNC_VDM] = v1;
+   v2->sync.skip_fallback[HK_SYNC_CDM] = v0;
+   v2->sync.vtx_dim_vdm_fallback = v1;
+   v2->sync.usc_inval_anchor = v1;
+   v2->sync.frag_vdm_mem_covered = v1;
+   list_addtail(&v2->node, &src->control_streams);
+
+   struct hk_cmd_buffer *slice = new_cmd();
+   struct hk_cs storage[2];
+   unsigned count = 0;
+   const bool ok = hk_render_pack_build_slice(slice, storage, src, v1, v2,
+                                              true, false, v0, NULL, &count);
+   T("suffix slice remaps in-slice fallbacks and demotes pre-slice stale fallbacks",
+     ok && count == 2 &&
+        storage[0].sync.seq == 1 && storage[1].sync.seq == 2 &&
+        storage[0].sync.att_barrier_fallback == NULL &&
+        storage[0].sync.skip_fallback[HK_SYNC_VDM] == NULL &&
+        storage[0].sync.vtx_dim_vdm_fallback == NULL &&
+        storage[0].sync.prev_mem == NULL &&
+        (storage[0].sync.dep[HK_SYNC_VDM].prior & HK_SYNC_STREAM_KINDS) ==
+           HK_SYNC_STREAM_KINDS &&
+        (storage[0].sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_STREAM_KINDS) ==
+           HK_SYNC_STREAM_KINDS &&
+        (storage[0].sync.dep_ta_img_prior & HK_SYNC_GFX_MEM) != 0 &&
+        storage[1].sync.att_barrier_fallback == &storage[0] &&
+        storage[1].sync.skip_fallback[HK_SYNC_VDM] == &storage[0] &&
+        storage[1].sync.skip_fallback[HK_SYNC_CDM] == NULL &&
+        (storage[1].sync.dep[HK_SYNC_CDM].prior & HK_SYNC_STREAM_KINDS) ==
+           HK_SYNC_STREAM_KINDS &&
+        (storage[1].sync.dep_ta[HK_SYNC_CDM].prior & HK_SYNC_STREAM_KINDS) ==
+           HK_SYNC_STREAM_KINDS &&
+        storage[1].sync.vtx_dim_vdm_fallback == &storage[0] &&
+        storage[1].sync.usc_inval_anchor == &storage[0] &&
+        storage[1].sync.frag_vdm_mem_covered == &storage[0]);
+}
+
+static void
 test_packed_vtx_img_dims_narrowing(void)
 {
    /* Two packed CBs: CB1 has a 3D bindless VS skipping prior 2D VDM (so
@@ -7101,6 +7211,7 @@ main(int argc, char **argv)
       test_zclear_cclear_render_pack();
       test_slice_preserves_usc_inval_elided();
       test_slice_propagates_summary_flags();
+      test_slice_remaps_fallback_pointers();
       test_packed_vtx_img_dims_narrowing();
       test_suffix_scoped_member_tail_sync();
    }

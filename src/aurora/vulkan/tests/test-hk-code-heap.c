@@ -15,10 +15,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device.h"
 #include "hk_device.h"
+#include "hk_shader.h"
+#include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
 
 #define KIB(n) ((uint64_t)(n) * 1024ull)
@@ -34,7 +38,7 @@ struct fake_bo {
    bool freed;
 };
 
-static struct fake_bo fake_bos[256];
+static struct fake_bo fake_bos[1536];
 static uint32_t fake_bo_count;
 static uint32_t fake_bo_free_count;
 static int fail_create_on_call;
@@ -71,7 +75,7 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    memset(slot, 0, sizeof(*slot));
 
    const size_t va_align = align > 4096u ? align : 4096u;
-   const uint64_t raw_va = UINT64_C(0x10000000) + ((uint64_t)idx + 1u) * MIB(16);
+   const uint64_t raw_va = UINT64_C(0x10000000) + ((uint64_t)idx + 1u) * MIB(2);
    slot->va.addr = (raw_va + va_align - 1u) & ~(uint64_t)(va_align - 1u);
    slot->va.size_B = size;
    slot->requested_size = size;
@@ -445,6 +449,7 @@ test_hk_device_scratch_idle_trim(void)
 }
 
 struct dedup_worker {
+   pthread_barrier_t *start;
    struct hk_device *dev;
    const uint8_t *blob;
    size_t size;
@@ -456,6 +461,7 @@ static int
 dedup_worker_fn(void *arg)
 {
    struct dedup_worker *w = arg;
+   pthread_barrier_wait(w->start);
    w->bo = hk_code_upload(w->dev, w->blob, w->size, &w->offset);
    assert(w->bo != NULL);
    return 0;
@@ -488,10 +494,13 @@ test_code_upload_dedup(void)
    /* Concurrent duplicate uploads must all resolve to a single shared entry. */
    uint8_t blob_c[512];
    memset(blob_c, 0x91, sizeof(blob_c));
-   struct dedup_worker workers[8];
-   thrd_t threads[8];
+   struct dedup_worker workers[13];
+   thrd_t threads[ARRAY_SIZE(workers)];
+   pthread_barrier_t start;
+   assert(!pthread_barrier_init(&start, NULL, ARRAY_SIZE(workers)));
    for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i) {
       workers[i] = (struct dedup_worker){
+         .start = &start,
          .dev = &dev,
          .blob = blob_c,
          .size = sizeof(blob_c),
@@ -501,10 +510,13 @@ test_code_upload_dedup(void)
    }
    for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i)
       assert(thrd_join(threads[i], NULL) == thrd_success);
+   pthread_barrier_destroy(&start);
    for (unsigned i = 1; i < ARRAY_SIZE(workers); ++i) {
       assert(workers[i].bo == workers[0].bo);
       assert(workers[i].offset == workers[0].offset);
    }
+   assert(dev.code_heap.offset ==
+          sizeof(blob_a) + sizeof(blob_b) + sizeof(blob_c));
    for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i)
       agx_bo_unreference(&dev.dev, workers[i].bo);
 
@@ -541,6 +553,75 @@ test_code_upload_dedup(void)
    agx_bo_unreference(&dev.dev, bo_big2);
    free(big1);
    free(big2);
+   hk_code_heap_finish(&dev);
+   assert(fake_bo_free_count == fake_bo_count);
+}
+
+/* Race a fresh upload of the same key against reclamation of its previous
+ * BO. Dedicated allocations can run concurrent sweeps without refill_lock. */
+struct churn_worker {
+   struct hk_device *dev;
+   pthread_barrier_t *barrier;
+   const uint8_t *blob;
+   struct agx_bo *bo;
+};
+
+static void *
+upload_and_sweep(void *arg)
+{
+   struct churn_worker *w = arg;
+   for (unsigned i = 0; i < 32; ++i) {
+      uint32_t off;
+      pthread_barrier_wait(w->barrier);
+      w->bo = hk_code_upload(w->dev, w->blob, KIB(300), &off);
+      assert(w->bo && off == 0);
+      assert(!memcmp(agx_bo_map(w->bo), w->blob, KIB(300)));
+      pthread_barrier_wait(w->barrier);
+      pthread_barrier_wait(w->barrier);
+      agx_bo_unreference(&w->dev->dev, w->bo);
+   }
+   return NULL;
+}
+
+static void
+test_concurrent_upload_and_sweep(void)
+{
+   reset_fakes();
+   struct hk_device dev = {0};
+   hk_code_heap_init(&dev.code_heap, GIB(8));
+   uint8_t *blob = malloc(KIB(300));
+   assert(blob);
+   memset(blob, 0x58, KIB(300));
+
+   struct churn_worker workers[8];
+   pthread_t threads[ARRAY_SIZE(workers)];
+   pthread_barrier_t barrier;
+   assert(!pthread_barrier_init(&barrier, NULL, ARRAY_SIZE(workers) + 1));
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i) {
+      workers[i] = (struct churn_worker){&dev, &barrier, blob, NULL};
+      assert(!pthread_create(&threads[i], NULL, upload_and_sweep, &workers[i]));
+   }
+
+   for (unsigned i = 0; i < 32; ++i) {
+      pthread_barrier_wait(&barrier);
+      /* Trigger sweeps while the workers try to revive or replace the BO. */
+      for (unsigned j = 0; j < 4; ++j) {
+         uint32_t off;
+         struct agx_bo *bo = hk_code_alloc(&dev, KIB(300), &off);
+         assert(bo);
+         agx_bo_unreference(&dev.dev, bo);
+      }
+      pthread_barrier_wait(&barrier);
+      for (unsigned j = 1; j < ARRAY_SIZE(workers); ++j)
+         assert(workers[j].bo == workers[0].bo);
+      assert(p_atomic_read(&workers[0].bo->refcnt) == ARRAY_SIZE(workers) + 1);
+      pthread_barrier_wait(&barrier);
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i)
+      assert(!pthread_join(threads[i], NULL));
+   pthread_barrier_destroy(&barrier);
+   free(blob);
    hk_code_heap_finish(&dev);
    assert(fake_bo_free_count == fake_bo_count);
 }
@@ -584,16 +665,256 @@ test_code_usc_headroom_reserve(void)
    assert(fake_bo_free_count == fake_bo_count);
 }
 
-int
-main(void)
+/* An allocation failure must find a dead BO beyond the rotating sweep,
+ * without invalidating any live entries in other shards. */
+static void
+test_code_sweep_on_failure(void)
 {
+   reset_fakes();
+   struct hk_device dev = {0};
+   simple_mtx_init(&dev.dev.bo_cache.lock, mtx_plain);
+   list_inithead(&dev.dev.bo_cache.lru);
+   hk_code_heap_init(&dev.code_heap, GIB(8));
+
+   struct agx_bo *held[5];
+   uint8_t *blob = calloc(1, KIB(300));
+   assert(blob);
+   uint32_t off;
+   for (unsigned i = 0; i < ARRAY_SIZE(held); ++i) {
+      blob[0] = i;
+      held[i] = hk_code_upload(&dev, blob, KIB(300), &off);
+      assert(held[i] && off == 0);
+   }
+
+   agx_bo_unreference(&dev.dev, held[4]);
+   fail_create_on_call = fake_bo_count + 1;
+   blob[0] = 5;
+   struct agx_bo *retry = hk_code_upload(&dev, blob, KIB(300), &off);
+   assert(retry && fake_bo_free_count == 1 && fake_bo_count == 7);
+   agx_bo_unreference(&dev.dev, retry);
+
+   for (unsigned i = 0; i < 4; ++i) {
+      blob[0] = i;
+      struct agx_bo *hit = hk_code_upload(&dev, blob, KIB(300), &off);
+      assert(hit == held[i] && off == 0);
+      agx_bo_unreference(&dev.dev, hit);
+      agx_bo_unreference(&dev.dev, held[i]);
+   }
+   free(blob);
+   hk_code_heap_finish(&dev);
+   simple_mtx_destroy(&dev.dev.bo_cache.lock);
+   assert(fake_bo_free_count + 1 == fake_bo_count);
+}
+
+static void
+test_upload_aux(void)
+{
+   reset_fakes();
+   struct hk_device dev = {0};
+   hk_code_heap_init(&dev.code_heap, GIB(32));
+
+   /* The first word of rodata and the preamble are deliberately different.
+    * The intervening bytes in the binary must never enter the packed key. */
+   uint8_t binary[256 + 4096];
+   memset(binary, 0xab, sizeof(binary));
+   memset(binary + 256, 0xcd, 4096);
+   for (unsigned sections = 1; sections <= 3; sections++) {
+      const bool rodata = sections & 1, preamble = sections & 2;
+      struct hk_shader shader = {
+         .linked.lazy_ht = true,
+         .info.stage = MESA_SHADER_VERTEX,
+         .b = {
+            .binary = binary,
+            .info = {
+               .stage = MESA_SHADER_VERTEX,
+               .binary_size = sizeof(binary),
+               .rodata = {.offset = 16, .size_16 = rodata ? 3 : 0},
+               .has_preamble = preamble,
+               .preamble_offset = 256,
+               .preamble_size = preamble ? 4096 : 0,
+            },
+         },
+      };
+      assert(hk_upload_shader(&dev, &shader) == VK_SUCCESS);
+      uint8_t packed[AGX_CODE_ALIGN + 4096] = {0};
+      if (rodata)
+         memcpy(packed, binary + 16, 8);
+      const unsigned rel = rodata ? AGX_CODE_ALIGN : 0;
+      if (preamble)
+         memcpy(packed + rel, binary + 256, 4096);
+      assert(shader.bo_size == (preamble ? rel + 4096 : 8));
+      assert(shader.preamble_addr ==
+             (preamble ? shader.bo->va->addr + shader.bo_offset + rel : 0));
+      uint32_t off;
+      struct agx_bo *bo = hk_code_upload(&dev, packed, shader.bo_size, &off);
+      assert(bo == shader.bo && off == shader.bo_offset);
+      assert(!memcmp((uint8_t *)agx_bo_map(bo) + off, packed, shader.bo_size));
+      agx_bo_unreference(&dev.dev, bo);
+      agx_bo_unreference(&dev.dev, shader.bo);
+   }
+   hk_code_heap_finish(&dev);
+   assert(fake_bo_free_count == fake_bo_count);
+}
+
+/* Run with --bench for a cold heap under parallel pipeline creation. Keep
+ * every reference live until all workers finish, including on duplicates.
+ * The mock BOs measure host work only. No shader bytes are executed.
+ */
+enum { THREADS = 13, PROGRAMS = 1536, MAIN_B = 1024, AUX_B = 128 };
+enum workload { LEGACY, HASH, LINK, AUX, BOTH };
+
+struct upload_batch {
+   struct hk_device *dev;
+   pthread_barrier_t *start;
+   enum workload work;
+   bool duplicate;
+   unsigned id;
+   struct agx_bo *refs[PROGRAMS][2];
+};
+
+static struct agx_bo *
+bench_upload(struct agx_device *dev, const void *data, size_t size, uint32_t *off)
+{
+   return hk_code_upload(container_of(dev, struct hk_device, dev), data, size,
+                         off);
+}
+
+static struct agx_bo *
+bench_alloc(struct agx_device *dev, size_t size, uint32_t *off)
+{
+   return hk_code_alloc(container_of(dev, struct hk_device, dev), size, off);
+}
+
+static void *
+upload_batch(void *data)
+{
+   struct upload_batch *b = data;
+   struct hk_device *dev = b->dev;
+   uint32_t binary[(MAIN_B + AUX_B) / 4] = {0};
+   struct hk_shader shader = {
+      .info.stage = MESA_SHADER_VERTEX,
+      .linked.lazy_ht = true,
+      .b = {
+         .binary = binary,
+         .info = {
+            .stage = MESA_SHADER_VERTEX,
+            .binary_size = sizeof(binary),
+            .main_size = MAIN_B,
+            .has_preamble = true,
+            .preamble_offset = MAIN_B,
+            .preamble_size = AUX_B,
+         },
+      },
+   };
+
+   pthread_barrier_wait(b->start);
+   for (unsigned i = 0; i < PROGRAMS; i++) {
+      const uint32_t key = b->duplicate ? i % 256 : b->id * PROGRAMS + i;
+      binary[0] = binary[MAIN_B / 4] = key;
+      if (b->work == HASH) {
+         blake3_hash digest;
+         _mesa_blake3_compute(binary, MAIN_B, digest);
+         _mesa_blake3_compute(&binary[MAIN_B / 4], AUX_B, digest);
+         continue;
+      }
+      if (b->work != AUX) {
+         struct agx_linked_shader linked = {0};
+         assert(agx_fast_link(&linked, &dev->dev, false, &shader.b, NULL, NULL,
+                              0, NULL));
+         assert(!memcmp((uint8_t *)agx_bo_map(linked.bo) + linked.entry_offset,
+                        binary, MAIN_B));
+         b->refs[i][0] = linked.bo;
+      }
+      if (b->work == LEGACY) {
+         /* Before compact uploads, preambles retained the whole binary. */
+         uint32_t off;
+         struct agx_bo *bo = hk_code_alloc(dev, sizeof(binary), &off);
+         assert(bo);
+         memcpy((uint8_t *)agx_bo_map(bo) + off, binary, sizeof(binary));
+         b->refs[i][1] = bo;
+      } else if (b->work != LINK) {
+         assert(hk_upload_shader(dev, &shader) == VK_SUCCESS);
+         assert(shader.bo_size == AUX_B);
+         assert(!memcmp((uint8_t *)agx_bo_map(shader.bo) + shader.bo_offset,
+                        &binary[MAIN_B / 4], AUX_B));
+         b->refs[i][1] = shader.bo;
+      }
+   }
+   return NULL;
+}
+
+static void
+bench_uploads(enum workload work, bool duplicate)
+{
+   static const char *names[] = {"legacy", "hash", "link", "aux", "both"};
+   reset_fakes();
+   struct hk_device dev = {0};
+   dev.dev.chip = AGX_CHIP_G16S;
+   dev.dev.code_alloc = bench_alloc;
+   if (work != LEGACY)
+      dev.dev.code_upload = bench_upload;
+   hk_code_heap_init(&dev.code_heap, GIB(32));
+
+   pthread_barrier_t start;
+   assert(!pthread_barrier_init(&start, NULL, THREADS + 1));
+   pthread_t threads[THREADS];
+   struct upload_batch *b = calloc(THREADS, sizeof(*b));
+   assert(b);
+   for (unsigned t = 0; t < THREADS; t++) {
+      b[t].dev = &dev;
+      b[t].id = t;
+      b[t].duplicate = duplicate;
+      b[t].work = work;
+      b[t].start = &start;
+      assert(!pthread_create(&threads[t], NULL, upload_batch, &b[t]));
+   }
+   struct timespec begin, end;
+   struct rusage r0, r1;
+   getrusage(RUSAGE_SELF, &r0);
+   clock_gettime(CLOCK_MONOTONIC, &begin);
+   pthread_barrier_wait(&start);
+   for (unsigned t = 0; t < THREADS; t++)
+      assert(!pthread_join(threads[t], NULL));
+   clock_gettime(CLOCK_MONOTONIC, &end);
+   getrusage(RUSAGE_SELF, &r1);
+   printf("%s %s %.3f ms %ld voluntary switches %u BOs\n", names[work],
+          duplicate ? "repeat" : "unique",
+          (end.tv_sec - begin.tv_sec) * 1e3 + (end.tv_nsec - begin.tv_nsec) * 1e-6,
+          r1.ru_nvcsw - r0.ru_nvcsw, fake_bo_count);
+   pthread_barrier_destroy(&start);
+   for (unsigned t = 0; t < THREADS; t++) {
+      for (unsigned i = 0; i < PROGRAMS; i++) {
+         for (unsigned j = 0; j < 2; j++)
+            agx_bo_unreference(&dev.dev, b[t].refs[i][j]);
+      }
+   }
+   free(b);
+   hk_code_heap_finish(&dev);
+   assert(fake_bo_free_count == fake_bo_count);
+}
+
+int
+main(int argc, char **argv)
+{
+   if (argc == 2 && !strcmp(argv[1], "--bench")) {
+      for (unsigned i = LEGACY; i <= BOTH; i++) {
+         bench_uploads(i, false);
+         if (i != HASH)
+            bench_uploads(i, true);
+      }
+      return 0;
+   }
+
    test_max_chunk_size_tiers();
    test_progressive_growth_high_ram();
    test_low_ram_caps_and_oversized();
    test_alloc_and_map_failure();
    test_concurrent_code_allocs();
    test_code_upload_dedup();
+   test_concurrent_upload_and_sweep();
    test_code_usc_headroom_reserve();
+   test_code_sweep_on_failure();
+   test_upload_aux();
    test_hk_device_scratch_idle_trim();
    return 0;
 }

@@ -248,22 +248,6 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
 
    const struct glsl_type *vec4_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
 
-   nir_def *c0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 4,
-                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-   nir_def *c1 =
-      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4,
-                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-   nir_def *c2 =
-      nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 4,
-                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-
-   nir_def *node_coords[3] = {
-      nir_channels(b, c0, 0x7),
-      nir_vec3(b, nir_channel(b, c0, 3), nir_channel(b, c1, 0),
-               nir_channel(b, c1, 1)),
-      nir_vec3(b, nir_channel(b, c1, 2), nir_channel(b, c1, 3), c2),
-   };
-
    nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
    nir_store_var(b, result, nir_imm_vec4(b, INFINITY, 1.0f, 0.0f, 0.0f), 0xf);
 
@@ -275,19 +259,32 @@ hk_build_intersect_ray_tri(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
    nir_def *sy = nir_channel(b, shear.s, 1);
    nir_def *sz = nir_channel(b, shear.s, 2);
 
-   /* Calculate vertices relative to ray origin */
-   nir_def *v_a = nir_fsub(b, node_coords[0], origin);
-   nir_def *v_b = nir_fsub(b, node_coords[1], origin);
-   nir_def *v_c = nir_fsub(b, node_coords[2], origin);
-
-   /* Perform shear and scale */
+   /* Load and shear each vertex as its chunk arrives so earlier vertex
+    * coordinates do not stay live while later chunks are fetched. */
+   nir_def *c0 = nir_load_global(b, 4, 32, node_addr, .align_mul = 4,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *v_a = nir_fsub(b, nir_channels(b, c0, 0x7), origin);
    nir_def *v_az = nir_vector_extract(b, v_a, kz);
-   nir_def *v_bz = nir_vector_extract(b, v_b, kz);
-   nir_def *v_cz = nir_vector_extract(b, v_c, kz);
    nir_def *ax = nir_fsub(b, nir_vector_extract(b, v_a, kx), nir_fmul(b, sx, v_az));
    nir_def *ay = nir_fsub(b, nir_vector_extract(b, v_a, ky), nir_fmul(b, sy, v_az));
+
+   nir_def *c1 =
+      nir_load_global(b, 4, 32, nir_iadd_imm(b, node_addr, 16), .align_mul = 4,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *v_b = nir_fsub(
+      b, nir_vec3(b, nir_channel(b, c0, 3), nir_channel(b, c1, 0), nir_channel(b, c1, 1)),
+      origin);
+   nir_def *v_bz = nir_vector_extract(b, v_b, kz);
    nir_def *bx = nir_fsub(b, nir_vector_extract(b, v_b, kx), nir_fmul(b, sx, v_bz));
    nir_def *by = nir_fsub(b, nir_vector_extract(b, v_b, ky), nir_fmul(b, sy, v_bz));
+
+   nir_def *c2 =
+      nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, 32), .align_mul = 4,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *v_c = nir_fsub(
+      b, nir_vec3(b, nir_channel(b, c1, 2), nir_channel(b, c1, 3), c2),
+      origin);
+   nir_def *v_cz = nir_vector_extract(b, v_c, kz);
    nir_def *cx = nir_fsub(b, nir_vector_extract(b, v_c, kx), nir_fmul(b, sx, v_cz));
    nir_def *cy = nir_fsub(b, nir_vector_extract(b, v_c, ky), nir_fmul(b, sy, v_cz));
 
@@ -646,7 +643,12 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          }
          nir_pop_if(b, NULL);
 
-         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), nir_load_deref(b, args->vars.stack_ptr)));
+         /* Pop the next node before restoring world-space ray state so the
+          * scratch stack load overlaps with the conditional ray-state selects. */
+         nir_def *old_stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+         nir_store_deref(b, args->vars.current_node, hk_build_pop_stack(b, args), 0x1);
+
+         nir_push_if(b, nir_ige(b, nir_load_deref(b, args->vars.stack_base), old_stack_ptr));
          {
             nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
 
@@ -656,8 +658,6 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
             nir_store_deref(b, args->vars.inv_dir, root_inv_dir, 7);
          }
          nir_pop_if(b, NULL);
-
-         nir_store_deref(b, args->vars.current_node, hk_build_pop_stack(b, args), 0x1);
       }
       nir_pop_if(b, NULL);
 

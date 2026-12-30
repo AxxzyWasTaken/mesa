@@ -368,7 +368,10 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
    case MESA_SHADER_COMPUTE:
       root_offset = hk_root_descriptor_offset(cs.constant_data_addr);
       break;
+   /* A mesh pipeline has no vertex shader: its mesh shader is the hardware
+    * vertex program (hk_bound_hw_vs()) and takes the vertex blob's slot. */
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_MESH:
       root_offset = hk_root_descriptor_offset(draw.vs_constant_data_addr);
       break;
    case MESA_SHADER_FRAGMENT:
@@ -1226,9 +1229,9 @@ agx3_pbe_formatless_supported(nir_builder *b, nir_def *w0, nir_def *w1,
 }
 
 static nir_def *
-emit_store_window_morton_index(nir_builder *b, nir_def *x, nir_def *y,
-                               nir_def *z, nir_def *width, nir_def *tiles,
-                               nir_def *layer_stride_el);
+emit_store_window_index(nir_builder *b, nir_def *x, nir_def *y, nir_def *z,
+                        nir_def *width, nir_def *tiles,
+                        nir_def *layer_stride_el);
 
 static void
 lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
@@ -1343,7 +1346,7 @@ memory_image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
    }
 
    nir_push_if(b, win->is_window);
-   nir_def *index = emit_store_window_morton_index(
+   nir_def *index = emit_store_window_index(
       b, win->x, win->y, win->z, win->width, win->tiles, win->layer_stride_el);
    /* The linear window PBE keeps its address >> 4 in the low 40 bits of its
     * second 64-bit word (agx_pbe_agx3_2d_pack()). */
@@ -1795,6 +1798,21 @@ emit_store_window_morton_index(nir_builder *b, nir_def *x, nir_def *y,
    return nir_iadd(b, index, nir_imul(b, z, layer_stride_el));
 }
 
+static nir_def *
+emit_store_window_index(nir_builder *b, nir_def *x, nir_def *y, nir_def *z,
+                        nir_def *width, nir_def *tiles,
+                        nir_def *layer_stride_el)
+{
+   nir_def *morton = emit_store_window_morton_index(b, x, y, z, width, tiles,
+                                                    layer_stride_el);
+   nir_def *row_stride_el = nir_iand_imm(b, tiles, HK_M5_STORE_LINEAR - 1);
+   nir_def *linear = nir_iadd(
+      b, nir_iadd(b, nir_imul(b, y, row_stride_el), x),
+      nir_imul(b, z, layer_stride_el));
+   return nir_bcsel(b, nir_test_mask(b, tiles, HK_M5_STORE_LINEAR), linear,
+                    morton);
+}
+
 static void
 lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
                            nir_def *pbe, nir_def *pbe_addr,
@@ -1874,7 +1892,7 @@ lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
                nir_ult(b, z, layers));
             nir_push_if(b, in_bounds);
             {
-               nir_def *index = emit_store_window_morton_index(
+               nir_def *index = emit_store_window_index(
                   b, x, y, z, width, tiles, layer_stride_el);
                nir_def *window_coord = nir_vec4(
                   b, nir_iand_imm(b, index, HK_M5_STORE_WINDOW_WIDTH - 1),
@@ -1917,7 +1935,7 @@ lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
                        : NULL;
 
          nir_push_if(b, in_bounds);
-         nir_def *index = emit_store_window_morton_index(
+         nir_def *index = emit_store_window_index(
             b, x, y, z, width, tiles, layer_stride_el);
          /* The linear PBE keeps its address >> 4 in the low 40 bits of its
           * second 64-bit word (agx_pbe_agx3_2d_pack()). */

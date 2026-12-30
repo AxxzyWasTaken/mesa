@@ -605,16 +605,21 @@ cse_block_pressure(agx_context *ctx, agx_block *block, unsigned position,
          }
       }
 
-      pressure[position--] = here;
+      if (pressure)
+         pressure[position--] = here;
       peak = MAX2(peak, here);
    }
 
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
-      BITSET_CLEAR(live, v);
-   agx_foreach_instr_in_block(block, I) {
-      if (I->op != AGX_OPCODE_PHI) {
-         agx_foreach_ssa_src(I, s)
-            BITSET_CLEAR(live, I->src[s].value);
+   if (ctx->alloc <= 131072) {
+      memset(live, 0, BITSET_BYTES(ctx->alloc));
+   } else {
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v)
+         BITSET_CLEAR(live, v);
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_PHI) {
+            agx_foreach_ssa_src(I, s)
+               BITSET_CLEAR(live, I->src[s].value);
+         }
       }
    }
 
@@ -732,22 +737,47 @@ block_has_two_cse_candidates(const agx_context *ctx, agx_block *block)
 
 static bool
 agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
-                 bool clear_kills, bool *liveness_computed)
+                 bool clear_kills, bool liveness_valid, bool *liveness_computed)
 {
    if (liveness_computed)
       *liveness_computed = false;
    if (!ctx->alloc)
       return false;
 
+   unsigned nr_blocks = 0;
+   agx_foreach_block(ctx, block)
+      nr_blocks++;
+   bool stack_has_cand[128];
+   bool *has_cand = nr_blocks <= ARRAY_SIZE(stack_has_cand)
+                       ? stack_has_cand
+                       : malloc(MAX2(nr_blocks, 1u) * sizeof(*has_cand));
    bool any_candidate_block = false;
-   agx_foreach_block(ctx, block) {
-      if (block_has_two_cse_candidates(ctx, block)) {
-         any_candidate_block = true;
-         break;
+   bool any_neg_diff = false;
+   {
+      unsigned bi = 0;
+      agx_foreach_block(ctx, block) {
+         const bool cand = block_has_two_cse_candidates(ctx, block);
+         if (has_cand)
+            has_cand[bi] = cand;
+         bi++;
+         if (cand) {
+            any_candidate_block = true;
+            if (!any_neg_diff) {
+               agx_foreach_instr_in_block(block, I) {
+                  if (is_negatable_float_diff(I) && instr_can_cse(ctx, I)) {
+                     any_neg_diff = true;
+                     break;
+                  }
+               }
+            }
+         }
       }
    }
-   if (!any_candidate_block)
+   if (!any_candidate_block) {
+      if (has_cand != stack_has_cand)
+         free(has_cand);
       return false;
+   }
 
    const bool require_overlap = mode != CSE_ALL;
    bool changed = false;
@@ -769,13 +799,6 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
     * defining block and accept a negated operand without extra copies. */
    BITSET_WORD *can_negate_cse = NULL;
    agx_block **def_block = NULL;
-   bool any_neg_diff = false;
-   agx_foreach_instr_global(ctx, I) {
-      if (is_negatable_float_diff(I) && instr_can_cse(ctx, I)) {
-         any_neg_diff = true;
-         break;
-      }
-   }
    if (any_neg_diff) {
       can_negate_cse = BITSET_CALLOC(ctx->alloc);
       def_block = calloc(ctx->alloc, sizeof(*def_block));
@@ -814,9 +837,13 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       } else {
          last = calloc(ctx->alloc, sizeof(*last));
       }
-      agx_compute_liveness(ctx);
-      if (liveness_computed)
+      if (!liveness_valid) {
+         agx_compute_liveness(ctx);
+         if (liveness_computed)
+            *liveness_computed = true;
+      } else if (liveness_computed) {
          *liveness_computed = true;
+      }
       agx_foreach_instr_global(ctx, I) {
          if (clear_kills) {
             agx_foreach_ssa_src(I, s)
@@ -867,9 +894,11 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       unsigned total = 0;
       unsigned b = 0;
       agx_foreach_block(ctx, block) {
+         const bool cand = has_cand ? has_cand[b] : true;
          unsigned n = 0;
          agx_foreach_instr_in_block(block, I) {
-            n++;
+            if (cand)
+               n++;
             agx_foreach_ssa_dest(I, d) {
                if (!I->dest[d].memory) {
                   sizes[I->dest[d].value] =
@@ -878,19 +907,38 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
             }
          }
          block_offsets[b++] = total;
-         total += n + 1;
+         if (cand)
+            total += n + 1;
       }
       block_offsets[b] = total;
 
       all_pressure = malloc(MAX2(total, 1u) * sizeof(*all_pressure));
       b = 0;
       agx_foreach_block(ctx, block) {
-         const unsigned off = block_offsets[b];
-         const unsigned len = block_offsets[b + 1] - off - 1;
-         all_pressure[off] = 0;
-         peak = MAX2(peak, cse_block_pressure(ctx, block, len, sizes, live,
-                                              all_pressure + off));
+         const bool cand = has_cand ? has_cand[b] : true;
+         if (cand) {
+            const unsigned off = block_offsets[b];
+            const unsigned len = block_offsets[b + 1] - off - 1;
+            all_pressure[off] = 0;
+            peak = MAX2(peak, cse_block_pressure(ctx, block, len, sizes, live,
+                                                 all_pressure + off));
+         }
          b++;
+      }
+      /* Only scan non-candidate blocks for the shader-wide pressure peak when
+       * candidate blocks have not already reached max_demand. */
+      if (!max_demand || peak < max_demand) {
+         b = 0;
+         agx_foreach_block(ctx, block) {
+            const bool cand = has_cand ? has_cand[b] : true;
+            b++;
+            if (cand)
+               continue;
+            peak = MAX2(peak,
+                        cse_block_pressure(ctx, block, 0, sizes, live, NULL));
+            if (max_demand && peak >= max_demand)
+               break;
+         }
       }
       if (max_demand)
          peak = MIN2(peak, max_demand);
@@ -898,11 +946,14 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
 
    unsigned block_idx = 0;
    agx_foreach_block(ctx, block) {
+      const bool cand = has_cand ? has_cand[block_idx]
+                                 : block_has_two_cse_candidates(ctx, block);
       unsigned *pressure =
-         mode == CSE_BOUNDED ? all_pressure + block_offsets[block_idx] : NULL;
+         (mode == CSE_BOUNDED && cand) ? all_pressure + block_offsets[block_idx]
+                                       : NULL;
       block_idx++;
 
-      if (!block_has_two_cse_candidates(ctx, block))
+      if (!cand)
          continue;
 
       util_dynarray_foreach(&touched_repl, unsigned, v) {
@@ -1107,6 +1158,8 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       free(repl_neg);
    if (replacement != stack_replacement)
       free(replacement);
+   if (has_cand != stack_has_cand)
+      free(has_cand);
    _mesa_set_destroy(instr_set, NULL);
    return changed;
 }
@@ -1114,7 +1167,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
 void
 agx_opt_cse(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_ALL, 0, false, NULL);
+   agx_opt_cse_impl(ctx, CSE_ALL, 0, false, false, NULL);
 }
 
 /* Like agx_opt_cse_pressure, but a merge may also extend the earlier result's
@@ -1123,18 +1176,19 @@ agx_opt_cse(agx_context *ctx)
 void
 agx_opt_cse_bounded(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_BOUNDED, 0, true, NULL);
+   agx_opt_cse_impl(ctx, CSE_BOUNDED, 0, true, false, NULL);
 }
 
 /* Bounded intra-block CSE capped to an explicit register-demand ceiling (used
  * post-spill so CSE cannot exceed the current occupancy step or RA budget).
  * Cleans up dead instructions and restores liveness before returning. */
-bool
-agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand)
+static bool
+agx_opt_cse_bounded_cap_impl(agx_context *ctx, unsigned max_demand,
+                             bool caller_liveness_valid)
 {
-   bool liveness_computed = false;
-   bool changed =
-      agx_opt_cse_impl(ctx, CSE_BOUNDED, max_demand, false, &liveness_computed);
+   bool liveness_computed = caller_liveness_valid;
+   bool changed = agx_opt_cse_impl(ctx, CSE_BOUNDED, max_demand, false,
+                                   liveness_computed, &liveness_computed);
    if (changed) {
       agx_dce(ctx, true);
       agx_compute_liveness(ctx);
@@ -1144,10 +1198,22 @@ agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand)
    return changed;
 }
 
+bool
+agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand)
+{
+   return agx_opt_cse_bounded_cap_impl(ctx, max_demand, false);
+}
+
+bool
+agx_opt_cse_bounded_cap_with_liveness(agx_context *ctx, unsigned max_demand)
+{
+   return agx_opt_cse_bounded_cap_impl(ctx, max_demand, true);
+}
+
 void
 agx_opt_cse_pressure(agx_context *ctx)
 {
-   agx_opt_cse_impl(ctx, CSE_OVERLAP, 0, true, NULL);
+   agx_opt_cse_impl(ctx, CSE_OVERLAP, 0, true, false, NULL);
 }
 
 /*

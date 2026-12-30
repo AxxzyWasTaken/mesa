@@ -21,6 +21,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_divmod64.c',
   'agx_nir_lower_atomics.c',
   'agx_nir_opt_divergent_atomics.c',
+  'agx_nir_opt_early_vertex_outputs.c',
   'agx_nir_lower_shared_atomic64.c',
   'agx_nir_lower_global_atomic64.c',
   'agx_nir_opt_factor_const_mul.c',
@@ -1054,6 +1055,7 @@ if with_tests
          'test/test-licm-cutset.cpp',
          'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
+         'test/test-ra-split-pack.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
@@ -1161,6 +1163,7 @@ if with_tests
          'test/test-agx3c-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
+         'test/test-fold-u8-roundtrip.cpp',
          'test/test-fold-pixel-coord.cpp',
          'test/test-frag-shading-rate.cpp',
          'test/test-agx3c-float-minmax-reduce.cpp',
@@ -1847,6 +1850,21 @@ if with_tests
       link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx_late_extract_scalarize',
+    executable(
+      'agx_late_extract_scalarize_test',
+      files('test/test-late-extract-scalarize.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
 
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU

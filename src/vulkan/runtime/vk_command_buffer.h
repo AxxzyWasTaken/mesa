@@ -213,8 +213,17 @@ struct vk_command_buffer {
 
    /* Common graphics pipelines are immutable.  The pipeline binder retains
     * exact identity so a rebind can skip work when none of that pipeline's
-    * static states changed. */
+    * static states changed, and caches directed dynamic-state diff masks for
+    * frequent (prev_id -> next_id) transitions sharing the same dynamic_set. */
    const struct vk_pipeline *last_graphics_pipeline;
+#define VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE 8
+   uint8_t dyn_state_transition_count;
+   uint8_t dyn_state_transition_next;
+   struct {
+      uint64_t prev_id;
+      uint64_t next_id;
+      BITSET_DECLARE(diff, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   } dyn_state_transitions[VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE];
 };
 
 VK_DEFINE_HANDLE_CASTS(vk_command_buffer, base, VkCommandBuffer,

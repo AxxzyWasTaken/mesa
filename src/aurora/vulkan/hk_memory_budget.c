@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_memory_budget.h"
+#include "util/macros.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -13,7 +14,9 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/socket.h>
 #include <sys/sysinfo.h>
+#include <sys/un.h>
 #endif
 
 /* mountinfo escapes whitespace and backslashes with octal sequences. */
@@ -382,10 +385,19 @@ hk_get_cgroup_memory_available(const char *proc_cgroup,
                                                 proc_mountinfo, 0, available);
 }
 
-bool
-hk_get_free_swap_memory(uint64_t *swap_free)
+#ifdef __linux__
+static uint64_t
+sysinfo_bytes(uint64_t count, unsigned int mem_unit)
 {
-   if (!swap_free)
+   const uint64_t unit = mem_unit ? mem_unit : 1;
+   return count > UINT64_MAX / unit ? UINT64_MAX : count * unit;
+}
+#endif
+
+bool
+hk_get_total_swap_memory(uint64_t *swap_total)
+{
+   if (!swap_total)
       return false;
 
 #ifdef __linux__
@@ -393,11 +405,152 @@ hk_get_free_swap_memory(uint64_t *swap_free)
    if (sysinfo(&info) != 0)
       return false;
 
-   const uint64_t unit = info.mem_unit ? (uint64_t)info.mem_unit : 1u;
-   const uint64_t free_swap = (uint64_t)info.freeswap;
-   *swap_free = free_swap > UINT64_MAX / unit ? UINT64_MAX : free_swap * unit;
+   *swap_total = sysinfo_bytes(info.totalswap, info.mem_unit);
    return true;
 #else
+   return false;
+#endif
+}
+
+bool
+hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
+{
+   if (!free_ram || !swap_free)
+      return false;
+
+#ifdef __linux__
+   struct sysinfo info;
+   if (sysinfo(&info) != 0)
+      return false;
+
+   /* Linux exports these same counters as MemFree and SwapFree in meminfo. */
+   *free_ram = sysinfo_bytes(info.freeram, info.mem_unit);
+   *swap_free = sysinfo_bytes(info.freeswap, info.mem_unit);
+   return true;
+#else
+   return false;
+#endif
+}
+
+#ifdef __linux__
+static bool
+proc_net_unix_has_listener(const char *proc_net_unix, const char *socket_path)
+{
+   if (!proc_net_unix || !path_is_safe_absolute(socket_path))
+      return false;
+
+   FILE *file = fopen(proc_net_unix, "re");
+   if (!file)
+      return false;
+
+   const size_t want_len = strlen(socket_path);
+   bool found = false;
+   char *line = NULL;
+   size_t capacity = 0;
+   ssize_t nread;
+   while ((nread = getline(&line, &capacity, file)) >= 0) {
+      if (memchr(line, '\0', (size_t)nread) != NULL)
+         continue;
+
+      /* Linux net/unix/af_unix.c unix_seq_show():
+       *   Num: RefCount Protocol Flags Type St Inode [Path]
+       * Listening SOCK_STREAM sockets carry __SO_ACCEPTCON (0x00010000) in
+       * Flags, Protocol == 00000000, Type == 0001 (SOCK_STREAM), and
+       * St == 01 (SS_UNCONNECTED). */
+      char *p = line;
+      while (*p == ' ' || *p == '\t')
+         p++;
+      char *colon = strchr(p, ':');
+      if (!colon || colon == p)
+         continue;
+      bool valid_num = true;
+      for (const char *h = p; h < colon; h++) {
+         const char c = *h;
+         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+               (c >= 'A' && c <= 'F'))) {
+            valid_num = false;
+            break;
+         }
+      }
+      if (!valid_num)
+         continue;
+      p = colon + 1;
+
+      unsigned long refcount, protocol, flags, type, state;
+      unsigned long long inode;
+      int consumed = 0;
+      if (sscanf(p, " %lx %lx %lx %lx %lx %llu%n",
+                 &refcount, &protocol, &flags, &type, &state,
+                 &inode, &consumed) != 6)
+         continue;
+
+      if (consumed <= 0 || protocol != 0ul ||
+          !(flags & 0x00010000ul) || type != 1ul || state != 1ul)
+         continue;
+
+      p += consumed;
+      if (*p != ' ')
+         continue;
+      p++;
+
+      size_t path_len = (size_t)nread - (size_t)(p - line);
+      if (path_len > 0 && p[path_len - 1] == '\n')
+         path_len--;
+      if (path_len == want_len && memcmp(p, socket_path, want_len) == 0) {
+         found = true;
+         break;
+      }
+   }
+
+   free(line);
+   fclose(file);
+   return found;
+}
+#endif
+
+bool
+hk_dynamic_swap_daemon_active(const char *socket_path,
+                              const char *proc_net_unix)
+{
+#ifdef __linux__
+   if (!path_is_safe_absolute(socket_path))
+      return false;
+
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   const size_t len = strlen(socket_path);
+   if (len == 0 || len >= sizeof(addr.sun_path))
+      return false;
+   memcpy(addr.sun_path, socket_path, len + 1);
+
+   const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+   if (fd >= 0) {
+      int ret;
+      do {
+         ret = connect(fd, (const struct sockaddr *)&addr, sizeof(addr));
+      } while (ret < 0 && errno == EINTR);
+      const int err = ret == 0 ? 0 : errno;
+      close(fd);
+
+      if (ret == 0 || err == EINPROGRESS || err == EAGAIN)
+         return true;
+
+      /* The socket path is reachable in this mount namespace and the kernel
+       * confirmed nobody is listening on it (stale socket or non-socket). */
+      if (err == ECONNREFUSED || err == ENOTSOCK || err == EPROTOTYPE)
+         return false;
+
+      /* Fall back to /proc/net/unix only when the runtime path is hidden or
+       * blocked by a mount/MAC sandbox. */
+      if (err != ENOENT && err != ENOTDIR && err != EACCES && err != EPERM)
+         return false;
+   }
+
+   return proc_net_unix_has_listener(proc_net_unix, socket_path);
+#else
+   (void)socket_path;
+   (void)proc_net_unix;
    return false;
 #endif
 }
@@ -415,13 +568,53 @@ two_thirds_u64(uint64_t x)
    return (x / 3) * 2 + ((x % 3) * 2) / 3;
 }
 
+/* Compute floor(a * b / d) without 64-bit overflow for 0 <= b <= d, d > 0. */
+static uint64_t
+mul_div_u64(uint64_t a, uint64_t b, uint64_t d)
+{
+#ifdef __SIZEOF_INT128__
+   return (uint64_t)(((__uint128_t)a * b) / d);
+#else
+   const uint64_t q = a / d;
+   const uint64_t r = a % d;
+   uint64_t res = q * b;
+
+   uint64_t rem = 0;
+   uint64_t frac = 0;
+   for (int bit = 63; bit >= 0; bit--) {
+      frac <<= 1;
+      if (rem >= d - rem) {
+         rem -= (d - rem);
+         frac += 1;
+      } else {
+         rem <<= 1;
+      }
+      if ((b >> bit) & 1u) {
+         if (rem >= d - r) {
+            rem -= (d - r);
+            frac += 1;
+         } else {
+            rem += r;
+         }
+      }
+   }
+   return res + frac;
+#endif
+}
+
 uint64_t
-hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
-                              uint64_t total_ram)
+hk_effective_available_memory(uint64_t avail_ram, uint64_t free_ram,
+                              uint64_t swap_free, uint64_t total_ram)
 {
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
-   const uint64_t floor = reserve / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   if (swap_free == 0 || avail_ram < floor)
+   const uint64_t full_floor = reserve / HK_MEMORY_PHYSICAL_FLOOR_DIV;
+   const uint64_t hard_floor = reserve / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
+
+   /* When pinned shmem BOs leave little reclaimable memory, subtracting
+    * kernel reserves can drive MemAvailable to zero despite free pages.
+    * Use MemFree only for the taper so we never budget those reserves. */
+   const uint64_t phys_floor_ram = MAX2(avail_ram, free_ram);
+   if (swap_free == 0 || phys_floor_ram <= hard_floor)
       return avail_ram;
 
    uint64_t swap_credit = two_thirds_u64(swap_free);
@@ -433,19 +626,30 @@ hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
          swap_credit = max_credit;
    }
 
+   if (phys_floor_ram < full_floor) {
+      /* Withhold (rem / span)^2 of the credit. Two mul_div_u64() steps
+       * keep the taper monotonic without overflowing. */
+      const uint64_t span = full_floor - hard_floor;
+      const uint64_t rem = full_floor - phys_floor_ram;
+      const uint64_t withheld =
+         mul_div_u64(mul_div_u64(swap_credit, rem, span), rem, span);
+      swap_credit -= withheld;
+   }
+
    return avail_ram > UINT64_MAX - swap_credit ? UINT64_MAX
                                                : avail_ram + swap_credit;
 }
 
 bool
 hk_system_memory_budget_allows(uint64_t alloc_size, uint64_t avail_ram,
-                               uint64_t swap_free, uint64_t total_ram)
+                               uint64_t free_ram, uint64_t swap_free,
+                               uint64_t total_ram)
 {
    if (alloc_size < HK_MEMORY_CHECK_MIN)
       return true;
 
    const uint64_t reserve = hk_memory_reserve_for_total(total_ram);
    const uint64_t effective =
-      hk_effective_available_memory(avail_ram, swap_free, total_ram);
+      hk_effective_available_memory(avail_ram, free_ram, swap_free, total_ram);
    return effective >= reserve && alloc_size <= effective - reserve;
 }

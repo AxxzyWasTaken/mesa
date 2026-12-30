@@ -1673,7 +1673,7 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
 
    if (gfx_pipeline != NULL) {
       cmd_buffer->pipeline_shader_stages |= vk_stages;
-      bool skip_dyn_copy = false;
+      bool dyn_handled = false;
       if (prev_pipeline != NULL &&
           ops->cmd_set_dynamic_graphics_state ==
              vk_cmd_set_dynamic_graphics_state) {
@@ -1681,17 +1681,55 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
             prev_pipeline, struct vk_graphics_pipeline, base);
          if (prev->dynamic_state_id != 0 &&
              prev->dynamic_state_id == gfx_pipeline->dynamic_state_id) {
-            skip_dyn_copy = !vk_graphics_pipeline_static_state_changed(
+            dyn_handled = !vk_graphics_pipeline_static_state_changed(
                cmd_buffer, gfx_pipeline);
          } else if (unlikely(prev->dynamic_hash ==
                              gfx_pipeline->dynamic_hash) &&
                     !vk_graphics_pipeline_static_state_changed(
                        cmd_buffer, gfx_pipeline) &&
                     vk_graphics_pipeline_dynamic_equal(prev, gfx_pipeline)) {
-            skip_dyn_copy = true;
+            dyn_handled = true;
+         } else if (prev->dynamic_state_id != 0 &&
+                    gfx_pipeline->dynamic_state_id != 0 &&
+                    memcmp(prev->dynamic_set, gfx_pipeline->dynamic_set,
+                           sizeof(prev->dynamic_set)) == 0 &&
+                    (!BITSET_TEST(cmd_buffer->dynamic_graphics_state.set,
+                                  MESA_VK_DYNAMIC_CB_BLEND_ADVANCED) ||
+                     BITSET_TEST(gfx_pipeline->dynamic_set,
+                                 MESA_VK_DYNAMIC_CB_BLEND_ADVANCED)) &&
+                    !vk_graphics_pipeline_static_state_changed(
+                       cmd_buffer, gfx_pipeline)) {
+            const uint64_t prev_id = prev->dynamic_state_id;
+            const uint64_t next_id = gfx_pipeline->dynamic_state_id;
+            const uint8_t count = cmd_buffer->dyn_state_transition_count;
+            for (uint8_t i = 0; i < count; ++i) {
+               if (cmd_buffer->dyn_state_transitions[i].prev_id == prev_id &&
+                   cmd_buffer->dyn_state_transitions[i].next_id == next_id) {
+                  vk_dynamic_graphics_state_copy_masked(
+                     &cmd_buffer->dynamic_graphics_state,
+                     &gfx_pipeline->linked.dynamic,
+                     cmd_buffer->dyn_state_transitions[i].diff);
+                  dyn_handled = true;
+                  break;
+               }
+            }
+            if (!dyn_handled) {
+               const uint8_t slot =
+                  count < VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE
+                     ? cmd_buffer->dyn_state_transition_count++
+                     : (cmd_buffer->dyn_state_transition_next++ %
+                        VK_CMD_DYN_STATE_TRANSITION_CACHE_SIZE);
+               cmd_buffer->dyn_state_transitions[slot].prev_id = prev_id;
+               cmd_buffer->dyn_state_transitions[slot].next_id = next_id;
+               vk_dynamic_graphics_state_copy_record_diff(
+                  &cmd_buffer->dynamic_graphics_state,
+                  &gfx_pipeline->linked.dynamic,
+                  cmd_buffer->dyn_state_transitions[slot].diff);
+               dyn_handled = true;
+            }
          }
       }
-      if (!skip_dyn_copy) {
+      if (!dyn_handled) {
          ops->cmd_set_dynamic_graphics_state(cmd_buffer,
                                              &gfx_pipeline->linked.dynamic);
       }

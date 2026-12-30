@@ -126,6 +126,25 @@
 #define HK_NIR_TB_IMG_DIMS_RECORDED 2
 #define HK_NIR_TB_READS_DIM_SHIFT   3 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
 #define HK_NIR_TB_WRITES_DIM_SHIFT  6 /* 3 bits: HK_IMG_DIM_{1D,2D,3D} */
+#define HK_NIR_TB_IMG_SETS_RECORDED 9
+#define HK_NIR_TB_IMG_READ_SET_SHIFT  10 /* HK_MAX_SETS (<= 16) bits */
+#define HK_NIR_TB_IMG_WRITE_SET_SHIFT 26 /* HK_MAX_SETS (<= 16) bits */
+#define HK_NIR_TB_BUF_SETS_RECORDED     42
+#define HK_NIR_TB_UBO_SETS_SHIFT        43 /* HK_MAX_SETS (16) bits: 43..58 */
+#define HK_NIR_TB_SSBO_READ_SETS_SHIFT  59 /* HK_MAX_SETS (16) bits: 59..74 */
+#define HK_NIR_TB_SSBO_WRITE_SETS_SHIFT 75 /* HK_MAX_SETS (16) bits: 75..90 */
+#define HK_NIR_TB_SSBO_READ_B0_RECORDED  91
+#define HK_NIR_TB_SSBO_WRITE_B0_RECORDED 92
+static_assert(HK_NIR_TB_SSBO_WRITE_B0_RECORDED < 128,
+              "nir->info.texture_buffers bitset overflow");
+
+/* Bit layout in nir->info.textures_used_by_txf preserved across texture
+ * lowering and NIR serialization (unused by SPIR-V/Aurora and left untouched
+ * by nir_shader_gather_info()). */
+#define HK_NIR_TXF_SSBO_READ_B0_SHIFT  0  /* 64 bits: set-0 bindings 0..63 */
+#define HK_NIR_TXF_SSBO_WRITE_B0_SHIFT 64 /* 64 bits: set-0 bindings 0..63 */
+static_assert(HK_NIR_TXF_SSBO_WRITE_B0_SHIFT + 64 <= 128,
+              "nir->info.textures_used_by_txf bitset overflow");
 #include "aurora/lib/agx_uvs.h"
 #include "compiler/spirv/nir_spirv.h"
 
@@ -198,6 +217,12 @@ struct hk_fs_key {
     * enabled, so the main part can apply it (agx_fs_epilog_key::a2c_in_main).
     */
    bool static_a2c : 1;
+
+   /** G17P: static pipeline state proves every raster sample is enabled in
+    * pSampleMask, so the API sample mask is never deferred to the epilog and
+    * helper-invocation guards need not read draw.api_sample_mask.
+    */
+   bool static_full_sample_mask : 1;
 
    /** The bound depth/stencil feedback loop is only known at draw time, so
     * keep the NIR to compile the zs_self_dep twin (hk_fbl_twin()).
@@ -447,6 +472,8 @@ hk_has_scratch_sized_array(nir_shader *nir)
 {
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_function_temp_variable(var, impl) {
+         if (glsl_type_contains_cmat(var->type))
+            continue;
          unsigned size, align;
          glsl_get_natural_size_align_bytes(var->type, &size, &align);
          if (size > AGX_SCRATCH_ARRAY_THRESHOLD_B)
@@ -765,14 +792,20 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
 {
    /* Matrices of flexible dimensions become 16x16 pieces, then tensor loads
     * and stores are lowered: they inline the decode functions they call,
-    * which the rest of the lowering must then see. On M5 (AGX3C), the pieces
-    * of a matrix may pair K 64 deep, which the tensor loads then take; G18G
-    * (AGX3D) uses the four-8x8-tile layout_16_tiled without K pairing. */
-   const enum agx_chip cmat_chip =
-      ((struct hk_physical_device *)vk_pdev)->dev.chip;
+    * which the rest of the lowering must then see. On M5 (AGX3C) and G18G
+    * (AGX3D with DRM_ASAHI_FEATURE_COMPUTE_MATRIX), hardware 16x16 GEMM lets
+    * matrix pieces pair K 64 deep; without GEMM16, G18G falls back to the
+    * four-8x8-tile layout_16_tiled without K pairing. */
+   const struct hk_physical_device *cmat_pdev =
+      (const struct hk_physical_device *)vk_pdev;
+   const enum agx_chip cmat_chip = cmat_pdev->dev.chip;
    if (agx_chip_g17_m5(cmat_chip) || agx_chip_is_agx3d(cmat_chip)) {
-      const bool cmat_tiled16 =
-         agx_chip_isa_encoding(cmat_chip) != AGX_ISA_ENCODING_AGX3C;
+      const enum agx_isa_encoding cmat_enc = agx_chip_isa_encoding(cmat_chip);
+      const bool cmat_gemm16 =
+         cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+         (cmat_enc == AGX_ISA_ENCODING_AGX3D &&
+          (cmat_pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
+      const bool cmat_tiled16 = !cmat_gemm16;
       unsigned wg_sg_m = 1, wg_sg_n = 1;
       bool split = false, pairing = false;
       NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n,
@@ -914,10 +947,13 @@ hk_preprocess_nir_internal_ex(struct vk_physical_device *vk_pdev,
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
       } else if ((nir->info.stage == MESA_SHADER_VERTEX ||
+                  nir->info.stage == MESA_SHADER_MESH ||
                   nir->info.stage == MESA_SHADER_FRAGMENT) &&
                  hk_has_scratch_sized_array(nir)) {
-         /* Vertex and fragment arrays within the scratch threshold keep their
-          * csel ladders, so leave shaders without a larger array untouched.
+         /* Vertex, mesh and fragment arrays within the scratch threshold keep
+          * their csel ladders, so leave shaders without a larger array
+          * untouched. A mesh shader's read-only table left in scratch can
+          * alone exceed the 4 KiB G17P graphics scratch frame.
           * nir_opt_large_constants cannot lower a whole-array copy_deref. */
          NIR_PASS(_, nir, nir_lower_var_copies);
          NIR_PASS(_, nir, nir_opt_large_constants, NULL,
@@ -1119,6 +1155,18 @@ hk_populate_fs_key(struct hk_fs_key *key,
          state->rs->provoking_vertex ==
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)))
       key->static_non_first_fan = true;
+
+   if (agx_chip_native_agx3(chip) && state->ms != NULL &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_MASK)) {
+      const unsigned mask_samples =
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES)
+            ? 4u
+            : state->ms->rasterization_samples;
+      if (mask_samples > 1 &&
+          (state->ms->sample_mask & BITFIELD_MASK(mask_samples)) ==
+             BITFIELD_MASK(mask_samples))
+         key->static_full_sample_mask = true;
+   }
 
    if (agx_chip_native_agx3(chip) && state->ms != NULL &&
        !BITSET_TEST(state->dynamic,
@@ -7027,13 +7075,19 @@ g16_match_break_if(nir_if *nif, struct g16_ub_ctx *ctx, bool bottom_tested,
 {
    nir_block *tb = nir_if_first_then_block(nif);
    nir_block *eb = nir_if_first_else_block(nif);
-   if (tb != nir_if_last_then_block(nif) || eb != nir_if_last_else_block(nif))
-      return false;
+   const bool then_is_break =
+      tb == nir_if_last_then_block(nif) && g16_block_is_single_break(tb);
+   const bool else_is_break =
+      eb == nir_if_last_else_block(nif) && g16_block_is_single_break(eb);
+   const bool then_is_empty =
+      tb == nir_if_last_then_block(nif) && g16_block_is_empty(tb);
+   const bool else_is_empty =
+      eb == nir_if_last_else_block(nif) && g16_block_is_empty(eb);
 
    bool break_on_true = false;
-   if (g16_block_is_single_break(tb) && g16_block_is_empty(eb))
+   if (then_is_break && (else_is_empty || !bottom_tested))
       break_on_true = true;
-   else if (g16_block_is_empty(tb) && g16_block_is_single_break(eb))
+   else if (else_is_break && (then_is_empty || !bottom_tested))
       break_on_true = false;
    else
       return false;
@@ -7472,7 +7526,8 @@ g16_build_ub64(nir_builder *b, nir_scalar s, struct g16_ub_ctx *ctx,
 
 static nir_def *
 g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
-                        struct set *loop_blocks, unsigned depth)
+                        struct set *loop_blocks, unsigned elem_bytes,
+                        unsigned depth)
 {
    /* g16_build_ub64() short-circuits workgroup-uniform expressions to their
     * 32-bit wrapped value without proving inner imul/amul/uadd_sat terms do
@@ -7485,15 +7540,22 @@ g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
       nir_scalar s1 = nir_scalar_chase_alu_src(off, 1);
       if (nir_scalar_is_const(s1)) {
          return nir_iadd_imm(
-            b, g16_emit_unbounded_addr(b, base, s0, loop_blocks, depth - 1),
+            b, g16_emit_unbounded_addr(b, base, s0, loop_blocks, elem_bytes,
+                                       depth - 1),
             nir_scalar_as_uint(s1));
       }
       if (nir_scalar_is_const(s0)) {
          return nir_iadd_imm(
-            b, g16_emit_unbounded_addr(b, base, s1, loop_blocks, depth - 1),
+            b, g16_emit_unbounded_addr(b, base, s1, loop_blocks, elem_bytes,
+                                       depth - 1),
             nir_scalar_as_uint(s0));
       }
    }
+   /* Only widen stride into a 64-bit shift when AGX device_load can fold the
+    * entire shift (max_shift = log2(elem_bytes) + 2, so stride <= 4*elem_bytes).
+    * Larger strides (e.g. 16B for f16mat2x4) cannot fold into device_load and
+    * would instead force a 64-bit carry and block 128-bit load vectorization. */
+   const uint64_t max_hw_stride = (uint64_t)elem_bytes * 4u;
    if (is_op(off, nir_op_amul) || is_op(off, nir_op_imul)) {
       nir_scalar s0 = nir_scalar_chase_alu_src(off, 0);
       nir_scalar s1 = nir_scalar_chase_alu_src(off, 1);
@@ -7510,7 +7572,7 @@ g16_emit_unbounded_addr(nir_builder *b, nir_def *base, nir_scalar off,
       }
       if (found) {
          uint64_t stride = nir_scalar_as_uint(c);
-         if (stride >= 2 && stride <= 16 &&
+         if (stride >= 2 && stride <= max_hw_stride &&
              util_is_power_of_two_nonzero(stride)) {
             nir_def *idx_val = nir_mov_scalar(b, idx);
             return nir_iadd(b, base,
@@ -7710,9 +7772,48 @@ g16_remap_def(struct hash_table *remap, nir_def *def)
    return he ? (nir_def *)he->data : def;
 }
 
+static void
+g16_insert_loop_escape_phis(nir_shader *nir, nir_if *nif,
+                            const struct set *loop_blocks,
+                            const struct util_dynarray *escaping,
+                            struct hash_table *remap)
+{
+   if (!escaping || util_dynarray_num_elements(escaping, nir_def *) == 0)
+      return;
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_block *then_last = nir_if_last_then_block(nif);
+   nir_block *else_last = nir_if_last_else_block(nif);
+   util_dynarray_foreach(escaping, nir_def *, def_ptr) {
+      nir_def *orig = *def_ptr;
+      struct hash_entry *he = _mesa_hash_table_search(remap, orig);
+      assert(he != NULL);
+      nir_def *cloned = he->data;
+      nir_phi_instr *phi = nir_phi_instr_create(nir);
+      nir_def_init(&phi->instr, &phi->def, orig->num_components,
+                   orig->bit_size);
+      nir_phi_instr_add_src(phi, then_last, cloned);
+      nir_phi_instr_add_src(phi, else_last, orig);
+      nir_instr_insert_before_block(merge, &phi->instr);
+
+      nir_foreach_use_including_if_safe(use, orig) {
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use) == &phi->instr)
+            continue;
+         nir_block *use_block = nir_src_is_if(use)
+            ? nir_cf_node_as_block(
+                 nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
+            : nir_src_use_instr(use)->block;
+         if (!_mesa_set_search(loop_blocks, use_block))
+            nir_src_rewrite(use, &phi->def);
+      }
+   }
+}
+
 static bool
 g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
-                             nir_loop *loop, const struct set *loop_blocks)
+                             nir_loop *loop, const struct set *loop_blocks,
+                             const struct util_dynarray *escaping)
 {
    if (nir->info.workgroup_size_variable ||
        nir->info.workgroup_size[0] == 0 ||
@@ -8139,7 +8240,7 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                                           &k_a, &k_b, &stride_u, &sh))
                continue;
 
-            /* Find block-shift B (4 <= B <= 10, B + sh <= 12) from a
+            /* Find block-shift B (2 <= B <= 10, 5 <= B + sh <= 12) from a
              * ushr(idx, B) user paired with at least one low-bit (< B) user. */
             uint8_t best_B = 0;
             nir_foreach_use(use, &alu->def) {
@@ -8156,7 +8257,7 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
                if (!nir_scalar_is_const(b_s))
                   continue;
                uint32_t bv = (uint32_t)nir_scalar_as_uint(b_s);
-               if (bv < 4 || bv > 10 || bv + sh > 12)
+               if (bv < 2 || bv > 10 || bv + sh < 5 || bv + sh > 12)
                   continue;
                if (bv > best_B)
                   best_B = (uint8_t)bv;
@@ -8340,6 +8441,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
    nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
    nir_pop_if(&b, nif);
 
+   g16_insert_loop_escape_phis(nir, nif, loop_blocks, escaping, remap);
+
    /* Rewrite aligned-stride index users inside the cloned fast loop only.
     * Place workgroup-uniform stride multiples (s_blk, delta * s_blk * C)
     * BEFORE the if so agx_nir_opt_preamble hoists them into u-regs (0 GPRs). */
@@ -8513,7 +8616,8 @@ g16_try_version_bounded_loop(nir_shader *nir, nir_function_impl *impl,
 
       nir_def *addr = g16_emit_unbounded_addr(
          &lb, cintr->src[0].ssa,
-         nir_scalar_resolved(cintr->src[1].ssa, 0), cloned_loop_blocks, 4);
+         nir_scalar_resolved(cintr->src[1].ssa, 0), cloned_loop_blocks,
+         cintr->def.bit_size / 8, 4);
       nir_def *val = g16_emit_global_load(
          &lb, is_const, cintr->def.num_components, cintr->def.bit_size, addr,
          nir_intrinsic_align_mul(cintr), nir_intrinsic_align_offset(cintr),
@@ -8633,6 +8737,8 @@ g16_version_aligned_robust_loops(
       struct set *loop_blocks = _mesa_pointer_set_create(NULL);
       unsigned instr_count = 0;
       bool has_nonlocal_jump = false;
+      bool has_cmat_muladd = false;
+      bool has_sub16_bounded_load = false;
       nir_foreach_block_in_cf_node(block, &loop->cf_node) {
          _mesa_set_add(loop_blocks, block);
          nir_foreach_instr(instr, block) {
@@ -8641,6 +8747,18 @@ g16_version_aligned_robust_loops(
                nir_jump_type jt = nir_instr_as_jump(instr)->type;
                if (jt == nir_jump_return || jt == nir_jump_halt)
                   has_nonlocal_jump = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_cmat_muladd ||
+                   intr->intrinsic == nir_intrinsic_cmat_muladd_agx) {
+                  has_cmat_muladd = true;
+               } else if ((intr->intrinsic ==
+                              nir_intrinsic_load_global_bounded ||
+                           intr->intrinsic ==
+                              nir_intrinsic_load_global_constant_bounded) &&
+                          intr->num_components * (intr->def.bit_size / 8) < 16) {
+                  has_sub16_bounded_load = true;
+               }
             }
          }
       }
@@ -8675,13 +8793,17 @@ g16_version_aligned_robust_loops(
       const bool has_escaping =
          util_dynarray_num_elements(&escaping, nir_def *) > 0;
 
-      /* On soft-fault targets, also version large compute loops (> 450 instrs,
-       * such as unrolled quantized matmul kernels) to drop per-load
-       * storage_result_select bounds checks and free GPRs in the hot loop,
-       * while leaving small loops on the fast-path alignment/soft-fault path. */
-      if ((!soft_fault || instr_count > 450) && !has_escaping &&
+      /* On soft-fault targets, version larger compute loops (>= 400 instrs,
+       * such as quantized cooperative-matrix matmul K-loops) and smaller
+       * cooperative-matrix loops with sub-16-byte bounded loads (e.g. f16/q4_0
+       * mul_mm) to drop per-load robustness bounds checks, factor aligned row
+       * strides, and unlock 128-bit load vectorization, while leaving small
+       * non-vectorizable loops on the fast-path alignment/soft-fault path. */
+      if ((!soft_fault || instr_count >= 400 ||
+           (has_cmat_muladd && has_sub16_bounded_load)) &&
           nir->info.stage == MESA_SHADER_COMPUTE &&
-          g16_try_version_bounded_loop(nir, impl, loop, loop_blocks)) {
+          g16_try_version_bounded_loop(nir, impl, loop, loop_blocks,
+                                       &escaping)) {
          analysed = false;
          for (nir_cf_node *p = loop->cf_node.parent; p; p = p->parent) {
             if (p->type == nir_cf_node_loop)
@@ -8852,36 +8974,8 @@ g16_version_aligned_robust_loops(
       nir_cf_reinsert(&loop_cf, nir_after_cf_list(&nif->else_list));
       nir_pop_if(&b, nif);
 
-      if (has_escaping) {
-         nir_block *merge =
-            nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
-         nir_block *then_last = nir_if_last_then_block(nif);
-         nir_block *else_last = nir_if_last_else_block(nif);
-         util_dynarray_foreach(&escaping, nir_def *, def_ptr) {
-            nir_def *orig = *def_ptr;
-            struct hash_entry *he = _mesa_hash_table_search(remap, orig);
-            assert(he != NULL);
-            nir_def *cloned = he->data;
-            nir_phi_instr *phi = nir_phi_instr_create(nir);
-            nir_def_init(&phi->instr, &phi->def, orig->num_components,
-                         orig->bit_size);
-            nir_phi_instr_add_src(phi, then_last, cloned);
-            nir_phi_instr_add_src(phi, else_last, orig);
-            nir_instr_insert_before_block(merge, &phi->instr);
-
-            nir_foreach_use_including_if_safe(use, orig) {
-               if (!nir_src_is_if(use) &&
-                   nir_src_use_instr(use) == &phi->instr)
-                  continue;
-               nir_block *use_block = nir_src_is_if(use)
-                  ? nir_cf_node_as_block(
-                       nir_cf_node_prev(&nir_src_use_if(use)->cf_node))
-                  : nir_src_use_instr(use)->block;
-               if (!_mesa_set_search(loop_blocks, use_block))
-                  nir_src_rewrite(use, &phi->def);
-            }
-         }
-      }
+      if (has_escaping)
+         g16_insert_loop_escape_phis(nir, nif, loop_blocks, &escaping, remap);
 
       /* Restrict fast-loop rewriting to the exact loads analyzed before
        * cloning so re-extraction cannot admit an unguarded offset. */
@@ -13435,6 +13529,8 @@ static bool
 lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
 {
    const struct hk_physical_device *pdev = data;
+   if (tex->backend_flags & HK_TEXTURE_FLAG_NO_SCALED)
+      return false;
    /* No scaled format is sampleable on this device, so no valid application
     * descriptor carries a nonzero kind and the conversion below is dead code
     * that every float sample would otherwise pay for (about 50 ALU
@@ -13552,6 +13648,90 @@ lower_scaled_sample(nir_builder *b, nir_tex_instr *tex, void *data)
    nir_def *result = nir_bcsel(b, nir_ine_imm(b, kind, 0), converted, value);
    nir_def_rewrite_uses_after(value, result);
    return true;
+}
+
+static bool
+clear_no_scaled_flag_tex(UNUSED nir_builder *b, nir_tex_instr *tex,
+                         UNUSED void *data)
+{
+   if (!(tex->backend_flags & HK_TEXTURE_FLAG_NO_SCALED))
+      return false;
+
+   tex->backend_flags &= ~HK_TEXTURE_FLAG_NO_SCALED;
+   return true;
+}
+
+/* Lower a dynamic inner index into a compact per-vertex/per-primitive mesh
+ * output array (e.g. gl_MeshVerticesEXT[v].gl_ClipDistance[k]) to a small
+ * binary if-else tree on the inner compact index while keeping the outer
+ * vertex/primitive index indirect. Native mesh lowering requires a constant
+ * varying slot/component offset, whereas the outer vertex/primitive index is
+ * already handled natively as an indirect output. */
+static nir_def *
+hk_emit_mesh_compact_inner_tree(nir_builder *b, nir_intrinsic_instr *intr,
+                                nir_deref_instr *outer, nir_def *idx,
+                                unsigned start, unsigned end)
+{
+   if (end - start == 1) {
+      nir_deref_instr *elem = nir_build_deref_array_imm(b, outer, start);
+      if (intr->intrinsic == nir_intrinsic_store_deref) {
+         nir_store_deref_with_access(b, elem, intr->src[1].ssa,
+                                     nir_intrinsic_write_mask(intr),
+                                     nir_intrinsic_access(intr));
+         return NULL;
+      }
+      return nir_load_deref_with_access(b, elem, nir_intrinsic_access(intr));
+   }
+
+   unsigned mid = start + (end - start) / 2;
+   nir_if *nif = nir_push_if(b, nir_ilt_imm(b, idx, mid));
+   nir_def *lo =
+      hk_emit_mesh_compact_inner_tree(b, intr, outer, idx, start, mid);
+   nir_push_else(b, nif);
+   nir_def *hi =
+      hk_emit_mesh_compact_inner_tree(b, intr, outer, idx, mid, end);
+   nir_pop_if(b, nif);
+   return intr->intrinsic == nir_intrinsic_load_deref
+             ? nir_if_phi(b, lo, hi)
+             : NULL;
+}
+
+static bool
+hk_lower_mesh_indirect_compact_output_inner(nir_builder *b,
+                                            nir_intrinsic_instr *intr,
+                                            void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+
+   bool handled = false;
+   if (path.path[0] && path.path[0]->deref_type == nir_deref_type_var &&
+       path.path[0]->var->data.compact && path.path[1] &&
+       path.path[1]->deref_type == nir_deref_type_array && path.path[2] &&
+       path.path[2]->deref_type == nir_deref_type_array && !path.path[3] &&
+       !nir_src_is_const(path.path[2]->arr.index)) {
+      unsigned len = glsl_get_length(path.path[1]->type);
+      if (len > 0) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def *res = hk_emit_mesh_compact_inner_tree(
+            b, intr, path.path[1], path.path[2]->arr.index.ssa, 0, len);
+         if (res)
+            nir_def_rewrite_uses(&intr->def, res);
+         nir_instr_remove(&intr->instr);
+         handled = true;
+      }
+   }
+
+   nir_deref_path_finish(&path);
+   return handled;
 }
 
 /* An absent ViewportIndex or Layer reads as zero. The draw root already
@@ -15130,17 +15310,105 @@ hk_nir_opt_dead_tex_fences(nir_shader *nir, const struct hk_device *dev)
    return progress;
 }
 
+struct hk_nir_buf_sets {
+   uint16_t ubo_sets;
+   uint16_t ssbo_read_sets;
+   uint16_t ssbo_write_sets;
+   uint64_t ssbo_read_set0_bindings;
+   uint64_t ssbo_write_set0_bindings;
+};
+
+static struct hk_nir_buf_sets hk_shader_buf_sets_masks(const nir_shader *nir);
+
+struct hk_nir_image_access {
+   uint16_t read_sets, write_sets;
+   uint8_t read_dims, write_dims;
+   bool reads_texel_buffers, writes_texel_buffers;
+   bool writes_images, reads_storage;
+};
+
+static struct hk_nir_image_access hk_shader_image_access(const nir_shader *nir);
+
 static void
 hk_nir_record_img_dims(nir_shader *nir)
 {
-   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED))
+   static_assert(HK_MAX_SETS <= 16,
+                 "HK_NIR_TB_IMG_*_SET_SHIFT assumes HK_MAX_SETS <= 16");
+   const bool need_sets =
+      !BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED);
+   const bool need_dims =
+      !BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED);
+   struct hk_nir_image_access img;
+   if (need_sets || need_dims)
+      img = hk_shader_image_access(nir);
+
+   if (need_sets) {
+      const uint16_t rsets = img.read_sets;
+      const uint16_t wsets = img.write_sets;
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (rsets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_IMG_READ_SET_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_READ_SET_SHIFT + s);
+         if (wsets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_IMG_WRITE_SET_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_IMG_WRITE_SET_SHIFT + s);
+      }
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED);
+   }
+   if (!BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_BUF_SETS_RECORDED)) {
+      const struct hk_nir_buf_sets buf = hk_shader_buf_sets_masks(nir);
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (buf.ubo_sets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_UBO_SETS_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_UBO_SETS_SHIFT + s);
+         if (buf.ssbo_read_sets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_SSBO_READ_SETS_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_SSBO_READ_SETS_SHIFT + s);
+         if (buf.ssbo_write_sets & BITFIELD_BIT(s))
+            BITSET_SET(nir->info.texture_buffers,
+                       HK_NIR_TB_SSBO_WRITE_SETS_SHIFT + s);
+         else
+            BITSET_CLEAR(nir->info.texture_buffers,
+                         HK_NIR_TB_SSBO_WRITE_SETS_SHIFT + s);
+      }
+      for (unsigned b = 0; b < 64; ++b) {
+         if (buf.ssbo_read_set0_bindings & BITFIELD64_BIT(b))
+            BITSET_SET(nir->info.textures_used_by_txf,
+                       HK_NIR_TXF_SSBO_READ_B0_SHIFT + b);
+         else
+            BITSET_CLEAR(nir->info.textures_used_by_txf,
+                         HK_NIR_TXF_SSBO_READ_B0_SHIFT + b);
+         if (buf.ssbo_write_set0_bindings & BITFIELD64_BIT(b))
+            BITSET_SET(nir->info.textures_used_by_txf,
+                       HK_NIR_TXF_SSBO_WRITE_B0_SHIFT + b);
+         else
+            BITSET_CLEAR(nir->info.textures_used_by_txf,
+                         HK_NIR_TXF_SSBO_WRITE_B0_SHIFT + b);
+      }
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_SSBO_READ_B0_RECORDED);
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_SSBO_WRITE_B0_RECORDED);
+      BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_BUF_SETS_RECORDED);
+   }
+   if (!need_dims)
       return;
-   if (hk_shader_reads_texel_buffers(nir))
+   if (img.reads_texel_buffers)
       BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF);
-   if (hk_shader_writes_texel_buffers(nir))
+   if (img.writes_texel_buffers)
       BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF);
-   const uint8_t rdims = hk_shader_reads_img_dims(nir);
-   const uint8_t wdims = hk_shader_writes_img_dims(nir);
+   const uint8_t rdims = img.read_dims;
+   const uint8_t wdims = img.write_dims;
    for (unsigned b = 0; b < 3; ++b) {
       if (rdims & BITFIELD_BIT(b))
          BITSET_SET(nir->info.texture_buffers, HK_NIR_TB_READS_DIM_SHIFT + b);
@@ -15225,6 +15493,8 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
                                            : nir_metadata_control_flow,
                hk_device_physical(dev));
    }
+   NIR_PASS(_, nir, nir_shader_tex_pass, clear_no_scaled_flag_tex,
+            nir_metadata_all, NULL);
 
    /* Record texel-buffer reads/writes and non-buffer VkImage dimension masks
     * before agx_nir_lower_texture* lowers GLSL_SAMPLER_DIM_BUF into 2D
@@ -15576,11 +15846,15 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
       else
          NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat_sw, robust_cmat_ssbo);
    } else if (agx_chip_cooperative_matrix_supported(dev->dev.chip)) {
+      const bool cmat_gemm16 =
+         cmat_enc == AGX_ISA_ENCODING_AGX3C ||
+         (cmat_enc == AGX_ISA_ENCODING_AGX3D &&
+          (dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX));
       NIR_PASS(cmat_lowered, nir, agx_nir_lower_cmat,
                cmat_enc == AGX_ISA_ENCODING_AGX3B ||
                cmat_enc == AGX_ISA_ENCODING_AGX3C ||
                cmat_enc == AGX_ISA_ENCODING_AGX3D, false,
-               cmat_enc == AGX_ISA_ENCODING_AGX3C, robust_cmat_ssbo);
+               cmat_gemm16, robust_cmat_ssbo);
    }
 
    /* A matrix load becomes per-element loads, and a shader that loads one
@@ -16120,14 +16394,22 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    /* Mesh outputs are per-vertex/per-primitive arrays, so a component
     * write such as gl_MeshVerticesEXT[i].gl_Position.y reaches here as an
     * array deref of a vector, which nir_lower_io would store to component
-    * 0. Turn those into masked vector accesses first. */
-   if (nir->info.stage == MESA_SHADER_MESH)
+    * 0. Turn those into masked vector accesses first. Also lower any dynamic
+    * inner index into a compact per-vertex/per-primitive output array (such
+    * as gl_MeshVerticesEXT[v].gl_ClipDistance[k]) while keeping the outer
+    * vertex/primitive index indirect, since native mesh lowering requires a
+    * constant varying slot offset. */
+   if (nir->info.stage == MESA_SHADER_MESH) {
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_out, NULL,
                nir_lower_direct_array_deref_of_vec_load |
                nir_lower_indirect_array_deref_of_vec_load |
                nir_lower_direct_array_deref_of_vec_store |
                nir_lower_indirect_array_deref_of_vec_store);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               hk_lower_mesh_indirect_compact_output_inner,
+               nir_metadata_none, NULL);
+   }
    else if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_lower_array_deref_of_vec,
                nir_var_shader_in, NULL,
@@ -16249,11 +16531,11 @@ static struct agx_bo *
 hk_shader_code_upload(struct hk_device *dev, const void *data, size_t size,
                       uint32_t *offset)
 {
-   /* Real devices initialize code_heap.dedup_ht in hk_code_heap_init(). Unit
+   /* Real devices initialize code_heap.dedup in hk_code_heap_init(). Unit
     * tests that mock hk_device without calling hk_code_heap_init() wrap the
     * external hk_code_alloc() symbol directly, so fall back to it when the
     * dedup table is absent. */
-   if (likely(dev->code_heap.dedup_ht))
+   if (likely(dev->code_heap.dedup))
       return hk_code_upload(dev, data, size, offset);
 
    struct agx_bo *bo = hk_code_alloc(dev, size, offset);
@@ -16312,25 +16594,27 @@ hk_shader_upload_aux(struct hk_device *dev, struct hk_shader *shader,
    if (!aux_size || aux_size > UINT32_MAX)
       return false;
 
+   const uint8_t *bytes = binary;
+   const uint8_t *buf;
    uint8_t stack_buf[4096];
    uint8_t *heap_buf = NULL;
-   uint8_t *buf = stack_buf;
-   if (aux_size > sizeof(stack_buf)) {
-      heap_buf = calloc(1, aux_size);
-      if (!heap_buf)
-         return false;
-      buf = heap_buf;
+   if (!has_rodata) {
+      buf = bytes + shader->b.info.preamble_offset;
+   } else if (!has_preamble) {
+      buf = bytes + rodata->offset;
    } else {
-      memset(buf, 0, aux_size);
-   }
-
-   if (has_rodata) {
-      memcpy(buf, (const uint8_t *)binary + rodata->offset, rodata_bytes);
-   }
-   if (has_preamble) {
-      memcpy(buf + preamble_rel,
-             (const uint8_t *)binary + shader->b.info.preamble_offset,
+      uint8_t *packed = stack_buf;
+      if (aux_size > sizeof(stack_buf)) {
+         heap_buf = malloc(aux_size);
+         if (!heap_buf)
+            return false;
+         packed = heap_buf;
+      }
+      memcpy(packed, bytes + rodata->offset, rodata_bytes);
+      memset(packed + rodata_bytes, 0, preamble_rel - rodata_bytes);
+      memcpy(packed + preamble_rel, bytes + shader->b.info.preamble_offset,
              preamble_bytes);
+      buf = packed;
    }
 
    shader->bo = hk_shader_code_upload(dev, buf, aux_size, &shader->bo_offset);
@@ -16858,7 +17142,8 @@ hk_nir_constant_offset(nir_scalar s, unsigned depth, uint64_t *value)
  * read any byte. */
 static uint8_t
 hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
-                      uint64_t *push_reads, bool *cs_reads_group_count)
+                      uint64_t *push_reads, bool *cs_reads_group_count,
+                      bool *reads_uvs_index)
 {
    const uint8_t any = HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT |
                        HK_ROOT_READS_DYNAMIC_BUFFERS | HK_ROOT_READS_PUSH;
@@ -16866,6 +17151,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
        nir_src_use_instr(use)->type != nir_instr_type_alu) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16873,6 +17159,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
    if (add->op != nir_op_iadd) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16883,6 +17170,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
                                8, &offset)) {
       *push_reads = UINT64_MAX;
       *cs_reads_group_count = true;
+      *reads_uvs_index = true;
       return any;
    }
 
@@ -16901,6 +17189,10 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
    const uint64_t cs_gc_end =
       cs_gc_start +
       sizeof(((struct hk_root_descriptor_table *)0)->cs.group_count_addr);
+   const uint64_t uvs_idx_start = hk_root_descriptor_offset(draw.uvs_index);
+   const uint64_t uvs_idx_end =
+      uvs_idx_start +
+      sizeof(((struct hk_root_descriptor_table *)0)->draw.uvs_index);
 
    uint8_t reads = 0;
    nir_foreach_use_including_if(load_use, &add->def) {
@@ -16908,6 +17200,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
           nir_src_use_instr(load_use)->type != nir_instr_type_intrinsic) {
          *push_reads = UINT64_MAX;
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
          return any;
       }
 
@@ -16918,6 +17211,7 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
           load_use != &load->src[0]) {
          *push_reads = UINT64_MAX;
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
          return any;
       }
 
@@ -16925,9 +17219,13 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
          offset + load->def.num_components * load->def.bit_size / 8;
       if (offset < cs_gc_end && end > cs_gc_start)
          *cs_reads_group_count = true;
+      if (offset < uvs_idx_end && end > uvs_idx_start)
+         *reads_uvs_index = true;
       uint8_t span_reads = hk_root_reads_of(offset, end);
-      if (span_reads & HK_ROOT_READS_ADDRESS)
+      if (span_reads & HK_ROOT_READS_ADDRESS) {
          *cs_reads_group_count = true;
+         *reads_uvs_index = true;
+      }
       if (span_reads & HK_ROOT_READS_PUSH) {
          const uint64_t lo = MAX2(offset, push_start);
          const uint64_t hi = MIN2(end, push_end);
@@ -16957,13 +17255,15 @@ hk_nir_root_use_reads(nir_src *use, uint64_t *dynbuf_reads,
 /* hk_shader_info::agx3_root_reads, agx3_dynbuf_reads and agx3_push_read_dwords,
  * gathered where hk_nir_uses_root() is. */
 static uint8_t
-hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
-                  uint64_t *push_reads_out, bool *cs_reads_group_count_out)
+hk_nir_root_reads_ex(const nir_shader *nir, uint64_t *dynbuf_reads_out,
+                     uint64_t *push_reads_out, bool *cs_reads_group_count_out,
+                     bool *reads_uvs_index_out)
 {
    uint8_t reads = 0;
    uint64_t dynbuf_reads = 0;
    uint64_t push_reads = 0;
    bool cs_reads_group_count = false;
+   bool reads_uvs_index = false;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -16975,7 +17275,8 @@ hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
             nir_foreach_use_including_if(use,
                                          &nir_instr_as_intrinsic(instr)->def)
                reads |= hk_nir_root_use_reads(use, &dynbuf_reads, &push_reads,
-                                              &cs_reads_group_count);
+                                              &cs_reads_group_count,
+                                              &reads_uvs_index);
          }
       }
    }
@@ -16984,7 +17285,17 @@ hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
    *push_reads_out = push_reads;
    if (cs_reads_group_count_out)
       *cs_reads_group_count_out = cs_reads_group_count;
+   if (reads_uvs_index_out)
+      *reads_uvs_index_out = reads_uvs_index;
    return reads;
+}
+
+static uint8_t
+hk_nir_root_reads(const nir_shader *nir, uint64_t *dynbuf_reads_out,
+                  uint64_t *push_reads_out, bool *cs_reads_group_count_out)
+{
+   return hk_nir_root_reads_ex(nir, dynbuf_reads_out, push_reads_out,
+                               cs_reads_group_count_out, NULL);
 }
 
 /* The layer and viewport index each occupy a 16-bit half of the shared UVS
@@ -18091,9 +18402,18 @@ hk_nir_function_reads_external_memory(nir_function_impl *impl)
          case nir_intrinsic_rq_confirm_intersection:
          case nir_intrinsic_rq_load:
          case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_intersect_ray_agx:
+         case nir_intrinsic_continue_ray_gen1_agx:
+         case nir_intrinsic_continue_ray_agx:
          case nir_intrinsic_trace_ray:
          case nir_intrinsic_execute_callable:
             return true;
+
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_base_global_invocation_id:
+         case nir_intrinsic_load_global_invocation_index:
+         case nir_intrinsic_load_global_size:
+            break;
 
          default: {
             const char *name = nir_intrinsic_infos[intr->intrinsic].name;
@@ -18249,9 +18569,18 @@ hk_nir_function_reads_global_memory(nir_function_impl *impl)
          case nir_intrinsic_rq_confirm_intersection:
          case nir_intrinsic_rq_load:
          case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_intersect_ray_agx:
+         case nir_intrinsic_continue_ray_gen1_agx:
+         case nir_intrinsic_continue_ray_agx:
          case nir_intrinsic_trace_ray:
          case nir_intrinsic_execute_callable:
             return true;
+
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_base_global_invocation_id:
+         case nir_intrinsic_load_global_invocation_index:
+         case nir_intrinsic_load_global_size:
+            break;
 
          default: {
             const char *name = nir_intrinsic_infos[intr->intrinsic].name;
@@ -18278,6 +18607,471 @@ hk_shader_reads_global_memory(nir_shader *nir)
    if (!entry)
       return true;
    return hk_nir_function_reads_global_memory(entry);
+}
+
+static bool hk_nir_intrinsic_is_texel_buffer(const nir_intrinsic_instr *intr);
+
+static uint16_t
+hk_buf_src_descriptor_set_mask(nir_src src, unsigned depth)
+{
+   const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   if (!src.ssa || depth == 0)
+      return all_sets;
+
+   const nir_instr *parent = nir_def_instr(src.ssa);
+   switch (parent->type) {
+   case nir_instr_type_deref: {
+      const nir_deref_instr *d = nir_instr_as_deref(parent);
+      if (nir_deref_mode_may_be(d, nir_var_mem_global))
+         return all_sets;
+      switch (d->deref_type) {
+      case nir_deref_type_var: {
+         if (!d->var ||
+             !(d->var->data.mode & (nir_var_mem_ubo | nir_var_mem_ssbo)))
+            return all_sets;
+         const uint32_t set = d->var->data.descriptor_set;
+         return set < HK_MAX_SETS ? (uint16_t)BITFIELD_BIT(set) : all_sets;
+      }
+      case nir_deref_type_array:
+      case nir_deref_type_array_wildcard:
+      case nir_deref_type_struct:
+      case nir_deref_type_ptr_as_array:
+      case nir_deref_type_cast:
+         return hk_buf_src_descriptor_set_mask(d->parent, depth - 1);
+      default:
+         return all_sets;
+      }
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_vulkan_resource_index: {
+         const nir_descriptor_type dtype = nir_intrinsic_desc_type(intr);
+         if (dtype != nir_descriptor_type_uniform_buffer &&
+             dtype != nir_descriptor_type_storage_buffer)
+            return all_sets;
+         const uint32_t set = nir_intrinsic_desc_set(intr);
+         return set < HK_MAX_SETS ? (uint16_t)BITFIELD_BIT(set) : all_sets;
+      }
+      case nir_intrinsic_vulkan_resource_reindex:
+         return hk_buf_src_descriptor_set_mask(intr->src[0], depth - 1);
+      case nir_intrinsic_load_vulkan_descriptor: {
+         const nir_descriptor_type dtype = nir_intrinsic_desc_type(intr);
+         if (dtype != nir_descriptor_type_uniform_buffer &&
+             dtype != nir_descriptor_type_storage_buffer)
+            return all_sets;
+         return hk_buf_src_descriptor_set_mask(intr->src[0], depth - 1);
+      }
+      default:
+         return all_sets;
+      }
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op == nir_op_mov)
+         return hk_buf_src_descriptor_set_mask(alu->src[0].src, depth - 1);
+      if (alu->op == nir_op_bcsel) {
+         return hk_buf_src_descriptor_set_mask(alu->src[1].src, depth - 1) |
+                hk_buf_src_descriptor_set_mask(alu->src[2].src, depth - 1);
+      }
+      return all_sets;
+   }
+   default:
+      return all_sets;
+   }
+}
+
+static uint64_t
+hk_buf_src_set0_ssbo_binding_mask(nir_src src, unsigned depth)
+{
+   if (!src.ssa || depth == 0)
+      return UINT64_MAX;
+
+   const nir_instr *parent = nir_def_instr(src.ssa);
+   switch (parent->type) {
+   case nir_instr_type_deref: {
+      const nir_deref_instr *d = nir_instr_as_deref(parent);
+      if (nir_deref_mode_may_be(d, nir_var_mem_global))
+         return UINT64_MAX;
+      switch (d->deref_type) {
+      case nir_deref_type_var: {
+         if (!d->var || !(d->var->data.mode & nir_var_mem_ssbo))
+            return UINT64_MAX;
+         const uint32_t set = d->var->data.descriptor_set;
+         if (set >= HK_MAX_SETS)
+            return UINT64_MAX;
+         if (set != 0)
+            return 0;
+         const uint32_t binding = d->var->data.binding;
+         return binding < 64u ? BITFIELD64_BIT(binding) : UINT64_MAX;
+      }
+      case nir_deref_type_array:
+      case nir_deref_type_array_wildcard:
+      case nir_deref_type_struct:
+      case nir_deref_type_ptr_as_array:
+      case nir_deref_type_cast:
+         return hk_buf_src_set0_ssbo_binding_mask(d->parent, depth - 1);
+      default:
+         return UINT64_MAX;
+      }
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_vulkan_resource_index: {
+         const nir_descriptor_type dtype = nir_intrinsic_desc_type(intr);
+         if (dtype != nir_descriptor_type_storage_buffer)
+            return UINT64_MAX;
+         const uint32_t set = nir_intrinsic_desc_set(intr);
+         if (set >= HK_MAX_SETS)
+            return UINT64_MAX;
+         if (set != 0)
+            return 0;
+         const uint32_t binding = nir_intrinsic_binding(intr);
+         return binding < 64u ? BITFIELD64_BIT(binding) : UINT64_MAX;
+      }
+      case nir_intrinsic_vulkan_resource_reindex:
+         return hk_buf_src_set0_ssbo_binding_mask(intr->src[0], depth - 1);
+      case nir_intrinsic_load_vulkan_descriptor: {
+         const nir_descriptor_type dtype = nir_intrinsic_desc_type(intr);
+         if (dtype != nir_descriptor_type_storage_buffer)
+            return UINT64_MAX;
+         return hk_buf_src_set0_ssbo_binding_mask(intr->src[0], depth - 1);
+      }
+      default:
+         return UINT64_MAX;
+      }
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op == nir_op_mov)
+         return hk_buf_src_set0_ssbo_binding_mask(alu->src[0].src, depth - 1);
+      if (alu->op == nir_op_bcsel) {
+         return hk_buf_src_set0_ssbo_binding_mask(alu->src[1].src, depth - 1) |
+                hk_buf_src_set0_ssbo_binding_mask(alu->src[2].src, depth - 1);
+      }
+      return UINT64_MAX;
+   }
+   default:
+      return UINT64_MAX;
+   }
+}
+
+static struct hk_nir_buf_sets
+hk_nir_function_buf_sets(nir_function_impl *impl, unsigned call_depth)
+{
+   const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   const struct hk_nir_buf_sets all = {
+      all_sets, all_sets, all_sets, UINT64_MAX, UINT64_MAX,
+   };
+   if (!impl || call_depth == 0)
+      return all;
+
+   struct hk_nir_buf_sets out = {0};
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+               return all;
+            continue;
+         }
+         if (instr->type == nir_instr_type_call) {
+            const nir_function *callee = nir_instr_as_call(instr)->callee;
+            if (!callee || !callee->impl)
+               return all;
+            const struct hk_nir_buf_sets sub =
+               hk_nir_function_buf_sets(callee->impl, call_depth - 1);
+            out.ubo_sets |= sub.ubo_sets;
+            out.ssbo_read_sets |= sub.ssbo_read_sets;
+            out.ssbo_write_sets |= sub.ssbo_write_sets;
+            out.ssbo_read_set0_bindings |= sub.ssbo_read_set0_bindings;
+            out.ssbo_write_set0_bindings |= sub.ssbo_write_set0_bindings;
+            if (out.ubo_sets == all_sets && out.ssbo_read_sets == all_sets &&
+                out.ssbo_write_sets == all_sets &&
+                out.ssbo_read_set0_bindings == UINT64_MAX &&
+                out.ssbo_write_set0_bindings == UINT64_MAX)
+               return all;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (hk_nir_intrinsic_is_texel_buffer(intr))
+            return all;
+
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_deref:
+         case nir_intrinsic_store_deref:
+         case nir_intrinsic_deref_atomic:
+         case nir_intrinsic_deref_atomic_swap:
+         case nir_intrinsic_deref_buffer_array_length: {
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || !deref->modes ||
+                nir_deref_mode_may_be(deref, nir_var_mem_global))
+               return all;
+            const bool is_ubo = nir_deref_mode_may_be(deref, nir_var_mem_ubo);
+            const bool is_ssbo = nir_deref_mode_may_be(deref, nir_var_mem_ssbo);
+            if (is_ubo || is_ssbo) {
+               const uint16_t m =
+                  hk_buf_src_descriptor_set_mask(intr->src[0], 8);
+               if (is_ubo)
+                  out.ubo_sets |= m;
+               if (is_ssbo) {
+                  const uint64_t b0 =
+                     hk_buf_src_set0_ssbo_binding_mask(intr->src[0], 8);
+                  if (intr->intrinsic != nir_intrinsic_store_deref) {
+                     out.ssbo_read_sets |= m;
+                     out.ssbo_read_set0_bindings |= b0;
+                  }
+                  if (intr->intrinsic == nir_intrinsic_store_deref ||
+                      intr->intrinsic == nir_intrinsic_deref_atomic ||
+                      intr->intrinsic == nir_intrinsic_deref_atomic_swap) {
+                     out.ssbo_write_sets |= m;
+                     out.ssbo_write_set0_bindings |= b0;
+                  }
+               }
+            }
+            break;
+         }
+         case nir_intrinsic_copy_deref:
+         case nir_intrinsic_memcpy_deref: {
+            for (unsigned s = 0; s < 2; ++s) {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[s]);
+               if (!deref || !deref->modes ||
+                   nir_deref_mode_may_be(deref, nir_var_mem_global))
+                  return all;
+               const bool is_ubo =
+                  nir_deref_mode_may_be(deref, nir_var_mem_ubo);
+               const bool is_ssbo =
+                  nir_deref_mode_may_be(deref, nir_var_mem_ssbo);
+               if (is_ubo || is_ssbo) {
+                  const uint16_t m =
+                     hk_buf_src_descriptor_set_mask(intr->src[s], 8);
+                  if (is_ubo)
+                     out.ubo_sets |= m;
+                  if (is_ssbo) {
+                     const uint64_t b0 =
+                        hk_buf_src_set0_ssbo_binding_mask(intr->src[s], 8);
+                     if (s == 0) {
+                        out.ssbo_write_sets |= m;
+                        out.ssbo_write_set0_bindings |= b0;
+                     } else {
+                        out.ssbo_read_sets |= m;
+                        out.ssbo_read_set0_bindings |= b0;
+                     }
+                  }
+               }
+            }
+            break;
+         }
+         case nir_intrinsic_load_ubo:
+            out.ubo_sets |= hk_buf_src_descriptor_set_mask(intr->src[0], 8);
+            break;
+         case nir_intrinsic_load_ssbo:
+         case nir_intrinsic_get_ssbo_size:
+            out.ssbo_read_sets |=
+               hk_buf_src_descriptor_set_mask(intr->src[0], 8);
+            out.ssbo_read_set0_bindings |=
+               hk_buf_src_set0_ssbo_binding_mask(intr->src[0], 8);
+            break;
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap: {
+            const uint16_t m = hk_buf_src_descriptor_set_mask(intr->src[0], 8);
+            const uint64_t b0 =
+               hk_buf_src_set0_ssbo_binding_mask(intr->src[0], 8);
+            out.ssbo_read_sets |= m;
+            out.ssbo_write_sets |= m;
+            out.ssbo_read_set0_bindings |= b0;
+            out.ssbo_write_set0_bindings |= b0;
+            break;
+         }
+         case nir_intrinsic_store_ssbo:
+            out.ssbo_write_sets |=
+               hk_buf_src_descriptor_set_mask(intr->src[1], 8);
+            out.ssbo_write_set0_bindings |=
+               hk_buf_src_set0_ssbo_binding_mask(intr->src[1], 8);
+            break;
+         case nir_intrinsic_vulkan_resource_index: {
+            switch (nir_intrinsic_desc_type(intr)) {
+            case nir_descriptor_type_uniform_buffer: {
+               const uint32_t set = nir_intrinsic_desc_set(intr);
+               if (set >= HK_MAX_SETS)
+                  return all;
+               out.ubo_sets |= (uint16_t)BITFIELD_BIT(set);
+               break;
+            }
+            case nir_descriptor_type_storage_buffer: {
+               const uint32_t set = nir_intrinsic_desc_set(intr);
+               if (set >= HK_MAX_SETS)
+                  return all;
+               out.ssbo_read_sets |= (uint16_t)BITFIELD_BIT(set);
+               if (set == 0) {
+                  const uint32_t binding = nir_intrinsic_binding(intr);
+                  out.ssbo_read_set0_bindings |=
+                     binding < 64u ? BITFIELD64_BIT(binding) : UINT64_MAX;
+               }
+               break;
+            }
+            case nir_descriptor_type_sampler:
+            case nir_descriptor_type_input_attachment:
+            case nir_descriptor_type_storage_image:
+            case nir_descriptor_type_sampled_image:
+               break;
+            default:
+               return all;
+            }
+            break;
+         }
+         case nir_intrinsic_load_vulkan_descriptor: {
+            switch (nir_intrinsic_desc_type(intr)) {
+            case nir_descriptor_type_uniform_buffer:
+            case nir_descriptor_type_storage_buffer:
+            case nir_descriptor_type_sampler:
+            case nir_descriptor_type_input_attachment:
+            case nir_descriptor_type_storage_image:
+            case nir_descriptor_type_sampled_image:
+               break;
+            default:
+               return all;
+            }
+            break;
+         }
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_base_global_invocation_id:
+         case nir_intrinsic_load_global_invocation_index:
+         case nir_intrinsic_load_global_size:
+            break;
+         case nir_intrinsic_load_global:
+         case nir_intrinsic_load_global_constant:
+         case nir_intrinsic_load_global_bounded:
+         case nir_intrinsic_load_global_constant_bounded:
+         case nir_intrinsic_load_global_constant_offset:
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_terminate:
+         case nir_intrinsic_rq_generate_intersection:
+         case nir_intrinsic_rq_confirm_intersection:
+         case nir_intrinsic_rq_load:
+         case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_intersect_ray_agx:
+         case nir_intrinsic_continue_ray_gen1_agx:
+         case nir_intrinsic_continue_ray_agx:
+         case nir_intrinsic_trace_ray:
+         case nir_intrinsic_execute_callable:
+            return all;
+         default: {
+            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(name, "ubo") || strstr(name, "ssbo") ||
+                strstr(name, "global") || strstr(name, "cmat_load") ||
+                strstr(name, "cmat_store") || !strncmp(name, "rq_", 3) ||
+                strstr(name, "trace_ray") || strstr(name, "bindless") ||
+                !strcmp(name, "load_agx") || !strcmp(name, "store_agx") ||
+                !strcmp(name, "load_constant_agx") ||
+                (strstr(name, "atomic") && !strstr(name, "shared") &&
+                 !strstr(name, "task_payload") && !strstr(name, "image")))
+               return all;
+            break;
+         }
+         }
+      }
+   }
+   return out;
+}
+
+static struct hk_nir_buf_sets
+hk_shader_buf_sets_masks(const nir_shader *nir)
+{
+   const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   const struct hk_nir_buf_sets all = {
+      all_sets, all_sets, all_sets, UINT64_MAX, UINT64_MAX,
+   };
+   if (!nir || nir->info.ray_queries ||
+       nir->info.has_transform_feedback_varyings ||
+       nir->info.use_lowered_image_to_global)
+      return all;
+
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_BUF_SETS_RECORDED)) {
+      struct hk_nir_buf_sets out = {0};
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_UBO_SETS_SHIFT + s))
+            out.ubo_sets |= (uint16_t)BITFIELD_BIT(s);
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_SSBO_READ_SETS_SHIFT + s))
+            out.ssbo_read_sets |= (uint16_t)BITFIELD_BIT(s);
+         if (BITSET_TEST(nir->info.texture_buffers,
+                         HK_NIR_TB_SSBO_WRITE_SETS_SHIFT + s))
+            out.ssbo_write_sets |= (uint16_t)BITFIELD_BIT(s);
+      }
+      if (BITSET_TEST(nir->info.texture_buffers,
+                      HK_NIR_TB_SSBO_READ_B0_RECORDED)) {
+         for (unsigned b = 0; b < 64; ++b) {
+            if (BITSET_TEST(nir->info.textures_used_by_txf,
+                            HK_NIR_TXF_SSBO_READ_B0_SHIFT + b))
+               out.ssbo_read_set0_bindings |= BITFIELD64_BIT(b);
+         }
+      } else {
+         out.ssbo_read_set0_bindings = UINT64_MAX;
+      }
+      if (BITSET_TEST(nir->info.texture_buffers,
+                      HK_NIR_TB_SSBO_WRITE_B0_RECORDED)) {
+         for (unsigned b = 0; b < 64; ++b) {
+            if (BITSET_TEST(nir->info.textures_used_by_txf,
+                            HK_NIR_TXF_SSBO_WRITE_B0_SHIFT + b))
+               out.ssbo_write_set0_bindings |= BITFIELD64_BIT(b);
+         }
+      } else {
+         out.ssbo_write_set0_bindings = UINT64_MAX;
+      }
+      return out;
+   }
+
+   nir_function_impl *entry = nir_shader_get_entrypoint((nir_shader *)nir);
+   if (!entry)
+      return all;
+   return hk_nir_function_buf_sets(entry, 16);
+}
+
+uint16_t
+hk_shader_reads_buf_sets_mask(const nir_shader *nir)
+{
+   const struct hk_nir_buf_sets m = hk_shader_buf_sets_masks(nir);
+   return m.ubo_sets | m.ssbo_read_sets | m.ssbo_write_sets;
+}
+
+uint16_t
+hk_shader_reads_ubo_sets_mask(const nir_shader *nir)
+{
+   return hk_shader_buf_sets_masks(nir).ubo_sets;
+}
+
+uint16_t
+hk_shader_reads_ssbo_sets_mask(const nir_shader *nir)
+{
+   return hk_shader_buf_sets_masks(nir).ssbo_read_sets;
+}
+
+uint16_t
+hk_shader_writes_ssbo_sets_mask(const nir_shader *nir)
+{
+   return hk_shader_buf_sets_masks(nir).ssbo_write_sets;
+}
+
+uint64_t
+hk_shader_reads_ssbo_set0_bindings_mask(const nir_shader *nir)
+{
+   return hk_shader_buf_sets_masks(nir).ssbo_read_set0_bindings;
+}
+
+uint64_t
+hk_shader_writes_ssbo_set0_bindings_mask(const nir_shader *nir)
+{
+   return hk_shader_buf_sets_masks(nir).ssbo_write_set0_bindings;
 }
 
 /* Whether a shader accesses image texel data: a texture instruction other
@@ -18426,9 +19220,18 @@ hk_nir_function_reads_buffer_memory(nir_function_impl *impl)
          case nir_intrinsic_rq_confirm_intersection:
          case nir_intrinsic_rq_load:
          case nir_intrinsic_intersect_ray_gen1_agx:
+         case nir_intrinsic_intersect_ray_agx:
+         case nir_intrinsic_continue_ray_gen1_agx:
+         case nir_intrinsic_continue_ray_agx:
          case nir_intrinsic_trace_ray:
          case nir_intrinsic_execute_callable:
             return true;
+
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_base_global_invocation_id:
+         case nir_intrinsic_load_global_invocation_index:
+         case nir_intrinsic_load_global_size:
+            break;
 
          default: {
             const char *name = nir_intrinsic_infos[intr->intrinsic].name;
@@ -18509,19 +19312,6 @@ hk_nir_intrinsic_image_dim_mask(const nir_intrinsic_instr *intr)
    }
    /* Unknown/untyped image access (e.g. bindless_image_agx): fail closed. */
    return HK_IMG_DIM_ALL;
-}
-
-static bool
-hk_nir_intrinsic_is_image_write(const nir_intrinsic_instr *intr)
-{
-   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
-   if (!strstr(name, "image"))
-      return false;
-   if (strstr(name, "_size") || strstr(name, "_samples") ||
-       strstr(name, "descriptor") || strstr(name, "_load") ||
-       !strcmp(name, "bindless_image_agx"))
-      return false;
-   return true;
 }
 
 static bool
@@ -18609,229 +19399,238 @@ hk_nir_function_writes_buffer_memory(nir_function_impl *impl)
    return false;
 }
 
-/* Bitmask of enum hk_img_dim_bits accessed by non-buffer VkImage ops.
- * Uses the pre-lowering mask recorded in nir->info.texture_buffers when
- * available so lowered GLSL_SAMPLER_DIM_BUF texel-buffer ops do not pollute
- * HK_IMG_DIM_2D; fails closed to HK_IMG_DIM_ALL on use_lowered_image_to_global. */
+static uint16_t
+hk_nir_deref_img_set_mask(const nir_deref_instr *deref)
+{
+   while (deref && (deref->deref_type == nir_deref_type_array ||
+                    deref->deref_type == nir_deref_type_struct))
+      deref = nir_deref_instr_parent(deref);
+
+   if (!deref || deref->deref_type != nir_deref_type_var || !deref->var)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   const uint32_t set = deref->var->data.descriptor_set;
+   if (set >= HK_MAX_SETS)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+
+   return (uint16_t)BITFIELD_BIT(set);
+}
+
+static uint16_t
+hk_nir_tex_img_set_mask(const nir_tex_instr *tex)
+{
+   const int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx < 0)
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   return hk_nir_deref_img_set_mask(nir_src_as_deref(tex->src[idx].src));
+}
+
+static uint16_t
+hk_nir_image_intr_set_mask(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_store_block_agx:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_texel_address:
+      return hk_nir_deref_img_set_mask(nir_src_as_deref(intr->src[0]));
+   default:
+      return (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   }
+}
+
+/* Read dimensions and descriptor sets before lowering obscures them. Keep
+ * testing for texel buffers and stores in the current NIR as well: some
+ * intrinsics appear only after lowering. A store counts as an access too.
+ */
+static struct hk_nir_image_access
+hk_shader_image_access(const nir_shader *nir)
+{
+   const uint16_t all_sets = BITFIELD_MASK(HK_MAX_SETS);
+   struct hk_nir_image_access img = {0};
+   const bool lowered = !nir || nir->info.use_lowered_image_to_global;
+   if (nir)
+      img.reads_texel_buffers =
+         BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF);
+   if (lowered) {
+      img.read_dims = img.write_dims = HK_IMG_DIM_ALL;
+      img.read_sets = img.write_sets = all_sets;
+      img.writes_texel_buffers = img.writes_images = img.reads_storage = true;
+      /* Only a texel-buffer read can still change the result. */
+      if (!nir || img.reads_texel_buffers)
+         return img;
+   }
+
+   const BITSET_WORD *tb = nir->info.texture_buffers;
+   const bool dims_recorded =
+      lowered || BITSET_TEST(tb, HK_NIR_TB_IMG_DIMS_RECORDED);
+   const bool sets_recorded =
+      lowered || BITSET_TEST(tb, HK_NIR_TB_IMG_SETS_RECORDED);
+   if (!lowered && dims_recorded) {
+      img.read_dims = BITSET_EXTRACT(tb, HK_NIR_TB_READS_DIM_SHIFT, 3);
+      img.write_dims = BITSET_EXTRACT(tb, HK_NIR_TB_WRITES_DIM_SHIFT, 3);
+   }
+   if (!lowered && sets_recorded) {
+      img.read_sets = BITSET_EXTRACT(tb, HK_NIR_TB_IMG_READ_SET_SHIFT, HK_MAX_SETS);
+      img.write_sets = BITSET_EXTRACT(tb, HK_NIR_TB_IMG_WRITE_SET_SHIFT, HK_MAX_SETS);
+   }
+
+   img.writes_texel_buffers |= BITSET_TEST(tb, HK_NIR_TB_WRITES_TEXEL_BUF);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call && !sets_recorded) {
+               const nir_function *callee = nir_instr_as_call(instr)->callee;
+               if (!callee || !callee->impl)
+                  img.read_sets = img.write_sets = all_sets;
+            } else if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+                   tex->op == nir_texop_texture_samples)
+                  continue;
+               if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+                  img.reads_texel_buffers = true;
+               } else {
+                  if (!dims_recorded)
+                     img.read_dims |= hk_glsl_sampler_dim_mask(tex->sampler_dim);
+                  if (!sets_recorded && img.read_sets != all_sets)
+                     img.read_sets |= hk_nir_tex_img_set_mask(tex);
+               }
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (!hk_nir_intrinsic_is_image_access(intr))
+                  continue;
+
+               const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+               const bool write = !strstr(name, "_load");
+               img.writes_images |= write;
+               if (!nir_intrinsic_has_image_dim(intr)) {
+                  img.reads_storage = true;
+               } else {
+                  const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+                  img.reads_storage |= dim != GLSL_SAMPLER_DIM_BUF &&
+                                       dim != GLSL_SAMPLER_DIM_SUBPASS &&
+                                       dim != GLSL_SAMPLER_DIM_SUBPASS_MS;
+               }
+               if (!dims_recorded) {
+                  const uint8_t dims = hk_nir_intrinsic_image_dim_mask(intr);
+                  img.read_dims |= dims;
+                  if (write)
+                     img.write_dims |= dims;
+               }
+               if (hk_nir_intrinsic_is_texel_buffer(intr)) {
+                  img.reads_texel_buffers = true;
+                  img.writes_texel_buffers |= write;
+               } else if (!sets_recorded) {
+                  const uint16_t sets = hk_nir_image_intr_set_mask(intr);
+                  img.read_sets |= sets;
+                  if (write)
+                     img.write_sets |= sets;
+               }
+            }
+         }
+      }
+   }
+   return img;
+}
+
 uint8_t
 hk_shader_reads_img_dims(const nir_shader *nir)
 {
    if (!nir || nir->info.use_lowered_image_to_global)
       return HK_IMG_DIM_ALL;
-
-   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED)) {
-      uint8_t dims = 0;
-      for (unsigned b = 0; b < 3; ++b) {
-         if (BITSET_TEST(nir->info.texture_buffers,
-                         HK_NIR_TB_READS_DIM_SHIFT + b))
-            dims |= BITFIELD_BIT(b);
-      }
-      return dims;
-   }
-
-   uint8_t dims = 0;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               const nir_tex_instr *tex = nir_instr_as_tex(instr);
-               const nir_texop op = tex->op;
-               if (op != nir_texop_txs && op != nir_texop_query_levels &&
-                   op != nir_texop_texture_samples)
-                  dims |= hk_glsl_sampler_dim_mask(tex->sampler_dim);
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (hk_nir_intrinsic_is_image_access(intr))
-                  dims |= hk_nir_intrinsic_image_dim_mask(intr);
-            }
-         }
-      }
-   }
-   return dims;
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED))
+      return BITSET_EXTRACT(nir->info.texture_buffers,
+                            HK_NIR_TB_READS_DIM_SHIFT, 3);
+   return hk_shader_image_access(nir).read_dims;
 }
 
-/* Bitmask of enum hk_img_dim_bits written or atomically modified by non-buffer
- * VkImage ops. Fails closed to HK_IMG_DIM_ALL on use_lowered_image_to_global. */
 uint8_t
 hk_shader_writes_img_dims(const nir_shader *nir)
 {
    if (!nir || nir->info.use_lowered_image_to_global)
       return HK_IMG_DIM_ALL;
-
-   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED)) {
-      uint8_t dims = 0;
-      for (unsigned b = 0; b < 3; ++b) {
-         if (BITSET_TEST(nir->info.texture_buffers,
-                         HK_NIR_TB_WRITES_DIM_SHIFT + b))
-            dims |= BITFIELD_BIT(b);
-      }
-      return dims;
-   }
-
-   uint8_t dims = 0;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (hk_nir_intrinsic_is_image_write(intr))
-               dims |= hk_nir_intrinsic_image_dim_mask(intr);
-         }
-      }
-   }
-   return dims;
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_DIMS_RECORDED))
+      return BITSET_EXTRACT(nir->info.texture_buffers,
+                            HK_NIR_TB_WRITES_DIM_SHIFT, 3);
+   return hk_shader_image_access(nir).write_dims;
 }
 
-/* Whether a shader accesses VkImage texel data: a non-buffer texture
- * instruction other than a size or sample-count query, or any non-buffer image
- * intrinsic other than those queries. Bindless handles count, so the answer
- * holds for any descriptor. Texel buffers (GLSL_SAMPLER_DIM_BUF, VkBufferView)
- * are backed by VkBuffer and synchronized by buffer/memory barriers rather than
- * HK_SYNC_GFX_IMG. */
+uint16_t
+hk_shader_img_read_sets_mask(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return BITFIELD_MASK(HK_MAX_SETS);
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED))
+      return BITSET_EXTRACT(nir->info.texture_buffers,
+                            HK_NIR_TB_IMG_READ_SET_SHIFT, HK_MAX_SETS);
+   return hk_shader_image_access(nir).read_sets;
+}
+
+uint16_t
+hk_shader_img_write_sets_mask(const nir_shader *nir)
+{
+   if (!nir || nir->info.use_lowered_image_to_global)
+      return BITFIELD_MASK(HK_MAX_SETS);
+   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_IMG_SETS_RECORDED))
+      return BITSET_EXTRACT(nir->info.texture_buffers,
+                            HK_NIR_TB_IMG_WRITE_SET_SHIFT, HK_MAX_SETS);
+   return hk_shader_image_access(nir).write_sets;
+}
+
 bool
 hk_shader_reads_images(const nir_shader *nir)
 {
    return hk_shader_reads_img_dims(nir) != 0;
 }
 
-/* Whether a shader accesses texel buffers (GLSL_SAMPLER_DIM_BUF, VkBufferView)
- * via texture instructions or image intrinsics. */
 bool
 hk_shader_reads_texel_buffers(const nir_shader *nir)
 {
-   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF))
+   if (nir && BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_READS_TEXEL_BUF))
       return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               const nir_tex_instr *tex = nir_instr_as_tex(instr);
-               const nir_texop op = tex->op;
-               if (op != nir_texop_txs && op != nir_texop_query_levels &&
-                   op != nir_texop_texture_samples &&
-                   tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
-                  return true;
-            } else if (instr->type == nir_instr_type_intrinsic) {
-               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (hk_nir_intrinsic_is_image_access(intr) &&
-                   hk_nir_intrinsic_is_texel_buffer(intr))
-                  return true;
-            }
-         }
-      }
-   }
-   return false;
+   return hk_shader_image_access(nir).reads_texel_buffers;
 }
 
-/* Whether a shader may write or atomically modify texel buffer data
- * (GLSL_SAMPLER_DIM_BUF, VkBufferView). Read-only texel buffer samples/loads
- * and queries return false so compute shaders reading Buffer<T> SRVs while
- * writing optimal 2D/3D images do not poison cdm_stream_optimal_images_only.
- * Fails closed on use_lowered_image_to_global since lowered image atomics and
- * 64-bit stores leave no image intrinsic behind. */
 bool
 hk_shader_writes_texel_buffers(const nir_shader *nir)
 {
-   if (BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF) ||
-       nir->info.use_lowered_image_to_global)
+   if (!nir || nir->info.use_lowered_image_to_global ||
+       BITSET_TEST(nir->info.texture_buffers, HK_NIR_TB_WRITES_TEXEL_BUF))
       return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (!hk_nir_intrinsic_is_texel_buffer(intr))
-               continue;
-            if (hk_nir_intrinsic_is_image_write(intr))
-               return true;
-         }
-      }
-   }
-   return false;
+   return hk_shader_image_access(nir).writes_texel_buffers;
 }
 
-/* Whether a shader may write or atomically modify image texel data (PBE stores
- * or image atomics/texel-address ops). Read-only texture/image loads and
- * size/sample/descriptor queries return false. Image atomics are lowered to
- * global atomics on raw texel addresses before the callers run, and that
- * leaves no image intrinsic behind, so the flag the lowering sets counts as
- * an image write too. */
 bool
 hk_shader_writes_images(const nir_shader *nir)
 {
-   if (nir->info.use_lowered_image_to_global)
+   if (!nir || nir->info.use_lowered_image_to_global)
       return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            if (hk_nir_intrinsic_is_image_write(nir_instr_as_intrinsic(instr)))
-               return true;
-         }
-      }
-   }
-   return false;
+   return hk_shader_image_access(nir).writes_images;
 }
 
-/* Whether every external memory write in this shader is a non-buffer VkImage
- * store/atomic whose dimension mask is recorded in hk_shader_writes_img_dims(). */
+static bool
+hk_writes_optimal_images_only(const nir_shader *nir,
+                              const struct hk_nir_image_access *img)
+{
+   if (!nir || nir->info.use_lowered_image_to_global ||
+       nir->info.has_transform_feedback_varyings || nir->info.ray_queries ||
+       img->writes_texel_buffers || !img->writes_images || !img->write_dims)
+      return false;
+
+   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
+   return entry && !hk_nir_function_writes_buffer_memory(entry);
+}
+
 bool
 hk_shader_writes_optimal_images_only(const nir_shader *nir)
 {
-   if (!nir || nir->info.use_lowered_image_to_global ||
-       nir->info.has_transform_feedback_varyings || nir->info.ray_queries)
-      return false;
-   if (hk_shader_writes_texel_buffers(nir))
-      return false;
-   if (!hk_shader_writes_images(nir) || !hk_shader_writes_img_dims(nir))
-      return false;
-   nir_function_impl *entry = nir_shader_get_entrypoint(nir);
-   if (!entry)
-      return false;
-   return !hk_nir_function_writes_buffer_memory(entry);
-}
-
-/* Whether the shader accesses any storage-image descriptor for texel data
- * (load, store, atomic, or memory-lowered coherent image load/store/atomic).
- * Excludes sampled texture ops, input attachments (SUBPASS), storage texel
- * buffers (BUF), and pure size/samples/descriptor queries. */
-static bool
-hk_shader_reads_storage_images(const nir_shader *nir)
-{
-   if (nir->info.use_lowered_image_to_global)
-      return true;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
-            if (!strstr(name, "image"))
-               continue;
-            if (strstr(name, "_size") || strstr(name, "_samples") ||
-                strstr(name, "descriptor") ||
-                !strcmp(name, "bindless_image_agx"))
-               continue;
-            if (nir_intrinsic_has_image_dim(intr)) {
-               const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-               if (dim == GLSL_SAMPLER_DIM_BUF ||
-                   dim == GLSL_SAMPLER_DIM_SUBPASS ||
-                   dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
-                  continue;
-            }
-            return true;
-         }
-      }
-   }
-   return false;
+   const struct hk_nir_image_access img = hk_shader_image_access(nir);
+   return hk_writes_optimal_images_only(nir, &img);
 }
 
 /* Whether a fragment shader may leave a covered pixel unwritten: it discards,
@@ -20151,15 +20950,21 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    }
 
    const bool writes_external_memory = hk_shader_writes_external_memory(nir);
-   const uint8_t reads_img_dims = hk_shader_reads_img_dims(nir);
-   const uint8_t writes_img_dims = hk_shader_writes_img_dims(nir);
+   const struct hk_nir_image_access img = hk_shader_image_access(nir);
+   const uint8_t reads_img_dims = img.read_dims;
+   const uint8_t writes_img_dims = img.write_dims;
+   const uint16_t img_read_sets_mask = img.read_sets;
+   const uint16_t img_write_sets_mask = img.write_sets;
+   const struct hk_nir_buf_sets buf_sets = hk_shader_buf_sets_masks(nir);
+   const uint16_t buf_sets_mask =
+      buf_sets.ubo_sets | buf_sets.ssbo_read_sets | buf_sets.ssbo_write_sets;
    const bool reads_images = reads_img_dims != 0;
-   const bool reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
-   const bool writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
-   const bool writes_images = hk_shader_writes_images(nir);
+   const bool reads_texel_buffers = img.reads_texel_buffers;
+   const bool writes_texel_buffers = img.writes_texel_buffers;
+   const bool writes_images = img.writes_images;
    const bool writes_optimal_images_only =
-      hk_shader_writes_optimal_images_only(nir);
-   const bool reads_storage_images = hk_shader_reads_storage_images(nir);
+      hk_writes_optimal_images_only(nir, &img);
+   const bool reads_storage_images = img.reads_storage;
    /* Facts recorded before lowering obscures them. */
    if (sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE &&
        !nir->info.internal && dev->dev.compute_placement)
@@ -20588,6 +21393,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device,
                dev->dev.chip, &shader->info.fs.epilog_key);
 
+      /* Native AGX3 defers partial API sample masks to the epilog on late-test
+       * multisampled draws so prolog kills do not test surviving samples twice.
+       * Intersect draw.api_sample_mask into helper checks before sample-mask
+       * lowering inserts its own load_sample_mask reads so fully masked pixels
+       * suppress memory writes. Skip 1x (empty masks run in the prolog) and
+       * pipelines whose static pSampleMask enables every sample. */
+      if (agx_chip_native_agx3(dev->dev.chip) &&
+          !nir->info.fs.early_fragment_tests &&
+          (!key || hk_native_fs_samples(dev->dev.chip, &key->fs) != 1) &&
+          !(key && key->fs.static_full_sample_mask))
+         NIR_PASS(_, nir, agx_nir_apply_api_mask_to_deferred_helper);
+
       /* Test before the shading that does not decide coverage. G18G tests at
        * the end of the shader wherever its last demote is, and with
        * alpha-to-coverage in the main part the test waits for alpha. */
@@ -20906,14 +21723,17 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    bool wg_coalesce_cand = false;
    if (agx_chip_agx3_path(dev->dev.chip)) {
       bool cs_reads_group_count = true;
+      bool reads_uvs_index = true;
       shader->info.agx3_uses_root = hk_nir_uses_root(nir);
       shader->info.agx3_root_reads =
-         hk_nir_root_reads(nir, &shader->info.agx3_dynbuf_reads,
-                           &shader->info.agx3_push_read_dwords,
-                           &cs_reads_group_count);
+         hk_nir_root_reads_ex(nir, &shader->info.agx3_dynbuf_reads,
+                              &shader->info.agx3_push_read_dwords,
+                              &cs_reads_group_count, &reads_uvs_index);
       if (sw_stage == MESA_SHADER_COMPUTE &&
           nir->info.stage == MESA_SHADER_COMPUTE && !cs_reads_group_count)
          shader->info.agx3_root_reads |= HK_ROOT_PROVEN_CS_NO_GROUP_COUNT;
+      if (sw_stage != MESA_SHADER_COMPUTE && !reads_uvs_index)
+         shader->info.agx3_root_reads |= HK_ROOT_PROVEN_NO_UVS_INDEX;
       if (sw_stage == MESA_SHADER_FRAGMENT &&
           nir->info.stage == MESA_SHADER_FRAGMENT)
          shader->info.agx3_root_spans =
@@ -20984,11 +21804,11 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * program. Apply that same compile/launch contract to every compute
     * pipeline, including ordinary compute and meta compute, while excluding
     * graphics variants dispatched on CDM. */
-   const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) &&
+   const bool pure_compute =
       sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool m5_compute_cprog = agx_chip_g17_m5(dev->dev.chip) && pure_compute;
    const bool g17p_compute_cprog = agx_chip_native_agx3(dev->dev.chip) &&
-      agx_dev_native_compute_preamble(&dev->dev) &&
-      sw_stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE;
+      agx_dev_native_compute_preamble(&dev->dev) && pure_compute;
    const bool compute_cprog = m5_compute_cprog || g17p_compute_cprog;
 
    /* A fragment shader that reads descriptor-backed memory forms its native
@@ -21094,17 +21914,18 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        * with the spill-carrying launch (agx_dev_native_compute_preamble()).
        * G18G never forms a preamble. */
       .agx3_native_cprog = compute_cprog,
-      .no_preamble = agx_chip_is_agx3d(dev->dev.chip) ||
-         (agx_chip_g17_m5(dev->dev.chip) && !m5_compute_cprog &&
-          !m5_fs_cprog) ||
-         /* Native AGX3B forms a preamble when the device supports native
-          * graphics preambles (or compute preambles for compute shaders);
-          * fragment shaders that read no descriptors skip it here (uniform
-          * export shaders can still form one during monolithic linking). */
-         (agx_chip_native_agx3(dev->dev.chip) &&
-          ((!agx_dev_native_graphics_preamble(&dev->dev) &&
-            !g17p_compute_cprog) ||
-           (!fs_reads_descriptors && !g17p_compute_cprog))),
+      .no_preamble = pure_compute
+                        ? !hk_compute_preamble_enabled(&dev->dev)
+                        : (agx_chip_is_agx3d(dev->dev.chip) ||
+                           (agx_chip_g17_m5(dev->dev.chip) && !m5_fs_cprog) ||
+                           /* Native AGX3B forms a preamble when the device
+                            * supports native graphics preambles; fragment
+                            * shaders that read no descriptors skip it here
+                            * (uniform export shaders can still form one during
+                            * monolithic linking). */
+                           (agx_chip_native_agx3(dev->dev.chip) &&
+                            (!agx_dev_native_graphics_preamble(&dev->dev) ||
+                             !fs_reads_descriptors))),
    };
 
    /* The native constant-program lowering applies exactly when G17P or an
@@ -21162,10 +21983,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        nir->info.fs.uses_sample_shading)
       backend_key.fs.inside_sample_loop = true;
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && key)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && key) {
       backend_key.fs.nr_samples = agx_chip_hal300_path(dev->dev.chip)
                                     ? key->fs.m5_position_samples
                                     : key->fs.g17p_samples;
+      backend_key.fs.reads_own_zs = key->fs.zs_self_dep;
+   }
 
    backend_key.fast_compile = fast_compile;
 
@@ -21252,13 +22075,13 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
     * through stage prefixes (hk_allow_vs_cprog()). A vertex shader whose
     * main body uses TPS anyway takes it after all
     * (hk_m5_vs_cprog_beside_main_tps()). */
-   bool vs_cprog = hk_allow_vs_cprog(
+   bool vs_cprog = !fast_compile && hk_allow_vs_cprog(
       dev->dev.chip, agx_dev_native_graphics_preamble(&dev->dev),
       dev->dev.params.features, hw, nir->info.stage,
       shader->info.agx3_gen1_fragment_rq);
    bool compiled = vs_cprog &&
       hk_g17p_compile_vs_cprog(dev, &nir, &backend_key, shader);
-   if (!compiled && !shader->b.aborted &&
+   if (!compiled && !shader->b.aborted && !fast_compile &&
        hk_m5_vs_cprog_beside_main_tps(dev->dev.chip, dev->dev.params.features,
                                       hw, nir->info.stage,
                                       shader->info.agx3_gen1_fragment_rq))
@@ -21463,6 +22286,17 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    shader->info.writes_optimal_images_only = writes_optimal_images_only;
    shader->info.reads_img_dims = reads_img_dims;
    shader->info.writes_img_dims = writes_img_dims;
+   shader->info.img_read_sets_mask = img_read_sets_mask;
+   shader->info.img_write_sets_mask = img_write_sets_mask;
+   shader->info.buf_sets_mask = buf_sets_mask;
+   shader->info.ubo_sets_mask = buf_sets.ubo_sets;
+   shader->info.ssbo_read_sets_mask = buf_sets.ssbo_read_sets;
+   shader->info.ssbo_write_sets_mask = buf_sets.ssbo_write_sets;
+   shader->info.ssbo_read_set0_bindings_mask =
+      buf_sets.ssbo_read_set0_bindings;
+   shader->info.ssbo_write_set0_bindings_mask =
+      buf_sets.ssbo_write_set0_bindings;
+   shader->info.buf_sets_valid = true;
    shader->info.reads_storage_images = reads_storage_images;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
@@ -21664,10 +22498,14 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
        !key->fs.static_non_first_fan)
       fan_nir = nir_shader_clone(NULL, nir);
 
+   /* Tier-0 fragment shaders are superseded by their Tier-1 twin, so skip
+    * capturing pre-optimized inline-blend NIR while fast_compile is active
+    * (M5 inline sample shading and uniform-color shaders use preserve_raw_mono
+    * independently of keep_mono). */
    VkResult result = hk_compile_nir_impl(dev, pAllocator, nir, shader_flags,
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
-                                        true, fast_compile, false);
+                                        !fast_compile, fast_compile, false);
    if (fan_nir && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
       result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
@@ -21849,6 +22687,15 @@ hk_g17p_layout_shader_create_local_read(struct hk_device *dev,
    s->info.writes_images = meta->writes_images;
    s->info.reads_img_dims = meta->reads_img_dims;
    s->info.writes_img_dims = meta->writes_img_dims;
+   s->info.img_read_sets_mask = meta->img_read_sets_mask;
+   s->info.img_write_sets_mask = meta->img_write_sets_mask;
+   s->info.buf_sets_mask = meta->buf_sets_mask;
+   s->info.ubo_sets_mask = meta->ubo_sets_mask;
+   s->info.ssbo_read_sets_mask = meta->ssbo_read_sets_mask;
+   s->info.ssbo_write_sets_mask = meta->ssbo_write_sets_mask;
+   s->info.ssbo_read_set0_bindings_mask = meta->ssbo_read_set0_bindings_mask;
+   s->info.ssbo_write_set0_bindings_mask = meta->ssbo_write_set0_bindings_mask;
+   s->info.buf_sets_valid = meta->buf_sets_valid;
    s->info.reads_storage_images = meta->reads_storage_images;
    s->info.set_count = meta->set_count;
    s->info.agx3_uses_root = meta->agx3_uses_root;
@@ -22540,13 +23387,25 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    struct hk_local_read_shader_meta meta = {0};
    meta.writes_external_memory = hk_shader_writes_external_memory(nir);
-   meta.reads_img_dims = hk_shader_reads_img_dims(nir);
-   meta.writes_img_dims = hk_shader_writes_img_dims(nir);
+   const struct hk_nir_image_access img = hk_shader_image_access(nir);
+   meta.reads_img_dims = img.read_dims;
+   meta.writes_img_dims = img.write_dims;
+   meta.img_read_sets_mask = img.read_sets;
+   meta.img_write_sets_mask = img.write_sets;
+   const struct hk_nir_buf_sets lr_buf_sets = hk_shader_buf_sets_masks(nir);
+   meta.buf_sets_mask = lr_buf_sets.ubo_sets | lr_buf_sets.ssbo_read_sets |
+                        lr_buf_sets.ssbo_write_sets;
+   meta.ubo_sets_mask = lr_buf_sets.ubo_sets;
+   meta.ssbo_read_sets_mask = lr_buf_sets.ssbo_read_sets;
+   meta.ssbo_write_sets_mask = lr_buf_sets.ssbo_write_sets;
+   meta.ssbo_read_set0_bindings_mask = lr_buf_sets.ssbo_read_set0_bindings;
+   meta.ssbo_write_set0_bindings_mask = lr_buf_sets.ssbo_write_set0_bindings;
+   meta.buf_sets_valid = true;
    meta.reads_images = meta.reads_img_dims != 0;
-   meta.reads_texel_buffers = hk_shader_reads_texel_buffers(nir);
-   meta.writes_texel_buffers = hk_shader_writes_texel_buffers(nir);
-   meta.writes_images = hk_shader_writes_images(nir);
-   meta.reads_storage_images = hk_shader_reads_storage_images(nir);
+   meta.reads_texel_buffers = img.reads_texel_buffers;
+   meta.writes_texel_buffers = img.writes_texel_buffers;
+   meta.writes_images = img.writes_images;
+   meta.reads_storage_images = img.reads_storage;
    meta.may_kill = hk_fs_may_kill(nir);
 
    /* As in hk_compile_nir_impl(): the draw prepares one source for both
@@ -22590,6 +23449,10 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog_for_device, dev->dev.chip,
             &meta.epilog_key);
+   if (agx_chip_native_agx3(dev->dev.chip) &&
+       !nir->info.fs.early_fragment_tests && lr_samples != 1 &&
+       !(key && key->fs.static_full_sample_mask))
+      NIR_PASS(_, nir, agx_nir_apply_api_mask_to_deferred_helper);
    if (agx_chip_hal300_path(dev->dev.chip)) {
       NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
                agx_chip_g17_m5(dev->dev.chip));
@@ -22635,9 +23498,13 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
     * (see hk_g17p_local_read_inline_epilog_part()). */
    NIR_PASS(_, nir, hk_lower_uvs_index_local_read);
    meta.agx3_uses_root = hk_nir_uses_root(nir);
+   bool reads_uvs_index = true;
    meta.agx3_root_reads =
-      hk_nir_root_reads(nir, &meta.agx3_dynbuf_reads,
-                        &meta.agx3_push_read_dwords, NULL);
+      hk_nir_root_reads_ex(nir, &meta.agx3_dynbuf_reads,
+                           &meta.agx3_push_read_dwords, NULL,
+                           &reads_uvs_index);
+   if (!reads_uvs_index)
+      meta.agx3_root_reads |= HK_ROOT_PROVEN_NO_UVS_INDEX;
 
    struct hk_uniform_layout layout = {.root = root};
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
@@ -23213,6 +24080,7 @@ struct hk_tier1_reopt {
    uint32_t in_hot_count_atomic;
    bool promoted_to_reopt;
    uint32_t promoted_to_reopt_atomic;
+   bool started_hot;
    bool in_key_table;
    struct hk_tier1_reopt *dedup_leader;
    uint32_t is_follower_atomic;
@@ -23343,11 +24211,35 @@ static inline bool
 hk_reopt_mark_hot_locked(struct hk_device *dev, struct hk_tier1_reopt *reopt)
 {
    hk_reopt_set_hot_flag_locked(reopt);
-   if (reopt->recovered && !reopt->promoted_to_reopt &&
-       dev->reopt.initialized) {
+   if (reopt->recovered && dev->reopt.initialized) {
       reopt->promoted_to_reopt = true;
       __atomic_store_n(&reopt->promoted_to_reopt_atomic, 1, __ATOMIC_RELEASE);
-      return true;
+      if (dev->reopt.promoted_recover_active == 0 &&
+          !dev->reopt.promoted_recover_kicked) {
+         dev->reopt.promoted_recover_kicked = true;
+         return true;
+      }
+   }
+   return false;
+}
+
+static inline bool
+hk_reopt_has_hot_promoted_recover_locked(struct hk_device *dev,
+                                         uint32_t cur_epoch)
+{
+   if (__atomic_load_n(&dev->reopt.hot_recover_pending, __ATOMIC_RELAXED) == 0)
+      return false;
+
+   list_for_each_entry(struct hk_tier1_reopt, cand,
+                       &dev->reopt.recover_used_pending, link) {
+      if (!cand->in_hot_count || !cand->promoted_to_reopt)
+         continue;
+      if (__atomic_load_n(&cand->cancelled_atomic, __ATOMIC_ACQUIRE))
+         continue;
+      const struct hk_reopt_prio_key ck = hk_reopt_job_prio_key(cand);
+      if (hk_reopt_tier_for(&ck, cur_epoch) == HK_REOPT_TIER_HOT)
+         return true;
+      hk_reopt_clear_hot_flag_locked(cand);
    }
    return false;
 }
@@ -23885,6 +24777,7 @@ hk_tier1_reopt_cancel_and_destroy(struct hk_device *dev,
    struct hk_api_shader *opt = NULL;
 
    __atomic_store_n(&reopt->cancelled_atomic, 1, __ATOMIC_RELEASE);
+   hk_device_bg_compile_wake(dev);
 
    simple_mtx_lock(&reopt->lock);
    reopt->cancelled = true;
@@ -24049,7 +24942,8 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
             (fs->dynamic_zs_self_dep ? (1u << 6) : 0u) |
             (fs->output_interface_later ? (1u << 7) : 0u) |
             (fs->default_layer ? (1u << 8) : 0u) |
-            (fs->depth_no_signed_zero ? (1u << 9) : 0u);
+            (fs->depth_no_signed_zero ? (1u << 9) : 0u) |
+            (fs->static_full_sample_mask ? (1u << 10) : 0u);
          const uint8_t fs_canon[7] = {
             fs->zs_self_dep ? 1u : 0u,
             fs->force_sample_shading ? 1u : 0u,
@@ -24332,14 +25226,31 @@ hk_tier1_reopt_should_abort(void *data)
        hk_reopt_rendering_active(dev))
       return true;
 
-   if (reopt->preempt_count >= HK_REOPT_MAX_PREEMPTS)
+   if (reopt->started_hot || reopt->preempt_count >= HK_REOPT_MAX_PREEMPTS)
       return false;
+
+   /* If a cold (never-drawn) job is compiling when active 3D rendering starts
+    * or while a high-priority job (drawn fs_mono or HOT Tier-1 reopt) is
+    * waiting for the active-render compile budget, yield promptly so active 3D
+    * stays within its background compile cap. */
+   if (__atomic_load_n(&reopt->use_count, __ATOMIC_RELAXED) == 0 &&
+       hk_device_bg_compile_is_active(dev)) {
+      if (__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) >
+             dev->bg_compile.active_limit ||
+          __atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) > 0)
+         return true;
+   }
 
    const uint32_t hot_new =
       __atomic_load_n(&dev->reopt.hot_new_pending, __ATOMIC_RELAXED);
    const uint32_t hot_rec =
       __atomic_load_n(&dev->reopt.hot_recover_pending, __ATOMIC_RELAXED);
-   if (reopt->running_on_recover ? !hot_rec : (!hot_new && !hot_rec))
+   const bool can_take_rec =
+      reopt->running_on_recover ||
+      __atomic_load_n(&dev->reopt.promoted_recover_active, __ATOMIC_RELAXED) ==
+         0;
+   if (reopt->running_on_recover ? !hot_rec
+                                 : (!hot_new && (!can_take_rec || !hot_rec)))
       return false;
 
    if (self_tier >= HK_REOPT_TIER_HOT)
@@ -24365,7 +25276,9 @@ hk_tier1_reopt_should_abort(void *data)
             hk_reopt_clear_hot_flag_locked(cand);
          }
       }
-      if (!preempt) {
+      if (!preempt &&
+          (reopt->running_on_recover ||
+           dev->reopt.promoted_recover_active == 0)) {
          list_for_each_entry(struct hk_tier1_reopt, cand,
                              &dev->reopt.recover_used_pending, link) {
             if (!cand->in_hot_count)
@@ -24403,6 +25316,13 @@ hk_tier1_reopt_classify_abort(const struct hk_tier1_reopt *reopt)
        hk_reopt_tier_for(&self_key, cur_epoch) == HK_REOPT_TIER_COLD &&
        !__atomic_load_n(&reopt->promoted_to_reopt_atomic, __ATOMIC_ACQUIRE) &&
        hk_reopt_rendering_active(dev))
+      return HK_REOPT_OUTCOME_YIELDED_RENDER;
+
+   if (__atomic_load_n(&reopt->use_count, __ATOMIC_RELAXED) == 0 &&
+       hk_device_bg_compile_is_active(dev) &&
+       (__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) >
+           dev->bg_compile.active_limit ||
+        __atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) > 0))
       return HK_REOPT_OUTCOME_YIELDED_RENDER;
 
    return HK_REOPT_OUTCOME_PREEMPTED;
@@ -24869,20 +25789,22 @@ hk_tier1_reopt_finish_leader(struct hk_tier1_reopt *leader,
 
 static void
 hk_reopt_scan_list_locked(struct list_head *list, uint32_t cur_epoch,
-                          bool require_promoted,
+                          bool require_hot_promoted,
                           struct hk_tier1_reopt **best_out,
                           struct hk_reopt_prio_key *best_key_out)
 {
    list_for_each_entry(struct hk_tier1_reopt, cand, list, link) {
-      if (require_promoted && !cand->promoted_to_reopt)
-         continue;
       if (__atomic_load_n(&cand->cancelled_atomic, __ATOMIC_ACQUIRE))
          continue;
 
       const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(cand);
-      if (cand->in_hot_count &&
-          hk_reopt_tier_for(&key, cur_epoch) < HK_REOPT_TIER_HOT)
+      const enum hk_reopt_tier tier = hk_reopt_tier_for(&key, cur_epoch);
+      if (cand->in_hot_count && tier < HK_REOPT_TIER_HOT)
          hk_reopt_clear_hot_flag_locked(cand);
+
+      if (require_hot_promoted &&
+          (!cand->promoted_to_reopt || tier != HK_REOPT_TIER_HOT))
+         continue;
 
       if (!*best_out || hk_reopt_outranks(&key, best_key_out, cur_epoch)) {
          *best_out = cand;
@@ -24909,13 +25831,54 @@ hk_tier1_reopt_pop_best_locked(struct hk_device *dev, bool is_recover_worker)
    } else {
       hk_reopt_scan_list_locked(&dev->reopt.new_pending, cur_epoch, false,
                                 &best, &best_key);
-      hk_reopt_scan_list_locked(&dev->reopt.recover_used_pending, cur_epoch,
-                                true, &best, &best_key);
+      if (dev->reopt.promoted_recover_active == 0) {
+         hk_reopt_scan_list_locked(&dev->reopt.recover_used_pending, cur_epoch,
+                                   true, &best, &best_key);
+      }
    }
 
-   if (best)
+   if (best) {
       hk_reopt_unlink_queued_locked(dev, best);
+      best->started_hot =
+         hk_reopt_tier_for(&best_key, cur_epoch) >= HK_REOPT_TIER_HOT;
+      if (!is_recover_worker && best->recovered) {
+         __atomic_add_fetch(&dev->reopt.promoted_recover_active, 1,
+                            __ATOMIC_RELAXED);
+         dev->reopt.promoted_recover_kicked = false;
+      }
+   } else if (!is_recover_worker && dev->reopt.promoted_recover_active == 0) {
+      dev->reopt.promoted_recover_kicked = false;
+   }
    return best;
+}
+
+static bool
+hk_tier1_reopt_acquire_cancel(void *data)
+{
+   struct hk_tier1_reopt *reopt = data;
+   struct hk_device *dev = reopt->dev;
+
+   if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&reopt->cancelled_atomic, __ATOMIC_ACQUIRE))
+      return true;
+
+   if (reopt->started_hot)
+      return false;
+
+   /* Re-evaluate queue ordering if a HOT Tier-1 job became ready on a list
+    * this worker can pop while it was parked waiting for a compile slot. Do
+    * not abort merely because another pool (e.g. fs_mono) holds high_waiters:
+    * sleeping on bg_compile.cnd already yields cleanly without busy-spinning. */
+   const uint32_t hot_new =
+      __atomic_load_n(&dev->reopt.hot_new_pending, __ATOMIC_RELAXED);
+   const uint32_t hot_rec =
+      __atomic_load_n(&dev->reopt.hot_recover_pending, __ATOMIC_RELAXED);
+   if (reopt->running_on_recover)
+      return hot_rec > 0;
+   const bool can_take_rec =
+      __atomic_load_n(&dev->reopt.promoted_recover_active, __ATOMIC_RELAXED) ==
+      0;
+   return hot_new > 0 || (can_take_rec && hot_rec > 0);
 }
 
 static void
@@ -24923,6 +25886,7 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
 {
    struct hk_tier1_reopt *requeue = NULL;
    bool token_consumed = false;
+   bool requeue_was_promoted = false;
 
    for (;;) {
       struct hk_tier1_reopt *reopt = NULL;
@@ -24940,6 +25904,14 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
          token_consumed = true;
       }
 
+      if (requeue_was_promoted) {
+         assert(dev->reopt.promoted_recover_active > 0);
+         if (__atomic_sub_fetch(&dev->reopt.promoted_recover_active, 1,
+                                __ATOMIC_RELAXED) == 0)
+            cnd_broadcast(&dev->reopt.pause_cnd);
+         requeue_was_promoted = false;
+      }
+
       if (requeue) {
          if (__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
             drop = requeue;
@@ -24949,6 +25921,7 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
             drop = requeue;
             drop_outcome = HK_REOPT_OUTCOME_FAILED_RETRY_FOLLOWERS;
          } else {
+            requeue->started_hot = false;
             const uint32_t cur_epoch =
                __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
             const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(requeue);
@@ -24966,8 +25939,6 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
             }
             requeue->queued = true;
             __atomic_store_n(&requeue->queued_atomic, 1, __ATOMIC_RELEASE);
-            if (requeue->promoted_to_reopt)
-               kick_reopt_queue = true;
             if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT &&
                 hk_reopt_mark_hot_locked(dev, requeue))
                kick_reopt_queue = true;
@@ -24976,15 +25947,35 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
       }
 
       if (!drop) {
-         while (dev->reopt.pause_count > 0 &&
-                !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
+         while ((dev->reopt.pause_count > 0 ||
+                 (is_recover_worker &&
+                  dev->reopt.promoted_recover_active > 0)) &&
+                !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
+            if (is_recover_worker)
+               dev->reopt.recover_waiters++;
             cnd_wait(&dev->reopt.pause_cnd, &dev->reopt.pause_mtx);
+            if (is_recover_worker)
+               dev->reopt.recover_waiters--;
+         }
 
          if (!__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
             reopt = hk_tier1_reopt_pop_best_locked(dev, is_recover_worker);
             if (!reopt && is_recover_worker &&
                 !list_is_empty(&dev->reopt.recover_cold_pending))
                hk_reopt_arm_cold_resume_locked(dev);
+         }
+      }
+
+      if (!kick_reopt_queue && !is_recover_worker &&
+          dev->reopt.promoted_recover_active == 0 &&
+          dev->reopt.recover_waiters == 0 &&
+          !dev->reopt.promoted_recover_kicked &&
+          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
+         const uint32_t cur_epoch =
+            __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
+         if (hk_reopt_has_hot_promoted_recover_locked(dev, cur_epoch)) {
+            dev->reopt.promoted_recover_kicked = true;
+            kick_reopt_queue = true;
          }
       }
       mtx_unlock(&dev->reopt.pause_mtx);
@@ -25003,24 +25994,75 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
       if (!reopt)
          return;
 
+      const bool is_promoted = !is_recover_worker && reopt->recovered;
       reopt->running_on_recover = is_recover_worker;
       void *blob_data = NULL;
       size_t blob_size = 0;
-      const enum hk_tier1_reopt_outcome outcome =
-         hk_tier1_reopt_run(reopt, &blob_data, &blob_size);
-      if (outcome == HK_REOPT_OUTCOME_PREEMPTED) {
-         free(blob_data);
-         reopt->preempt_count++;
-         requeue = reopt;
-         continue;
+      enum hk_tier1_reopt_outcome outcome;
+
+      const enum hk_bg_compile_prio prio =
+         reopt->started_hot  ? HK_BG_COMPILE_PRIO_HIGH
+         : !reopt->recovered ? HK_BG_COMPILE_PRIO_NORMAL
+                             : HK_BG_COMPILE_PRIO_LOW;
+      const bool acquired = hk_device_bg_compile_acquire(
+         dev, prio, hk_tier1_reopt_acquire_cancel, reopt);
+      if (!acquired) {
+         if (!__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&reopt->cancelled_atomic, __ATOMIC_ACQUIRE)) {
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
+         outcome = __atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)
+            ? HK_REOPT_OUTCOME_FAILED_NO_RETRY
+            : HK_REOPT_OUTCOME_FAILED_RETRY_FOLLOWERS;
+      } else {
+         outcome = hk_tier1_reopt_run(reopt, &blob_data, &blob_size);
+         hk_device_bg_compile_release(dev);
+         if (outcome == HK_REOPT_OUTCOME_PREEMPTED) {
+            free(blob_data);
+            reopt->preempt_count++;
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
+         if (outcome == HK_REOPT_OUTCOME_YIELDED_RENDER) {
+            free(blob_data);
+            requeue = reopt;
+            requeue_was_promoted = is_promoted;
+            continue;
+         }
       }
-      if (outcome == HK_REOPT_OUTCOME_YIELDED_RENDER) {
-         free(blob_data);
-         requeue = reopt;
-         continue;
+
+      bool finish_kick_reopt = false;
+      if (is_promoted) {
+         mtx_lock(&dev->reopt.pause_mtx);
+         assert(dev->reopt.promoted_recover_active > 0);
+         if (__atomic_sub_fetch(&dev->reopt.promoted_recover_active, 1,
+                                __ATOMIC_RELAXED) == 0) {
+            if (dev->reopt.recover_waiters > 0) {
+               cnd_broadcast(&dev->reopt.pause_cnd);
+            } else if (!dev->reopt.promoted_recover_kicked &&
+                       !__atomic_load_n(&dev->reopt.stopping,
+                                        __ATOMIC_ACQUIRE)) {
+               const uint32_t cur_epoch =
+                  __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
+               if (hk_reopt_has_hot_promoted_recover_locked(dev, cur_epoch)) {
+                  dev->reopt.promoted_recover_kicked = true;
+                  finish_kick_reopt = true;
+               }
+            }
+         }
+         mtx_unlock(&dev->reopt.pause_mtx);
       }
 
       hk_tier1_reopt_finish_leader(reopt, outcome, blob_data, blob_size);
+
+      if (finish_kick_reopt &&
+          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
+         util_queue_add_job(&dev->reopt.queue, dev, NULL,
+                            hk_tier1_reopt_worker_new, NULL, 0);
+      }
       if (!is_recover_worker ||
           __atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE))
          return;
@@ -25071,19 +26113,47 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
        __atomic_load_n(&reopt->cancelled_atomic, __ATOMIC_ACQUIRE))
       return;
 
-   const uint32_t epoch =
-      __atomic_add_fetch(&dev->reopt.use_epoch, 1, __ATOMIC_RELAXED);
-   uint32_t prev = 0, next = 0;
-   hk_reopt_saturating_add_use(reopt, weight, epoch, &prev, &next);
+   const bool queued =
+      __atomic_load_n(&reopt->queued_atomic, __ATOMIC_ACQUIRE) != 0;
+   const bool is_evicted =
+      __atomic_load_n(&reopt->evicted_atomic, __ATOMIC_ACQUIRE) != 0;
+   uint32_t prev = __atomic_load_n(&reopt->use_count, __ATOMIC_RELAXED);
+   if (!queued && !is_evicted && prev >= HK_REOPT_HOT_USES)
+      return;
+
+   uint32_t epoch;
+   if (prev < HK_REOPT_HOT_USES ||
+       !__atomic_load_n(&reopt->in_hot_count_atomic, __ATOMIC_ACQUIRE)) {
+      epoch = __atomic_add_fetch(&dev->reopt.use_epoch, 1, __ATOMIC_RELAXED);
+   } else {
+      static __thread uint32_t epoch_batch = 0;
+      if ((++epoch_batch & 63u) == 0) {
+         epoch = __atomic_add_fetch(&dev->reopt.use_epoch, 64,
+                                    __ATOMIC_RELAXED);
+      } else {
+         epoch = __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
+      }
+   }
+   if (__atomic_load_n(&reopt->last_use_epoch, __ATOMIC_RELAXED) != epoch)
+      __atomic_store_n(&reopt->last_use_epoch, epoch, __ATOMIC_RELAXED);
+
+   uint32_t next = prev;
+   const uint32_t use_cap = 1u << 20;
+   if (prev < use_cap) {
+      do {
+         next = prev > use_cap - weight ? use_cap : prev + weight;
+         if (next == prev)
+            break;
+      } while (!__atomic_compare_exchange_n(&reopt->use_count, &prev, next,
+                                            true, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED));
+   }
 
    const bool is_follower =
       __atomic_load_n(&reopt->is_follower_atomic, __ATOMIC_ACQUIRE) != 0;
-   const bool is_evicted =
-      __atomic_load_n(&reopt->evicted_atomic, __ATOMIC_ACQUIRE) != 0;
    const bool wake_first_recovered = prev == 0 && reopt->recovered;
    const bool maybe_hot =
-      next >= HK_REOPT_HOT_USES &&
-      __atomic_load_n(&reopt->queued_atomic, __ATOMIC_ACQUIRE) != 0 &&
+      next >= HK_REOPT_HOT_USES && queued &&
       !__atomic_load_n(&reopt->in_hot_count_atomic, __ATOMIC_ACQUIRE);
 
    if (!wake_first_recovered && !is_evicted && !maybe_hot &&
@@ -25093,8 +26163,8 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
    bool kick_reopt_queue = false;
    bool kick_recover_queue = false;
    bool attached_evicted = false;
+   bool became_hot = false;
    struct util_dynarray evicted = UTIL_DYNARRAY_INIT;
-
    mtx_lock(&dev->reopt.pause_mtx);
    hk_reopt_ensure_lists_locked(dev);
 
@@ -25173,11 +26243,16 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
       const uint32_t cur_epoch =
          __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
       const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(target);
-      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT &&
-          hk_reopt_mark_hot_locked(dev, target))
-         kick_reopt_queue = true;
+      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT) {
+         if (hk_reopt_mark_hot_locked(dev, target))
+            kick_reopt_queue = true;
+         became_hot = true;
+      }
    }
    mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (became_hot)
+      hk_device_bg_compile_wake(dev);
 
    util_dynarray_foreach(&evicted, struct hk_tier1_reopt *, slot)
       hk_tier1_reopt_unref(*slot);
@@ -25230,6 +26305,7 @@ hk_device_reopt_drain_pending(struct hk_device *dev)
       assert(dev->reopt.recover_cold_count == 0);
       assert(dev->reopt.recover_cold_budget_count == 0);
       assert(dev->reopt.recover_cold_budget_bytes == 0);
+      dev->reopt.promoted_recover_kicked = false;
    }
    mtx_unlock(&dev->reopt.pause_mtx);
 
@@ -25441,6 +26517,7 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
 
    bool kick_reopt_queue = false;
    bool kick_recover_queue = false;
+   bool became_hot = false;
    struct util_dynarray evicted = UTIL_DYNARRAY_INIT;
    struct hk_tier1_reopt *existing_reopt = NULL;
 
@@ -25496,9 +26573,11 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
                      __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
                   const struct hk_reopt_prio_key key =
                      hk_reopt_job_prio_key(leader);
-                  if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT &&
-                      hk_reopt_mark_hot_locked(dev, leader))
-                     kick_reopt_queue = true;
+                  if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT) {
+                     if (hk_reopt_mark_hot_locked(dev, leader))
+                        kick_reopt_queue = true;
+                     became_hot = true;
+                  }
                }
             }
          } else {
@@ -25532,6 +26611,9 @@ hk_tier1_reopt_note_shader_use(struct hk_device *dev, struct hk_api_shader *obj,
       }
    }
    mtx_unlock(&dev->reopt.pause_mtx);
+
+   if (became_hot)
+      hk_device_bg_compile_wake(dev);
 
    util_dynarray_foreach(&evicted, struct hk_tier1_reopt *, slot)
       hk_tier1_reopt_unref(*slot);
@@ -28789,6 +29871,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          if (!key_tmp.fs.zs_self_dep && !key_tmp.fs.dynamic_zs_self_dep)
             key_tmp.fs.static_a2c = false;
       }
+      if (nir->info.fs.early_fragment_tests ||
+          (!nir->info.writes_memory &&
+           !BITSET_TEST(nir->info.system_values_read,
+                        SYSTEM_VALUE_HELPER_INVOCATION) &&
+           !nir->info.fs.uses_sample_shading &&
+           !key_tmp.fs.force_sample_shading))
+         key_tmp.fs.static_full_sample_mask = false;
       if (key_tmp.fs.depth_no_signed_zero || key_tmp.fs.color_no_signed_zero) {
          bool may_preserve_sz = false;
          nir_foreach_function_impl(impl, nir) {
@@ -29920,8 +31009,14 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       struct hk_shader *count_variant = hk_count_gs_variant(obj);
 
       nir_shader *count = NULL, *rast = NULL, *rast_sw = NULL, *pre_gs = NULL;
+      /* Conservative passthrough geometry shaders never have transform feedback
+       * (hk_nir_passthrough_gs_conservative asserts !xfb), never dispatch
+       * count or pre-GS programs (hk_launch_gs_prerast() counts passthrough
+       * input primitives directly), and are never chained into a second
+       * conservative GS stage (HK_GS_VARIANT_RAST_SW is unreachable). */
+      const bool skip_aux_gs = conservative_gs != NULL;
       const bool need_rast_sw =
-         !nir->info.internal && conservative_mode != 0 &&
+         !nir->info.internal && !skip_aux_gs && conservative_mode != 0 &&
          u_reduced_prim(nir->info.gs.output_primitive) == MESA_PRIM_TRIANGLES;
 
       struct agx_gen1_ray_query_layout rq_layout =
@@ -29937,9 +31032,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             ? (dev->m5_native_as ? HK_GS_RAY_QUERY_M5_SW : HK_GS_RAY_QUERY_SW)
             : HK_GS_RAY_QUERY_NONE;
       const unsigned gs_vertices_out = nir->info.gs.vertices_out;
-      if (!hk_nir_lower_gs_ex(nir, &count, &rast,
-                              (need_rast_sw && !conservative_gs) ? &rast_sw : NULL,
-                              &pre_gs, &count_variant->info.gs,
+      if (!hk_nir_lower_gs_ex(nir, skip_aux_gs ? NULL : &count, &rast,
+                              need_rast_sw ? &rast_sw : NULL,
+                              skip_aux_gs ? NULL : &pre_gs,
+                              &count_variant->info.gs,
                               hk_native_rq_profile(dev) ? &rq_layout : NULL,
                               sw_gs_queries, side_effects, NULL, per_vertex)) {
          ralloc_free(nir);
@@ -29954,17 +31050,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (conservative_gs) {
          hk_nir_conservative_expand_outputs(rast, conservative_gs,
                                             gs_vertices_out);
-         if (need_rast_sw) {
-            rast_sw = nir_shader_clone(NULL, rast);
-            if (!rast_sw) {
-               ralloc_free(nir);
-               ralloc_free(count);
-               ralloc_free(rast);
-               ralloc_free(pre_gs);
-               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-            }
-         }
       }
 
       /* Lower deferred global 64-bit float atomics per GS variant now that
@@ -30042,16 +31127,34 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          {rast_sw, hk_rast_sw_gs_variant(obj), false},
       };
 
+      const bool fast_gs = conservative_gs != NULL;
       for (unsigned v = 0; v < ARRAY_SIZE(variants); ++v) {
          if (variants[v].in) {
             /* hk_compile_nir() takes ownership, including on failure. */
             nir_shader *variant_nir = variants[v].in;
             variants[v].in = NULL;
-            result =
-               hk_compile_nir(dev, pAllocator, variant_nir, info->flags,
-                              info->robustness, NULL, features, variants[v].out,
-                              sw_stage, variants[v].hw, NULL,
-                              info->set_layout_count, static_set_mask);
+            struct hk_shader_info saved_info = variants[v].out->info;
+            nir_shader *fallback_nir =
+               fast_gs ? nir_shader_clone(NULL, variant_nir) : NULL;
+            result = hk_compile_nir_ex(dev, pAllocator, variant_nir,
+                                       info->flags, info->robustness, NULL,
+                                       features, variants[v].out, sw_stage,
+                                       variants[v].hw, NULL,
+                                       info->set_layout_count, static_set_mask,
+                                       fast_gs);
+            if (result != VK_SUCCESS && result != VK_NOT_READY &&
+                fallback_nir) {
+               hk_shader_destroy(dev, variants[v].out, true);
+               memset(variants[v].out, 0, sizeof(*variants[v].out));
+               variants[v].out->info = saved_info;
+               result = hk_compile_nir(dev, pAllocator, fallback_nir,
+                                       info->flags, info->robustness, NULL,
+                                       features, variants[v].out, sw_stage,
+                                       variants[v].hw, NULL,
+                                       info->set_layout_count, static_set_mask);
+               fallback_nir = NULL;
+            }
+            ralloc_free(fallback_nir);
 
             if (result != VK_SUCCESS) {
                hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -30389,7 +31492,10 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          __atomic_load_n(&dev->reopt.pending_bytes, __ATOMIC_RELAXED) <
             dev->reopt.max_bytes;
 
-      /* A cached shader needs no background job slot. */
+      /* A cached shader needs no background job slot. Cooperative-matrix
+       * compute kernels compile directly at Tier 1 so first-prompt inference
+       * and pre-recorded command buffers do not run unscheduled Tier-0 GEMM
+       * code while waiting for background re-optimization. */
       const bool try_tier1 =
          reopt_enabled &&
          (reopt_room || hk_device_physical(dev)->vk.disk_cache) &&
@@ -30397,6 +31503,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
          hk_nir_instr_count_exceeds(nir, 256) &&
+         !(sw_stage == MESA_SHADER_COMPUTE &&
+           nir->info.cs.has_cooperative_matrix) &&
          !(agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C &&
            hk_compute_has_texture_loop(nir));
 
@@ -30734,9 +31842,6 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 }
 
 
-static bool hk_twin_prebuild_wanted(const struct hk_device *dev,
-                                    const struct hk_api_shader *obj,
-                                    const VkAllocationCallbacks *pAllocator);
 static void hk_twin_prebuild_add(struct hk_device *dev,
                                  struct hk_api_shader *obj,
                                  const VkAllocationCallbacks *pAllocator);
@@ -32099,13 +33204,14 @@ hk_twin_prebuild_queue_locked(struct hk_device *dev,
 }
 
 static bool
-hk_twin_prebuild_wanted(const struct hk_device *dev,
-                        const struct hk_api_shader *obj,
-                        const VkAllocationCallbacks *pAllocator)
+hk_twin_can_defer(const struct hk_device *dev, const struct hk_api_shader *obj,
+                  const VkAllocationCallbacks *pAllocator)
 {
    /* A worker may destroy the shader, but may not call the application's
     * allocator. */
-   return dev->twin_prebuild.ok && obj->lod_bias_source &&
+   return (dev->twin_prebuild.ok ||
+           (dev->reopt.replay && dev->rt_compile_queue_ok)) &&
+          obj->lod_bias_source &&
           obj->vk.stage == MESA_SHADER_COMPUTE &&
           obj->variants[0].b.info.binary_size >= dev->twin_prebuild.min_code_B &&
           (!pAllocator ||
@@ -32117,7 +33223,7 @@ static void
 hk_twin_prebuild_add(struct hk_device *dev, struct hk_api_shader *obj,
                      const VkAllocationCallbacks *pAllocator)
 {
-   if (likely(!hk_twin_prebuild_wanted(dev, obj, pAllocator)))
+   if (!dev->twin_prebuild.ok || !hk_twin_can_defer(dev, obj, pAllocator))
       return;
    struct hk_twin_prebuild *node = calloc(1, sizeof(*node));
    if (!node)
@@ -32187,9 +33293,14 @@ hk_twin_prebuild_start(struct hk_device *dev)
 void
 hk_twin_prebuild_init(struct hk_device *dev)
 {
+   dev->twin_prebuild.min_code_B = HK_TWIN_PREBUILD_MIN_CODE_B;
+   /* A pipeline cache replay makes no draws or dispatches. Keep the RT
+    * workers for requested kernels, but don't feed them speculative twins. */
+   if (dev->reopt.replay)
+      return;
+
    simple_mtx_init(&dev->twin_prebuild.lock, mtx_plain);
    list_inithead(&dev->twin_prebuild.waiting);
-   dev->twin_prebuild.min_code_B = HK_TWIN_PREBUILD_MIN_CODE_B;
    dev->twin_prebuild.ok =
       util_queue_init(&dev->twin_prebuild.feeder, "hk:twin", 32, 1,
                       UTIL_QUEUE_INIT_RESIZE_IF_FULL, dev);
@@ -36240,12 +37351,13 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
       const uint8_t target_sw_mask =
          promote_store_window ? promote_store_window_mask
                                  : obj->store_window_emulated_mask;
-      /* Only the twin hk_lod_bias_twin() would build, for a shader whose twin
-       * is worth building in the background. */
+      /* On a cache miss, leave large twins to the workers or first use.
+       * Replay has no feeder. Compiling here instead would put the same
+       * speculative work on the pipeline creation thread. */
       const bool can_defer = twin_kind == HK_TWIN_LOD_BIAS &&
                              !promote_border && !promote_long_texel &&
                              !promote_store_window &&
-                             hk_twin_prebuild_wanted(dev, obj, out_alloc);
+                             hk_twin_can_defer(dev, obj, out_alloc);
       struct hk_api_shader *promoted = NULL;
       VkResult promote_res = hk_get_or_compile_emulation_twin(
          dev, obj, src, twin_kind, keep_border_emu, keep_minmax_emu,
@@ -37029,9 +38141,17 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    VkResult result = hk_deserialize_api_shader_cached(
       vk_dev, blob, binary_version, pAllocator, shader_out);
    if (result == VK_SUCCESS) {
+      struct hk_api_shader *obj =
+         container_of(*shader_out, struct hk_api_shader, vk);
+      /* Warm-cache pipelines deserialized from VkPipelineCache or the Mesa
+       * disk cache still need their prolog/epilog linked for the pipeline's
+       * output/vertex state; queue prelinking on the pipeline-creation thread
+       * so the first draw does not stall the recording thread. */
+      if (obj->vk.stage == MESA_SHADER_VERTEX ||
+          obj->vk.stage == MESA_SHADER_FRAGMENT)
+         p_atomic_set(&obj->prelink_pending, 1);
       hk_twin_prebuild_add(
-         container_of(vk_dev, struct hk_device, vk),
-         container_of(*shader_out, struct hk_api_shader, vk), pAllocator);
+         container_of(vk_dev, struct hk_device, vk), obj, pAllocator);
    }
    return result;
 }
@@ -38260,8 +39380,9 @@ hk_prelink_promoted_graphics_pipeline(struct hk_device *dev,
    if (!need_vs && !need_fs && !replay_fs)
       return;
 
-   if ((vk_graphics_pipeline_create_flags(info) &
-        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+   const VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(info);
+   if ((flags & (VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR |
+                 VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) ||
        vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR))
       return;
 

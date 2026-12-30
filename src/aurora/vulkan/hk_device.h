@@ -54,6 +54,15 @@ struct vk_pipeline_cache;
 #define HK_SHADER_BINARY_CACHE_MAX 256
 #define HK_SHADER_BINARY_CACHE_BUCKETS 512
 #define HK_CMD_SYNCOBJ_POOL 64
+#define HK_BG_COMPILE_ACTIVE_WINDOW_NS (500ull * 1000ull * 1000ull)
+#define HK_BG_COMPILE_SUBMIT_DEBOUNCE_NS (50ull * 1000ull * 1000ull)
+
+enum hk_bg_compile_prio {
+   HK_BG_COMPILE_PRIO_LOW = 0,
+   HK_BG_COMPILE_PRIO_NORMAL = 1,
+   HK_BG_COMPILE_PRIO_HIGH = 2,
+   HK_BG_COMPILE_PRIO_COUNT = 3,
+};
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
 
@@ -142,16 +151,17 @@ struct hk_sampler_heap {
 };
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
- * from progressively grown chunks. A chunk lives while anything allocated
- * from it does (or until the next slow-path sweep after its last user drops
- * its reference). Identical immutable uploads are deduplicated via dedup_ht. */
+ * from progressively grown chunks. All hash shards share one allocator.
+ * Refills gradually reclaim chunks after their last user drops its reference.
+ * USC pressure triggers a full sweep before allocation can fail. */
 struct hk_code_heap {
    simple_mtx_t lock;
+   simple_mtx_t refill_lock;
    struct agx_bo *chunk;
    uint32_t offset;
    uint32_t next_chunk_size;
    uint32_t max_chunk_size;
-   struct hash_table *dedup_ht;
+   struct hk_code_dedup *dedup;
    struct hash_table *dedup_bo_ht;
    struct list_head dedup_bos;
 };
@@ -252,6 +262,19 @@ struct hk_device {
     * read-only shadow mapping is scoped strictly to fixed-function VDM
     * readers (index / indirect args) without raising alias_live. Atomic. */
    uint32_t ro_shadow_live;
+   /* Subset of ro_shadow_live whose buffer can be written outside self-flushing
+    * TRANSFER_DST paths (i.e. shader/BDA/XFB/AS writable or missing
+    * hk_buffer_sparse_unmapped_dst()). Only these buffers require
+    * FLUSH_MEMORY / HK_ALIAS_SITE_RO_SHADOW on potentially buffer-writing
+    * compute streams, events, and render stores. Atomic. */
+   uint32_t ro_shadow_writable_live;
+   /* With host_alias.dynamic: live read-only sampled sparse image tile alias
+    * groups (sa->ro_alias_events > 0, sparse_ro_only images sharing physical
+    * pages with zero writable/direct refs). Writes to sparse_ro_only images
+    * are already self-flushing via sparse_ro_xfer_write /
+    * hk_cmd_finish_sparse_ro_xfer_write(), so this count never triggers
+    * device-wide FLUSH_MEMORY or HK_ALIAS_SITE_RO_SHADOW patching. Atomic. */
+   uint32_t sparse_ro_img_alias_live;
    /* With host_alias.dynamic: live writable tile aliasing restricted strictly
     * to VK_IMAGE_TILING_OPTIMAL single-VA sparse images (no sparse buffer,
     * linear sparse image, or direct non-sparse binding shares those pages).
@@ -287,6 +310,11 @@ struct hk_device {
     * exact ALIAS_BIT image blooms conservatively degrade to UINT64_MAX on late
     * aliasing. */
    uint64_t image_va_alias_gen;
+
+   /* Monotonic non-zero allocation ID counter for hk_descriptor_set::alloc_id
+    * so submit-time UAB compute image resolution detects freed or reset/reused
+    * descriptor sets even when pool recycling reuses the struct address. */
+   uint64_t next_desc_set_alloc_id;
 
    /* Monotonic atomic counters and active-writer counts tracking updates,
     * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
@@ -376,15 +404,28 @@ struct hk_device {
     * host_qcopy_enabled is computed once at device creation from
     * hk_queue_host_qcopy_supported(): every admitted chip has it on, and only
     * virtio devices and AURORA_MESA_DEBUG=sync go without the tracking.
-    * When host_qcopy_inflight == 0, submits and teardown
-    * skip all host-qcopy worker locks. host_qcopy_signal_inflight counts only
-    * jobs that own deferred user output signals (excluding pure ts_alias jobs
-    * whose signals stayed on the kernel submit). */
+    * When host_qcopy_kernel_signals is true (syncobj_sync_type is wrapped so
+    * host wait/get_value flushes ready host_qcopy jobs), private non-shareable
+    * submit signals stay on the kernel submission instead of being deferred to
+    * the host worker. When host_qcopy_inflight == 0, submits and teardown
+    * skip all host-qcopy worker locks. host_qcopy_op_inflight counts only jobs
+    * with VkBuffer copy ops (op_count > 0), and host_qcopy_signal_inflight
+    * counts only jobs that own deferred user output signals. */
    bool host_qcopy_enabled;
+   bool host_qcopy_kernel_signals;
+   void (*host_qcopy_flush_ready)(struct hk_device *dev);
+   void (*host_qcopy_wait_clock)(struct hk_device *dev,
+                                 const struct hk_qcopy_clock *clock);
    bool host_qcopy_stats;
    bool ts_alias_pack_enabled;
    int32_t host_qcopy_inflight;
+   int32_t host_qcopy_op_inflight;
    int32_t host_qcopy_signal_inflight;
+   int32_t host_qcopy_private_signal_inflight;
+   /* Slots of struct hk_qcopy_clock handed out to queues, and per slot the
+    * last VkBuffer copy job of that queue that has finished. */
+   uint32_t qcopy_clock_queues;
+   uint64_t qcopy_done_seq[HK_QCOPY_CLOCK_QUEUES];
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
@@ -431,8 +472,13 @@ struct hk_device {
       /* Live fd/dma-buf imports not promoted globally at alloc time. Updated
        * and read under host_alias.lock. */
       uint32_t scoped_fd_live;
-      /* True while scoped_fd_live > 0 coexists with any live host import
-       * (imports.count > 0), holding one ref in alias_live. Protected by lock. */
+      /* Live host imports whose backing pages could also be imported as an
+       * fd/dma-buf (anything other than PRIVATE_ANON or ro_file_ok, e.g.
+       * memfd/udmabuf or shared mappings). Protected by lock. */
+      uint32_t fd_aliasable_host_imports;
+      /* True while scoped_fd_live > 0 coexists with any fd-aliasable host
+       * import (fd_aliasable_host_imports > 0), holding one ref in alias_live.
+       * Protected by lock. */
       bool fd_host_promoted;
       /* True when an unattributed UAB descriptor copy promoted all live scoped
        * fd imports, holding one ref in alias_live until scoped_fd_live drops
@@ -567,7 +613,27 @@ struct hk_device {
       uint32_t use_epoch;
       uint32_t hot_new_pending;
       uint32_t hot_recover_pending;
+      uint32_t promoted_recover_active;
+      uint32_t recover_waiters;
+      bool promoted_recover_kicked;
    } reopt;
+
+   /* Unified concurrency budget shared across background shader compiler pools
+    * (fs_mono_queue, reopt.queue, and reopt.recover_queue) so active 3D
+    * rendering is not starved by simultaneous background compiler threads
+    * while idle/loading periods still warm shaders in parallel. */
+   struct {
+      bool initialized;
+      mtx_t lock;
+      struct u_cnd_monotonic cnd;
+      uint32_t active;
+      uint32_t idle_limit;
+      uint32_t active_limit;
+      uint32_t waiters[HK_BG_COMPILE_PRIO_COUNT];
+      uint32_t high_waiters;
+      uint32_t stopping;
+      uint64_t last_submit_ns;
+   } bg_compile;
 
    struct hk_descriptor_table occlusion_queries;
    struct hk_sampler_heap samplers;
@@ -802,6 +868,9 @@ struct hk_device {
       simple_mtx_t lock;
       struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
       uint32_t num_free_bos[HK_CMD_BO_TYPE_COUNT];
+      /* Every pool's idle large allocations (hk_cmd_pool::free_large_bos),
+       * most recently returned first, linked by agx_bo::lru_link. */
+      struct list_head large_lru;
    } cmd_bos;
 
    bool cmd_pending_ready;
@@ -925,6 +994,9 @@ struct hk_device {
     * heap_slot_users orders their submissions that share a slot.
     */
    bool heap_slot_reuse_enabled;
+   /* The backing graphics queue runs one command after another
+    * (hk_sync_queue::serialize), so its command buffers share one slot. */
+   bool heap_queue_serialized;
    /* Allocation, cursor updates, and lease bookkeeping use heap_lock. */
    struct agx_bo *heap_slots[HK_HEAP_SLOTS];
    uint32_t heap_next_slot;
@@ -1124,9 +1196,6 @@ hk_cdm_memory_scope_form(const struct hk_device *dev)
  * host when render and compute share a queue (measured on an A18 Pro,
  * mesa#98).
  *
- * On G18G only events ask for the flush: hk_CmdPipelineBarrier2() returns
- * before it would. Whether G18G needs it has not been measured (mesa#3860).
- *
  * Off on G16G: G16G command completion already publishes writes to host
  * memory (only intra-stream VA-aliased accesses need 0x600215fe via
  * hk_cdm_alias_scope()), and submitting a standalone shader-less flush
@@ -1204,9 +1273,10 @@ unsigned hk_device_patch_alias_sites(struct hk_device *dev);
 unsigned hk_device_patch_linear_image_sites(struct hk_device *dev);
 
 /* Writes only the HK_ALIAS_SITE_RO_SHADOW patch sites (e.g. SetEvent2 and
- * G18G stream ends) of live executable command buffers when the first scoped
- * sparse-residency RO shadow is materialized, leaving mid-stream compute
- * barriers untouched. */
+ * G18G stream ends on streams that may write a sparse buffer) of live
+ * executable command buffers when the first non-transfer-writable scoped
+ * sparse-residency RO shadow is materialized, leaving read-only,
+ * image-only, non-sparse SSBO, and mid-stream compute barriers untouched. */
 unsigned hk_device_patch_ro_shadow_sites(struct hk_device *dev);
 void hk_device_ro_shadow_began(struct hk_device *dev);
 
@@ -1229,6 +1299,36 @@ hk_device_ro_shadow_put(struct hk_device *dev)
 {
    if (dev->host_alias.dynamic)
       p_atomic_dec(&dev->ro_shadow_live);
+}
+
+static inline bool
+hk_device_ro_shadow_writable_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->ro_shadow_writable_live) == 1;
+}
+
+static inline void
+hk_device_ro_shadow_writable_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->ro_shadow_writable_live);
+}
+
+static inline bool
+hk_device_sparse_ro_img_alias_add(struct hk_device *dev)
+{
+   if (!dev->host_alias.dynamic)
+      return false;
+   return p_atomic_inc_return(&dev->sparse_ro_img_alias_live) == 1;
+}
+
+static inline void
+hk_device_sparse_ro_img_alias_put(struct hk_device *dev)
+{
+   if (dev->host_alias.dynamic)
+      p_atomic_dec(&dev->sparse_ro_img_alias_live);
 }
 
 static inline bool
@@ -1371,6 +1471,16 @@ VkResult hk_device_ensure_geometry_heap(struct hk_device *dev);
 struct hk_cmd_buffer;
 /* Whether all application graphics queues share a single backing queue. */
 bool hk_device_has_single_heap_queue(struct hk_device *dev);
+/* The legacy drm/asahi queues of G13 and G14 order every command after all
+ * earlier ones (hk_sync_queue::serialize). */
+static inline bool
+hk_queue_serialized(const struct hk_device *dev)
+{
+   return !dev->dev.aurora_v2 &&
+          agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2;
+}
+
 bool hk_cmd_ensure_geometry_heap(struct hk_cmd_buffer *cmd);
 /* Return the geometry heap ring slots a command buffer leases. Called when it
  * is reset or freed, so no submission of it is pending. */
@@ -1546,3 +1656,38 @@ hk_device_tier0_reopt_supported(enum agx_chip chip, bool requested,
  * agx_bo_unreference(). */
 struct agx_bo *hk_code_alloc(struct hk_device *dev, size_t size,
                              uint32_t *offset);
+
+static inline void
+hk_device_bg_compile_note_submit(struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return;
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   const uint64_t prev =
+      __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
+   if (prev == 0 || (now > prev && now - prev >= HK_BG_COMPILE_SUBMIT_DEBOUNCE_NS))
+      __atomic_store_n(&dev->bg_compile.last_submit_ns, now, __ATOMIC_RELAXED);
+}
+
+static inline bool
+hk_device_bg_compile_is_active(const struct hk_device *dev)
+{
+   if (!dev->bg_compile.initialized)
+      return false;
+   const uint64_t last =
+      __atomic_load_n(&dev->bg_compile.last_submit_ns, __ATOMIC_RELAXED);
+   if (!last)
+      return false;
+   const uint64_t now = (uint64_t)os_time_get_nano();
+   return now >= last && now - last < HK_BG_COMPILE_ACTIVE_WINDOW_NS;
+}
+
+void hk_device_bg_compile_init(struct hk_device *dev);
+void hk_device_bg_compile_stop(struct hk_device *dev);
+void hk_device_bg_compile_finish(struct hk_device *dev);
+void hk_device_bg_compile_wake(struct hk_device *dev);
+bool hk_device_bg_compile_acquire(struct hk_device *dev,
+                                  enum hk_bg_compile_prio prio,
+                                  bool (*cancel_fn)(void *),
+                                  void *cancel_data);
+void hk_device_bg_compile_release(struct hk_device *dev);

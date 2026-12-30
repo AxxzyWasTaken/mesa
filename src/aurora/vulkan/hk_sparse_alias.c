@@ -338,20 +338,20 @@ hk_sparse_raise_sparse_locked(struct hk_device *dev)
    return first;
 }
 
-static bool
+static void
 hk_sparse_raise_ro_locked(struct hk_device *dev)
 {
    struct hk_sparse_alias *sa = &dev->sparse_alias;
    if (sa->sparse_ro_alias_raised)
-      return false;
+      return;
 
    sa->sparse_ro_alias_raised = true;
-   bool first = hk_device_ro_shadow_add(dev);
+   hk_device_sparse_ro_img_alias_add(dev);
    if (dev->host_alias.trace) {
-      fprintf(stderr, "M5_SPARSE_ALIAS ro_began events=%" PRIu64 " ro_live=%u\n",
-              sa->ro_alias_events, p_atomic_read(&dev->ro_shadow_live));
+      fprintf(stderr, "M5_SPARSE_ALIAS ro_began events=%" PRIu64 " ro_img_live=%u\n",
+              sa->ro_alias_events,
+              p_atomic_read(&dev->sparse_ro_img_alias_live));
    }
-   return first;
 }
 
 static bool
@@ -411,10 +411,10 @@ hk_sparse_drop_ro_locked(struct hk_device *dev)
       return;
 
    sa->sparse_ro_alias_raised = false;
-   hk_device_ro_shadow_put(dev);
+   hk_device_sparse_ro_img_alias_put(dev);
    if (dev->host_alias.trace) {
-      fprintf(stderr, "M5_SPARSE_ALIAS ro_ended ro_live=%u\n",
-              p_atomic_read(&dev->ro_shadow_live));
+      fprintf(stderr, "M5_SPARSE_ALIAS ro_ended ro_img_live=%u\n",
+              p_atomic_read(&dev->sparse_ro_img_alias_live));
    }
 }
 
@@ -651,7 +651,6 @@ hk_sparse_va_table_fini(struct hk_device *dev, struct hk_sparse_va_table *tbl)
    }
 
    bool opt_img_first = false;
-   bool ro_first = false;
    simple_mtx_lock(&sa->lock);
    for (uint32_t c = 0; c < tbl->num_chunks; ++c) {
       struct hk_sparse_va_chunk *ch = tbl->chunks[c];
@@ -667,15 +666,13 @@ hk_sparse_va_table_fini(struct hk_device *dev, struct hk_sparse_va_table *tbl)
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
-      ro_first = hk_sparse_raise_ro_locked(dev);
+      hk_sparse_raise_ro_locked(dev);
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
    simple_mtx_unlock(&sa->lock);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
-   if (ro_first)
-      hk_device_ro_shadow_began(dev);
 }
 
 bool
@@ -690,7 +687,6 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
 
    bool first = false;
    bool opt_img_first = false;
-   bool ro_first = false;
    bool had_unbind = false;
    simple_mtx_lock(&sa->lock);
 
@@ -963,15 +959,13 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
-      ro_first = hk_sparse_raise_ro_locked(dev);
+      hk_sparse_raise_ro_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
-   if (ro_first)
-      hk_device_ro_shadow_began(dev);
    return ok;
 }
 
@@ -1290,7 +1284,6 @@ hk_sparse_alias_commit_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    struct hk_sparse_va_table *tbl = &buffer->sparse_va_table;
    bool first = false;
    bool opt_img_first = false;
-   bool ro_first = false;
 
    simple_mtx_lock(&sa->lock);
 
@@ -1387,7 +1380,7 @@ hk_sparse_alias_commit_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
-      ro_first = hk_sparse_raise_ro_locked(dev);
+      hk_sparse_raise_ro_locked(dev);
    hk_sparse_drop_sparse_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
@@ -1397,8 +1390,6 @@ hk_sparse_alias_commit_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
-   if (ro_first)
-      hk_device_ro_shadow_began(dev);
 }
 
 void
@@ -1413,7 +1404,6 @@ hk_sparse_alias_abort_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    struct hk_sparse_va_table *tbl = &buffer->sparse_va_table;
    bool first = false;
    bool opt_img_first = false;
-   bool ro_first = false;
 
    simple_mtx_lock(&sa->lock);
 
@@ -1444,7 +1434,7 @@ hk_sparse_alias_abort_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
-      ro_first = hk_sparse_raise_ro_locked(dev);
+      hk_sparse_raise_ro_locked(dev);
    hk_sparse_drop_opt_img_locked(dev);
    hk_sparse_drop_ro_locked(dev);
 
@@ -1453,8 +1443,6 @@ hk_sparse_alias_abort_buffer(struct hk_device *dev, struct hk_buffer *buffer,
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
-   if (ro_first)
-      hk_device_ro_shadow_began(dev);
 }
 
 void
@@ -1475,7 +1463,6 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
       image != NULL && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
    bool first = false;
    bool opt_img_first = false;
-   bool ro_first = false;
    bool had_unbind = false;
    simple_mtx_lock(&sa->lock);
    const bool ro_only =
@@ -1650,15 +1637,13 @@ hk_sparse_alias_bind_ops(struct hk_device *dev,
    if (sa->opt_img_alias_events > 0)
       opt_img_first = hk_sparse_raise_opt_img_locked(dev);
    if (sa->ro_alias_events > 0)
-      ro_first = hk_sparse_raise_ro_locked(dev);
+      hk_sparse_raise_ro_locked(dev);
 
    simple_mtx_unlock(&sa->lock);
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    if (opt_img_first)
       hk_device_opt_img_alias_began(dev);
-   if (ro_first)
-      hk_device_ro_shadow_began(dev);
 }
 
 void

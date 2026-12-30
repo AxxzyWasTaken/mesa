@@ -560,6 +560,63 @@ match_check_alu(nir_alu_instr *alu, const struct preamble_map *pmap,
       return true;
    }
 
+   /* Remainder-comparison robust sub-32-bit bcsel checks:
+    *   cond = uge(usub_sat(S_k, X + x_c), imm); bcsel(cond, val, 0)
+    * (imm >= 1). Common for 16-bit buffer loads after agx_nir_share_bounds()
+    * (which skips bounds_agx for non-32-bit loads). X < usub_sat(S, total_k +
+    * x_c + imm - 1) implies S - total_k - (X + x_c) >= imm, so cond == true. */
+   if (alu->op == nir_op_uge && alu->def.bit_size == 1) {
+      unsigned num_bcsels = 0;
+      nir_foreach_use_including_if(use, &alu->def) {
+         if (is_zero_fallback_bcsel(use, NULL))
+            num_bcsels++;
+      }
+      if (num_bcsels == 0)
+         return false;
+
+      nir_scalar lhs =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar rhs =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32 ||
+          !nir_scalar_is_const(rhs))
+         return false;
+
+      uint32_t imm = (uint32_t)nir_scalar_as_uint(rhs);
+      if (imm == 0)
+         return false;
+
+      if (!nir_scalar_is_alu(lhs) ||
+          nir_scalar_alu_op(lhs) != nir_op_usub_sat)
+         return false;
+
+      nir_scalar sz_lhs =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(lhs, 0));
+      nir_scalar sz_rhs =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(lhs, 1));
+      nir_scalar x;
+      uint32_t x_c = 0;
+      decompose_offset(sz_rhs, true, &x, &x_c);
+      if (nir_scalar_is_const(x))
+         return false;
+
+      uint32_t total_k = 0, rep_k = 0;
+      if (!decompose_size(sz_lhs, pmap, &out->size_canon, &out->size_rep,
+                          &total_k, &rep_k, &out->usub_k))
+         return false;
+
+      uint64_t need_m1 = (uint64_t)total_k + x_c + (imm - 1u);
+      if (need_m1 >= UINT32_MAX)
+         return false;
+
+      out->kind = CHECK_ULT_BCSEL;
+      out->x = x;
+      out->rep_k = rep_k;
+      out->need_minus_1 = (uint32_t)need_m1;
+      out->usub_rem = nir_instr_as_alu(nir_def_instr(lhs.def));
+      return true;
+   }
+
    return false;
 }
 

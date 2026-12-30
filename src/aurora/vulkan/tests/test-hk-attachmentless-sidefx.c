@@ -123,6 +123,40 @@ compile_sidefx_fs(struct hk_device *dev, bool with_discard)
    return api;
 }
 
+static struct hk_api_shader *
+compile_interlock_sidefx_fs(struct hk_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "rov_interlock");
+   b.shader->info.internal = false;
+   b.shader->info.fs.pixel_interlock_ordered = true;
+
+   nir_begin_invocation_interlock(&b);
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *z = nir_channel(&b, fc, 2);
+   nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                         .base = 0, .range = 8);
+   nir_deref_instr *deref = nir_build_deref_cast_with_alignment(
+      &b, ptr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+   nir_deref_atomic(&b, 32, &deref->def,
+                    nir_f2u32(&b, nir_fmul_imm(&b, z, 65535.0f)),
+                    .atomic_op = nir_atomic_op_umin);
+   nir_end_invocation_interlock(&b);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   const struct vk_features features = {0};
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, NULL, &features, &dev->vk.alloc,
+                           &api) == VK_SUCCESS);
+   CHECK(api);
+   return api;
+}
+
 static void
 check_chip(enum agx_chip chip, bool with_discard)
 {
@@ -188,6 +222,13 @@ check_chip(enum agx_chip chip, bool with_discard)
    CHECK(key.epilog.attachmentless_sidefx == expect_elided);
    if (!expect_elided) {
       CHECK(key.epilog.link.write_z == fs->info.fs.epilog_key.write_z);
+      /* On HAL300 (M5/M6), tri-merging across side effects without derivatives
+       * is still unlocked even though force-never stays inline in the main FS. */
+      if (agx_chip_hal300_path(chip)) {
+         CHECK(agx_chip_tri_merge_across_side_effects(chip));
+         CHECK(fs->b.info.disable_tri_merging);
+         CHECK(!fs->b.info.needs_quad_derivatives);
+      }
       hk_api_shader_destroy(&dev->vk, &fs_api->vk, &dev->vk.alloc);
       hk_api_shader_destroy(&dev->vk, &vs_api->vk, &dev->vk.alloc);
       hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
@@ -390,6 +431,23 @@ check_chip(enum agx_chip chip, bool with_discard)
       CHECK(pre_linked && pre_linked->fast_key.fs.epilog.attachmentless_sidefx);
       CHECK(!pre_linked->mono_on_draw && !pre_linked->mono_job);
       hk_api_shader_destroy(&dev->vk, &pre_api->vk, &dev->vk.alloc);
+   }
+
+   /* 5. Fragment shader interlock (ROV) shaders must never enable
+    *    attachmentless_sidefx on any generation: they manage their own
+    *    pixel-class transaction and rely on consistent pass-type ordering
+    *    across mixed per-pixel/per-sample draws. */
+   if (!with_discard) {
+      struct hk_api_shader *rov_api = compile_interlock_sidefx_fs(dev);
+      struct hk_shader *rov_fs = hk_fs_variant(rov_api, 1);
+      CHECK(rov_fs);
+      CHECK(rov_fs->info.fs.writes_memory);
+      CHECK(rov_fs->b.info.agx3_colour_link.interlock);
+      struct hk_fast_link_key_fs rov_key;
+      CHECK(hk_fs_link_key_build(dev, rov_fs, &base_in, &rov_key, false));
+      CHECK(!rov_key.epilog.attachmentless_sidefx);
+      CHECK(rov_key.epilog.link.write_z == rov_fs->info.fs.epilog_key.write_z);
+      hk_api_shader_destroy(&dev->vk, &rov_api->vk, &dev->vk.alloc);
    }
 
    hk_api_shader_destroy(&dev->vk, &fs_api->vk, &dev->vk.alloc);

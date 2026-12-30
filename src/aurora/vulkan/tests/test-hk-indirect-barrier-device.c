@@ -530,6 +530,137 @@ check(const struct test *t)
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
+/* Verify that a BDA-writing vkCmdDispatchIndirect followed by vkCmdSetEvent2
+ * preserves cs->may_write_ro_shadow_buf across hk_flush_pending_indirect()
+ * (including G15's pre-batch hk_cdm_visibility_flush(dev, cs, true)), both
+ * recording+patching HK_ALIAS_SITE_RO_SHADOW when ro_shadow_writable_live == 0
+ * and directly emitting FLUSH_MEMORY when ro_shadow_writable_live == 1. */
+static void
+check_pending_indirect_ro_shadow_set_event(void)
+{
+   if (!hk_va_tagged_caches(dev->dev.chip) ||
+       agx_cdm_ordering_memory_scope(&dev->dev))
+      return;
+
+   const bool saved_dynamic = dev->host_alias.dynamic;
+   const uint32_t saved_flush_word = dev->host_alias.flush_word;
+   const bool saved_may_alias = dev->may_alias_memory;
+   if (!dev->host_alias.dynamic) {
+      const struct agx3_cdm_barrier_info info = {
+         .chip = dev->dev.chip,
+         .flags = 0x5,
+         .wide_visibility = agx_chip_cdm_memory_scope_wide_vis(dev->dev.chip),
+         .flush_memory = agx_chip_has_record(
+            dev->dev.chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY),
+      };
+      uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+      CHECK(agx3_cdm_barrier_pack(&info, packed));
+      dev->host_alias.flush_word = agx3_cmdstream_load_le32(packed);
+      dev->host_alias.dynamic = true;
+      dev->may_alias_memory = false;
+   }
+   CHECK(!hk_cdm_alias_scope(dev));
+
+   const VkMemoryBarrier2 mem = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mem,
+   };
+   const VkEventCreateInfo ev_info = {
+      .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+      .flags = VK_EVENT_CREATE_DEVICE_ONLY_BIT,
+   };
+   VkEvent event;
+   CHECK(PROC(CreateEvent)(device, &ev_info, NULL, &event) == VK_SUCCESS);
+
+   for (unsigned live = 0; live < 2; ++live) {
+      p_atomic_set(&dev->ro_shadow_writable_live, live);
+
+      VkCommandBuffer cb;
+      const VkCommandBufferAllocateInfo cai = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      CHECK(PROC(AllocateCommandBuffers)(device, &cai, &cb) == VK_SUCCESS);
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdPushConstants)(cb, layout, PUSH_STAGE, 0, sizeof(address),
+                             &address);
+      PROC(CmdBindPipeline)
+      (cb, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+      PROC(CmdDispatchIndirect)(cb, buffer, 0);
+
+      struct hk_cs *cs = cmd->current_cs.cs;
+      CHECK(cs != NULL);
+      const bool batched = hk_agx3_can_batch_indirect_compute(dev->dev.chip) &&
+                           !agx_dev_native_indirect_groups(&dev->dev);
+      if (batched)
+         CHECK(cs->pending_indirect.size > 0);
+      const uint8_t *before_event_cur = cs->current;
+
+      PROC(CmdSetEvent2)(cb, event, &dep);
+      CHECK(!cs->pending_indirect.size);
+
+      if (live == 0) {
+         unsigned ro_sites = 0;
+         uint32_t *ro_word = NULL;
+         util_dynarray_foreach(&cmd->alias_sites, struct hk_alias_site, s) {
+            if (s->flags & HK_ALIAS_SITE_RO_SHADOW) {
+               ro_sites++;
+               ro_word = s->word;
+            }
+         }
+         struct vk_command_buffer *vk_cmds[] = {&cmd->vk};
+         hk_submit_patch_ro_shadow_sites(dev, vk_cmds, 1);
+         const bool ok = cmd->has_ro_shadow_sites && ro_sites > 0 && ro_word &&
+                         *ro_word == dev->host_alias.flush_word;
+         printf("%s pending_indirect -> SetEvent2 RO-shadow patch site "
+                "(ro_sites=%u word=0x%08x want=0x%08x)\n",
+                ok ? "ok  " : "FAIL", ro_sites, ro_word ? *ro_word : 0u,
+                dev->host_alias.flush_word);
+         failed |= !ok;
+      } else {
+         /* hk_event_write() may append an event-write launch after the flush;
+          * verify cs->memory_flush_end landed after the indirect launch itself
+          * (strictly past before_event_cur when batched, so G15's pre-batch
+          * flush cannot mask a missing post-launch flush). */
+         const uint8_t *flush_end = cs->memory_flush_end;
+         const uint32_t flush_word =
+            flush_end ? *((const uint32_t *)flush_end - 1) : 0u;
+         const bool after_launch =
+            flush_end && (batched ? flush_end > before_event_cur
+                                  : flush_end >= before_event_cur);
+         const bool ok = after_launch &&
+                         flush_word == dev->host_alias.flush_word;
+         printf("%s pending_indirect -> SetEvent2 RO-shadow live flush "
+                "(word=0x%08x want=0x%08x)\n",
+                ok ? "ok  " : "FAIL", flush_word, dev->host_alias.flush_word);
+         failed |= !ok;
+      }
+
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   p_atomic_set(&dev->ro_shadow_writable_live, 0);
+   dev->host_alias.dynamic = saved_dynamic;
+   dev->host_alias.flush_word = saved_flush_word;
+   dev->may_alias_memory = saved_may_alias;
+   PROC(DestroyEvent)(device, event, NULL);
+}
+
 static VkBuffer
 create_buffer(VkBufferUsageFlags usage, VkDeviceMemory *mem)
 {
@@ -817,6 +948,7 @@ main(void)
    printf("%s\n", agx_chip_name(dev->dev.chip));
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(&tests[i]);
+   check_pending_indirect_ro_shadow_set_event();
 
    PROC(DestroyPipeline)(device, render_pipeline, NULL);
    PROC(DestroyPipeline)(device, compute_pipeline, NULL);

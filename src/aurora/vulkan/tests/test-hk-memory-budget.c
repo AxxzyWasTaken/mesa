@@ -4,12 +4,17 @@
 #undef NDEBUG
 #include "hk_memory_budget.h"
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 
 static void
 write_bytes(const char *path, const void *data, size_t len)
@@ -454,10 +459,18 @@ check_swap_memory_budget(void)
    const uint64_t gib = UINT64_C(1) << 30;
 
    /* Null pointer guard and live Linux query sanity. */
-   assert(!hk_get_free_swap_memory(NULL));
+   assert(!hk_get_total_swap_memory(NULL));
+   uint64_t live_ram = UINT64_MAX, live_swap = UINT64_MAX;
+   assert(!hk_get_free_memory(NULL, &live_swap));
+   assert(!hk_get_free_memory(&live_ram, NULL));
 #ifdef __linux__
-   uint64_t live_swap = UINT64_MAX;
-   assert(hk_get_free_swap_memory(&live_swap));
+   uint64_t live_total_swap = UINT64_MAX;
+   assert(hk_get_total_swap_memory(&live_total_swap));
+   assert(hk_get_free_memory(&live_ram, &live_swap));
+   assert(live_ram != UINT64_MAX);
+   assert(live_swap <= live_total_swap);
+#else
+   assert(!hk_get_free_memory(&live_ram, &live_swap));
 #endif
 
    /* Reserve is max(1 GiB, 2% of total RAM). */
@@ -469,118 +482,185 @@ check_swap_memory_budget(void)
    assert(hk_memory_reserve_for_total(UINT64_MAX) == UINT64_MAX / 50);
 
    /* Swapless host (swap_free == 0): exact preservation of RAM-only checks. */
-   assert(hk_effective_available_memory(768 * mib, 0, 16 * gib) == 768 * mib);
-   assert(!hk_system_memory_budget_allows(mib, gib, 0, 16 * gib));
-   assert(!hk_system_memory_budget_allows(64 * mib, gib + 64 * mib - 1, 0,
+   assert(hk_effective_available_memory(768 * mib, 0, 0, 16 * gib) ==
+          768 * mib);
+   assert(!hk_system_memory_budget_allows(mib, gib, 0, 0, 16 * gib));
+   assert(!hk_system_memory_budget_allows(64 * mib, gib + 64 * mib - 1, 0, 0,
                                           16 * gib));
-   assert(hk_system_memory_budget_allows(64 * mib, gib + 64 * mib, 0, 16 * gib));
+   assert(
+      hk_system_memory_budget_allows(64 * mib, gib + 64 * mib, 0, 0, 16 * gib));
 
    /* Allocations below 1 MiB always pass, even with zero RAM and zero swap. */
-   assert(hk_system_memory_budget_allows(0, 0, 0, 16 * gib));
-   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1, 0, 0,
+   assert(hk_system_memory_budget_allows(0, 0, 0, 0, 16 * gib));
+   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1, 0, 0, 0,
                                          16 * gib));
-   assert(!hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN, 0, 0, 16 * gib));
+   assert(
+      !hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN, 0, 0, 0, 16 * gib));
 
    /* Swap / RAM-backed zram active: MemAvailable < 1 GiB reserve (e.g. cold
     * anonymous pages awaiting kswapd under default watermark_scale_factor)
     * credits two-thirds of SwapFree for ~2.5-3:1 zram compression. */
-   assert(hk_effective_available_memory(768 * mib, 6 * gib, 16 * gib) ==
+   assert(hk_effective_available_memory(768 * mib, 0, 6 * gib, 16 * gib) ==
           768 * mib + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 6 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 0, 6 * gib,
                                          16 * gib));
-   assert(hk_system_memory_budget_allows(3 * gib + 768 * mib, 768 * mib,
+   assert(hk_system_memory_budget_allows(3 * gib + 768 * mib, 768 * mib, 0,
                                          6 * gib, 16 * gib));
-   assert(!hk_system_memory_budget_allows(3 * gib + 768 * mib + 1, 768 * mib,
+   assert(!hk_system_memory_budget_allows(3 * gib + 768 * mib + 1, 768 * mib, 0,
                                           6 * gib, 16 * gib));
 
    /* Nearly exhausted swap still enforces the 1 GiB reserve. */
-   assert(hk_effective_available_memory(700 * mib, 384 * mib, 16 * gib) ==
+   assert(hk_effective_available_memory(700 * mib, 0, 384 * mib, 16 * gib) ==
           956 * mib);
-   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 384 * mib, 16 * gib));
-   assert(hk_effective_available_memory(700 * mib, 768 * mib, 16 * gib) ==
+   assert(
+      !hk_system_memory_budget_allows(mib, 700 * mib, 0, 384 * mib, 16 * gib));
+   assert(hk_effective_available_memory(700 * mib, 0, 768 * mib, 16 * gib) ==
           1212 * mib);
-   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 768 * mib,
+   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 0, 768 * mib,
                                          16 * gib));
-   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, 768 * mib,
-                                          16 * gib));
+   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, 0,
+                                          768 * mib, 16 * gib));
 
    /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at two-thirds
     * of currently occupied physical RAM so effective availability never exceeds
     * total physical RAM. */
    const uint64_t occ_16g = 16 * gib - 512 * mib;
    const uint64_t eff_big_swap =
-      hk_effective_available_memory(512 * mib, 64 * gib, 16 * gib);
+      hk_effective_available_memory(512 * mib, 0, 64 * gib, 16 * gib);
    assert(eff_big_swap ==
           512 * mib + (occ_16g / 3) * 2 + ((occ_16g % 3) * 2) / 3);
    assert(eff_big_swap <= 16 * gib);
-   assert(hk_system_memory_budget_allows(eff_big_swap - gib, 512 * mib,
+   assert(hk_system_memory_budget_allows(eff_big_swap - gib, 512 * mib, 0,
                                          64 * gib, 16 * gib));
-   assert(!hk_system_memory_budget_allows(eff_big_swap - gib + 1, 512 * mib,
+   assert(!hk_system_memory_budget_allows(eff_big_swap - gib + 1, 512 * mib, 0,
                                           64 * gib, 16 * gib));
 
-   /* 8 GiB UMA system with 8 GiB zram swap under heavy Blender-style load:
-    * MemAvailable sits at 32-100 MiB while kswapd maintains wmark_low/high.
-    * Allocations succeed with abundant or partial swap free, and fail once
-    * swap is nearly exhausted or MemAvailable drops below the 16 MiB floor. */
+   /* 8 GiB UMA system with zram / dynamic swap under heavy load:
+    * MemAvailable sits at 32-100 MiB during normal paging and can briefly dip
+    * below 16 MiB (e.g. 12 MiB during a BLAS allocation burst with ~2.4 GiB
+    * free swap). Full credit applies >= 16 MiB, tapers smoothly between 4 MiB
+    * and 16 MiB, and cuts off completely at or below the 4 MiB hard floor. */
    const uint64_t ram_8g = 7680 * mib;
-   assert(hk_system_memory_budget_allows(512 * mib, 64 * mib, 8 * gib, ram_8g));
-   assert(hk_system_memory_budget_allows(256 * mib, 32 * mib, 2 * gib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, 32 * mib, gib, ram_8g));
-   assert(!hk_system_memory_budget_allows(mib, 16 * mib - 1, 8 * gib, ram_8g));
-
-   /* Hard physical RAM floor (reserve / 64 = 16 MiB at the 1 GiB reserve):
-    * critically low MemAvailable withholds all swap credit even when gigabytes
-    * of swap are free. */
    const uint64_t floor_16g = gib / HK_MEMORY_PHYSICAL_FLOOR_DIV;
+   const uint64_t hard_floor_16g = gib / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
    assert(floor_16g == 16 * mib);
-   assert(hk_effective_available_memory(floor_16g - 1, 16 * gib, 16 * gib) ==
-          floor_16g - 1);
-   assert(hk_effective_available_memory(floor_16g - 1, UINT64_MAX, 16 * gib) ==
-          floor_16g - 1);
-   assert(!hk_system_memory_budget_allows(mib, floor_16g - 1, 16 * gib,
+   assert(hard_floor_16g == 4 * mib);
+
+   assert(
+      hk_system_memory_budget_allows(512 * mib, 64 * mib, 0, 8 * gib, ram_8g));
+   assert(
+      hk_system_memory_budget_allows(256 * mib, 32 * mib, 0, 2 * gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 32 * mib, 0, gib, ram_8g));
+
+   /* Transient 12 MiB physical-RAM dip with 2474 MiB free swap (live HL2 RTX
+    * burst on 8 GiB MacBook Neo): smooth taper retains ~454 MiB of headroom
+    * rather than collapsing swap credit to zero, while still bounding large
+    * spikes and refusing allocations once physical RAM or swap runs low. */
+   const uint64_t neo_dip_eff =
+      hk_effective_available_memory(12 * mib, 0, 2474 * mib, ram_8g);
+   assert(neo_dip_eff > gib + 450 * mib && neo_dip_eff < gib + 460 * mib);
+   assert(hk_system_memory_budget_allows(64 * mib, 12 * mib, 0, 2474 * mib,
+                                         ram_8g));
+   assert(!hk_system_memory_budget_allows(512 * mib, 12 * mib, 0, 2474 * mib,
+                                          ram_8g));
+   /* Deeper dip (8 MiB) or nearly exhausted swap (1 GiB) still refuses. */
+   assert(!hk_system_memory_budget_allows(mib, 8 * mib, 0, 2474 * mib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 12 * mib, 0, gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 12 * mib, 0, 0, ram_8g));
+   /* Hard physical RAM floor (reserve / 256 = 4 MiB at the 1 GiB reserve):
+    * with both RAM counters critically low, withhold all swap credit. */
+   assert(
+      !hk_system_memory_budget_allows(mib, hard_floor_16g, 0, 8 * gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g - 1, 0, 8 * gib,
+                                          ram_8g));
+
+   assert(hk_effective_available_memory(hard_floor_16g, 0, 16 * gib,
+                                        16 * gib) == hard_floor_16g);
+   assert(hk_effective_available_memory(hard_floor_16g - 1, 0, 16 * gib,
+                                        16 * gib) == hard_floor_16g - 1);
+   assert(hk_effective_available_memory(hard_floor_16g - 1, 0, UINT64_MAX,
+                                        16 * gib) == hard_floor_16g - 1);
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g, 0, 16 * gib,
                                           16 * gib));
-   assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1,
-                                         floor_16g - 1, 16 * gib, 16 * gib));
-   /* At the floor, swap credit applies cleanly. */
-   assert(hk_effective_available_memory(floor_16g, 6 * gib, 16 * gib) ==
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_16g - 1, 0, 16 * gib,
+                                          16 * gib));
+   assert(hk_system_memory_budget_allows(
+      HK_MEMORY_CHECK_MIN - 1, hard_floor_16g - 1, 0, 16 * gib, 16 * gib));
+   /* Exact taper midpoint (10 MiB = halfway between 4 MiB and 16 MiB):
+    * 1 - (1/2)^2 = 3/4 of full 4 GiB swap credit = 3 GiB. */
+   assert(hk_effective_available_memory(10 * mib, 0, 6 * gib, 16 * gib) ==
+          10 * mib + 3 * gib);
+   assert(
+      hk_system_memory_budget_allows(2 * gib, 10 * mib, 0, 6 * gib, 16 * gib));
+   /* At the full-credit floor (16 MiB), full swap credit applies cleanly. */
+   assert(hk_effective_available_memory(floor_16g, 0, 6 * gib, 16 * gib) ==
           floor_16g + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 6 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 0, 6 * gib,
                                          16 * gib));
 
-   /* Above 50 GiB RAM, both the reserve (2%) and the floor (reserve / 64)
-    * scale proportionally with total RAM. */
+   /* Above 50 GiB RAM, reserve (2%), hard floor (reserve / 256), and
+    * full-credit floor (reserve / 64) all scale proportionally with RAM. */
    const uint64_t reserve_128g = (128 * gib) / 50;
    const uint64_t floor_128g = reserve_128g / HK_MEMORY_PHYSICAL_FLOOR_DIV;
+   const uint64_t hard_floor_128g =
+      reserve_128g / HK_MEMORY_PHYSICAL_HARD_FLOOR_DIV;
+   assert(hard_floor_128g > 4 * mib);
    assert(floor_128g > 16 * mib);
-   assert(hk_effective_available_memory(floor_128g - 1, 64 * gib, 128 * gib) ==
-          floor_128g - 1);
-   assert(!hk_system_memory_budget_allows(mib, floor_128g - 1, 64 * gib,
+   assert(hk_effective_available_memory(hard_floor_128g, 0, 64 * gib,
+                                        128 * gib) == hard_floor_128g);
+   assert(hk_effective_available_memory(hard_floor_128g - 1, 0, 64 * gib,
+                                        128 * gib) == hard_floor_128g - 1);
+   assert(!hk_system_memory_budget_allows(mib, hard_floor_128g - 1, 0, 64 * gib,
                                           128 * gib));
-   assert(hk_effective_available_memory(floor_128g, 48 * gib, 128 * gib) ==
+   const uint64_t mid_128g =
+      hard_floor_128g + (floor_128g - hard_floor_128g) / 2;
+   const uint64_t eff_mid_128g =
+      hk_effective_available_memory(mid_128g, 0, 48 * gib, 128 * gib);
+   assert(eff_mid_128g > mid_128g + 23 * gib &&
+          eff_mid_128g <= mid_128g + 24 * gib + mib);
+   assert(hk_effective_available_memory(floor_128g, 0, 48 * gib, 128 * gib) ==
           floor_128g + 32 * gib);
-   assert(hk_system_memory_budget_allows(gib, floor_128g, 48 * gib, 128 * gib));
+   assert(
+      hk_system_memory_budget_allows(gib, floor_128g, 0, 48 * gib, 128 * gib));
 
    /* Overflow, underflow, total_ram == 0, and avail_ram > total_ram safety. */
-   assert(hk_effective_available_memory(512 * mib, 6 * gib, 0) ==
+   assert(hk_effective_available_memory(512 * mib, 0, 6 * gib, 0) ==
           512 * mib + 4 * gib);
-   assert(hk_effective_available_memory(UINT64_MAX, UINT64_MAX, 0) ==
+   assert(hk_effective_available_memory(10 * mib, 0, UINT64_MAX, 0) > gib);
+   assert(hk_effective_available_memory(hard_floor_16g, 0, UINT64_MAX, 0) ==
+          hard_floor_16g);
+   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX, 0) ==
           UINT64_MAX);
-   assert(hk_effective_available_memory(UINT64_MAX - 10, UINT64_MAX, 0) ==
+   assert(hk_effective_available_memory(UINT64_MAX - 10, 0, UINT64_MAX, 0) ==
           UINT64_MAX);
-   assert(hk_effective_available_memory(64 * gib, 16 * gib, 32 * gib) ==
+   assert(hk_effective_available_memory(64 * gib, 0, 16 * gib, 32 * gib) ==
           64 * gib);
-   assert(hk_effective_available_memory(UINT64_MAX, UINT64_MAX, UINT64_MAX) ==
-          UINT64_MAX);
-   assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, UINT64_MAX,
+   assert(hk_effective_available_memory(UINT64_MAX, 0, UINT64_MAX,
+                                        UINT64_MAX) == UINT64_MAX);
+   assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, 0, UINT64_MAX,
                                           0));
-   assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, UINT64_MAX,
+   assert(!hk_system_memory_budget_allows(UINT64_MAX, UINT64_MAX, 0, UINT64_MAX,
                                           UINT64_MAX));
 
-   /* Monotonicity above the floor: raising avail_ram or swap_free never
-    * reduces effective availability. */
+   /* Global monotonicity and continuity across [0, 32 MiB] (fine 256 KiB
+    * steps through hard_floor and full_floor) and [0, 16 GiB]: raising
+    * avail_ram or swap_free never reduces effective availability, and no
+    * single 256 KiB step drops or jumps discontinuously. */
    uint64_t prev = 0;
-   for (uint64_t a = floor_16g; a <= 16 * gib; a += 256 * mib) {
-      const uint64_t eff = hk_effective_available_memory(a, 16 * gib, 16 * gib);
+   for (uint64_t a = 0; a <= 32 * mib; a += mib / 4) {
+      const uint64_t eff =
+         hk_effective_available_memory(a, 0, 2474 * mib, ram_8g);
+      assert(eff >= prev);
+      assert(eff >= a);
+      assert(eff <= ram_8g);
+      if (a > 0)
+         assert(eff - prev <= 80 * mib);
+      prev = eff;
+   }
+   prev = 0;
+   for (uint64_t a = 0; a <= 16 * gib; a += 256 * mib) {
+      const uint64_t eff =
+         hk_effective_available_memory(a, 0, 16 * gib, 16 * gib);
       assert(eff >= prev);
       assert(eff >= a);
       assert(eff <= 16 * gib);
@@ -589,11 +669,251 @@ check_swap_memory_budget(void)
    prev = 0;
    for (uint64_t s = 0; s <= 32 * gib; s += 2 * gib) {
       const uint64_t eff =
-         hk_effective_available_memory(512 * mib, s, 16 * gib);
+         hk_effective_available_memory(12 * mib, 0, s, 16 * gib);
       assert(eff >= prev);
       assert(eff <= 16 * gib);
       prev = eff;
    }
+
+   return 0;
+}
+
+static void
+check_swap_physical_floor(void)
+{
+   const uint64_t mib = UINT64_C(1) << 20;
+   const uint64_t total = 8192 * mib;
+   const uint64_t reserve = hk_memory_reserve_for_total(total);
+   const uint64_t swap = 2677 * mib;
+   const uint64_t credit = 2 * swap / 3;
+
+   /* While shmem BOs are pinned, MemAvailable can reach zero even with
+    * 68 MiB free. Keep full swap credit without adding MemFree to the base. */
+   for (uint64_t avail = 0; avail <= 4 * mib; avail += mib) {
+      const uint64_t effective =
+         hk_effective_available_memory(avail, 68 * mib, swap, total);
+      assert(effective == avail + credit);
+      assert(effective > reserve);
+      assert(hk_system_memory_budget_allows(effective - reserve, avail,
+                                            68 * mib, swap, total));
+      assert(!hk_system_memory_budget_allows(effective - reserve + 1, avail,
+                                             68 * mib, swap, total));
+      assert(hk_effective_available_memory(avail, 68 * mib, 0, total) == avail);
+      assert(hk_effective_available_memory(avail, 3 * mib, swap, total) ==
+             avail);
+      assert(hk_effective_available_memory(avail, 4 * mib, swap, total) ==
+             avail);
+   }
+
+   /* Midway through the taper, one quarter of the credit is withheld. */
+   assert(hk_effective_available_memory(0, 10 * mib, swap, total) ==
+          credit - credit / 4);
+   assert(hk_effective_available_memory(0, 16 * mib, swap, total) == credit);
+   assert(hk_effective_available_memory(0, 68 * mib, UINT64_MAX, total) ==
+          2 * total / 3);
+
+   /* Increase each counter independently, crossing both floors, the point
+    * where the larger RAM counter changes, and the occupied-RAM cap. */
+   const uint64_t step = 512 * mib;
+   for (uint64_t a = 0; a <= 16 * mib; a += mib) {
+      for (uint64_t f = 0; f <= 16 * mib; f += mib) {
+         for (uint64_t s = 0; s <= total; s += step) {
+            const uint64_t eff = hk_effective_available_memory(a, f, s, total);
+            assert(hk_effective_available_memory(a + mib, f, s, total) >= eff);
+            assert(hk_effective_available_memory(a, f + mib, s, total) >= eff);
+            assert(hk_effective_available_memory(a, f, s + step, total) >= eff);
+         }
+      }
+   }
+}
+
+static int
+check_dynamic_swap_daemon(void)
+{
+   /* Malformed / NULL / abstract / relative / traversal / overlong paths. */
+   assert(!hk_dynamic_swap_daemon_active(NULL, NULL));
+   assert(!hk_dynamic_swap_daemon_active("", NULL));
+   assert(!hk_dynamic_swap_daemon_active("@/run/aurora-pagerd/status.sock", NULL));
+   assert(!hk_dynamic_swap_daemon_active("relative/status.sock", NULL));
+   assert(!hk_dynamic_swap_daemon_active("/..", NULL));
+   assert(!hk_dynamic_swap_daemon_active("/run/..", NULL));
+   assert(!hk_dynamic_swap_daemon_active("/run/../etc/passwd", NULL));
+   char overlong[256];
+   overlong[0] = '/';
+   memset(overlong + 1, 'a', sizeof(overlong) - 2);
+   overlong[sizeof(overlong) - 1] = '\0';
+   assert(!hk_dynamic_swap_daemon_active(overlong, NULL));
+
+#ifdef __linux__
+   /* Keep the socket path short so sockaddr_un::sun_path (108 bytes) never
+    * overflows even when TMPDIR is deeply nested. */
+   char dir[] = "/tmp/hk-dyn-XXXXXX";
+   assert(mkdtemp(dir));
+
+   char sock_path[96];
+   char dgram_path[96];
+   char reg_path[96];
+   char unix_path[96];
+   snprintf(sock_path, sizeof(sock_path), "%s/status.sock", dir);
+   snprintf(dgram_path, sizeof(dgram_path), "%s/dgram.sock", dir);
+   snprintf(reg_path, sizeof(reg_path), "%s/regular", dir);
+   snprintf(unix_path, sizeof(unix_path), "%s/proc_net_unix", dir);
+
+   /* Missing socket and missing/empty /proc/net/unix -> inactive (swapless). */
+   assert(!hk_dynamic_swap_daemon_active(sock_path, NULL));
+   assert(!hk_dynamic_swap_daemon_active(sock_path, unix_path));
+   write_file(unix_path,
+              "Num       RefCount Protocol Flags    Type St Inode Path\n");
+   assert(!hk_dynamic_swap_daemon_active(sock_path, unix_path));
+
+   /* Regular file at socket_path -> inactive (ECONNREFUSED / ENOTSOCK). */
+   write_file(reg_path, "not a socket\n");
+   assert(!hk_dynamic_swap_daemon_active(reg_path, unix_path));
+
+   /* Bound SOCK_DGRAM socket -> inactive (EPROTOTYPE), even with a spoofed
+    * /proc/net/unix entry. */
+   int dgram = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+   assert(dgram >= 0);
+   struct sockaddr_un daddr;
+   memset(&daddr, 0, sizeof(daddr));
+   daddr.sun_family = AF_UNIX;
+   assert(strlen(dgram_path) < sizeof(daddr.sun_path));
+   memcpy(daddr.sun_path, dgram_path, strlen(dgram_path) + 1);
+   assert(bind(dgram, (const struct sockaddr *)&daddr, sizeof(daddr)) == 0);
+   char fake_unix[2048];
+   snprintf(fake_unix, sizeof(fake_unix),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000000000000001: 00000002 00000000 00010000 0001 01 12340 %s\n",
+            dgram_path);
+   write_file(unix_path, fake_unix);
+   assert(!hk_dynamic_swap_daemon_active(dgram_path, unix_path));
+   assert(close(dgram) == 0);
+   assert(!unlink(dgram_path));
+
+   /* Bound-but-not-listening AF_UNIX SOCK_STREAM socket -> inactive
+    * (ECONNREFUSED). */
+   int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+   assert(srv >= 0);
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   assert(strlen(sock_path) < sizeof(addr.sun_path));
+   memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+   assert(bind(srv, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+   assert(!hk_dynamic_swap_daemon_active(sock_path, NULL));
+
+   /* Live listening AF_UNIX SOCK_STREAM socket -> active even with NULL
+    * proc_net_unix (direct non-blocking connect returns 0). */
+   assert(listen(srv, 1) == 0);
+   assert(hk_dynamic_swap_daemon_active(sock_path, NULL));
+
+   /* Fill the listen backlog without calling accept() so non-blocking
+    * connect() returns EAGAIN -> still active! */
+   int backlog_fds[16];
+   unsigned backlog_count = 0;
+   bool saw_eagain = false;
+   while (backlog_count < sizeof(backlog_fds) / sizeof(backlog_fds[0])) {
+      int c = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      assert(c >= 0);
+      if (connect(c, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
+         backlog_fds[backlog_count++] = c;
+      } else {
+         int err = errno;
+         close(c);
+         assert(err == EAGAIN);
+         saw_eagain = true;
+         break;
+      }
+   }
+   assert(saw_eagain);
+   assert(hk_dynamic_swap_daemon_active(sock_path, NULL));
+   for (unsigned i = 0; i < backlog_count; i++)
+      assert(close(backlog_fds[i]) == 0);
+
+   /* Permission-denied socket (EACCES) falls back to /proc/net/unix and
+    * matches both a synthetic table and the live kernel /proc/net/unix. */
+   snprintf(fake_unix, sizeof(fake_unix),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000000000000001: 00000002 00000000 00010000 0001 01 12345 %s\n",
+            sock_path);
+   write_file(unix_path, fake_unix);
+   if (geteuid() != 0) {
+      assert(chmod(sock_path, 0) == 0);
+      if (access(sock_path, W_OK) != 0 && errno == EACCES) {
+         assert(!hk_dynamic_swap_daemon_active(sock_path, NULL));
+         assert(hk_dynamic_swap_daemon_active(sock_path, unix_path));
+         if (access(HK_PROC_NET_UNIX_PATH, R_OK) == 0)
+            assert(hk_dynamic_swap_daemon_active(sock_path,
+                                                 HK_PROC_NET_UNIX_PATH));
+      }
+      assert(chmod(sock_path, 0600) == 0);
+   }
+
+   /* Stale socket left behind after daemon exit -> inactive (ECONNREFUSED),
+    * even if a synthetic proc_net_unix claims otherwise. */
+   assert(close(srv) == 0);
+   assert(!hk_dynamic_swap_daemon_active(sock_path, unix_path));
+   assert(!unlink(sock_path));
+
+   /* Sandboxed / mount-namespaced host fallback (socket_path returns ENOENT
+    * inside container, while shared network namespace exposes the live host
+    * listener in /proc/net/unix): reject non-listening, wrong type/state/
+    * protocol, abstract sockets, prefix/suffix/whitespace mismatches, IPv4
+    * lines, and malformed hex prefixes. */
+   snprintf(fake_unix, sizeof(fake_unix),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "0000000000000001: 00000003 00000000 00000000 0001 03  1000 %s\n"
+            "0000000000000002: 00000002 00000000 00000000 0001 01  1001 %s\n"
+            "0000000000000003: 00000002 00000000 00010000 0001 04  1002 %s\n"
+            "0000000000000004: 00000002 00000000 00010000 0002 01  1003 %s\n"
+            "0000000000000005: 00000002 00000001 00010000 0001 01  1004 %s\n"
+            "0000000000000006: 00000002 00000000 00010000 0001 01  1005 @%s\n"
+            "0000000000000007: 00000002 00000000 00010000 0001 01  1006 %s2\n"
+            "0000000000000008: 00000002 00000000 00010000 0001 01  1007 /tmp%s\n"
+            "0000000000000009: 00000002 00000000 00010000 0001 01  1008 %s \n"
+            "000000000000000a: 00000002 00000000 00010000 0001 01  1009  %s\n"
+            "000000000000000b: 00000002 00000000 00010000 0001 01  1010\n"
+            "   0: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 1011 %s\n"
+            "not_hex: 00000002 00000000 00010000 0001 01  1012 %s\n",
+            sock_path, sock_path, sock_path, sock_path, sock_path, sock_path,
+            sock_path, sock_path, sock_path, sock_path, sock_path, sock_path);
+   write_file(unix_path, fake_unix);
+   assert(!hk_dynamic_swap_daemon_active(sock_path, unix_path));
+
+   /* Embedded NUL byte line must be ignored. */
+   char nul_unix[512];
+   int n1 = snprintf(
+      nul_unix, sizeof(nul_unix),
+      "Num       RefCount Protocol Flags    Type St Inode Path\n"
+      "0000000000000001: 00000002 00000000 00010000 0001 01  1006 %s",
+      sock_path);
+   assert(n1 > 0 && (size_t)n1 + 2 < sizeof(nul_unix));
+   nul_unix[n1] = '\0';
+   nul_unix[n1 + 1] = '\n';
+   write_bytes(unix_path, nul_unix, (size_t)n1 + 2);
+   assert(!hk_dynamic_swap_daemon_active(sock_path, unix_path));
+
+   /* Realistic /proc/net/unix table containing the exact live listener. */
+   snprintf(fake_unix, sizeof(fake_unix),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "00000000f47cf158: 00000003 00000000 00000000 0001 03 23556 /tmp/x\n"
+            "000000009108dd23: 00000002 00000000 00010000 0001 01   420 %s\n",
+            sock_path);
+   write_file(unix_path, fake_unix);
+   assert(hk_dynamic_swap_daemon_active(sock_path, unix_path));
+
+   /* Exact live listener on final line without trailing newline also matches. */
+   snprintf(fake_unix, sizeof(fake_unix),
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "000000009108dd23: 00000002 00000000 00010000 0001 01   420 %s",
+            sock_path);
+   write_file(unix_path, fake_unix);
+   assert(hk_dynamic_swap_daemon_active(sock_path, unix_path));
+
+   assert(!unlink(reg_path));
+   assert(!unlink(unix_path));
+   assert(!rmdir(dir));
+#endif
 
    return 0;
 }
@@ -692,6 +1012,8 @@ main(int argc, char **argv)
    assert(check_mountinfo_separator() == 0);
    assert(check_cgroup_hierarchy_cache() == 0);
    assert(check_swap_memory_budget() == 0);
-   puts("PASS: cgroup memory headroom, swap/zram budget math, and malformed input");
+   check_swap_physical_floor();
+   assert(check_dynamic_swap_daemon() == 0);
+   puts("PASS: cgroup memory headroom, swap/zram budget math, dynamic swap daemon, and malformed input");
    return 0;
 }

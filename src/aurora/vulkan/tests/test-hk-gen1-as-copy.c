@@ -398,6 +398,75 @@ check_tlas_deserialize_relocated(struct object *src, struct object *dst,
    return checks;
 }
 
+/* A G15 mixed inner+leaf node (w0 = 0xa2, w7 = 0x48c0 | control) sits beside
+ * pure inner nodes (0xa0) and 64-byte triangle records (0x48). Verify copy +
+ * rebase relocates child_slot on the mixed and inner nodes while leaving w0,
+ * w7, quantized child bounds, and the inline triangle records bit-exact. */
+static void
+check_mixed_node_copy_rebase(struct object *src, struct object *dst,
+                             struct object *expected)
+{
+   const uint32_t slots = 10; /* 0: root(mixed 2+3), 1..2: hdr, 3..4: inner, 5..7: tris, 8..9: tris */
+   const uint64_t tail = (uint64_t)slots * SLOT;
+   src->size = dst->size = expected->size = 4096;
+   memset(src->data, 0, src->size);
+
+   /* Root mixed node at slot 0: I=2, L=3 (control=0x1a), child_slot=3. */
+   uint32_t *root = (uint32_t *)src->data;
+   root[0] = 0xa2u | (0x78u << 8);
+   root[10] = 0x12340000u | (3u >> 16);
+   root[12] = 0x56780000u | (3u & 0xffffu);
+   root[14] = 0x48c0u | (3u << 3) | 2u;
+   assert(libagx_gen1_as_is_node(root[0]));
+
+   /* Two pure leaf child nodes at slots 3 and 4 pointing to slots 8 and 9. */
+   for (uint32_t i = 0; i < 2; ++i) {
+      uint32_t *child = (uint32_t *)(src->data + (uint64_t)(3 + i) * SLOT);
+      child[0] = 0xa2u | (0x74u << 8);
+      child[10] = 0u;
+      child[12] = 8u + i;
+      child[14] = 0x48c8u;
+      assert(libagx_gen1_as_is_node(child[0]));
+   }
+   /* Inline leaf records at slots 5..7 and child leaf records at slots 8..9. */
+   for (uint32_t s = 5; s < 10; ++s) {
+      uint32_t *rec = (uint32_t *)(src->data + (uint64_t)s * SLOT);
+      rec[0] = 0x48u;
+      rec[10] = 0xdead0000u + s;
+      rec[12] = 0xbeef0000u + s;
+      assert(!libagx_gen1_as_is_node(rec[0]));
+   }
+
+   uint64_t *words = (uint64_t *)src->data;
+   words[LIBAGX_GEN1_AS_SIZE_WORD] = tail;
+   words[LIBAGX_GEN1_AS_TAIL_WORD] = tail;
+   words[LIBAGX_GEN1_AS_POINTER_WORD] = tail;
+   src->live = (struct libagx_gen1_as_metadata){
+      .native_base = (uint64_t)(uintptr_t)src->data,
+      .image_bytes = tail,
+      .storage_bytes = tail,
+      .leaf_bound = 5,
+      .geometry_type = 0,
+      .resource_id = 7,
+      .version = LIBAGX_GEN1_AS_METADATA_VERSION,
+   };
+   memset(src->entry, 0, sizeof(src->entry));
+
+   const uint32_t delta = 73;
+   check(src, dst, expected, false, delta, 32);
+   const uint32_t *dst_root = (const uint32_t *)dst->data;
+   assert(dst_root[0] == root[0]);
+   assert(dst_root[14] == root[14]);
+   assert((((dst_root[10] & 0xffffu) << 16) | (dst_root[12] & 0xffffu)) ==
+          3u + delta);
+   for (uint32_t s = 5; s < 10; ++s) {
+      const uint32_t *rec = (const uint32_t *)(dst->data + (uint64_t)s * SLOT);
+      assert(rec[0] == 0x48u);
+      assert(rec[10] == 0xdead0000u + s);
+      assert(rec[12] == 0xbeef0000u + s);
+   }
+}
+
 static bool
 alloc_object(struct object *o)
 {
@@ -436,6 +505,7 @@ main(void)
 
    const unsigned deser_checks =
       check_tlas_deserialize_relocated(&src, &dst, &expected);
+   check_mixed_node_copy_rebase(&src, &dst, &expected);
 
    free(src.data);
    free(dst.data);

@@ -190,3 +190,175 @@ TEST_F(ScheduleReuse, CloneHoistsLikeOriginal)
       }
    }
 }
+
+TEST_F(ScheduleReuse, VertexDenseSampleCapDoesNotCollide)
+{
+   agx_context *ctx = build(MESA_SHADER_VERTEX, isas[3]);
+   struct agx_pre_ilp_snapshot snap = {};
+   snap.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+   ASSERT_NE(snap.ctx, nullptr);
+   snap.keep_schedules = true;
+   snap.sched =
+      rzalloc_array(snap.ctx, struct agx_sched_snapshot, AGX_SCHED_SNAPSHOTS);
+
+   const struct agx_sched_params p_base = agx_make_sched_params(
+      MESA_SHADER_VERTEX, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, true);
+   const struct agx_sched_params p_dcap104 = agx_make_sched_params(
+      MESA_SHADER_VERTEX, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 104, 128, true);
+   const struct agx_sched_params p_dcap96 = agx_make_sched_params(
+      MESA_SHADER_VERTEX, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 96, 128, true);
+
+   agx_save_sched_snapshot(&snap, &p_base, ctx, ctx->nir);
+   const struct agx_sched_snapshot *hit_base =
+      agx_find_sched_snapshot(&snap, &p_base);
+   ASSERT_NE(hit_base, nullptr);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_dcap104), nullptr);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_dcap96), nullptr);
+
+   agx_save_sched_snapshot(&snap, &p_dcap104, ctx, ctx->nir);
+   const struct agx_sched_snapshot *hit_104 =
+      agx_find_sched_snapshot(&snap, &p_dcap104);
+   ASSERT_NE(hit_104, nullptr);
+   EXPECT_NE(hit_104, hit_base);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_base), hit_base);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_dcap96), nullptr);
+
+   ralloc_free(snap.ctx);
+}
+
+TEST_F(ScheduleReuse, FragmentRegisterBudgetDoesNotCollide)
+{
+   agx_context *ctx = build(MESA_SHADER_FRAGMENT, isas[3]);
+   struct agx_pre_ilp_snapshot snap = {};
+   snap.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+   ASSERT_NE(snap.ctx, nullptr);
+   snap.keep_schedules = true;
+   snap.sched =
+      rzalloc_array(snap.ctx, struct agx_sched_snapshot, AGX_SCHED_SNAPSHOTS);
+
+   const struct agx_sched_params p_base = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+   const struct agx_sched_params p_b192 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 192, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+   const struct agx_sched_params p_b184 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 184, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+
+   agx_save_sched_snapshot(&snap, &p_base, ctx, ctx->nir);
+   const struct agx_sched_snapshot *hit_base =
+      agx_find_sched_snapshot(&snap, &p_base);
+   ASSERT_NE(hit_base, nullptr);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_b192), nullptr);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_b184), nullptr);
+
+   agx_save_sched_snapshot(&snap, &p_b192, ctx, ctx->nir);
+   const struct agx_sched_snapshot *hit_192 =
+      agx_find_sched_snapshot(&snap, &p_b192);
+   ASSERT_NE(hit_192, nullptr);
+   EXPECT_NE(hit_192, hit_base);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_base), hit_base);
+   EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_b184), nullptr);
+
+   ralloc_free(snap.ctx);
+}
+
+TEST_F(ScheduleReuse, GraphicsDenseTrialHoistZeroDoesNotCollide)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(testing::Message() << "stage " << stage);
+      agx_context *ctx = build(stage, isas[3]);
+      struct agx_pre_ilp_snapshot snap = {};
+      snap.ctx = agx_clone_pre_ilp_ctx(ctx, ctx->nir, NULL, NULL);
+      ASSERT_NE(snap.ctx, nullptr);
+      snap.keep_schedules = true;
+      snap.sched =
+         rzalloc_array(snap.ctx, struct agx_sched_snapshot, AGX_SCHED_SNAPSHOTS);
+
+      /* Under dense_sample_cap > 0 in DEFAULT mode, agx_ilp_schedule() checks
+       * ctx->m5_hoist_window == 0 for dense_devload_blk. Non-zero hoist
+       * windows still share a snapshot, while hoist_window == 0 must not
+       * collide with them. */
+      const struct agx_sched_params p_hw128 = agx_make_sched_params(
+         stage, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+         agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 104, 128,
+         stage == MESA_SHADER_VERTEX);
+      const struct agx_sched_params p_hw48 = agx_make_sched_params(
+         stage, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+         agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 104, 48,
+         stage == MESA_SHADER_VERTEX);
+      const struct agx_sched_params p_hw0 = agx_make_sched_params(
+         stage, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+         agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 104, 0,
+         stage == MESA_SHADER_VERTEX);
+
+      agx_save_sched_snapshot(&snap, &p_hw128, ctx, ctx->nir);
+      const struct agx_sched_snapshot *hit_hw128 =
+         agx_find_sched_snapshot(&snap, &p_hw128);
+      ASSERT_NE(hit_hw128, nullptr);
+      EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_hw48), hit_hw128);
+      EXPECT_EQ(agx_find_sched_snapshot(&snap, &p_hw0), nullptr);
+
+      /* With dense_sample_cap == 0, hoist_window == 0 still reuses the
+       * baseline schedule. */
+      const struct agx_sched_params p_nodense_hw128 = agx_make_sched_params(
+         stage, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+         agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128,
+         stage == MESA_SHADER_VERTEX);
+      const struct agx_sched_params p_nodense_hw0 = agx_make_sched_params(
+         stage, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 104, false,
+         agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0,
+         stage == MESA_SHADER_VERTEX);
+      EXPECT_TRUE(agx_sched_params_equal(&p_nodense_hw128, &p_nodense_hw0));
+
+      ralloc_free(snap.ctx);
+   }
+
+   /* Compute dense_sample_cap ignores hoist_window in agx_ilp_schedule(). */
+   const struct agx_sched_params cs_hw128 = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 124, 128, false);
+   const struct agx_sched_params cs_hw0 = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 124, 0, false);
+   EXPECT_TRUE(agx_sched_params_equal(&cs_hw128, &cs_hw0));
+}
+
+TEST_F(ScheduleReuse, NormalizedSchedParamsPreserveValidReuse)
+{
+   /* ra_budget_cut is only tested as a boolean before RA. */
+   const struct agx_sched_params cut0 = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, false);
+   const struct agx_sched_params cut8 = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 8, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, false);
+   const struct agx_sched_params cut16 = agx_make_sched_params(
+      MESA_SHADER_COMPUTE, 16, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, false);
+   EXPECT_FALSE(agx_sched_params_equal(&cut0, &cut8));
+   EXPECT_TRUE(agx_sched_params_equal(&cut8, &cut16));
+
+   /* Compute-only fields normalize to zero for vertex/fragment stages. */
+   const struct agx_sched_params vs_a = agx_make_sched_params(
+      MESA_SHADER_VERTEX, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 128, false);
+   const struct agx_sched_params vs_b = agx_make_sched_params(
+      MESA_SHADER_VERTEX, 0, AGX_SAMPLED_CAP_TIGHT, 160, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, 32, 104, 0, 128, false);
+   EXPECT_TRUE(agx_sched_params_equal(&vs_a, &vs_b));
+
+   /* Under PRESSURE_FIRST, dense_devload_blk already sets pf_subpeak_only=true
+    * regardless of hoist_window, so hoist_window 0 and 128 still share a key. */
+   const struct agx_sched_params pf_hw128 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 128, 128, false);
+   const struct agx_sched_params pf_hw0 = agx_make_sched_params(
+      MESA_SHADER_FRAGMENT, 0, AGX_SAMPLED_CAP_OFF, 0, 0, 0, false,
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 128, 0, false);
+   EXPECT_TRUE(agx_sched_params_equal(&pf_hw128, &pf_hw0));
+}

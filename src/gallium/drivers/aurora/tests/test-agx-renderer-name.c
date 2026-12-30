@@ -126,6 +126,13 @@ main(void)
       check_driconf_for_driver(drivers[i], "chrome", true);
       check_driconf_for_driver(drivers[i], "chromium-browser", true);
       check_driconf_for_driver(drivers[i], "zen", true);
+      check_driconf_for_driver(drivers[i], "brave", true);
+      check_driconf_for_driver(drivers[i], "brave-browser", true);
+      check_driconf_for_driver(drivers[i], "helium", true);
+      check_driconf_for_driver(drivers[i], "helium-browser", true);
+      check_driconf_for_driver(drivers[i], "msedge", true);
+      check_driconf_for_driver(drivers[i], "opera", true);
+      check_driconf_for_driver(drivers[i], "thorium-browser", true);
    }
 
    return 0;

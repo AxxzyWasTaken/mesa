@@ -920,7 +920,7 @@ expr_matches_canonical(nir_scalar sum, const struct scaled_term *terms,
 static bool
 analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
                        nir_block *block, unsigned segment,
-                       nir_intrinsic_instr *intr,
+                       nir_intrinsic_instr *intr, unsigned max_byte_offset,
                        struct elem_candidate *out)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
@@ -945,7 +945,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
    const unsigned base = nir_intrinsic_base(intr);
    const bool small_shared =
       shader->info.shared_size > 0 && shader->info.shared_size <= 32768;
-   if (base > 255 || s.def->bit_size != 32)
+   if (base > max_byte_offset || s.def->bit_size != 32)
       return false;
 
    const bool is_affine =
@@ -965,7 +965,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
    if (!gather_affine_sum(s, 1, 5, out->terms, &count, &elements) || !count)
       return false;
 
-   const unsigned max_lo = (255u - base) >> shift;
+   const unsigned max_lo = (max_byte_offset - base) >> shift;
    uint64_t e_hi = 0;
    unsigned e_lo = 0;
    bool bounded = false;
@@ -974,7 +974,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
       if (elements <= max_lo) {
          e_lo = elements;
       } else {
-         const unsigned chunk = 256u >> shift;
+         const unsigned chunk = (max_byte_offset + 1u) >> shift;
          e_hi = (elements / chunk) * chunk;
          e_lo = elements - e_hi;
          if (e_lo > max_lo)
@@ -1029,7 +1029,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
  * either wrap would change the accessed address. */
 static bool
 fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
-                         struct hash_table **ranges)
+                         unsigned max_byte_offset, struct hash_table **ranges)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
@@ -1049,7 +1049,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
    nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
-   if (base > 255)
+   if (base > max_byte_offset)
       return false;
 
    if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ushr)
@@ -1067,7 +1067,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
       if (!nir_scalar_is_const(constant))
          continue;
       const uint32_t add = nir_scalar_as_uint(constant);
-      if (!add || add > 255 - base || (add & ((1u << shift) - 1)))
+      if (!add || add > max_byte_offset - base || (add & ((1u << shift) - 1)))
          continue;
       nir_scalar variable = nir_scalar_chase_alu_src(s, 1 - c);
       const uint32_t limit = ((UINT32_C(1) << (16 + shift)) - 1) - add;
@@ -1091,7 +1091,8 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
  * elements = e_hi + e_lo into a shared chunk base (V + e_hi) plus immediate
  * byte offset (e_lo << shift) so up to 256 / elem_size taps share one add. */
 static bool
-fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
+fold_elem_offsets_impl(nir_function_impl *impl, unsigned max_byte_offset,
+                       struct hash_table **ranges)
 {
    struct util_dynarray cands;
    util_dynarray_init(&cands, NULL);
@@ -1115,7 +1116,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
          }
          struct elem_candidate cand;
          if (analyze_elem_candidate(shader, ranges, block, segment, intr,
-                                    &cand))
+                                    max_byte_offset, &cand))
             util_dynarray_append(&cands, cand);
       }
    }
@@ -1175,8 +1176,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                const struct elem_candidate *cand = &arr[members[end]];
                const uint64_t delta = cand->elements - anchor_el;
-               if (delta > 255u ||
-                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+               if (delta > ((uint64_t)(max_byte_offset - cand->base) >>
+                            cand->shift))
                   break;
                end++;
             }
@@ -1220,7 +1221,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 
          const uint64_t min_el = arr[members[0]].elements;
          const uint64_t max_el = arr[members[m - 1]].elements;
-         const unsigned chunk_elems = 256u >> arr[i].shift;
+         const unsigned chunk_elems = (max_byte_offset + 1u) >> arr[i].shift;
          bool any_nonzero_base = false;
          for (unsigned k = 0; k < m; ++k)
             any_nonzero_base |= arr[members[k]].base != 0;
@@ -1249,8 +1250,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                const struct elem_candidate *cand = &arr[members[end]];
                const uint64_t delta = cand->elements - anchor_el;
-               if (delta > 255u ||
-                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+               if (delta > ((uint64_t)(max_byte_offset - cand->base) >>
+                            cand->shift))
                   break;
                end++;
             }
@@ -1336,7 +1337,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                struct elem_candidate *cand = &arr[members[end]];
                const unsigned delta = (unsigned)(rel[end] - anchor_rel);
-               if (cand->base + (delta << cand->shift) > 255u)
+               if (delta > ((max_byte_offset - cand->base) >> cand->shift))
                   break;
                end++;
             }
@@ -1417,13 +1418,14 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 }
 
 bool
-agx_nir_opt_shared_byte_offsets(nir_shader *shader)
+agx_nir_opt_shared_byte_offsets_limit(nir_shader *shader,
+                                      unsigned max_byte_offset)
 {
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
       struct hash_table *ranges = NULL;
-      bool p1 = fold_elem_offsets_impl(impl, &ranges);
+      bool p1 = fold_elem_offsets_impl(impl, max_byte_offset, &ranges);
       if (p1 && ranges)
          _mesa_hash_table_clear(ranges, NULL);
 
@@ -1434,7 +1436,7 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             p2 |= fold_shifted_byte_offset(&b, nir_instr_as_intrinsic(instr),
-                                           &ranges);
+                                           max_byte_offset, &ranges);
          }
       }
 
@@ -1445,6 +1447,12 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
    }
 
    return any;
+}
+
+bool
+agx_nir_opt_shared_byte_offsets(nir_shader *shader)
+{
+   return agx_nir_opt_shared_byte_offsets_limit(shader, 255u);
 }
 
 static uint32_t known_zero_bits_u32(nir_scalar s, unsigned depth);

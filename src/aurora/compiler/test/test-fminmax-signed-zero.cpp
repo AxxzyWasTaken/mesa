@@ -1124,3 +1124,83 @@ TEST(FminmaxSignedZero, ComputeDefersAndPreservesSignedZero)
       ralloc_free(b.shader);
    }
 }
+
+TEST(AgxSignedZeroFminmax, OpenCodedCanonicalizationAndFpClassTieElision)
+{
+   /* Open-coded 2-var fmax/fmin, 1-var vs +-0.0, and self fmax(x, x)
+    * canonicalize to nir_op_fmax/fmin/fcanonicalize with preserve_signed_zero. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "open coded sz fminmax");
+      nir_def *a = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *c = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *mask = nir_imm_int(&b, 0x7fffffffu);
+      nir_def *z = nir_imm_int(&b, 0);
+
+      /* 2-var fmax */
+      nir_def *eq2 = nir_ieq(&b, nir_iand(&b, nir_ior(&b, a, c), mask), z);
+      nir_def *r2 = nir_bcsel(&b, eq2, nir_iand(&b, a, c), nir_fmax(&b, a, c));
+
+      /* 1-var vs +0.0 fmax */
+      nir_def *eq1 = nir_ieq(&b, nir_iand(&b, a, mask), z);
+      nir_def *r1 = nir_bcsel(&b, eq1, nir_imm_float(&b, 0.0f),
+                              nir_fmax(&b, nir_imm_float(&b, 0.0f), a));
+
+      /* self canonicalize */
+      nir_def *eqs = nir_ieq(&b, nir_iand(&b, c, mask), z);
+      nir_def *rs = nir_bcsel(&b, eqs, c, nir_fmax(&b, c, c));
+
+      nir_store_global(&b, nir_fadd(&b, nir_fadd(&b, r2, r1), rs),
+                       nir_imm_int64(&b, 0));
+      ASSERT_TRUE(agx_nir_opt_open_coded_fminmax_sz(b.shader));
+      nir_validate_shader(b.shader, "open coded sz fminmax");
+      EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_iand), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_fmax), 2u);
+      EXPECT_EQ(count(b.shader, nir_op_fcanonicalize), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-zero proven via nir_analyze_fp_class (fsqrt(fmax(x, 0.0001))) elides
+    * the 3-op signed-zero tiebreaker in agx_nir_lower_fminmax_signed_zero. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp class nonzero tie elide");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *nz = nir_fsqrt(&b, nir_fmax(&b, x, nir_imm_float(&b, 0.0001f)));
+      b.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *mm = nir_fmin(&b, nz, y);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_store_global(&b, mm, nir_imm_int64(&b, 0));
+
+      ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+      nir_validate_shader(b.shader, "fp class nonzero tie elide");
+      EXPECT_EQ(count(b.shader, nir_op_fmin_agx), 1u);
+      EXPECT_EQ(count(b.shader, nir_op_feq), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_imin), 0u);
+      EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative subnormal (0x80000001) and fmax_agx(x, +0.0) can both yield
+    * -0.0 under FTZ / tie-ordering, so lower_signed_zero must keep a select
+    * rather than eliding to bare fmax_agx. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "ftz neg denorm tie keep");
+      nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *neg_sub = nir_fmin(&b, nir_fabs(&b, x), nir_imm_int(&b, 0x80000001u));
+      b.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *agx_mx = nir_fmax_agx(&b, y, nir_imm_float(&b, 0.0f));
+      nir_def *mm = nir_fmax(&b, neg_sub, agx_mx);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_store_global(&b, mm, nir_imm_int64(&b, 0));
+
+      ASSERT_TRUE(agx_nir_lower_fminmax_signed_zero(b.shader, true));
+      nir_validate_shader(b.shader, "ftz neg denorm tie keep");
+      EXPECT_GT(count(b.shader, nir_op_bcsel), 0u);
+      ralloc_free(b.shader);
+   }
+}

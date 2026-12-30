@@ -4,6 +4,7 @@
  */
 
 #include "agx_nir_ray_query.h"
+#include "aurora/libagx/agx3_as_margin.h"
 
 /* Gen1 packet math from native 25G83 query.next; shared arithmetic ported
  * from the M5 helper, with Gen1 control fields and a 32-byte core. */
@@ -30,6 +31,8 @@ agx_nir_gen1_ray_core_words(nir_builder *b, nir_def *origin,
                                    nir_imm_float(b, 0x1.000002p0f),
                                    nir_imm_float(b, 0x1.fffffcp-1f)));
       far[i] = nir_fmax(b, nir_fabs(b, lo), nir_fabs(b, hi));
+      /* Boxes that reach farther than this have the rest of the margin. */
+      far[i] = nir_fmin(b, far[i], nir_fadd_imm(b, nir_fabs(b, o[i]), AGX3_AS_NEAR));
    }
    nir_def *y_major = nir_flt(b, nir_fabs(b, d[0]), nir_fabs(b, d[1]));
    nir_def *xy_major = nir_bcsel(b, y_major, d[1], d[0]);

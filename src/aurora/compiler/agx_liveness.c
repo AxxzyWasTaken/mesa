@@ -31,11 +31,11 @@ liveness_ins_update_dense(BITSET_WORD *live, agx_instr *I)
    }
 }
 
-/* Bucket the transfer functions by bitset word. Indices are one-based so
+/* Bucket the transfer functions by 64-bit word. Indices are one-based so
  * zero denotes the end of the list even when the array grows. */
 struct path_transfer {
    uint32_t next, block;
-   BITSET_WORD gen, kill, phi, out;
+   uint64_t gen, kill, phi, out;
 };
 
 static inline struct path_transfer *
@@ -46,7 +46,7 @@ path_transfer_for(struct util_dynarray *ops, uint32_t *heads, unsigned v,
     * gen/kill updates always hit the same record for a given word.
     * Phi edges may add more records for that predecessor later. Their
     * live-out contributions are unioned when seeding the worklist. */
-   unsigned w = BITSET_BITWORD(v);
+   const unsigned w = v >> 6;
    if (heads[w]) {
       struct path_transfer *p =
          util_dynarray_element(ops, struct path_transfer, heads[w] - 1);
@@ -64,7 +64,7 @@ path_transfer_for(struct util_dynarray *ops, uint32_t *heads, unsigned v,
 }
 
 struct path_block {
-   BITSET_WORD in, out, kill, phi;
+   uint64_t in, out, kill, phi;
    bool queued;
 };
 
@@ -134,10 +134,13 @@ path_next_node(struct u_sparse_bitset *s, struct path_cursor *cursor,
 }
 
 static inline bool
-set_increasing(struct u_sparse_bitset *s, struct path_cursor *cursor,
-               unsigned w, BITSET_WORD bits)
+set_increasing64(struct u_sparse_bitset *s, struct path_cursor *cursor,
+                 unsigned w64, uint64_t bits)
 {
-   const unsigned v = w * BITSET_WORDBITS;
+   static_assert(sizeof(BITSET_WORD) == 4, "32-bit BITSET_WORD");
+   static_assert((U_SPARSE_BITSET_BITS_PER_NODE % 64) == 0,
+                 "64-bit aligned sparse bitset nodes");
+   const unsigned v = w64 << 6;
    const unsigned offset = v & U_SPARSE_BITSET_OFFSET_MASK;
    struct u_sparse_bitset_node *node = cursor->last;
    if (unlikely(!node || node->offset != offset)) {
@@ -146,7 +149,9 @@ set_increasing(struct u_sparse_bitset *s, struct path_cursor *cursor,
          return false;
       memset(node->vals, 0, sizeof(node->vals));
    }
-   node->vals[BITSET_BITWORD(v & U_SPARSE_BITSET_BIT_INDEX_MASK)] = bits;
+   const unsigned idx32 = BITSET_BITWORD(v & U_SPARSE_BITSET_BIT_INDEX_MASK);
+   node->vals[idx32] = (uint32_t)bits;
+   node->vals[idx32 + 1] = (uint32_t)(bits >> 32);
    return true;
 }
 
@@ -162,7 +167,7 @@ struct path_use {
 /* Large CFGs (blocks x SSA words past the dense slab cap): solve
  * live_in = gen + (live_out - kill) and
  * live_out(P) += live_in(B) - phi defs(B) + phi sources(B, P).
- * Walk predecessors for a word of SSA values together. Work per word
+ * Walk predecessors for 64 SSA values together. Work per word
  * scales with blocks having operands or live bits in that word, without
  * allocating a dense blocks x words slab.
  */
@@ -170,22 +175,28 @@ static bool
 agx_compute_liveness_paths(agx_context *ctx)
 {
    const unsigned nb = ctx->num_blocks, alloc = ctx->alloc;
-   uint32_t *uses = calloc(BITSET_WORDS(alloc), sizeof(*uses));
+   const unsigned words64 = DIV_ROUND_UP(alloc, 64u);
+   uint32_t *uses = calloc(words64, sizeof(*uses));
    agx_block **by_index = calloc(nb, sizeof(agx_block *));
    struct path_cursor *in = calloc(nb, sizeof(*in));
    struct path_cursor *out = calloc(nb, sizeof(*out));
    struct path_block *blocks = calloc(nb, sizeof(*blocks));
    uint32_t *visited = malloc(nb * sizeof(*visited));
    uint32_t *stack = malloc(nb * sizeof(*stack));
-   uint32_t *heads = calloc(BITSET_WORDS(alloc), sizeof(*heads));
+   uint32_t *heads = calloc(words64, sizeof(*heads));
    struct util_dynarray ops = UTIL_DYNARRAY_INIT;
+   /* Pre-size ops and pending to avoid repeated realloc/memcpy on large CFGs. */
+   const bool ops_ok = util_dynarray_ensure_cap(
+      &ops, MAX2(alloc / 2u, 64u) * sizeof(struct path_transfer));
    /* Predecessor indices, flat: those of block b at pred_blk[pred_off[b]]. */
    uint32_t *pred_off = calloc(nb + 1, sizeof(uint32_t));
    uint32_t *pred_blk = NULL;
    struct util_dynarray pending = UTIL_DYNARRAY_INIT;
+   const bool pending_ok = util_dynarray_ensure_cap(
+      &pending, MAX2(alloc / 4u, 64u) * sizeof(struct path_use));
    bool ok = false;
    if (!uses || !by_index || !in || !out || !blocks || !visited || !stack ||
-       !heads || !pred_off)
+       !heads || !pred_off || !ops_ok || !pending_ok)
       goto out;
 
    agx_foreach_block(ctx, block) {
@@ -219,19 +230,20 @@ agx_compute_liveness_paths(agx_context *ctx)
             struct path_transfer *p = path_transfer_for(&ops, heads, v, b);
             if (unlikely(!p))
                goto out;
-            p->gen &= ~BITSET_BIT(v);
-            p->kill |= BITSET_BIT(v);
+            const uint64_t mask = UINT64_C(1) << (v & 63u);
+            p->gen &= ~mask;
+            p->kill |= mask;
          }
          agx_foreach_ssa_src(I, s) {
             const unsigned v = I->src[s].value;
             struct path_transfer *p = path_transfer_for(&ops, heads, v, b);
             if (unlikely(!p))
                goto out;
-            const BITSET_WORD mask = BITSET_BIT(v);
+            const uint64_t mask = UINT64_C(1) << (v & 63u);
             if ((p->gen | p->kill) & mask) {
                I->src[s].kill = !(p->gen & mask);
             } else {
-               const unsigned w = BITSET_BITWORD(v);
+               const unsigned w = v >> 6;
                struct path_use *use =
                   util_dynarray_grow(&pending, struct path_use, 1);
                if (unlikely(!use))
@@ -249,7 +261,7 @@ agx_compute_liveness_paths(agx_context *ctx)
          struct path_transfer *p = path_transfer_for(&ops, heads, v, b);
          if (unlikely(!p))
             goto out;
-         p->phi |= BITSET_BIT(v);
+         p->phi |= UINT64_C(1) << (v & 63u);
       }
 
       unsigned pred_idx = 0;
@@ -261,7 +273,7 @@ agx_compute_liveness_paths(agx_context *ctx)
                   path_transfer_for(&ops, heads, operand.value, (*pred)->index);
                if (unlikely(!p))
                   goto out;
-               p->out |= BITSET_BIT(operand.value);
+               p->out |= UINT64_C(1) << (operand.value & 63u);
                phi->src[pred_idx].kill = false;
             }
          }
@@ -270,7 +282,7 @@ agx_compute_liveness_paths(agx_context *ctx)
    }
 
    const struct path_transfer *transfers = ops.data;
-   for (unsigned w = 0; w < BITSET_WORDS(alloc); ++w) {
+   for (unsigned w = 0; w < words64; ++w) {
       if (!heads[w])
          continue;
 
@@ -307,7 +319,7 @@ agx_compute_liveness_paths(agx_context *ctx)
          struct path_block *s = &blocks[b];
          s->queued = false;
          s->in |= s->out & ~s->kill;
-         const BITSET_WORD prop = s->in & ~s->phi;
+         const uint64_t prop = s->in & ~s->phi;
          if (!prop)
             continue;
 
@@ -333,7 +345,8 @@ agx_compute_liveness_paths(agx_context *ctx)
       for (uint32_t i = uses[w]; i;) {
          const struct path_use *use =
             util_dynarray_element(&pending, struct path_use, i - 1);
-         use->src->kill = !(blocks[use->block].out & BITSET_BIT(use->src->value));
+         use->src->kill =
+            !(blocks[use->block].out & (UINT64_C(1) << (use->src->value & 63u)));
          i = use->next;
       }
 
@@ -344,10 +357,10 @@ agx_compute_liveness_paths(agx_context *ctx)
       for (unsigned i = 0; i < (dense ? nb : count); ++i) {
          unsigned b = dense ? i : visited[i];
          struct path_block *s = &blocks[b];
-         if (s->in && !set_increasing(&by_index[b]->live_in, &in[b], w, s->in))
+         if (s->in && !set_increasing64(&by_index[b]->live_in, &in[b], w, s->in))
             goto out;
          if (s->out &&
-             !set_increasing(&by_index[b]->live_out, &out[b], w, s->out))
+             !set_increasing64(&by_index[b]->live_out, &out[b], w, s->out))
             goto out;
          *s = (struct path_block){0};
       }
@@ -605,13 +618,12 @@ agx_compute_liveness(agx_context *ctx)
       }
    }
 
-   /* Fast path when the dense block x SSA bitset slab stays bounded (~16 MiB
-    * at the 1048576 32-bit-word cap): precompute per-block gen/kill once, solve
+   /* Fast path when the dense block x SSA bitset slab stays bounded (~2 MiB
+    * at the 65536 64-bit-word cap): precompute per-block gen/kill once, solve
     * the fixed-point with branchless 64-bit word ops over a reusable TLS slab,
     * then run a single final backwards pass per block to mark src.kill and
     * populate sparse live sets in 1024-bit chunks with node reuse.
     */
-   const unsigned words = BITSET_WORDS(ctx->alloc);
    const unsigned words64 = DIV_ROUND_UP(ctx->alloc, 64u);
    if (ctx->num_blocks > 0 && ctx->alloc > 0) {
       bool valid_indices = true;
@@ -636,7 +648,7 @@ agx_compute_liveness(agx_context *ctx)
       }
 
       if (valid_indices &&
-          (uint64_t)ctx->num_blocks * words > 1048576) {
+          (uint64_t)ctx->num_blocks * words64 > 65536) {
          if (agx_compute_liveness_paths(ctx))
             return;
          valid_indices = false;

@@ -473,7 +473,8 @@ check_agx3_g17p_unchanged(void)
       assert(view->buffer_metadata.elements == 16384);
       assert(view->buffer_metadata.offset_el == 0);
       assert(view->buffer_metadata.address == base_addr + 4);
-      assert(view->buffer_metadata.rgb32 == 1);
+      assert(view->buffer_metadata.rgb32 ==
+             AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT);
 
       struct AGX_TEXTURE_GEN9 tex9;
       assert(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)view->tex.opaque,
@@ -521,13 +522,13 @@ check_agx3_g17p_unchanged(void)
       } cases[] = {
          {VK_FORMAT_R32_SINT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
           AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
-         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
-          AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
+          AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT, true},
          {VK_FORMAT_R32G32_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
           AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
-         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
-          AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
-         {VK_FORMAT_R32G32B32_SFLOAT, 12, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT, true},
+         {VK_FORMAT_R32G32B32_SFLOAT, 12, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
           AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
          {VK_FORMAT_R32G32B32A32_UINT, 16, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
           AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, true},

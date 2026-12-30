@@ -637,8 +637,12 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             layout->has_uab_vs_images = true;
          if (is_gfx_image_binding)
             layout->has_uab_gfx_images = true;
-         if (is_cs_image_binding)
+         if (is_cs_image_binding) {
             layout->has_uab_cs_images = true;
+            if (layout->binding[b].flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (pCreateInfo->flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
@@ -1225,8 +1229,12 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
             layout->has_uab_vs_images = true;
          if (is_gfx_image)
             layout->has_uab_gfx_images = true;
-         if (is_cs_image)
+         if (is_cs_image) {
             layout->has_uab_cs_images = true;
+            if (binding->flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (info.flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {

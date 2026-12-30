@@ -153,6 +153,9 @@ void
 cso_set_framebuffer(struct cso_context *cso,
                     const struct pipe_framebuffer_state *fb);
 
+const struct pipe_framebuffer_state *
+cso_get_framebuffer(const struct cso_context *cso);
+
 void
 cso_set_viewport(struct cso_context *cso,
                  const struct pipe_viewport_state *vp);

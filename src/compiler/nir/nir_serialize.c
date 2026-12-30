@@ -276,6 +276,39 @@ union packed_var_data_diff {
 };
 
 static void
+write_var_data(write_ctx *ctx, const struct nir_variable_data *data)
+{
+   /* node_name is a host pointer at the tail of nir_variable_data, so its size
+    * differs between 32-bit and 64-bit builds (for example when cross-compiling
+    * 32-bit Mesa against a 64-bit host vtn_bindgen2). Serialize the fixed-size
+    * prefix and encode node_name as a string instead of raw pointer bytes.
+    */
+   STATIC_ASSERT(offsetof(struct nir_variable_data, node_name) == 56);
+   STATIC_ASSERT(sizeof(struct nir_variable_data) ==
+                 offsetof(struct nir_variable_data, node_name) +
+                    sizeof(data->node_name));
+
+   blob_write_bytes(ctx->blob, data,
+                    offsetof(struct nir_variable_data, node_name));
+   blob_write_uint8(ctx->blob, data->node_name != NULL);
+   if (data->node_name)
+      blob_write_string(ctx->blob, data->node_name);
+}
+
+static void
+read_var_data(read_ctx *ctx, struct nir_variable_data *data)
+{
+   blob_copy_bytes(ctx->blob, data,
+                   offsetof(struct nir_variable_data, node_name));
+   if (blob_read_uint8(ctx->blob)) {
+      const char *name = blob_read_string(ctx->blob);
+      data->node_name = name ? ralloc_strdup(ctx->nir, name) : NULL;
+   } else {
+      data->node_name = NULL;
+   }
+}
+
+static void
 write_variable(write_ctx *ctx, const nir_variable *var)
 {
    write_add_object(ctx, var);
@@ -316,7 +349,11 @@ write_variable(write_ctx *ctx, const nir_variable *var)
    /* See if we can encode only the difference in locations from the last
     * variable.
     */
-   if (memcmp(&ctx->last_var_data, &tmp, sizeof(tmp)) == 0 &&
+   if (memcmp(&ctx->last_var_data, &tmp,
+              offsetof(struct nir_variable_data, node_name)) == 0 &&
+       ((data.node_name == NULL && ctx->last_var_data.node_name == NULL) ||
+        (data.node_name != NULL && ctx->last_var_data.node_name != NULL &&
+         strcmp(data.node_name, ctx->last_var_data.node_name) == 0)) &&
        abs((int)data.location -
            (int)ctx->last_var_data.location) < (1 << 12) &&
        abs((int)data.driver_location -
@@ -344,7 +381,7 @@ write_variable(write_ctx *ctx, const nir_variable *var)
       blob_write_string(ctx->blob, var->name);
 
    if (flags.u.data_encoding == var_encode_full) {
-      blob_write_bytes(ctx->blob, &data, sizeof(data));
+      write_var_data(ctx, &data);
    } else {
       /* Serialize only the difference in locations from the last variable.
        */
@@ -371,8 +408,8 @@ write_variable(write_ctx *ctx, const nir_variable *var)
       blob_write_uint32(ctx->blob,
                         write_lookup_object(ctx, var->pointer_initializer));
    if (var->num_members > 0) {
-      blob_write_bytes(ctx->blob, (uint8_t *)var->members,
-                       var->num_members * sizeof(*var->members));
+      for (unsigned i = 0; i < var->num_members; i++)
+         write_var_data(ctx, &var->members[i]);
    }
 }
 
@@ -409,7 +446,7 @@ read_variable(read_ctx *ctx)
    }
 
    if (flags.u.data_encoding == var_encode_full) {
-      blob_copy_bytes(ctx->blob, (uint8_t *)&var->data, sizeof(var->data));
+      read_var_data(ctx, &var->data);
       ctx->last_var_data = var->data;
    } else { /* var_encode_location_diff */
       union packed_var_data_diff diff;
@@ -447,10 +484,10 @@ read_variable(read_ctx *ctx)
 
    var->num_members = flags.u.num_members;
    if (var->num_members > 0) {
-      var->members = ralloc_array(ctx->nir, struct nir_variable_data,
-                                  var->num_members);
-      blob_copy_bytes(ctx->blob, (uint8_t *)var->members,
-                      var->num_members * sizeof(*var->members));
+      var->members = rzalloc_array(ctx->nir, struct nir_variable_data,
+                                   var->num_members);
+      for (unsigned i = 0; i < var->num_members; i++)
+         read_var_data(ctx, &var->members[i]);
    }
 
    return var;

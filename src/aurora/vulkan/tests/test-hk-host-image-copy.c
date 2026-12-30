@@ -864,14 +864,17 @@ main(void)
 
    static uint32_t in[W * H], out[W * H];
 
-   /* Unmapped: the first copy maps the memory for the copies, leaves the
-    * application's mapping unmapped, and lands in the memory. */
+   /* Unmapped: private non-placed BO keeps its cached bo._map across unmap
+    * while mem.map is cleared; the first host image copy allocates its own
+    * independent mem.copy_map without disturbing bo._map. */
+   void *cached_bo_map = data;
    unmap(device, memory, false);
-   assert(!bo._map);
+   assert(!mem.map && bo._map == cached_bo_map);
    const unsigned before_copies = mmaps;
    fill(in, 1);
    to_image(device, &a, in);
-   assert(mem.copy_map && !bo._map && mmaps == before_copies + 1);
+   assert(mem.copy_map && mem.copy_map != cached_bo_map &&
+          bo._map == cached_bo_map && mmaps == before_copies + 1);
    void *copy_map = mem.copy_map;
    backing_texels(&a, 0, out);
    assert(!memcmp(in, out, sizeof(in)));
@@ -886,7 +889,8 @@ main(void)
    assert(mmaps == before_copies + 1 && mem.copy_map == copy_map);
 
    /* Mapped at a placed address: the copies keep their mapping, and what
-    * they write shows through the application's. */
+    * they write shows through the application's. Placed mapping releases any
+    * stale cached non-placed bo._map before creating the independent map. */
    void *placed =
       mmap(NULL, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
    assert(placed != MAP_FAILED);
@@ -932,7 +936,7 @@ main(void)
 
    /* Two threads copy into the two images of memory no copy has mapped yet,
     * and both map it at once: one mapping is kept, the other unmapped, and
-    * both copies land in the memory. */
+    * both copies land in the memory, leaving bo._map untouched (NULL). */
    struct hk_device_memory mem2 = {0};
    mem2.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
    mem2.vk.size = SIZE;
@@ -955,7 +959,7 @@ main(void)
    mmap_rendezvous = NULL;
    pthread_barrier_destroy(&rendezvous);
    assert(mmaps == race_mmaps + 2 && munmaps == race_munmaps + 1);
-   assert(mem2.copy_map && mapped_rw(mem2.copy_map, SIZE));
+   assert(mem2.copy_map && !bo._map && mapped_rw(mem2.copy_map, SIZE));
    backing_texels(&a, 0, out);
    assert(!memcmp(jobs[0].texels, out, sizeof(out)));
    backing_texels(&b, SIZE / 2, out);

@@ -344,6 +344,12 @@ enum hk_coherent_xfer_barrier_flags {
     * ZERO_INITIALIZED_EXT, newLayout == UNDEFINED, and image transfer writes
     * under OPTIMAL_IMG_STREAM. */
    HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES = 1u << 4,
+   /* Admit visibility-only barriers (srcAccessMask == 0 && dstAccessMask != 0)
+    * whose srcStageMask covers transfer, compute/RT/AS, or ALL_COMMANDS when
+    * the open CDM stream holds only pure-buffer global-store transfers,
+    * !unflushed_avail, no active graphics-chain hazard, and any batched image
+    * barriers are proven clean against cdm_dirty_img_bloom. */
+   HK_COHERENT_XFER_ALLOW_VIS_ONLY = 1u << 5,
 };
 
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU
@@ -372,6 +378,12 @@ enum hk_render_stores {
    /* A dependency made them available: its first scope holds the writes of a
     * graphics shader stage. */
    HK_RENDER_STORES_AVAILABLE = 1u << 1,
+   /* At least one pending store may write buffer/XFB/BDA memory (relevant to
+    * ro_shadow_writable_live). */
+   HK_RENDER_STORES_BUF = 1u << 2,
+   /* At least one pending store may write VkImage storage memory (relevant to
+    * opt_img_alias_live). */
+   HK_RENDER_STORES_IMG = 1u << 3,
 };
 
 /* Record a dependency after such stores. True if later GPU work may now use

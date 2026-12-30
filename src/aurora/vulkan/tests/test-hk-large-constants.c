@@ -2,10 +2,10 @@
  * SPDX-License-Identifier: MIT
  *
  * Verify that hk_preprocess_nir_internal() lowers read-only constant arrays
- * via nir_opt_large_constants on AGX_CHIP_G18G (compute > 32 B, vertex and
- * fragment > AGX_SCRATCH_ARRAY_THRESHOLD_B) instead of falling through to
- * scratch or massive select ladders, while leaving arrays at or below those
- * thresholds untouched.
+ * via nir_opt_large_constants on AGX_CHIP_G18G and AGX_CHIP_G17P (compute
+ * > 32 B, vertex, mesh and fragment > AGX_SCRATCH_ARRAY_THRESHOLD_B) instead
+ * of falling through to scratch or massive select ladders, while leaving
+ * arrays at or below those thresholds untouched.
  */
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -63,6 +63,8 @@ build_const_lut_shader(mesa_shader_stage stage, unsigned count)
    nir_def *idx;
    if (stage == MESA_SHADER_COMPUTE) {
       idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   } else if (stage == MESA_SHADER_MESH) {
+      idx = nir_load_local_invocation_index(&b);
    } else if (stage == MESA_SHADER_VERTEX) {
       idx = nir_load_vertex_id(&b);
    } else {
@@ -73,7 +75,7 @@ build_const_lut_shader(mesa_shader_stage stage, unsigned count)
    nir_def *loaded =
       nir_load_deref(&b, nir_build_deref_array(&b, arr_deref, idx));
 
-   if (stage == MESA_SHADER_COMPUTE) {
+   if (stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_MESH) {
       nir_store_global(&b, loaded, nir_imm_int64(&b, 0x2000000000ull),
                        .write_mask = 0x1, .align_mul = 4);
    } else {
@@ -132,15 +134,25 @@ main(void)
    check_case(&pdev, MESA_SHADER_COMPUTE, 16, true);
    check_case(&pdev, MESA_SHADER_COMPUTE, 128, true);
 
-   /* Vertex and fragment lower read-only constant arrays above 256 B
+   /* Vertex, mesh and fragment lower read-only constant arrays above 256 B
     * (AGX_SCRATCH_ARRAY_THRESHOLD_B) and keep arrays at or below 256 B on
     * select ladders. */
    check_case(&pdev, MESA_SHADER_VERTEX, 16, false);
    check_case(&pdev, MESA_SHADER_VERTEX, 64, false);
    check_case(&pdev, MESA_SHADER_VERTEX, 128, true);
+   check_case(&pdev, MESA_SHADER_MESH, 16, false);
+   check_case(&pdev, MESA_SHADER_MESH, 64, false);
+   check_case(&pdev, MESA_SHADER_MESH, 128, true);
+   check_case(&pdev, MESA_SHADER_MESH, 2048, true);
    check_case(&pdev, MESA_SHADER_FRAGMENT, 16, false);
    check_case(&pdev, MESA_SHADER_FRAGMENT, 64, false);
    check_case(&pdev, MESA_SHADER_FRAGMENT, 128, true);
+
+   struct hk_physical_device g17p = {
+      .dev.chip = AGX_CHIP_G17P,
+   };
+   check_case(&g17p, MESA_SHADER_MESH, 64, false);
+   check_case(&g17p, MESA_SHADER_MESH, 2048, true);
 
    glsl_type_singleton_decref();
    printf("PASS\n");

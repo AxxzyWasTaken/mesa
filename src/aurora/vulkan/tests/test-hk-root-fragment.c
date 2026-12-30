@@ -499,9 +499,43 @@ main(void)
       CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
                                          true, use_shadow) ==
             (in_place ? 0x1000 : 0x2000));
+      if (in_place) {
+         CHECK(cached->fs_root_checked_root == 0x2000);
+         CHECK(cached->fs_root_checked_dynbuf_mask == BITFIELD64_BIT(4));
+         /* Re-checking slot 4 hits O(1) dynbuf memo; checking {4, 5} grows
+          * fs_root_checked_dynbuf_mask. */
+         CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
+                                            true, false) == 0x1000);
+         CHECK(hk_agx3_fragment_root_select(
+                  cached, 0, BITFIELD64_BIT(4) | BITFIELD64_BIT(5), 0, 0, true,
+                  false) == 0x1000);
+         CHECK(cached->fs_root_checked_dynbuf_mask ==
+               (BITFIELD64_BIT(4) | BITFIELD64_BIT(5)));
+         /* use_shadow=true with dynbuf_reads!=0 MUST refuse reuse even when
+          * fs_root_checked_dynbuf_mask already covers the slot. */
+         struct hk_graphics_state shadow_copy = *cached;
+         CHECK(hk_agx3_fragment_root_select(&shadow_copy, 0, BITFIELD64_BIT(4),
+                                            0, 0, true, true) == 0x2000);
+         CHECK(shadow_copy.fs_root == 0x2000);
+         CHECK(shadow_copy.fs_root_checked_root == 0);
+         CHECK(shadow_copy.fs_root_checked_dynbuf_mask == 0);
+      }
       /* A shader reading slot 0 adopts 0x2000, memo or not. */
       CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(0), 0, 0,
                                          true, use_shadow) == 0x2000);
+      CHECK(cached->fs_root_checked_dynbuf_mask == 0);
+
+      /* Same-root O(1) fast path preserves fs_root and clears stale checked
+       * masks without re-copying snapshots. */
+      cached->fs_root_checked_root = 0x9999;
+      cached->fs_root_checked_push_mask = 0x1234;
+      cached->fs_root_checked_dynbuf_mask = 0x5678;
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
+                                         true, use_shadow) == 0x2000);
+      CHECK(cached->fs_root == 0x2000);
+      CHECK(cached->fs_root_checked_root == 0);
+      CHECK(cached->fs_root_checked_push_mask == 0);
+      CHECK(cached->fs_root_checked_dynbuf_mask == 0);
 
       /* Slot 5 changes: slot 4 readers keep 0x2000, slot 5 readers adopt. */
       source.dynamic_buffers[5].base_addr = 0x50200;
@@ -615,6 +649,25 @@ main(void)
       CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
                                          BITFIELD64_BIT(2), push_off + 16, memo,
                                          use_shadow) == 0x6000);
+
+      /* Mismatched fs_root_size vs root_size with non-zero bytes in the grown
+       * tail MUST adopt when a visible field differs across the tail. */
+      memset(cached, 0, sizeof(*cached));
+      memset(&source, 0, sizeof(source));
+      source.push[0] = 0x44;
+      publish_size(fresh, cached, &gpu[6], &source, 0, push_off + 16, 0x7000,
+                   use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(0), push_off + 16, memo,
+                                         use_shadow) == 0x7000);
+      source.push[20] = 0x99; /* dword 5, beyond push_off + 16 */
+      publish_size(fresh, cached, &gpu[7], &source, 0, push_off + 32, 0x8000,
+                   use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(5), push_off + 32, memo,
+                                         use_shadow) == 0x8000);
+      CHECK(cached->fs_root == 0x8000);
+      CHECK(cached->fs_root_size == push_off + 32);
    }
 
    printf("root fragment: %" PRIu64 " checks passed\n", checks);

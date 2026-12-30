@@ -1322,12 +1322,14 @@ agx_texel_buffer_fast_raw_kind(enum pipe_format format)
    switch (format) {
    case PIPE_FORMAT_R32_UINT:
    case PIPE_FORMAT_R32_SINT:
-   case PIPE_FORMAT_R32_FLOAT:
       return AGX_G17P_BUFFER_TEXTURE_RAW_R32;
+   case PIPE_FORMAT_R32_FLOAT:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT;
    case PIPE_FORMAT_R32G32_UINT:
    case PIPE_FORMAT_R32G32_SINT:
-   case PIPE_FORMAT_R32G32_FLOAT:
       return AGX_G17P_BUFFER_TEXTURE_RAW_RG32;
+   case PIPE_FORMAT_R32G32_FLOAT:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT;
    case PIPE_FORMAT_R32G32B32A32_UINT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
@@ -1342,8 +1344,10 @@ agx_texel_buffer_fast_raw_comps(uint32_t kind)
 {
    switch (kind) {
    case AGX_G17P_BUFFER_TEXTURE_RAW_R32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT:
       return 1;
    case AGX_G17P_BUFFER_TEXTURE_RAW_RG32:
+   case AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT:
       return 2;
    case AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32:
       return 4;
@@ -1371,9 +1375,9 @@ is_long_32bit_raw_kind(nir_builder *b, nir_def *kind)
 static nir_def *
 remap_long_32bit_raw_kind(nir_builder *b, nir_def *kind)
 {
-   static_assert(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32 - 8u ==
+   static_assert(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32 - 12u ==
                        AGX_G17P_BUFFER_TEXTURE_RAW_R32 &&
-                    AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 - 8u ==
+                    AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 - 12u ==
                        AGX_G17P_BUFFER_TEXTURE_RAW_RG32 &&
                     AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32 ==
                        AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32 + 1u,
@@ -1384,7 +1388,7 @@ remap_long_32bit_raw_kind(nir_builder *b, nir_def *kind)
       b, nir_iadd_imm(b, kind, -(int)AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32), 2);
    return nir_bcsel(
       b, is_long_rgba, nir_imm_int(b, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32),
-      nir_bcsel(b, is_long_r_rg, nir_iadd_imm(b, kind, -8), kind));
+      nir_bcsel(b, is_long_r_rg, nir_iadd_imm(b, kind, -12), kind));
 }
 
 static bool
@@ -1400,12 +1404,13 @@ image_buffer_is_float(const nir_intrinsic_instr *intr, bool is_store)
 
 static nir_def *
 emit_long_raw_oob_value(nir_builder *b, uint32_t format_long_kind,
-                        nir_def *long_kind, bool is_float,
-                        unsigned eff_read_mask)
+                        nir_def *long_kind, unsigned eff_read_mask)
 {
    if (!(eff_read_mask & 0x8u))
       return nir_imm_zero(b, 4, 32);
 
+   /* RAW_LONG_* views are unsigned-integer only, so a missing .w channel is
+    * always integer 1, matching libagx_buffer_raw_load(). */
    static const uint32_t no_alpha_mask =
       BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8) |
       BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8) |
@@ -1414,15 +1419,14 @@ emit_long_raw_oob_value(nir_builder *b, uint32_t format_long_kind,
       BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32) |
       BITFIELD_BIT(AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32);
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
    nir_def *oob_a;
    if (format_long_kind) {
-      oob_a = (no_alpha_mask & BITFIELD_BIT(format_long_kind)) ? one : zero;
+      oob_a = (no_alpha_mask & BITFIELD_BIT(format_long_kind))
+                 ? nir_imm_int(b, 1)
+                 : zero;
    } else {
-      nir_def *no_alpha_bit = nir_iand_imm(
+      oob_a = nir_iand_imm(
          b, nir_ushr(b, nir_imm_int(b, no_alpha_mask), long_kind), 1);
-      oob_a = is_float ? nir_bcsel(b, nir_ine_imm(b, no_alpha_bit, 0), one, zero)
-                       : no_alpha_bit;
    }
    return nir_vec4(b, zero, zero, zero, oob_a);
 }
@@ -1474,13 +1478,25 @@ emit_fast_raw_storage_buffer_store(nir_builder *b, nir_def *base,
       return;
    }
 
-   nir_if *r32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   static_assert((AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u) ==
+                    (AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT & 3u) &&
+                 (AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u) ==
+                    (AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT & 3u) &&
+                 (AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u) !=
+                    (AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u) &&
+                 (AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u) !=
+                    (AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 & 3u) &&
+                 (AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u) !=
+                    (AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 & 3u),
+                 "raw texel buffer mod-4 kind dispatch");
+   nir_def *kind_mod4 = nir_iand_imm(b, kind, 3u);
+   nir_if *r32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u));
    emit_raw_format_store(b, base, view_coord, 1, val4, access, raw_mem_writes);
    nir_push_else(b, r32_if);
 
-   nir_if *rg32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   nir_if *rg32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u));
    emit_raw_format_store(b, base, view_coord, 2, val4, access, raw_mem_writes);
    nir_push_else(b, rg32_if);
 
@@ -1488,6 +1504,28 @@ emit_fast_raw_storage_buffer_store(nir_builder *b, nir_def *base,
 
    nir_pop_if(b, rg32_if);
    nir_pop_if(b, r32_if);
+}
+
+static nir_def *
+emit_raw_default_alpha(nir_builder *b, nir_def *kind)
+{
+   /* Descriptor format determines default .w (1.0f for float views, 1 for
+    * integer views), matching hardware texture fetches even when a shader's
+    * access type differs (e.g. float4 loads from an R32_UINT raw buffer).
+    * Long raw kinds (>= RAW_LONG_R8) are unsigned-integer only. */
+   static_assert(AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT == 5u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT == 7u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT == 8u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 9u,
+                 "float raw 32-bit kinds must be in [5..8]");
+   return nir_bcsel(
+      b,
+      nir_ult_imm(b,
+                  nir_iadd_imm(b, kind,
+                               -(int)AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT),
+                  AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 -
+                     AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT),
+      nir_imm_float(b, 1.0f), nir_imm_int(b, 1));
 }
 
 static nir_def *
@@ -1499,7 +1537,10 @@ emit_fast_raw_storage_buffer_load(nir_builder *b, nir_def *base,
                                   bool allow_long_32)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *one =
+      fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+         ? (is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1))
+         : emit_raw_default_alpha(b, kind);
 
    if (!eff_read_mask)
       return nir_vec4(b, zero, zero, zero, one);
@@ -1523,15 +1564,16 @@ emit_fast_raw_storage_buffer_load(nir_builder *b, nir_def *base,
       return nir_vec4(b, x, zero, zero, one);
    }
 
-   nir_if *r32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   nir_def *kind_mod4 = nir_iand_imm(b, kind, 3u);
+   nir_if *r32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u));
    nir_def *r32_val = emit_raw_format_load_ex(b, base, view_coord, 0, 1,
                                               eff_read_mask, zero, one, true,
                                               access, NULL);
    nir_push_else(b, r32_if);
 
-   nir_if *rg32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   nir_if *rg32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u));
    nir_def *rg32_val = emit_raw_format_load_ex(b, base, view_coord, 0, 2,
                                                eff_read_mask, zero, one, true,
                                                access, NULL);
@@ -1698,8 +1740,10 @@ lower_buffer_image_raw(nir_shader *s,
                AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 == 2u &&
                   AGX_G17P_BUFFER_TEXTURE_RAW_R32 == 3u &&
                   AGX_G17P_BUFFER_TEXTURE_RAW_RG32 == 4u &&
-                  AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 5u,
-               "fast raw 32-bit kinds must be contiguous [2..4]");
+                  AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT == 7u &&
+                  AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT == 8u &&
+                  AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 9u,
+               "fast raw 32-bit storage kinds must stay in [2..8] (5 cleared)");
             if (fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
                is_fast_raw = nir_ieq_imm(&b, raw_word, fixed_raw_kind);
                if (long_in_fast_raw) {
@@ -1711,7 +1755,8 @@ lower_buffer_image_raw(nir_shader *s,
                   &b,
                   nir_iadd_imm(&b, raw_word,
                                -(int)AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32),
-                  3);
+                  AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 -
+                     AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
                if (long_in_fast_raw) {
                   is_fast_raw =
                      nir_ior(&b, is_fast_raw, is_long_32bit_raw_kind(&b, raw_word));
@@ -1794,7 +1839,7 @@ lower_buffer_image_raw(nir_shader *s,
                      libagx_buffer_raw_load(&b, raw_base, view_coord, long_kind);
                   nir_push_else(&b, ib);
                   nir_def *z = emit_long_raw_oob_value(
-                     &b, format_long_kind, long_kind, is_float, eff_read_mask);
+                     &b, format_long_kind, long_kind, eff_read_mask);
                   nir_pop_if(&b, ib);
                   record_cf_calls(&ib->cf_node,
                                   fence_info ? fence_info->mem_reads : NULL);
@@ -1856,7 +1901,10 @@ lower_buffer_image_raw(nir_shader *s,
                   nir_def *oob_a = zero;
                   if (eff_read_mask & 0x8u) {
                      nir_def *one =
-                        is_float ? nir_imm_float(&b, 1.0f) : nir_imm_int(&b, 1);
+                        fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                           ? (is_float ? nir_imm_float(&b, 1.0f)
+                                       : nir_imm_int(&b, 1))
+                           : emit_raw_default_alpha(&b, raw_word);
                      if (fixed_raw_kind == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
                         oob_a = zero;
                      else if (fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
@@ -1918,27 +1966,36 @@ lower_buffer_image_raw(nir_shader *s,
 
 static nir_def *
 emit_fast_raw_buffer_load(nir_builder *b, nir_def *base, nir_def *view_coord,
-                          nir_def *kind, bool is_float, unsigned eff_read_mask,
+                          nir_def *kind, unsigned eff_read_mask,
                           bool include_rgba32, bool allow_long_32, nir_def *oob)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *one = emit_raw_default_alpha(b, kind);
 
    if (!eff_read_mask)
       return nir_vec4(b, zero, zero, zero, one);
 
    /* Scalar .x reads share one branchless constant-cache load across R32,
-    * RG32, RGB32, and RGBA32: kind in {1=RGB32, 2=RGBA32, 3=R32, 4=RG32} maps
-    * via ((kind + 1) & 3) + 1 to word strides {3, 4, 1, 2}. Because kind is
-    * uniform, the stride folds into the shader preamble. Use a widening
-    * 32x32->64 multiply when long (> 2^28-element) 32-bit views are allowed so
-    * view_coord * stride never wraps past 32 bits.
+    * RG32, RGB32, and RGBA32 (both int and float kinds): kind in
+    * {1/5=RGB32, 2=RGBA32, 3/7=R32, 4/8=RG32} maps via ((kind + 1) & 3) + 1
+    * to word strides {3, 4, 1, 2}. Because kind is uniform, the stride folds
+    * into the shader preamble. Use a widening 32x32->64 multiply when long
+    * (> 2^28-element) 32-bit views are allowed so view_coord * stride never
+    * wraps past 32 bits.
     */
    static_assert(((AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 + 1u) & 3u) + 1u == 3u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT + 1u) & 3u) +
+                          1u ==
+                       3u &&
                     ((AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 + 1u) & 3u) + 1u ==
                        4u &&
                     ((AGX_G17P_BUFFER_TEXTURE_RAW_R32 + 1u) & 3u) + 1u == 1u &&
-                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RG32 + 1u) & 3u) + 1u == 2u,
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT + 1u) & 3u) + 1u ==
+                       1u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RG32 + 1u) & 3u) + 1u == 2u &&
+                    ((AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT + 1u) & 3u) +
+                          1u ==
+                       2u,
                  "raw texel buffer kind-to-stride mapping");
    if ((eff_read_mask & ~0x1u) == 0) {
       nir_def *stride =
@@ -1956,8 +2013,8 @@ emit_fast_raw_buffer_load(nir_builder *b, nir_def *base, nir_def *view_coord,
 
    /* Multi-component reads dispatch on the uniform raw kind so each format
     * loads only its in-bounds components with a constant shift (<< 2, << 3,
-    * << 4) or *3, and supplies (0, 0, 1) for missing channels. Keep RGB32 in
-    * the final else so only outer format-group choices compare kind == RGB32.
+    * << 4) or *3, and supplies (0, 0, 1.0f/1) for missing channels. Keep RGB32
+    * in the final else so only outer format-group choices compare kind == RGB32.
     */
    nir_if *rgba_if = NULL;
    nir_def *rgba_val = NULL;
@@ -1969,15 +2026,16 @@ emit_fast_raw_buffer_load(nir_builder *b, nir_def *base, nir_def *view_coord,
       nir_push_else(b, rgba_if);
    }
 
-   nir_if *r32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   nir_def *kind_mod4 = nir_iand_imm(b, kind, 3u);
+   nir_if *r32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u));
    nir_def *r32_val =
       emit_raw_format_load(b, base, view_coord, 1, eff_read_mask, zero, one,
                            oob);
    nir_push_else(b, r32_if);
 
-   nir_if *rg32_if =
-      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   nir_if *rg32_if = nir_push_if(
+      b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u));
    nir_def *rg32_val =
       emit_raw_format_load(b, base, view_coord, 2, eff_read_mask, zero, one,
                            oob);
@@ -2111,10 +2169,13 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
                              AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 - 1);
          }
       } else if (buffer_metadata) {
-         is_memory = is_long
-            ? nir_ior(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32),
-                      is_long)
-            : nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
+         static_assert((AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 | 4u) ==
+                          AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT &&
+                       (AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 & 4u) == 0u,
+                       "RGB32 int/float kinds must differ only in bit 2");
+         nir_def *is_rgb32 = nir_ieq_imm(
+            b, nir_iand_imm(b, kind, ~4u), AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
+         is_memory = is_long ? nir_ior(b, is_rgb32, is_long) : is_rgb32;
       } else {
          is_memory = libagx_texture_is_rgb32(b, desc);
       }
@@ -2169,8 +2230,8 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
                ? nir_umin(b, view_coord, nir_iadd_imm(b, size, -1))
                : view_coord;
          rgb32 = emit_fast_raw_buffer_load(b, base, load_coord, fast_kind,
-                                           is_float, eff_read_mask,
-                                           include_rgba32, float_long_fast,
+                                           eff_read_mask, include_rgba32,
+                                           float_long_fast,
                                            uniform_clamped_raw ? oob : NULL);
       } else {
          /* In-bounds RGB32 buffer indices fit the 32-bit multiply by three,
@@ -2181,9 +2242,11 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex, bool buffer_metadata,
             nir_ishl_imm(b, nir_u2u64(b, nir_imul_imm(b, view_coord, 3)), 2));
          nir_def *rgb =
             nir_load_global_constant(b, 3, 32, address, .align_mul = 4);
+         nir_def *one =
+            kind ? emit_raw_default_alpha(b, kind)
+                 : (is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1));
          rgb32 = nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1),
-                          nir_channel(b, rgb, 2),
-                          is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1));
+                          nir_channel(b, rgb, 2), one);
       }
 
       if (long_if) {
@@ -2608,14 +2671,13 @@ emit_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
  * in-bounds for every format. */
 static void
 emit_scalar_raw_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
-                                  nir_def *fast_kind, bool is_float,
-                                  bool allow_long_32, nir_def **coords,
-                                  const unsigned *num_comps,
+                                  nir_def *fast_kind, bool allow_long_32,
+                                  nir_def **coords, const unsigned *num_comps,
                                   const unsigned *read_masks, unsigned count,
                                   nir_def **out_defs)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *one = emit_raw_default_alpha(b, fast_kind);
    nir_def *stride =
       nir_iadd_imm(b, nir_iand_imm(b, nir_iadd_imm(b, fast_kind, 1), 3), 1);
    nir_def *last = nir_iadd_imm(b, size, -1);
@@ -2644,9 +2706,8 @@ emit_scalar_raw_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
  * fallbacks. */
 static void
 emit_non_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
-                                  nir_def *fast_kind, bool is_float,
-                                  bool allow_long_32, nir_def **coords,
-                                  const unsigned *num_comps,
+                                  nir_def *fast_kind, bool allow_long_32,
+                                  nir_def **coords, const unsigned *num_comps,
                                   const unsigned *read_masks, unsigned count,
                                   nir_def **out_defs)
 {
@@ -2654,7 +2715,7 @@ emit_non_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
    assert(count > 0 && count <= MAX_BATCH);
 
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *one = emit_raw_default_alpha(b, fast_kind);
 
    nir_scalar base_s[MAX_BATCH];
    uint32_t deltas[MAX_BATCH];
@@ -2691,8 +2752,9 @@ emit_non_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
       nir_def *rg32_out[MAX_BATCH];
       nir_def *rgb32_out[MAX_BATCH];
 
+      nir_def *kind_mod4 = nir_iand_imm(b, fast_kind, 3u);
       nir_if *r32_if = nir_push_if(
-         b, nir_ieq_imm(b, fast_kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+         b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u));
       for (unsigned i = 0; i < count; ++i) {
          unsigned eff = read_masks[i] & BITFIELD_MASK(num_comps[i]);
          nir_def *v = emit_raw_format_load_ex(
@@ -2704,7 +2766,7 @@ emit_non_rgba32_buffer_load_batch(nir_builder *b, nir_def *base, nir_def *size,
       nir_push_else(b, r32_if);
 
       nir_if *rg32_if = nir_push_if(
-         b, nir_ieq_imm(b, fast_kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+         b, nir_ieq_imm(b, kind_mod4, AGX_G17P_BUFFER_TEXTURE_RAW_RG32 & 3u));
       for (unsigned i = 0; i < count; ++i) {
          unsigned eff = read_masks[i] & BITFIELD_MASK(num_comps[i]);
          nir_def *v = emit_raw_format_load_ex(
@@ -3077,7 +3139,8 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
       !sparse_residency;
    nir_def *is_raw = allow_rgba32
       ? nir_ine_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
-      : nir_ieq_imm(&b, raw_mode, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
+      : nir_ieq_imm(&b, nir_iand_imm(&b, raw_mode, ~4u),
+                    AGX_G17P_BUFFER_TEXTURE_RAW_RGB32);
 
    if (dep_alu_count == 0) {
       nir_def *values[2][MAX_TEX];
@@ -3100,7 +3163,7 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
             &b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
          nir_def *fast_kind =
             float_long_fast ? remap_long_32bit_raw_kind(&b, raw_mode) : raw_mode;
-         emit_scalar_raw_buffer_load_batch(&b, base, size, fast_kind, is_float,
+         emit_scalar_raw_buffer_load_batch(&b, base, size, fast_kind,
                                            float_long_fast, coords, num_comps,
                                            read_masks, tex_count, values[0]);
          nir_push_else(&b, nif);
@@ -3153,7 +3216,7 @@ lower_buffer_format_group(nir_shader *shader, nir_tex_instr *first,
             &b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
          nir_def *fast_kind =
             float_long_fast ? remap_long_32bit_raw_kind(&b, raw_mode) : raw_mode;
-         emit_non_rgba32_buffer_load_batch(&b, base, size, fast_kind, is_float,
+         emit_non_rgba32_buffer_load_batch(&b, base, size, fast_kind,
                                            float_long_fast, coords, num_comps,
                                            read_masks, tex_count, rgb_out);
       } else if (tex_count >= 4) {
@@ -3497,12 +3560,14 @@ loop_buf_clone_remap_src(nir_src *src, void *data)
 
 static nir_def *
 emit_loop_raw_buffer_fetch(nir_builder *b, nir_def *base, nir_def *size,
-                           nir_def *last, nir_def *stride, nir_def *view_coord,
-                           unsigned result_size, unsigned eff_read_mask,
-                           bool is_float, bool rgba32_only, bool allow_long_32)
+                           nir_def *last, nir_def *stride, nir_def *fast_kind,
+                           nir_def *view_coord, unsigned result_size,
+                           unsigned eff_read_mask, bool rgba32_only,
+                           bool allow_long_32)
 {
    nir_def *zero = nir_imm_int(b, 0);
-   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+   nir_def *one =
+      rgba32_only ? zero : emit_raw_default_alpha(b, fast_kind);
 
    if (!eff_read_mask)
       return nir_trim_vector(b, nir_vec4(b, zero, zero, zero, one), result_size);
@@ -3835,21 +3900,26 @@ unswitch_loop_buffer_format(nir_function_impl *impl, nir_loop *loop,
       /* .xy reads handle RG32, RGB32, and RGBA32 in one branchless loop. */
       raw_cond = nir_iand(
          &b, raw_cond,
-         nir_ine_imm(&b, fast_kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+         nir_ine_imm(&b, nir_iand_imm(&b, fast_kind, 3u),
+                     AGX_G17P_BUFFER_TEXTURE_RAW_R32 & 3u));
    } else {
       /* .xyz reads handle RGB32 and RGBA32 in one branchless loop. */
       raw_cond = nir_iand(
          &b, raw_cond,
          nir_ior(&b,
                  nir_ieq_imm(&b, fast_kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32),
-                 nir_ieq_imm(&b, fast_kind, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)));
+                 nir_ieq_imm(&b, nir_iand_imm(&b, fast_kind, ~4u),
+                             AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)));
    }
 
    static_assert(AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 == 1u &&
                     AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 == 2u &&
                     AGX_G17P_BUFFER_TEXTURE_RAW_R32 == 3u &&
                     AGX_G17P_BUFFER_TEXTURE_RAW_RG32 == 4u &&
-                    AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 5u,
+                    AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT == 5u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT == 7u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT == 8u &&
+                    AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 9u,
                  "loop raw buffer stride formula depends on raw kind encoding");
    nir_if *outer_if = nir_push_if(&b, raw_cond);
    nir_def *base = load_buffer_metadata(
@@ -3948,9 +4018,9 @@ unswitch_loop_buffer_format(nir_function_impl *impl, nir_loop *loop,
       nir_builder rb = nir_builder_at(nir_before_instr(&raw_tex->instr));
       nir_def *coord = nir_steal_tex_src(raw_tex, nir_tex_src_coord);
       nir_def *val = emit_loop_raw_buffer_fetch(
-         &rb, base, size, last, stride, coord,
-         nir_tex_instr_result_size(raw_tex), tex_read_masks[t], is_float,
-         rgba32_only, allow_long_32);
+         &rb, base, size, last, stride, fast_kind, coord,
+         nir_tex_instr_result_size(raw_tex), tex_read_masks[t], rgba32_only,
+         allow_long_32);
       nir_def_rewrite_uses(&raw_tex->def, val);
       nir_instr_remove(&raw_tex->instr);
 
@@ -5170,8 +5240,7 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
             libagx_buffer_raw_load(b, raw_base, view_coord, raw_kind);
          nir_push_else(b, in_bounds);
          nir_def *oob_val = emit_long_raw_oob_value(
-            b, format_kind, raw_kind, image_buffer_is_float(intr, false),
-            eff_read_mask);
+            b, format_kind, raw_kind, eff_read_mask);
          nir_pop_if(b, in_bounds);
          raw = nir_if_phi(b, value, oob_val);
 

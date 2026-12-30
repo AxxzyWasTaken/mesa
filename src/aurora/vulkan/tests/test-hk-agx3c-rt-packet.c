@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "aurora/libagx/agx3_as_margin.h"
 #include "hk_nir_agx3c_rt_packet.h"
 #include "compiler/spirv/spirv.h"
 
@@ -230,17 +231,35 @@ main(void)
    ray.root_min = v3(NAN, NAN, NAN);
    ray.root_max = v3(NAN, NAN, NAN);
    EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (1u << 18));
-   /* Zero distance and +inf distance root bounds match encode_bound(d*2^-20 + 1). */
+   /* No distance at all gives the smallest bound too. */
    ray.origin = v3(1, 2, 3);
    ray.direction = v3(0, 0.5f, 1);
    ray.root_min = v3(1, 2, 3);
    ray.root_max = v3(1, 2, 3);
    EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (1u << 18));
-   ray.origin = v3(0, 0, 0);
-   ray.direction = v3(0, 0.5f, 1);
-   ray.root_min = v3(-INFINITY, -1, -1);
-   ray.root_max = v3(1, 1, 1);
-   EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (0x3fc1u << 18));
+   /* Bounds count up to AGX3_AS_NEAR from the world's origin, whatever the
+    * structure reaches out to. A far origin counts in full. */
+   static const struct {
+      float origin[3], lo[3], hi[3], distance;
+   } far[] = {
+      {{0, 0, 0}, {-1, -1, -1}, {1, 1, AGX3_AS_NEAR}, AGX3_AS_NEAR},
+      {{100, 0, -5}, {-AGX3_AS_NEAR, -1, -1}, {1, 1, 1}, 100 + AGX3_AS_NEAR},
+      {{0, 0, 0}, {-1e8f, -1, -1}, {1e8f, 1, 1}, AGX3_AS_NEAR},
+      {{3, -500, 7}, {-1e8f, -1e8f, -1e8f}, {1e8f, 1e8f, 1e8f}, 500 + AGX3_AS_NEAR},
+      {{3, 4, 5}, {-FLT_MAX, -1, -1}, {FLT_MAX, 1, 1}, 5 + AGX3_AS_NEAR},
+      {{0, 0, 0}, {-INFINITY, -1, -1}, {1, 1, 1}, AGX3_AS_NEAR},
+      {{0, 1e6f, 0}, {-1e8f, -1, -1}, {1e8f, 1, 1}, 1e6f + AGX3_AS_NEAR},
+      /* All of the structure is far out, and so is the ray. */
+      {{1e6f, 0, 0}, {1e6f - 1000, 0, 0}, {1e6f + 500, 1, 1}, 1000},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(far); ++i) {
+      ray.origin = v3(far[i].origin[0], far[i].origin[1], far[i].origin[2]);
+      ray.direction = v3(0, 0.5f, 1);
+      ray.root_min = v3(far[i].lo[0], far[i].lo[1], far[i].lo[2]);
+      ray.root_max = v3(far[i].hi[0], far[i].hi[1], far[i].hi[2]);
+      const uint32_t bound = (fbits(far[i].distance * 0x1p-20f) + 0x20000) >> 17;
+      EXPECT(fold(hk_m5_rt_setup(&b, &ray)), (2u << 16) | (bound << 18));
+   }
 
    /* Dynamic (non-constant) root bounds must keep a NaN-preserving guard
     * through nir_opt_algebraic; otherwise feq(d, d) folds to true and empty

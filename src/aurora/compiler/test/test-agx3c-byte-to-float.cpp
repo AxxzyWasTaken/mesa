@@ -1114,4 +1114,698 @@ TEST(M5ByteToFloat, AGX3BUnpack8HighBytesMatchAGX3C)
    EXPECT_LE(g17p, g17c + 2u);
 }
 
+/* On G18G (AGX3D), 16-bit constant nir_op_ushr lowers directly to an immediate
+ * right shift (agx3_alu_srl_imm16) instead of materializing the shift count
+ * into a 32-bit mov_imm and subdividing it to a half register. */
+TEST(M5ByteToFloat, G18GConstUshr16UsesImmediateShift)
+{
+   auto compile_q8_unpack = [](agx_chip chip) -> unsigned {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "q8-ushr16-imm");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *d = nir_load_global(&b, 1, 16, addr);
+      nir_def *d32 = nir_f2f32(&b, d);
+      nir_def *out[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *h =
+            nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 2 + i * 2));
+         nir_def *hi = nir_ushr_imm(&b, h, 8);
+         nir_def *lo_f = nir_i2f32(&b, nir_i2i32(&b, nir_i2i8(&b, h)));
+         nir_def *hi_f = nir_i2f32(&b, nir_i2i32(&b, nir_i2i8(&b, hi)));
+         nir_def *sum = nir_fadd(&b, nir_fmul(&b, lo_f, d32),
+                                 nir_fmul(&b, hi_f, d32));
+         out[i] = nir_f2f16(&b, sum);
+      }
+      nir_store_global(&b, nir_vec4(&b, out[0], out[1], out[2], out[3]),
+                       nir_iadd_imm(&b, addr, 16), .align_mul = 8);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part)) << chip;
+      unsigned instrs = part.info.stats.instrs;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return instrs;
+   };
+
+   const unsigned g17c = compile_q8_unpack(AGX_CHIP_G17C);
+   const unsigned g18g = compile_q8_unpack(AGX_CHIP_G18G);
+   EXPECT_GT(g18g, 0u);
+   /* Without immediate srl_imm16, G18G materializes mov_imm #8 + mov1 copy. */
+   EXPECT_LE(g18g, g17c);
+}
+
+/* On G18G (AGX3D), normflt_agx3 only encodes 32-bit destinations, so
+ * agx_opt_agx3_normflt_byte_pairs() keeps the 32-bit normflt and narrows each
+ * lane via mixed-half fmul.16(lane_f32, 255.0h) when both lanes feed an F16
+ * dequant chain (hadd bias and/or hmul narrow scale, as in Q4_0 and Q6_K),
+ * while leaving plain F32 FFMA consumers (Q4_K / Q5_K) at 32-bit fmul. */
+TEST(M5ByteToFloat, G18GNormfltNarrowsF16ChainedDequantOnly)
+{
+      const struct {
+         const char *label;
+         float bias;
+         bool narrow_mul_to_f16;
+         bool exact_bias;
+         bool expect_f16_chain;
+      } cases[] = {
+         {"q4_0_bias_and_hmul_exact", -8.0f, true, true, true},
+         {"q6_k_bias_and_ffma", -32.0f, false, false, true},
+         {"q4_k_ffma_only", 0.0f, false, false, false},
+      };
+
+   for (auto c : cases) {
+      SCOPED_TRACE(c.label);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index d16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index w32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      agx_index mask = agx_mov_imm(b, 16, 0xff);
+      agx_index zero = agx_mov_imm(b, 16, 0);
+      agx_index sh8 = agx_mov_imm(b, 16, 8);
+      agx_index b0 = agx_and(b, h0, mask);
+      agx_index b1 = agx_bfeil(b, zero, h0, sh8, 0);
+      agx_index f0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, f0, agx_immediate(AGX_CONVERT_U16_TO_F), b0,
+                     AGX_ROUND_RTE);
+      agx_convert_to(b, f1, agx_immediate(AGX_CONVERT_U16_TO_F), b1,
+                     AGX_ROUND_RTE);
+
+      agx_index v0 = f0, v1 = f1;
+      if (c.bias != 0.0f) {
+         agx_index bias_imm = agx_mov_imm(b, 32, fui(c.bias));
+         agx_instr *a0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), f0,
+                                     bias_imm);
+         agx_instr *a1 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), f1,
+                                     bias_imm);
+         if (c.exact_bias) {
+            a0->no_contraction = true;
+            a1->no_contraction = true;
+         }
+         v0 = a0->dest[0];
+         v1 = a1->dest[0];
+      }
+
+      if (c.narrow_mul_to_f16) {
+         agx_index d32 = agx_fadd(b, d16, agx_negzero());
+         agx_instr *m0 = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), v0,
+                                     d32);
+         agx_instr *m1 = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), v1,
+                                     d32);
+         if (c.exact_bias) {
+            m0->no_contraction = true;
+            m1->no_contraction = true;
+         }
+         agx_index o0 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_index o1 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, o0, m0->dest[0], agx_negzero());
+         agx_fadd_to(b, o1, m1->dest[0], agx_negzero());
+         agx_unit_test(b, o0);
+         agx_unit_test(b, o1);
+      } else {
+         acc = agx_ffma(b, v0, w32, acc);
+         acc = agx_ffma(b, v1, w32, acc);
+         agx_unit_test(b, acc);
+      }
+
+      agx_validate(b->shader, "before g18g normflt f16 chain");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after g18g normflt f16 chain");
+
+      unsigned normflt32 = 0, normflt16 = 0;
+      unsigned fmul16 = 0, fmul32 = 0, hadd = 0, hmul = 0, fadd = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+            if (I->dest[0].size == AGX_SIZE_32)
+               normflt32++;
+            else
+               normflt16++;
+         } else if (I->op == AGX_OPCODE_FMUL) {
+            if (I->dest[0].size == AGX_SIZE_16)
+               fmul16++;
+            else
+               fmul32++;
+         } else if (I->op == AGX_OPCODE_HADD) {
+            hadd++;
+         } else if (I->op == AGX_OPCODE_HMUL) {
+            hmul++;
+         } else if (I->op == AGX_OPCODE_FADD &&
+                    !agx_is_equiv(I->src[1], agx_negzero())) {
+            fadd++;
+         }
+      }
+
+      EXPECT_EQ(normflt32, 1u);
+      EXPECT_EQ(normflt16, 0u);
+      if (c.expect_f16_chain) {
+         EXPECT_EQ(fmul16, 2u);
+         EXPECT_EQ(fmul32, 0u);
+         EXPECT_EQ(hadd, 2u);
+         EXPECT_EQ(fadd, 0u);
+         EXPECT_EQ(hmul, c.narrow_mul_to_f16 ? 2u : 0u);
+      } else {
+         EXPECT_EQ(fmul16, 0u);
+         EXPECT_EQ(fmul32, 2u);
+         EXPECT_EQ(hadd, 0u);
+         EXPECT_EQ(hmul, 0u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* Folding per-lane `fmul(normflt_u8_lane, 255.0f)` into a shared scale `d`:
+ *   N >= 2 non-exact ffma/fmul consumers sharing the same `d` collapse from N
+ *   per-lane `fmul(*, 255.0f)` ops to 1 `d255 = fmul(d, 255.0f)` while
+ *   preserving neg/abs modifiers on both `d` and the normflt lane. */
+TEST(M5ByteToFloat, G18GNormfltFoldSharedScale255)
+{
+   /* 1. 4-lane Q4_K-style ffma narrowed to f16 (both direct f16 dest and
+    *    f32 ffma -> fmov.16) + neg/abs modifier preservation on d and lane. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_raw = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index d16 = agx_preload(b, agx_register(4, AGX_SIZE_16));
+      agx_index sc8 = agx_preload(b, agx_register(5, AGX_SIZE_16));
+      agx_index m = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      /* mode 0: unbounded f32 d + f32 ffma -> fmov.16 (narrowed to f16)
+       * mode 1: unbounded f32 d + direct f16 ffma/fmul + neg/abs modifiers
+       * mode 2: bounded f32 d (fmul(f2f32(d16), u8_to_f(sc8))) + f32 ffma */
+      agx_index d = d_raw;
+      if (mode == 2) {
+         agx_index d_w = agx_fadd(b, d16, agx_negzero());
+         agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U8_TO_F), sc8,
+                        AGX_ROUND_RTE);
+         d = agx_fmul(b, d_w, sc_f);
+      }
+
+      agx_index pair0 = agx_temp(b->shader, AGX_SIZE_32);
+      pair0.channels_m1 = 1;
+      agx_normflt_agx3_to(b, pair0, h0, AGX_FORMAT_U8NORM);
+      agx_index lanes[4];
+      agx_instr *sp0 = agx_split(b, 2, pair0);
+      sp0->dest[0] = lanes[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp0->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index pair1 = agx_temp(b->shader, AGX_SIZE_32);
+      pair1.channels_m1 = 1;
+      agx_normflt_agx3_to(b, pair1, h1, AGX_FORMAT_U8NORM);
+      agx_instr *sp1 = agx_split(b, 2, pair1);
+      sp1->dest[0] = lanes[2] = agx_temp(b->shader, AGX_SIZE_32);
+      sp1->dest[1] = lanes[3] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index s255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index scaled[4];
+      for (unsigned i = 0; i < 4; ++i)
+         scaled[i] = agx_fmul(b, lanes[i], s255);
+
+      agx_instr *consumers[4] = {};
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index d_use = d;
+         agx_index x_use = scaled[i];
+         if (mode == 1) {
+            if (i == 1)
+               d_use = agx_neg(d_use);
+            else if (i == 2)
+               d_use = agx_abs(d_use);
+            else if (i == 3)
+               x_use = agx_neg(x_use);
+         }
+
+         if (mode == 0) {
+            agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+            consumers[i] = agx_ffma_to(b, f, d_use, x_use, agx_neg(m));
+            agx_index out_h = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fadd_to(b, out_h, f, agx_negzero());
+            agx_unit_test(b, out_h);
+         } else if (mode == 1) {
+            agx_index out_h = agx_temp(b->shader, AGX_SIZE_16);
+            if (i == 3)
+               consumers[i] = agx_fmul_to(b, out_h, x_use, d_use);
+            else
+               consumers[i] = agx_ffma_to(b, out_h, d_use, x_use, agx_neg(m));
+            agx_unit_test(b, out_h);
+         } else {
+            agx_index out_f = agx_temp(b->shader, AGX_SIZE_32);
+            consumers[i] = agx_ffma_to(b, out_f, d_use, x_use, agx_neg(m));
+            agx_unit_test(b, out_f);
+         }
+      }
+
+      agx_validate(b->shader, "before normflt scale255 fold");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after normflt scale255 fold");
+
+      unsigned fmul_255 = 0;
+      agx_index d255 = agx_null();
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FMUL &&
+             (agx_is_equiv(I->src[1], s255) || agx_is_equiv(I->src[0], s255))) {
+            fmul_255++;
+            d255 = I->dest[0];
+            EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+            EXPECT_EQ(I->src[0].value, d.value);
+            EXPECT_FALSE(I->src[0].neg);
+            EXPECT_FALSE(I->src[0].abs);
+         }
+      }
+      EXPECT_EQ(fmul_255, 1u);
+      ASSERT_EQ(d255.type, AGX_INDEX_NORMAL);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_instr *C = consumers[i];
+         if (mode == 1 && i == 3) {
+            EXPECT_EQ(C->src[0].value, lanes[i].value);
+            EXPECT_TRUE(C->src[0].neg);
+            EXPECT_FALSE(C->src[0].abs);
+            EXPECT_EQ(C->src[1].value, d255.value);
+            EXPECT_FALSE(C->src[1].neg);
+            EXPECT_FALSE(C->src[1].abs);
+         } else {
+            EXPECT_EQ(C->src[0].value, d255.value);
+            EXPECT_EQ(C->src[0].neg, mode == 1 && i == 1);
+            EXPECT_EQ(C->src[0].abs, mode == 1 && i == 2);
+            EXPECT_EQ(C->src[1].value, lanes[i].value);
+            EXPECT_FALSE(C->src[1].neg);
+            EXPECT_FALSE(C->src[1].abs);
+         }
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* Negative / safety gates for normflt scale-255 folding:
+ * - single consumer sharing `d` (never adds an fmul)
+ * - exact (`no_contraction` / `no_reassoc`) consumer or scale mul
+ * - unbounded f32 `d` with f32 dest (overflow safety)
+ * - mismatched `d` across lanes */
+TEST(M5ByteToFloat, G18GNormfltFoldSharedScale255SafetyGates)
+{
+   enum gate_case {
+      GATE_SINGLE_LANE,
+      GATE_EXACT_CONSUMER,
+      GATE_NO_REASSOC_CONSUMER,
+      GATE_EXACT_SCALE_MUL,
+      GATE_UNBOUNDED_F32,
+      GATE_MISMATCHED_D,
+   };
+
+   const gate_case cases[] = {
+      GATE_SINGLE_LANE,
+      GATE_EXACT_CONSUMER,
+      GATE_NO_REASSOC_CONSUMER,
+      GATE_EXACT_SCALE_MUL,
+      GATE_UNBOUNDED_F32,
+      GATE_MISMATCHED_D,
+   };
+
+   for (gate_case tc : cases) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index d0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index d1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index m = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      agx_index pair = agx_temp(b->shader, AGX_SIZE_32);
+      pair.channels_m1 = 1;
+      agx_normflt_agx3_to(b, pair, h0, AGX_FORMAT_U8NORM);
+      agx_index lanes[2];
+      agx_instr *sp = agx_split(b, 2, pair);
+      sp->dest[0] = lanes[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index s255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index x0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *mul0 = agx_fmul_to(b, x0, lanes[0], s255);
+      agx_index x1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *mul1 = agx_fmul_to(b, x1, lanes[1], s255);
+
+      if (tc == GATE_EXACT_SCALE_MUL) {
+         mul0->no_contraction = true;
+         mul1->no_contraction = true;
+      }
+
+      if (tc == GATE_SINGLE_LANE) {
+         agx_index out0 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_ffma_to(b, out0, d0, x0, m);
+         agx_unit_test(b, out0);
+         agx_unit_test(b, x1);
+      } else if (tc == GATE_UNBOUNDED_F32) {
+         agx_index out0 = agx_ffma(b, d0, x0, m);
+         agx_index out1 = agx_ffma(b, d0, x1, m);
+         agx_unit_test(b, out0);
+         agx_unit_test(b, out1);
+      } else {
+         agx_index out0 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_index out1 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *c0 = agx_ffma_to(b, out0, d0, x0, m);
+         agx_instr *c1 =
+            agx_ffma_to(b, out1, tc == GATE_MISMATCHED_D ? d1 : d0, x1, m);
+         if (tc == GATE_EXACT_CONSUMER) {
+            c0->no_contraction = true;
+            c1->no_contraction = true;
+         } else if (tc == GATE_NO_REASSOC_CONSUMER) {
+            c0->no_reassoc = true;
+            c1->no_reassoc = true;
+         }
+         agx_unit_test(b, out0);
+         agx_unit_test(b, out1);
+      }
+
+      agx_validate(b->shader, "before normflt scale255 gate");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after normflt scale255 gate");
+
+      unsigned fmul_count = 0;
+      bool saw_d_mul = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FMUL) {
+            fmul_count++;
+            if (I->src[0].value == d0.value || I->src[1].value == d0.value)
+               saw_d_mul = true;
+         }
+      }
+      EXPECT_EQ(fmul_count, 2u);
+      EXPECT_FALSE(saw_d_mul);
+      ralloc_free(mem);
+   }
+}
+
+/* On G18G, non-exact biased normflt dequant chains sharing a scale `d` and
+ * constant bias (`(normflt(u8) * 255 + bias) * d`, as in Q4_0 and Q6_K)
+ * collapse from 3 ops/lane (`fmul.16 255 + hadd bias + hmul/fmul d`) into
+ * 2 shared setup fmuls (`d * 255`, `d * bias`) + 1 `ffma` per lane.
+ * Exact / no_reassoc / mismatched / unbounded / M5 shaders stay untouched. */
+TEST(M5ByteToFloat, G18GNormfltFoldBiasedSharedScale)
+{
+   enum bias_case {
+      CASE_Q4_0_HMUL,
+      CASE_Q6_K_FMUL_NARROW,
+      CASE_NO_CONTRACTION_MUL,
+      CASE_NO_REASSOC_ADD,
+      CASE_MISMATCHED_BIAS,
+      CASE_M5_UNTOUCHED,
+   };
+
+   const bias_case cases[] = {
+      CASE_Q4_0_HMUL,
+      CASE_Q6_K_FMUL_NARROW,
+      CASE_NO_CONTRACTION_MUL,
+      CASE_NO_REASSOC_ADD,
+      CASE_MISMATCHED_BIAS,
+      CASE_M5_UNTOUCHED,
+   };
+
+   for (bias_case tc : cases) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(
+         &key.dev, tc == CASE_M5_UNTOUCHED ? AGX_CHIP_G17C : AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index d16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index sc8 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+
+      agx_index mask = agx_mov_imm(b, 16, 0xff);
+      agx_index zero = agx_mov_imm(b, 16, 0);
+      agx_index sh8 = agx_mov_imm(b, 16, 8);
+      agx_index b0 = agx_and(b, h0, mask);
+      agx_index b1 = agx_bfeil(b, zero, h0, sh8, 0);
+      agx_index f0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index f1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, f0, agx_immediate(AGX_CONVERT_U16_TO_F), b0,
+                     AGX_ROUND_RTE);
+      agx_convert_to(b, f1, agx_immediate(AGX_CONVERT_U16_TO_F), b1,
+                     AGX_ROUND_RTE);
+
+      const float bias0 = tc == CASE_Q6_K_FMUL_NARROW ? -32.0f : -8.0f;
+      const float bias1 = tc == CASE_MISMATCHED_BIAS ? -16.0f : bias0;
+      agx_instr *a0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), f0,
+                                  agx_mov_imm(b, 32, fui(bias0)));
+      agx_instr *a1 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), f1,
+                                  agx_mov_imm(b, 32, fui(bias1)));
+      if (tc == CASE_NO_REASSOC_ADD) {
+         a0->no_reassoc = true;
+         a1->no_reassoc = true;
+      }
+
+      agx_index scale = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, scale, d16, agx_negzero());
+      if (tc == CASE_Q6_K_FMUL_NARROW) {
+         agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_S8_TO_F), sc8,
+                        AGX_ROUND_RTE);
+         scale = agx_fmul(b, scale, sc_f);
+      }
+
+      agx_instr *m0 =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), a0->dest[0], scale);
+      agx_instr *m1 =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), a1->dest[0], scale);
+      if (tc == CASE_NO_CONTRACTION_MUL) {
+         m0->no_contraction = true;
+         m1->no_contraction = true;
+      }
+      agx_index o0 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_index o1 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fadd_to(b, o0, m0->dest[0], agx_negzero());
+      agx_fadd_to(b, o1, m1->dest[0], agx_negzero());
+      agx_unit_test(b, o0);
+      agx_unit_test(b, o1);
+
+      agx_validate(b->shader, "before biased normflt fold");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after biased normflt fold");
+
+      unsigned ffma_cnt = 0, hadd_cnt = 0, hmul_cnt = 0, fmul16_cnt = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FFMA)
+            ffma_cnt++;
+         else if (I->op == AGX_OPCODE_HADD)
+            hadd_cnt++;
+         else if (I->op == AGX_OPCODE_HMUL)
+            hmul_cnt++;
+         else if (I->op == AGX_OPCODE_FMUL && I->dest[0].size == AGX_SIZE_16)
+            fmul16_cnt++;
+      }
+
+      if (tc == CASE_Q4_0_HMUL || tc == CASE_Q6_K_FMUL_NARROW) {
+         EXPECT_EQ(ffma_cnt, 2u);
+         EXPECT_EQ(hadd_cnt, 0u);
+         EXPECT_EQ(hmul_cnt, 0u);
+         EXPECT_EQ(fmul16_cnt, 0u);
+      } else {
+         EXPECT_EQ(ffma_cnt, 0u);
+         EXPECT_EQ(hadd_cnt, 2u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* On G18G, agx_opt_fold_shared_bias_scale() collapses shared-scale biased
+ * multiplies `(x_i + bias) * d` (e.g. Q5_0 `(q - 16.0) * d`) into one
+ * `dbias = fmul(d, bias)` + `ffma(x_i, d, dbias)` per lane while respecting
+ * exactness, sign modifiers, overflow bounds, and leaving M5 untouched. */
+TEST(M5ByteToFloat, G18GFoldSharedBiasScale)
+{
+   enum sb_case {
+      CASE_Q5_0_FOLD,
+      CASE_SIGN_FLIP,
+      CASE_SINGLE_LANE,
+      CASE_EXACT_MUL,
+      CASE_UNBOUNDED_F32,
+      CASE_M5_UNTOUCHED,
+   };
+
+   const sb_case cases[] = {
+      CASE_Q5_0_FOLD,
+      CASE_SIGN_FLIP,
+      CASE_SINGLE_LANE,
+      CASE_EXACT_MUL,
+      CASE_UNBOUNDED_F32,
+      CASE_M5_UNTOUCHED,
+   };
+
+   for (sb_case tc : cases) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(
+         &key.dev, tc == CASE_M5_UNTOUCHED ? AGX_CHIP_G17C : AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index x0 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index x1 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index d16 = agx_preload(b, agx_register(4, AGX_SIZE_16));
+      agx_index d32 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index d = tc == CASE_UNBOUNDED_F32 ? d32 : d16;
+
+      agx_index b0 = agx_fadd(b, x0, agx_immediate_f(-16.0f));
+      agx_index b1 = agx_fadd(b, x1, agx_immediate_f(-16.0f));
+
+      agx_index dst0 = agx_temp(
+         b->shader, tc == CASE_UNBOUNDED_F32 ? AGX_SIZE_32 : AGX_SIZE_16);
+      agx_instr *m0 = agx_fmul_to(b, dst0, b0,
+                                  tc == CASE_SIGN_FLIP ? agx_neg(d) : d);
+      if (tc == CASE_EXACT_MUL)
+         m0->no_contraction = true;
+      agx_unit_test(b, dst0);
+
+      if (tc != CASE_SINGLE_LANE) {
+         agx_index dst1 = agx_temp(
+            b->shader, tc == CASE_UNBOUNDED_F32 ? AGX_SIZE_32 : AGX_SIZE_16);
+         agx_instr *m1 = agx_fmul_to(b, dst1, b1, d);
+         if (tc == CASE_EXACT_MUL)
+            m1->no_contraction = true;
+         agx_unit_test(b, dst1);
+      } else {
+         agx_unit_test(b, b1);
+      }
+
+      agx_validate(b->shader, "before shared bias scale fold");
+      agx_opt_fold_shared_bias_scale(b->shader);
+      agx_validate(b->shader, "after shared bias scale fold");
+
+      unsigned ffma_cnt = 0, fadd_cnt = 0, fmul_cnt = 0, neg_ffma_cnt = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FFMA) {
+            ffma_cnt++;
+            if (I->src[1].neg && I->src[2].neg)
+               neg_ffma_cnt++;
+         } else if (I->op == AGX_OPCODE_FADD) {
+            fadd_cnt++;
+         } else if (I->op == AGX_OPCODE_FMUL) {
+            fmul_cnt++;
+         }
+      }
+
+      if (tc == CASE_Q5_0_FOLD || tc == CASE_SIGN_FLIP) {
+         EXPECT_EQ(ffma_cnt, 2u);
+         EXPECT_EQ(fadd_cnt, 0u);
+         EXPECT_EQ(fmul_cnt, 1u);
+         EXPECT_EQ(neg_ffma_cnt, tc == CASE_SIGN_FLIP ? 1u : 0u);
+      } else {
+         EXPECT_EQ(ffma_cnt, 0u);
+         EXPECT_EQ(fadd_cnt, 2u);
+      }
+      ralloc_free(mem);
+   }
+}
+
+/* Constant-folding immediate scale `d` (especially `1.0f / 255.0f` =
+ * 0x3b808081, where `(1.0f / 255.0f) * 255.0f == 1.0f` in IEEE-754) directly
+ * eliminates the per-lane `* 255.0f` multiply without emitting a runtime
+ * `d255 = fmul(d, 255.0f)` or stretching a live register across consumers. */
+TEST(M5ByteToFloat, NormfltFoldImmediateScale255UnitAndNonUnit)
+{
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G15S);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index c0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index pair = agx_temp(b->shader, AGX_SIZE_32);
+      pair.channels_m1 = 1;
+      agx_normflt_agx3_to(b, pair, h0, AGX_FORMAT_U8NORM);
+      agx_index lanes[2];
+      agx_instr *sp = agx_split(b, 2, pair);
+      sp->dest[0] = lanes[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index s255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index x0 = agx_fmul(b, lanes[0], s255);
+      agx_index x1 = agx_fmul(b, lanes[1], s255);
+
+      /* mode 0: d = 0x3b808081 (1/255.0f -> product == 1.0f exact)
+       * mode 1: d = 0.5f / 255.0f -> product == 0.5f (constant-folded imm) */
+      agx_index d = agx_mov_imm(b, 32, mode == 0 ? 0x3b808081u : fui(0.5f / 255.0f));
+      agx_index out0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *m0 = agx_fmul_to(b, out0, x0, agx_neg(d));
+      m0->saturate = true;
+      agx_index out1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_ffma_to(b, out1, d, x1, c0);
+      agx_unit_test(b, out0);
+      agx_unit_test(b, out1);
+
+      agx_validate(b->shader, "before immediate normflt scale255 fold");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after immediate normflt scale255 fold");
+
+      unsigned fmuls = 0, ffmas = 0, fadds = 0;
+      bool saw_neg_sat_fadd = false, saw_folded_imm = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FMUL)
+            fmuls++;
+         else if (I->op == AGX_OPCODE_FFMA)
+            ffmas++;
+         else if (I->op == AGX_OPCODE_FADD) {
+            fadds++;
+            if (I->dest[0].value == out0.value && I->saturate &&
+                I->src[0].value == lanes[0].value && I->src[0].neg)
+               saw_neg_sat_fadd = true;
+         } else if (I->op == AGX_OPCODE_MOV_IMM &&
+                    I->imm == fui((0.5f / 255.0f) * 255.0f)) {
+            saw_folded_imm = true;
+         }
+      }
+
+      if (mode == 0) {
+         EXPECT_EQ(fmuls, 0u);
+         EXPECT_EQ(ffmas, 0u);
+         EXPECT_EQ(fadds, 2u);
+         EXPECT_TRUE(saw_neg_sat_fadd);
+      } else {
+         EXPECT_EQ(fmuls, 1u);
+         EXPECT_EQ(ffmas, 1u);
+         EXPECT_TRUE(saw_folded_imm);
+      }
+      ralloc_free(mem);
+   }
+}
+
 } // namespace

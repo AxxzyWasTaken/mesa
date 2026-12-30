@@ -63,6 +63,7 @@
 /* Gen10 PBE heights are 15 bits wide. */
 #define HK_M5_STORE_WINDOW_MAX_HEIGHT   32768
 #define HK_M5_STORE_2D                  (1u << 31)
+#define HK_M5_STORE_LINEAR              (1u << 30)
 
 static_assert(HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE <=
                  HK_G17P_STORAGE_STRIDE,
@@ -106,6 +107,40 @@ hk_pack_m5_store_window(uint64_t layer_stride_B, uint64_t level_size_B,
 
    out[0] = (uint32_t)layer_stride_el;
    out[1] = tile_width_log2 | (tile_height_log2 << 4);
+   out[2] = width_px | ((uint32_t)height_px << 16);
+   out[3] = layers;
+   return (uint32_t)rows;
+}
+
+/* Fill the store window record of a multi-layer linear view of `layers` layers
+ * of width x height pixels with the given row and layer byte strides. Returns
+ * the window height in rows, or zero if the window cannot address the view.
+ */
+static inline uint32_t
+hk_pack_m5_store_linear_window(uint64_t layer_stride_B, uint64_t row_stride_B,
+                               unsigned element_size_B, unsigned width_px,
+                               unsigned height_px, unsigned layers,
+                               uint32_t out[4])
+{
+   if (!out || !element_size_B || !layers || !width_px || !height_px ||
+       width_px > UINT16_MAX || height_px > UINT16_MAX ||
+       (layer_stride_B % element_size_B) || (row_stride_B % element_size_B) ||
+       row_stride_B < (uint64_t)width_px * element_size_B)
+      return 0;
+
+   const uint64_t row_stride_el = row_stride_B / element_size_B;
+   const uint64_t layer_stride_el = layer_stride_B / element_size_B;
+   const uint64_t level_el = (uint64_t)height_px * row_stride_el;
+   const uint64_t span_el = (uint64_t)(layers - 1) * layer_stride_el + level_el;
+   const uint64_t rows =
+      (span_el + HK_M5_STORE_WINDOW_WIDTH - 1) / HK_M5_STORE_WINDOW_WIDTH;
+   if (layer_stride_el == 0 || layer_stride_el > UINT32_MAX ||
+       row_stride_el >= HK_M5_STORE_LINEAR ||
+       rows > HK_M5_STORE_WINDOW_MAX_HEIGHT)
+      return 0;
+
+   out[0] = (uint32_t)layer_stride_el;
+   out[1] = HK_M5_STORE_LINEAR | (uint32_t)row_stride_el;
    out[2] = width_px | ((uint32_t)height_px << 16);
    out[3] = layers;
    return (uint32_t)rows;

@@ -684,6 +684,30 @@ check_vec4_va_wrap_and_uncomp_stride(void)
    EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan(
              &single_slice, 0, 4096, &uplan),
           "buffer_image_height < height accepted in uncompressed copy plan");
+   EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+             &single_row, 3, 4096, &uplan),
+          "buffer_row_length < width accepted in unaligned compat plan");
+   EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+             &single_slice, 3, 4096, &uplan),
+          "buffer_image_height < height accepted in unaligned compat plan");
+
+   /* 4B-aligned DDS+DX10 (+148B) and odd byte offsets must fall back to
+    * variant 0 for 8B/16B blocks while aligned offsets retain wide variants. */
+   EXPECT(hk_copy_image_width_variant(16, 0x10000000ull + 1172, 64,
+                                      0x20000000ull, 0) == 0,
+          "16B block with 4B-aligned offset 1172 must pick variant 0");
+   EXPECT(hk_copy_image_width_variant(8, 0x10000000ull + 10900, 32,
+                                      0x20000000ull, 0) == 0,
+          "8B block with 4B-aligned offset 10900 must pick variant 0");
+   EXPECT(hk_copy_image_width_variant(16, 0x10000000ull + 3, 64,
+                                      0x20000000ull, 0) == 0,
+          "16B block with odd offset 3 must pick variant 0");
+   EXPECT(hk_copy_image_width_variant(16, 0x10000000ull + 1024, 64,
+                                      0x20000000ull, 0) == 5,
+          "16B block with 16B-aligned offset 1024 must keep variant 5");
+   EXPECT(hk_copy_image_width_variant(8, 0x10000000ull + 10752, 32,
+                                      0x20000000ull, 0) == 4,
+          "8B block with 8B-aligned offset 10752 must keep variant 4");
 }
 
 int

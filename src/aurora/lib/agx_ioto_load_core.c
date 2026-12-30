@@ -747,6 +747,14 @@ agx_ioto_load_absolute(struct agx_ioto_load_core *core,
       agx_ioto_load_pack_ldimm_long((uint16_t)(base_temp_half + 2),
                                     (uint32_t)(load->address >> 32), high);
       low_length = high_length = 8;
+   } else if (!cache_hit && core->long_ldimm_lo) {
+      agx_ioto_load_pack_ldimm_long(base_temp_half, (uint32_t)load->address,
+                                    low);
+      low_length = 8;
+      if (!agx_ioto_load_pack_ldimm(core->chip, (uint16_t)(base_temp_half + 2),
+                                    (uint32_t)(load->address >> 32), high,
+                                    &high_length))
+         return false;
    } else if (!cache_hit &&
               (!agx_ioto_load_pack_ldimm(core->chip, base_temp_half,
                                          (uint32_t)load->address, low,

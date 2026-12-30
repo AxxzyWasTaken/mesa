@@ -4,6 +4,7 @@
  */
 
 #include <chrono>
+#include <string>
 #include <gtest/gtest.h>
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -643,6 +644,54 @@ TEST_F(InsertWaits, StackAdjustImageBarriersFlushAndPixBarriersDrain)
 
          EXPECT_EQ(count_waits_before(blk, pix), 0u);
          EXPECT_EQ(count_waits_before(blk, NULL), 1u);
+      }
+   }
+}
+
+/* A shader that reads the depth attachment it writes waits for those reads
+ * before its depth, stencil and coverage operations, which no register
+ * dependency orders behind them. */
+TEST_F(InsertWaits, ReadsOfOwnDepthAreWaitedForBeforeZsAndCoverage)
+{
+   for (bool reads_own_zs : {false, true}) {
+      for (bool zs : {false, true}) {
+         SCOPED_TRACE(std::string(zs ? "zs_emit" : "sample_mask") +
+                      " reads_own_zs " + std::to_string(reads_own_zs));
+         agx_builder *b = agx_test_builder(mem_ctx);
+         struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+         key->dev.chip = AGX_CHIP_G13G;
+         key->fs.reads_own_zs = reads_own_zs;
+         b->shader->key = key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_block *blk = agx_start_block(b->shader);
+
+         const enum agx_opcode reads[] = {AGX_OPCODE_TEXTURE_SAMPLE,
+                                          AGX_OPCODE_TEXTURE_LOAD,
+                                          AGX_OPCODE_IMAGE_LOAD};
+         agx_instr *read[ARRAY_SIZE(reads)];
+         for (unsigned i = 0; i < ARRAY_SIZE(reads); ++i) {
+            read[i] = agx_alloc_instr(b, reads[i], 1, 0);
+            read[i]->dest[0] = agx_register(8 * i, AGX_SIZE_32);
+            read[i]->dest[0].channels_m1 = 3;
+            agx_builder_insert(&b->cursor, read[i]);
+         }
+         agx_instr *emit =
+            zs ? agx_zs_emit(b, agx_immediate(0xff),
+                             agx_register(40, AGX_SIZE_32), 1)
+               : agx_sample_mask(b, agx_immediate(0xff), agx_immediate(1));
+
+         agx_insert_waits(b->shader);
+
+         unsigned reading = 0, waited = 0;
+         for (agx_instr *I : read)
+            reading |= BITFIELD_BIT(I->scoreboard);
+         agx_foreach_instr_in_block(blk, I) {
+            if (I == emit)
+               break;
+            if (I->op == AGX_OPCODE_WAIT)
+               waited |= BITFIELD_BIT(I->scoreboard);
+         }
+         EXPECT_EQ(waited, reads_own_zs ? reading : 0u);
       }
    }
 }

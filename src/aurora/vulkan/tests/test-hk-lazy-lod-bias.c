@@ -1250,6 +1250,28 @@ test_twin_prebuild(enum agx_chip chip)
    /* Two builds run, a third is in the queue and the feeder holds a fourth. */
    CHECK(util_queue_init(&dev->rt_compile_queue, "test", 1, 2, 0, dev));
    dev->rt_compile_queue_ok = true;
+   /* A replay with RT workers neither registers speculative builds nor
+    * synchronously compiles missing twins while loading cached binaries. */
+   dev->reopt.replay = true;
+   hk_twin_prebuild_init(dev);
+   CHECK(!dev->twin_prebuild.ok);
+   dev->twin_prebuild.min_code_B = 0;
+   struct hk_api_shader *replay = compile_txl_compute(dev, layouts);
+   CHECK(replay->lod_bias_source && !replay->twin_prebuild);
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+   hk_twin_prebuild_start(dev);
+   struct hk_api_shader *restored = NULL;
+   CHECK(roundtrip_shader(dev, replay, &restored) == VK_SUCCESS);
+   CHECK(restored->lod_bias_source && !restored->lod_bias_emulating &&
+         !restored->twin_prebuild);
+   CHECK(hk_build_lod_bias_twin(dev, restored));
+   check_prebuilt(dev, restored);
+   destroy_shader(dev, restored);
+   destroy_shader(dev, replay);
+   hk_twin_prebuild_finish(dev);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   dev->reopt.replay = false;
+
    hk_twin_prebuild_init(dev);
    CHECK(dev->twin_prebuild.ok);
 

@@ -12,6 +12,7 @@
 #include <sys/types.h>
 
 #include <linux/videodev2.h>
+#include <vk_video/vulkan_video_codec_h264std.h>
 #include <vk_video/vulkan_video_codec_h265std.h>
 
 #ifndef V4L2_PIX_FMT_P010M
@@ -72,6 +73,21 @@ struct hk_video_encode_caps {
    bool has_main10_profile;
    StdVideoH265LevelIdc max_level_idc;
 
+   /* H.264 encode capabilities (when the same encoder exposes V4L2_PIX_FMT_H264). */
+   bool has_h264;
+   uint32_t h264_min_width;
+   uint32_t h264_min_height;
+   uint32_t h264_max_width;
+   uint32_t h264_max_height;
+   uint32_t h264_step_width;
+   uint32_t h264_step_height;
+   bool has_h264_constrained_baseline;
+   bool has_h264_main;
+   bool has_h264_high;
+   StdVideoH264LevelIdc h264_max_level_idc;
+   int32_t h264_min_qp;
+   int32_t h264_max_qp;
+
    bool has_vbr;
    bool has_cbr;
    bool has_cq;
@@ -93,12 +109,13 @@ struct hk_video_encode_caps {
 struct hk_v4l2_enc_config {
    uint32_t width;
    uint32_t height;
+   bool is_h264;
    bool is_10bit;
    bool want_dmabuf;
    uint32_t dmabuf_strides[HK_V4L2_MAX_PLANES];
 
-   uint32_t profile;       /* V4L2_MPEG_VIDEO_HEVC_PROFILE_* */
-   uint32_t level;         /* V4L2_MPEG_VIDEO_HEVC_LEVEL_* */
+   uint32_t profile;       /* V4L2_MPEG_VIDEO_{HEVC,H264}_PROFILE_* */
+   uint32_t level;         /* V4L2_MPEG_VIDEO_{HEVC,H264}_LEVEL_* */
    uint32_t bitrate_mode;  /* V4L2_MPEG_VIDEO_BITRATE_MODE_* */
    uint32_t bitrate;
    uint32_t peak_bitrate;
@@ -175,6 +192,10 @@ uint32_t hk_v4l2_qp_to_constant_quality(int32_t qp);
 /* Map between StdVideoH265LevelIdc and V4L2_MPEG_VIDEO_HEVC_LEVEL_*. */
 uint32_t hk_v4l2_h265_level_from_std(StdVideoH265LevelIdc std_level);
 StdVideoH265LevelIdc hk_v4l2_h265_level_to_std(uint32_t v4l2_level);
+
+/* Map between StdVideoH264LevelIdc and V4L2_MPEG_VIDEO_H264_LEVEL_*. */
+uint32_t hk_v4l2_h264_level_from_std(StdVideoH264LevelIdc std_level);
+StdVideoH264LevelIdc hk_v4l2_h264_level_to_std(uint32_t v4l2_level);
 
 void hk_v4l2_enc_init(struct hk_v4l2_enc_session *sess,
                       const struct hk_v4l2_ops *ops);
