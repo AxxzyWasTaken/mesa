@@ -1843,22 +1843,9 @@ emit_vertex(struct tgsi_exec_machine *mach,
 }
 
 static void
-emit_primitive(struct tgsi_exec_machine *mach,
-               const struct tgsi_full_instruction *inst)
+emit_stream_primitive(struct tgsi_exec_machine *mach, unsigned stream_id)
 {
-   unsigned *prim_count;
-   union tgsi_exec_channel r[1];
-   unsigned stream_id = 0;
-   /* FIXME: check for exec mask correctly
-   unsigned i;
-   for (i = 0; i < TGSI_QUAD_SIZE; ++i) {
-         if ((mach->ExecMask & (1 << i)))
-   */
-   if (inst) {
-      IFETCH(&r[0], 0, TGSI_CHAN_X);
-      stream_id = r[0].u[0];
-   }
-   prim_count = &mach->OutputPrimCount[stream_id];
+   unsigned *prim_count = &mach->OutputPrimCount[stream_id];
    if (mach->ExecMask) {
       ++(*prim_count);
       assert((*prim_count * mach->NumOutputs) < TGSI_MAX_TOTAL_VERTICES);
@@ -1867,12 +1854,26 @@ emit_primitive(struct tgsi_exec_machine *mach,
 }
 
 static void
+emit_primitive(struct tgsi_exec_machine *mach,
+               const struct tgsi_full_instruction *inst)
+{
+   union tgsi_exec_channel r[1];
+   /* FIXME: check for exec mask correctly
+   unsigned i;
+   for (i = 0; i < TGSI_QUAD_SIZE; ++i) {
+         if ((mach->ExecMask & (1 << i)))
+   */
+   IFETCH(&r[0], 0, TGSI_CHAN_X);
+   emit_stream_primitive(mach, r[0].u[0]);
+}
+
+static void
 conditional_emit_primitive(struct tgsi_exec_machine *mach)
 {
    if (MESA_SHADER_GEOMETRY == mach->ShaderType) {
-      int emitted_verts = mach->Primitives[0][mach->OutputPrimCount[0]];
-      if (emitted_verts) {
-         emit_primitive(mach, NULL);
+      for (unsigned i = 0; i < TGSI_MAX_VERTEX_STREAMS; i++) {
+         if (mach->Primitives[i][mach->OutputPrimCount[i]])
+            emit_stream_primitive(mach, i);
       }
    }
 }
