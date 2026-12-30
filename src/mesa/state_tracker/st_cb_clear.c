@@ -57,6 +57,7 @@
 #include "pipe/p_defines.h"
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
+#include "util/u_framebuffer.h"
 #include "util/u_simple_shaders.h"
 
 #include "cso_cache/cso_context.h"
@@ -190,7 +191,8 @@ set_vertex_shader_layered(struct st_context *st)
  * ctx->DrawBuffer->_X/Ymin/max fields.
  */
 static void
-clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
+clear_with_quad(struct gl_context *ctx, unsigned clear_buffers,
+                unsigned num_layers)
 {
    struct st_context *st = st_context(ctx);
    struct cso_context *cso = st->cso_context;
@@ -204,7 +206,6 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
    const GLfloat x1 = (GLfloat) ctx->DrawBuffer->_Xmax / fb_width * 2.0f - 1.0f;
    const GLfloat y0 = (GLfloat) ctx->DrawBuffer->_Ymin / fb_height * 2.0f - 1.0f;
    const GLfloat y1 = (GLfloat) ctx->DrawBuffer->_Ymax / fb_height * 2.0f - 1.0f;
-   unsigned num_layers = st->state.fb_num_layers;
 
    /*
    printf("%s %s%s%s %f,%f %f,%f\n", __func__,
@@ -336,6 +337,45 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
                                ST_INVALIDATE_TCS_STATE |
                                ST_INVALIDATE_TES_STATE |
                                ST_INVALIDATE_MESH_STATE);
+}
+
+
+/**
+ * A clear covers all layers of each attachment, but a draw only has to reach
+ * the layers that all attachments have. If depth/stencil has fewer layers than
+ * the colours, clear the colours without it bound, and clear depth/stencil in
+ * only the layers that it has.
+ */
+static void
+clear_all_layers_with_quad(struct gl_context *ctx, unsigned clear_buffers)
+{
+   struct st_context *st = st_context(ctx);
+   struct cso_context *cso = st->cso_context;
+   const struct pipe_framebuffer_state *bound = cso_get_framebuffer(cso);
+   const unsigned num_layers = st->state.fb_num_layers;
+   const unsigned zs_layers =
+      bound->zsbuf.last_layer - bound->zsbuf.first_layer + 1;
+
+   if (!bound->zsbuf.texture || zs_layers >= num_layers) {
+      clear_with_quad(ctx, clear_buffers, num_layers);
+      return;
+   }
+
+   if (clear_buffers & PIPE_CLEAR_COLOR) {
+      struct pipe_framebuffer_state saved = {0};
+      util_copy_framebuffer_state(&saved, bound);
+
+      struct pipe_framebuffer_state fb = saved;
+      memset(&fb.zsbuf, 0, sizeof(fb.zsbuf));
+      cso_set_framebuffer(cso, &fb);
+      clear_with_quad(ctx, clear_buffers & PIPE_CLEAR_COLOR, num_layers);
+
+      cso_set_framebuffer(cso, &saved);
+      util_unreference_framebuffer_state(&saved);
+   }
+
+   if (clear_buffers & PIPE_CLEAR_DEPTHSTENCIL)
+      clear_with_quad(ctx, clear_buffers & PIPE_CLEAR_DEPTHSTENCIL, zs_layers);
 }
 
 
@@ -525,7 +565,7 @@ st_Clear(struct gl_context *ctx, GLbitfield mask)
                       ctx->Depth.Clear, ctx->Stencil.Clear);
    }
    if (quad_buffers) {
-      clear_with_quad(ctx, quad_buffers);
+      clear_all_layers_with_quad(ctx, quad_buffers);
    }
    if (mask & BUFFER_BIT_ACCUM)
       _mesa_clear_accum_buffer(ctx);

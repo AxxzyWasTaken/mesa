@@ -1972,13 +1972,16 @@ agx_g17g_fb_mrt_resident(const struct agx_device *dev,
  * again (agx_g17g_split_mrt, agx_g17g_layered_draw, agx_g17g_layered_clear).
  * Each of those binds ends a Z/S merge, after which the passes and the draws
  * that follow would write colour the application never bound. These are the
- * conditions under which agx_draw_vbo() and agx_clear() take those paths. */
+ * conditions under which agx_draw_vbo() and agx_clear() take those paths.
+ * agx_clear() does the same on every chip if depth/stencil has fewer layers than
+ * the colours (agx_clear_zs_apart). */
 static bool
 agx_fb_drawn_in_passes(const struct agx_device *dev,
                        const struct pipe_framebuffer_state *fb)
 {
-   return agx_chip_g17_m5(dev->chip) &&
-          (fb->nr_cbufs > 1 || util_framebuffer_get_num_layers(fb) > 1);
+   return agx_fb_zs_has_fewer_layers(fb) ||
+          (agx_chip_g17_m5(dev->chip) &&
+           (fb->nr_cbufs > 1 || util_framebuffer_get_num_layers(fb) > 1));
 }
 
 /* If the app binds a framebuffer with only a depth/stencil surface, and an
@@ -16273,6 +16276,10 @@ agx_try_absorb_whole_clear_batch(struct agx_batch *batch, struct agx_batch *w)
           util_framebuffer_get_num_layers(&batch->key) ||
        util_framebuffer_get_num_samples(&w->key) !=
           util_framebuffer_get_num_samples(&batch->key))
+      return 0;
+
+   /* The render of batch may not have all layers that w clears (agx_cmdbuf). */
+   if (agx_fb_zs_has_fewer_layers(&batch->key))
       return 0;
 
    /* Refuse absorption if w bound any uncleared attachment or owns any BO in

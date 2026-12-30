@@ -2682,6 +2682,42 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 /*
  * clear/copy
  */
+
+/* A clear covers all layers of each attachment, but a render with depth or
+ * stencil only has the layers of that attachment (agx_cmdbuf). Clear the colours
+ * and depth/stencil apart if depth/stencil has fewer layers. */
+static void
+agx_clear_zs_apart(struct agx_context *ctx, unsigned buffers,
+                   uint32_t color_clear_mask, uint8_t stencil_clear_mask,
+                   const union pipe_color_union *color, double depth,
+                   unsigned stencil)
+{
+   struct pipe_context *pctx = &ctx->base;
+   struct pipe_framebuffer_state saved = {0};
+   util_copy_framebuffer_state(&saved, &ctx->framebuffer);
+
+   if (buffers & PIPE_CLEAR_COLOR) {
+      struct pipe_framebuffer_state fb = saved;
+      memset(&fb.zsbuf, 0, sizeof(fb.zsbuf));
+      pctx->set_framebuffer_state(pctx, &fb);
+      pctx->clear(pctx, buffers & PIPE_CLEAR_COLOR, color_clear_mask, 0, NULL,
+                  color, 0.0, 0);
+   }
+
+   if (buffers & PIPE_CLEAR_DEPTHSTENCIL) {
+      struct pipe_framebuffer_state fb = saved;
+      fb.nr_cbufs = 0;
+      memset(fb.cbufs, 0, sizeof(fb.cbufs));
+      fb.layers = agx_fb_zs_layers(&saved);
+      pctx->set_framebuffer_state(pctx, &fb);
+      pctx->clear(pctx, buffers & PIPE_CLEAR_DEPTHSTENCIL, 0,
+                  stencil_clear_mask, NULL, color, depth, stencil);
+   }
+
+   pctx->set_framebuffer_state(pctx, &saved);
+   util_unreference_framebuffer_state(&saved);
+}
+
 static void
 agx_clear(struct pipe_context *pctx, unsigned buffers,
           uint32_t color_clear_mask, uint8_t stencil_clear_mask,
@@ -2712,6 +2748,12 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
        ctx->framebuffer.nr_cbufs > 1 && !agx_g17g_mrt_resident(ctx)) {
       agx_g17g_split_mrt_clear(ctx, buffers, color_clear_mask,
                                stencil_clear_mask, color, depth, stencil);
+      return;
+   }
+
+   if (unlikely(agx_fb_zs_has_fewer_layers(&ctx->framebuffer))) {
+      agx_clear_zs_apart(ctx, buffers, color_clear_mask, stencil_clear_mask,
+                         color, depth, stencil);
       return;
    }
 
@@ -3106,6 +3148,8 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    struct agx_resource *zres = NULL, *sres = NULL;
    struct pipe_surface *zsbuf = &framebuffer->zsbuf;
 
+   c->layers = MAX2(util_framebuffer_get_num_layers(framebuffer), 1);
+
    if (framebuffer->zsbuf.texture) {
       agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
          cfg.x = c->width_px;
@@ -3144,8 +3188,13 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
 
       unsigned level = zsbuf->level;
       unsigned first_layer = zsbuf->first_layer;
-      const bool single_layer =
-         MAX2(util_framebuffer_get_num_layers(framebuffer), 1) == 1;
+
+      /* The hardware steps through depth and stencil for every layer, past the
+       * end of an attachment with fewer layers than the colours. GL renders to
+       * as many layers as the smallest attachment has. */
+      if (zres || sres)
+         c->layers = MIN2(c->layers, agx_fb_zs_layers(framebuffer));
+      const bool single_layer = c->layers == 1;
 
       if (zres) {
          c->depth.base = agx_map_texture_gpu(zres, first_layer) +
@@ -3289,7 +3338,6 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    }
 
    c->samples = tib->nr_samples;
-   c->layers = MAX2(util_framebuffer_get_num_layers(framebuffer), 1);
 
    c->ppp_multisamplectl = batch->uniforms.ppp_multisamplectl;
    c->sample_size_B = tib->sample_size_B;
