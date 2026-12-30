@@ -2878,25 +2878,165 @@ test_disjoint_multiplanar_mem_binds_refcount(void)
 
    struct hk_device_memory mem0 = {0}, mem1 = {0};
    hk_g17p_storage_note_image_bind(m.dev, &mem0, imgY, 0, 4096);
+   /* Repeating an identical bind must not consume another inline slot. */
+   hk_g17p_storage_note_image_bind(m.dev, &mem0, imgY, 0, 4096);
    hk_g17p_storage_note_image_bind(m.dev, &mem1, imgY, 0, 4096);
    assert(p_atomic_read(&imgY->g17p_storage_mem_bind_count) == 2);
-   assert(util_dynarray_num_elements(&dev_st->mem_binds,
-                                     struct hk_g17p_storage_mem_bind) == 2);
+   assert(p_atomic_read(&mem0.g17p_storage_mem_bind_count) == 1);
+   assert(p_atomic_read(&mem1.g17p_storage_mem_bind_count) == 1);
+   assert(!rb_tree_is_empty(&mem0.g17p_storage_mem_binds));
+   assert(!rb_tree_is_empty(&mem1.g17p_storage_mem_binds));
 
    /* Free mem0 before destroying Y: count decrements to 1 (NOT 0), and
     * {mem1, Y} stays tracked so hk_DestroyImage(Y) still calls forget_image! */
    hk_g17p_storage_dev_forget_memory(m.dev, &mem0);
    assert(p_atomic_read(&imgY->g17p_storage_mem_bind_count) == 1);
-   assert(util_dynarray_num_elements(&dev_st->mem_binds,
-                                     struct hk_g17p_storage_mem_bind) == 1);
+   assert(p_atomic_read(&mem0.g17p_storage_mem_bind_count) == 0);
+   assert(rb_tree_is_empty(&mem0.g17p_storage_mem_binds));
+   assert(!rb_tree_is_empty(&mem1.g17p_storage_mem_binds));
 
-   /* Destroy Y: must purge {mem1, Y} so mem_binds has zero dangling pointers. */
+   /* Destroy Y: must unlink {mem1, Y} leaving zero dangling pointers. */
    hk_DestroyImage(device, imgY_h, NULL);
-   assert(dev_st->mem_binds.size == 0);
+   assert(p_atomic_read(&mem1.g17p_storage_mem_bind_count) == 0);
+   assert(rb_tree_is_empty(&mem1.g17p_storage_mem_binds));
 
    /* Freeing mem1 afterwards must not touch freed Y. */
    hk_g17p_storage_dev_forget_memory(m.dev, &mem1);
-   assert(dev_st->mem_binds.size == 0);
+   assert(rb_tree_is_empty(&mem1.g17p_storage_mem_binds));
+
+   /* Verify exact interval-tree overlap detection on a dense slab: adjacent
+    * sub-256B ranges in the same unit bucket must not falsely alias, while a
+    * true byte overlap marks both images aliased. */
+   struct hk_device_memory slab = {0};
+   struct hk_image imgs[128];
+   memset(imgs, 0, sizeof(imgs));
+   for (unsigned i = 0; i < ARRAY_SIZE(imgs); ++i) {
+      hk_g17p_storage_note_image_bind(m.dev, &slab, &imgs[i],
+                                      (uint64_t)i * 128u,
+                                      (uint64_t)(i + 1u) * 128u);
+      assert(!__atomic_load_n(&imgs[i].g17p_storage_has_va_alias,
+                              __ATOMIC_ACQUIRE));
+   }
+   assert(p_atomic_read(&slab.g17p_storage_mem_bind_count) == ARRAY_SIZE(imgs));
+
+   struct hk_image alias_img = {0};
+   hk_g17p_storage_note_image_bind(m.dev, &slab, &alias_img, 64u * 128u + 64u,
+                                   65u * 128u + 64u);
+   assert(__atomic_load_n(&alias_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(__atomic_load_n(&imgs[64].g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(__atomic_load_n(&imgs[65].g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(!__atomic_load_n(&imgs[63].g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(!__atomic_load_n(&imgs[66].g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   hk_g17p_storage_dev_forget_memory(m.dev, &slab);
+   assert(rb_tree_is_empty(&slab.g17p_storage_mem_binds));
+   assert(p_atomic_read(&slab.g17p_storage_mem_bind_count) == 0);
+   assert(p_atomic_read(&alias_img.g17p_storage_mem_bind_count) == 0);
+
+   /* Verify > 512 GiB separation up to 1 TiB does not wrap uinterval_node_cmp(),
+    * and > 1 TiB triggers the fail-closed all-aliased fallback cleanly. */
+   struct hk_device_memory wide_mem = {0};
+   struct hk_image low_img = {0}, high_img = {0}, high_alias = {0},
+      over_1t_img = {0};
+   const uint64_t high_off = UINT64_C(700) << 30;
+   hk_g17p_storage_note_image_bind(m.dev, &wide_mem, &low_img, 0, 4096);
+   hk_g17p_storage_note_image_bind(m.dev, &wide_mem, &high_img, high_off,
+                                   high_off + 4096);
+   assert(!__atomic_load_n(&low_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(
+      !__atomic_load_n(&high_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   hk_g17p_storage_note_image_bind(m.dev, &wide_mem, &high_alias,
+                                   high_off + 2048, high_off + 6144);
+   assert(
+      __atomic_load_n(&high_alias.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(
+      __atomic_load_n(&high_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(!__atomic_load_n(&low_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   /* Above 1 TiB: fail-closed marks existing and new binds aliased. */
+   const uint64_t over_1t = (UINT64_C(1) << 40) + 4096;
+   hk_g17p_storage_note_image_bind(m.dev, &wide_mem, &over_1t_img, over_1t,
+                                   over_1t + 4096);
+   assert(wide_mem.g17p_storage_mem_binds_all_aliased);
+   assert(
+      __atomic_load_n(&over_1t_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   assert(__atomic_load_n(&low_img.g17p_storage_has_va_alias, __ATOMIC_ACQUIRE));
+   hk_g17p_storage_dev_forget_memory(m.dev, &wide_mem);
+   assert(rb_tree_is_empty(&wide_mem.g17p_storage_mem_binds));
+   assert(!wide_mem.g17p_storage_mem_binds_all_aliased);
+
+   (void)dev_st;
+
+   mock_device_finish(&m);
+}
+
+struct concurrent_forget_mem_args {
+   struct hk_device *dev;
+   struct hk_device_memory *mem;
+   uint32_t *ready;
+};
+
+static void *
+concurrent_forget_mem_thread(void *arg)
+{
+   struct concurrent_forget_mem_args *a = arg;
+   while (!__atomic_load_n(a->ready, __ATOMIC_ACQUIRE))
+      ;
+   hk_g17p_storage_dev_forget_memory(a->dev, a->mem);
+   return NULL;
+}
+
+static void
+test_concurrent_forget_memory_and_destroy_image(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G16S);
+
+   /* Regression test for concurrent vkFreeMemory() + vkDestroyImage() on
+    * ordinary sampled images (g17p_storage_decomp == NULL): once
+    * hk_g17p_storage_dev_forget_memory() drops g17p_storage_mem_bind_count to
+    * 0, hk_image_finish() skips forget_image() and frees the hk_image without
+    * taking st->lock, so forget_memory() must clear inline bind slots BEFORE
+    * decrementing g17p_storage_mem_bind_count. */
+   for (unsigned round = 0; round < 32; ++round) {
+      struct hk_device_memory mem = {0};
+      const unsigned n = 256;
+      struct hk_image **imgs = calloc(n, sizeof(*imgs));
+      assert(imgs != NULL);
+      for (unsigned i = 0; i < n; ++i) {
+         imgs[i] = calloc(1, sizeof(*imgs[i]));
+         assert(imgs[i] != NULL);
+         hk_g17p_storage_note_image_bind(m.dev, &mem, imgs[i],
+                                         (uint64_t)i * 4096u,
+                                         (uint64_t)(i + 1u) * 4096u);
+      }
+
+      uint32_t ready = 0;
+      struct concurrent_forget_mem_args args = {
+         .dev = m.dev,
+         .mem = &mem,
+         .ready = &ready,
+      };
+      pthread_t thr;
+      assert(pthread_create(&thr, NULL, concurrent_forget_mem_thread, &args) ==
+             0);
+      __atomic_store_n(&ready, 1u, __ATOMIC_RELEASE);
+
+      for (unsigned i = 0; i < n; ++i) {
+         /* Mirror hk_image_finish() lock-free fast path + immediate free. */
+         if (p_atomic_read(&imgs[i]->g17p_storage_mem_bind_count) != 0) {
+            hk_g17p_storage_dev_forget_image(m.dev, imgs[i]);
+         } else {
+            assert(imgs[i]->g17p_storage_mem_binds[0].mem == NULL);
+            assert(imgs[i]->g17p_storage_mem_binds[0].image == NULL);
+         }
+         memset(imgs[i], 0xdd, sizeof(*imgs[i]));
+         free(imgs[i]);
+      }
+
+      assert(pthread_join(thr, NULL) == 0);
+      assert(rb_tree_is_empty(&mem.g17p_storage_mem_binds));
+      assert(p_atomic_read(&mem.g17p_storage_mem_bind_count) == 0);
+      free(imgs);
+   }
 
    mock_device_finish(&m);
 }
@@ -8891,6 +9031,7 @@ main(void)
    test_demoted_uncomp_write_vs_stale_compressed_cb();
    test_intra_cb_dormant_cdm_no_merge_and_forget_cs();
    test_disjoint_multiplanar_mem_binds_refcount();
+   test_concurrent_forget_memory_and_destroy_image();
    test_deferred_clear_dormant_and_demoted_unclean();
    test_aborted_cb_no_record_time_mutation_and_submit_uncomp_verify();
    test_multiqueue_earlier_wait_transitive_and_many_signals();

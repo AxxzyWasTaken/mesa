@@ -207,8 +207,10 @@ struct hk_image {
     * VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, which writes nothing on Gen10. Not
     * for g17p_storage_decomp, whose reset keeps the old body. */
    bool undefined_reads_zero;
-   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   /* Atomic count of live per-memory g17p_storage_mem_binds entries for this
+    * image (up to 3 planes), guarded by dev->g17p_storage_decomp.lock. */
    uint32_t g17p_storage_mem_bind_count;
+   struct hk_g17p_storage_mem_bind g17p_storage_mem_binds[3];
    uint32_t g17p_storage_dev_dirty;
    /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);
