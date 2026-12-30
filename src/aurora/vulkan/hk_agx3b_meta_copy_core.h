@@ -609,3 +609,92 @@ bool hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
 bool hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
                                         uint32_t dst_pitch_B, uint32_t width,
                                         uint32_t height);
+
+/* Destination subresource tile footprint for AGX3B 32x32 compute imageblock
+ * transfers. Regions on the same (level, layer) whose 32x32 tile boxes overlap
+ * must not execute concurrently without a barrier. */
+struct hk_g17p_block_tile_rect {
+   uint32_t level;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   uint32_t x0;
+   uint32_t y0;
+   uint32_t width;
+   uint32_t height;
+};
+
+bool hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
+                                      const struct hk_g17p_block_tile_rect *b);
+
+/* Whether an AGX3B compressed compute block-copy destination mode is supported
+ * through the 32x32 compute imageblock + compressed PBE (imgwblk), and its
+ * imageblock pixel stride in bytes (4, 8, or 16). */
+bool hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
+                                           uint32_t *tile_stride_B_out);
+
+/* Proven AGX3B 32x32 compute imageblock + compressed PBE (imgwblk) destination
+ * encodings shared by compressed compute resolve and blit transfers. */
+enum hk_g17p_block_xfer_fmt {
+   HK_G17P_BLOCK_XFER_NONE = 0,
+   HK_G17P_BLOCK_XFER_U8NORM_1,
+   HK_G17P_BLOCK_XFER_S8NORM_1,
+   HK_G17P_BLOCK_XFER_SRGBA8_1,
+   HK_G17P_BLOCK_XFER_U8NORM_2,
+   HK_G17P_BLOCK_XFER_S8NORM_2,
+   HK_G17P_BLOCK_XFER_SRGBA8_2,
+   HK_G17P_BLOCK_XFER_U8NORM_4,
+   HK_G17P_BLOCK_XFER_S8NORM_4,
+   HK_G17P_BLOCK_XFER_SRGBA8_4,
+   HK_G17P_BLOCK_XFER_RGB10A2,
+   HK_G17P_BLOCK_XFER_RG11B10F,
+   HK_G17P_BLOCK_XFER_F16_1,
+   HK_G17P_BLOCK_XFER_F16_2,
+   HK_G17P_BLOCK_XFER_F16_4,
+   HK_G17P_BLOCK_XFER_F32_1,
+   HK_G17P_BLOCK_XFER_F32_2,
+   HK_G17P_BLOCK_XFER_F32_4,
+   HK_G17P_BLOCK_XFER_I8_1,
+   HK_G17P_BLOCK_XFER_I8_2,
+   HK_G17P_BLOCK_XFER_I8_4,
+   HK_G17P_BLOCK_XFER_I16_1,
+   HK_G17P_BLOCK_XFER_I16_2,
+   HK_G17P_BLOCK_XFER_I16_4,
+   HK_G17P_BLOCK_XFER_I32_1,
+   HK_G17P_BLOCK_XFER_I32_2,
+   HK_G17P_BLOCK_XFER_I32_4,
+};
+
+struct hk_g17p_block_xfer_format_desc {
+   enum hk_g17p_block_xfer_fmt fmt;
+   VkFormat pbe_view_format;
+   uint32_t tile_stride_B;
+   bool is_int;
+   bool is_sint;
+};
+
+/* Classify a destination VkFormat for AGX3B compute imageblock + imgwblk
+ * compressed resolve/blit writes. For sRGB formats, pbe_view_format strips
+ * sRGB (matching BG_EOT) while preserving channel order so the shader packs
+ * sRGB once via pack_format(SRGBA8) and the PBE handles any BGRA swizzle. */
+bool hk_g17p_block_xfer_format_info(VkFormat format,
+                                    struct hk_g17p_block_xfer_format_desc *out);
+
+struct hk_g17p_block_blit_region_plan {
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   float x_off;
+   float y_off;
+   float x_scale;
+   float y_scale;
+   bool exact_tile;
+};
+
+/* Validate and normalize one 2D/2D-array blit region for AGX3B 32x32 compute
+ * imageblock + imgwblk compressed blits. Computes normalized source UV scale
+ * and offset in double precision matching vk_meta_blit_resolve.c. */
+bool hk_g17p_block_blit_plan_region(
+   const VkImageBlit2 *region, uint32_t src_mip_w, uint32_t src_mip_h,
+   uint32_t dst_mip_w, uint32_t dst_mip_h,
+   struct hk_g17p_block_blit_region_plan *plan);
