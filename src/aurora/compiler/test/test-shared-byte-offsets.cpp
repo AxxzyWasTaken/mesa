@@ -5128,3 +5128,47 @@ TEST(SharedByteOffsets, Wide16BitOffsetLimit)
    EXPECT_EQ(nir_intrinsic_base(l3), 0u);
    ralloc_free(b.shader);
 }
+
+/* agx_nir_opt_bitfield_slices tracks ubfe known-zero bits and folds
+ * `iand(ishl(ushr(x, s), pre_sh), mask)` when `pre_sh <= tz`, while keeping
+ * overlapping slices intact. */
+TEST(SharedByteOffsets, BitfieldSlicesUbfeAndShiftedMask)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "ubfe-shifted-mask");
+   nir_def *id = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *s = nir_iand_imm(&b, nir_channel(&b, id, 1), 3u);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   /* Disjoint: low 4 bits from ubfe(x, 0, 4), bit 4 from shifted high bit
+    * (q5_0 / q5_K dequant pattern: ior(ubfe(x, 0, 4), iand(ishl(ushr(y, s), 4), 16))). */
+   nir_def *lo4 = nir_ubitfield_extract_imm(&b, x, 0, 4);
+   nir_def *hi1_ok = nir_iand_imm(&b, nir_ishl_imm(&b, nir_ushr(&b, x, s), 4), 16u);
+   nir_def *ok = nir_ior(&b, lo4, hi1_ok);
+
+   /* Overlapping: ubfe(x, 0, 5) overlaps bit 4, so ior cannot become imadshl. */
+   nir_def *lo5 = nir_ubitfield_extract_imm(&b, x, 0, 5);
+   nir_def *hi1_bad = nir_iand_imm(&b, nir_ishl_imm(&b, nir_ushr(&b, x, s), 4), 16u);
+   nir_def *bad = nir_ior(&b, lo5, hi1_bad);
+
+   nir_intrinsic_instr *st0 =
+      nir_store_global(&b, ok, ptr, .align_mul = 4);
+   nir_intrinsic_instr *st1 =
+      nir_store_global(&b, bad, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "ubfe-shifted-mask");
+
+   /* Disjoint shifted ushr folded to imadshl_agx(lo4, 1, ubfe(x, s, 1), 4);
+    * overlapping stays ior. */
+   nir_alu_instr *a0 = nir_def_as_alu(st0->src[0].ssa);
+   EXPECT_EQ(a0->op, nir_op_imadshl_agx);
+   nir_alu_instr *in = nir_src_as_alu(a0->src[2].src);
+   ASSERT_NE(in, nullptr);
+   EXPECT_EQ(in->op, nir_op_ubitfield_extract);
+   EXPECT_EQ(nir_src_as_uint(in->src[2].src), 1u);
+   EXPECT_EQ(nir_def_as_alu(st1->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
