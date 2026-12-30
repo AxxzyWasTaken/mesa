@@ -34995,6 +34995,27 @@ hk_warn_pixel_interlock_msaa(const nir_shader *nir,
                      state->ms->rasterization_samples);
 }
 
+/* The first first-provoking fan draw replaces a deferred first_fan_source with
+ * the compiled form in hk_shader_serialize(), and the first draw with another
+ * sample count adds that variant. Both change the binary's size. Call before
+ * the runtime copies the flag into its pipeline cache object. */
+static void
+hk_api_shader_init_variable_size(struct hk_api_shader *obj)
+{
+   /* A replay may have built Tier 1 already, and that is what serializes. */
+   struct hk_api_shader *tier1 =
+      __atomic_load_n(&obj->tier1_twin, __ATOMIC_ACQUIRE);
+   struct hk_api_shader *binary = tier1 ? tier1 : obj;
+   hk_foreach_variant(binary, shader) {
+      if (shader->first_fan_source)
+         obj->vk.variable_binary_size = true;
+   }
+   if (binary->sample_source &&
+       (~p_atomic_read(&binary->sample_source->ready_mask) &
+        BITFIELD_MASK(hk_api_num_variants(binary))))
+      obj->vk.variable_binary_size = true;
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -35955,6 +35976,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
             }
          }
       }
+   }
+
+   for (uint32_t i = 0; i < shader_count; i++) {
+      hk_api_shader_init_variable_size(
+         container_of(shaders_out[i], struct hk_api_shader, vk));
    }
 
    if (shader_count == 1)
@@ -38590,6 +38616,7 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    if (result == VK_SUCCESS) {
       struct hk_api_shader *obj =
          container_of(*shader_out, struct hk_api_shader, vk);
+      hk_api_shader_init_variable_size(obj);
       /* Warm-cache pipelines deserialized from VkPipelineCache or the Mesa
        * disk cache still need their prolog/epilog linked for the pipeline's
        * output/vertex state; queue prelinking on the pipeline-creation thread
