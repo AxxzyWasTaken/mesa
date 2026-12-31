@@ -12191,12 +12191,12 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
 /* The stream for an AGX3B compute ray-query launch, given the open stream
  * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout:
- * - Switching between compact (88 B/thread) and candidate (304 B/thread)
+ * - Switching between compact (88 B/thread) and candidate (256 B/thread)
  *   profiles must always split so the two kicks never share per-core
  *   SCS[0x600c] or overlap on multi-channel compute.
- * - Switching between candidate (304 B/thread) and non-RQ compute across a
+ * - Switching between candidate (256 B/thread) and non-RQ compute across a
  *   serialized boundary (barrier/flush between launches) also splits so large
- *   non-RQ dispatches do not inherit the 304 B/thread SCS residency cap,
+ *   non-RQ dispatches do not inherit the 256 B/thread SCS residency cap,
  *   while unbarriered adjacent launches keep overlapping in the same stream. */
 static inline struct hk_cs *
 hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,

@@ -33,9 +33,9 @@ static bool check_indexed_i16(unsigned count, enum agx_isa_encoding encoding, bo
  if(store){
   nir_def *v[4];
   for(unsigned i=0;i<count;i++)v[i]=nir_u2u16(&b,nir_iadd_imm(&b,id,17*i+23));
-  nir_store_scs_indexed_agx(&b,nir_vec(&b,v,count),base,index,.base=8960,.component=1);
+  nir_store_scs_indexed_agx(&b,nir_vec(&b,v,count),base,index,.base=7680,.component=1);
  }
- nir_def *loaded=nir_load_scs_indexed_agx(&b,count,16,base,index,.base=8960,.component=1);
+ nir_def *loaded=nir_load_scs_indexed_agx(&b,count,16,base,index,.base=7680,.component=1);
  nir_def *out=nir_u2u32(&b,loaded);
  nir_def *address=nir_iadd_imm(&b,nir_u2u64(&b,nir_imul_imm(&b,id,16)),0x20d0020000ULL);
  nir_store_global(&b,out,address,.align_mul=16,.write_mask=(1<<count)-1);
@@ -52,12 +52,12 @@ static bool check_indexed_i16(unsigned count, enum agx_isa_encoding encoding, bo
    for(unsigned n=2;n<=AGX3_SCS_MAX_LENGTH&&i+n<=part.info.main_offset+part.info.main_size;n+=2){
     struct agx3_scs_desc d;
     if(agx3_scs_decode_load(encoding,(const uint8_t*)part.binary+i,n,&d)){
-     CHECK(d.byte_offset==8960);
+     CHECK(d.byte_offset==7680);
      CHECK(d.width==AGX3_MEM_W16);
      CHECK(d.component_mask==((1u<<count)-1));
      loads++;
     } else if(agx3_scs_decode_store(encoding,(const uint8_t*)part.binary+i,n,&d)){
-     CHECK(d.byte_offset==8960);
+     CHECK(d.byte_offset==7680);
      CHECK(d.width==AGX3_MEM_W16);
      CHECK(d.component_mask==((1u<<count)-1));
      stores++;

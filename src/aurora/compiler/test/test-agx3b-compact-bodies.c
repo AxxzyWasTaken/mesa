@@ -8,7 +8,7 @@
  * The expected compact body is worked out here from the full body and the
  * op tables, not from the generators' own skip lists: drop the instructions
  * of the ops listed below, move the immediate SCS offsets listed below down
- * past the omitted [1792, 8320) region, and point every branch back at the
+ * past the omitted [1792, 7040) region, and point every branch back at the
  * instruction it reached in the full body. test-agx3b-compact-rq.c compares
  * only lengths, which let mesa#2924's bug through: the compact triangle body
  * had also dropped the leaf-action arm, ops 449..456, that updates the hit
@@ -51,9 +51,9 @@
 #define SCS_OFFSET_FIELD 71u
 
 /* The compact layout leaves out the full layout's candidate control and
- * queue region [1792, 8320), so the SCS offsets above it that a compact
+ * queue region [1792, 7040), so the SCS offsets above it that a compact
  * body still uses move down by its size. */
-#define OMITTED_REGION_SIZE 6528u
+#define OMITTED_REGION_SIZE 5248u
 
 struct op_range {
    unsigned first, last; /* inclusive */
@@ -482,14 +482,14 @@ check_program(const struct compact_spec *spec,
  * enqueue block 261..426 (op 260 branches over it), and the queue-full
  * check 443..451 with the end 460 that closes it. Ops 452..459 between
  * them stay: they pick the leaf action and update the hit word at query
- * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
+ * offset 260 (mesa#2924). The instance pointers move from 7680/7872 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
    {261, 426},
    {443, 451},
    {460, 460},
 };
-static const unsigned triangle_rebase[] = {8960, 8964, 9152, 9156};
+static const unsigned triangle_rebase[] = {7680, 7684, 7872, 7876};
 
 /* Compact Profile 1 never generates AABB hits: only the AABB body's 7-op
  * traversal-exit tail stays. */
@@ -498,7 +498,7 @@ static const struct op_range aabb_omit[] = {
 };
 
 static const unsigned instance_push_rebase[] = {
-   8320, 8576, 8580, 8582, 8584, 8586, 9152, 9154, 9156,
+   7040, 7296, 7300, 7302, 7304, 7306, 7872, 7874, 7876,
 };
 
 /* Slot 140 leaves out slot 190's candidate-queue count check at query
@@ -508,7 +508,7 @@ static const struct op_range clique_140_omit[] = {
    {10, 11},
    {15, 19},
 };
-static const unsigned clique_147_rebase[] = {8576, 8580, 8582, 8584, 8586};
+static const unsigned clique_147_rebase[] = {7296, 7300, 7302, 7304, 7306};
 
 static const struct {
    unsigned slot, source_slot;
@@ -641,6 +641,78 @@ main(void)
       ok = false;
    if (!check_cliques())
       ok = false;
+
+   /* Verify the candidate early-suspend compares (count > 0) and 8-slot
+    * (160 B/lane) queue stride in both leaf programs, while leaving triangle
+    * op 250's uniform u12 (0x00400000) intact for opaque hit commits. */
+   static const struct {
+      const char *name;
+      const struct agx3_rt_gen1_native_op *cmp;
+      unsigned cmp_reg;
+      const struct agx3_rt_gen1_native_op *stride;
+   } suspend_checks[] = {
+      {"triangle", &agx3_rt_gen1_triangle_ops[445], 6,
+       &agx3_rt_gen1_triangle_ops[290]},
+      {"aabb", &agx3_rt_gen1_aabb_ops[213], 2,
+       &agx3_rt_gen1_aabb_ops[179]},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(suspend_checks); ++i) {
+      const struct agx3_rt_gen1_native_op *op = suspend_checks[i].cmp;
+      uint8_t bytes[16] = {0}, len = 0;
+      uint64_t f2 = ~0ull, f9 = ~0ull, f10 = ~0ull, f13 = ~0ull;
+      uint64_t f24 = ~0ull, f25 = ~0ull, f42 = ~0ull;
+      bool saw_imm_or_uniform = false;
+      for (unsigned f = 0; f < op->nfields; ++f) {
+         switch (op->fields[f].field) {
+         case 2:  f2 = op->fields[f].value; break;
+         case 9:  f9 = op->fields[f].value; break;
+         case 10: f10 = op->fields[f].value; break;
+         case 13: f13 = op->fields[f].value; break;
+         case 16:
+         case 18: saw_imm_or_uniform = true; break;
+         case 24: f24 = op->fields[f].value; break;
+         case 25: f25 = op->fields[f].value; break;
+         case 42: f42 = op->fields[f].value; break;
+         default: break;
+         }
+      }
+      const char *disp = NULL;
+      if (op->name != AGX3_MN_icmp || op->ep != 0 || op->size != 6 ||
+          f2 != suspend_checks[i].cmp_reg || f9 != 2 || f10 != 2 || f13 != 1 ||
+          f24 != 1 || f25 != 1 || f42 != AGX3_CF_ICOND_UGT ||
+          saw_imm_or_uniform ||
+          !agx3_bind_compose(ENC, op->name, op->ep, op->fields, op->nfields,
+                             NULL, 0, bytes, &len) ||
+          len != 6 || agx3b_instr_length(bytes, len, &disp) != 6 ||
+          !disp || strncmp(disp, "icmp", 4) != 0) {
+         ok = fail(suspend_checks[i].name,
+                   "early-suspend icmp.ugt r%u, 0 encoding mismatch",
+                   suspend_checks[i].cmp_reg);
+      }
+      const struct agx3_rt_gen1_native_op *st = suspend_checks[i].stride;
+      uint64_t f30 = ~0ull;
+      for (unsigned f = 0; f < st->nfields; ++f) {
+         if (st->fields[f].field == 30)
+            f30 = st->fields[f].value;
+      }
+      if (st->name != AGX3_MN_imadd || f30 != 160) {
+         ok = fail(suspend_checks[i].name,
+                   "candidate lane stride imadd expected 160, got %llu",
+                   (unsigned long long)f30);
+      }
+   }
+   {
+      const struct agx3_rt_gen1_native_op *op = &agx3_rt_gen1_triangle_ops[250];
+      uint64_t f32 = ~0ull, f38 = ~0ull;
+      for (unsigned f = 0; f < op->nfields; ++f) {
+         if (op->fields[f].field == 32)
+            f32 = op->fields[f].value;
+         else if (op->fields[f].field == 38)
+            f38 = op->fields[f].value;
+      }
+      if (op->name != AGX3_MN_iadd || f32 != 12 || f38 != 3)
+         ok = fail("triangle", "op 250 opaque commit no longer reads u12");
+   }
 
    puts(ok ? "agx3b_compact_bodies: PASS" : "agx3b_compact_bodies: FAIL");
    return ok ? 0 : 1;

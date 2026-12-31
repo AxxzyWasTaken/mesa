@@ -111,13 +111,13 @@ int main(void)
       CHECK(launch_word(0, cases[i].flags, 255, false, false) ==
             cases[i].control);
    /* The low 8 bits of the ray's mask go where the instance program reads them:
-    * at 8320, or at 1792 in the compact layout. */
+    * at 7040, or at 1792 in the compact layout. */
    static const struct { unsigned mask; uint32_t word; } masks[] = {
       {0, 0}, {1, 1}, {0x80, 0x80}, {0xff, 0xff}, {0xffffff02, 2},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(masks); ++i)
       for (unsigned late = 0; late < 2; ++late) {
-         CHECK(launch_word(8320, 0, masks[i].mask, false, late) ==
+         CHECK(launch_word(7040, 0, masks[i].mask, false, late) ==
                masks[i].word);
          CHECK(launch_word(1792, 0, masks[i].mask, true, late) ==
                masks[i].word);

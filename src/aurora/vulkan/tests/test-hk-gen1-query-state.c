@@ -16,7 +16,7 @@
 #undef NDEBUG
 #include <assert.h>
 
-static const uint64_t packed = UINT64_C(0x0130000060010070);
+static const uint64_t packed = UINT64_C(0x0100000060010070);
 static const uint64_t table = UINT64_C(0x4321000000);
 static void *allocations[16];
 static uint32_t allocation_sizes[16];
@@ -469,7 +469,7 @@ main(int argc, char **argv)
    assert(cs->gen1_native_fragment_rq && cs->gen1_native_vertex_rq);
    reset_allocations();
 
-   /* Per-shader compact (88 B/thread, 0x0058) vs candidate (304 B/thread, 0x0130)
+   /* Per-shader compact (88 B/thread, 0x0058) vs candidate (256 B/thread, 0x0100)
     * compute uniform upload selects the matching state BO, request word, and
     * intersect_ray context constant. */
    struct agx_va compact_va = {.addr = UINT64_C(0x4678000000)};
@@ -515,8 +515,8 @@ main(int argc, char **argv)
       assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0x0006);
       assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0);
       assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
-      assert(context[2] == (uint32_t)UINT64_C(0x0130000060010070));
-      assert(context[3] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
+      assert(context[2] == (uint32_t)UINT64_C(0x0100000060010070));
+      assert(context[3] == (uint32_t)(UINT64_C(0x0100000060010070) >> 32));
       reset_allocations();
    }
    dev->gen1_rq_compact_state = NULL;

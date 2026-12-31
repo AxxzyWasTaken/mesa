@@ -4759,7 +4759,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
    if (native_rq && !hk_gen1_rq_init_generated(dev))
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
    if (dev->gen1_native_rq) {
-      /* Finalize immutable user images for both the candidate (304 B/thread)
+      /* Finalize immutable user images for both the candidate (256 B/thread)
        * and compact (88 B/thread) profiles. Neither the generated intersectors
        * nor the query lowering stores to these images: SCS stacks are
        * allocated per kick by the kernel, and hk_gen1_upload_as_table() owns
@@ -6077,7 +6077,7 @@ hk_WriteAccelerationStructuresPropertiesKHR(
 uint64_t
 hk_gen1_ray_query_scs_layout_for(bool candidates)
 {
-   return candidates ? UINT64_C(0x0130000060010070) :
+   return candidates ? UINT64_C(0x0100000060010070) :
                        UINT64_C(0x0058000060010070);
 }
 

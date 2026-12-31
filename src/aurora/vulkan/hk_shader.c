@@ -13948,7 +13948,7 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir)
       dev->vk.enabled_features.rayTracingInvocationReorder;
    /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
     * selected per dispatch without sharing per-core SCS[0x600c] across
-    * concurrent draws. Graphics stages stay on the 304 B/thread candidate
+    * concurrent draws. Graphics stages stay on the 256 B/thread candidate
     * layout so mixed render passes never race on SCS[0x600c]. Every AGX3B
     * chip with Gen1 ray tracing allocates gen1_rq_compact_state and uses
     * the compact 88 B/thread Profile 1 layout for eligible compute shaders. */

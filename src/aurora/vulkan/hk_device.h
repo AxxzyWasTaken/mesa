@@ -697,7 +697,7 @@ struct hk_device {
       uint64_t gen;
    } gen1_as_patch;
    struct agx_bo *gen1_rq_code, *gen1_rq_ift;
-   /* Immutable generated user images, shared by candidate (304 B/thread) and
+   /* Immutable generated user images, shared by candidate (256 B/thread) and
     * compact (88 B/thread) query launches. */
    struct agx_bo *gen1_rq_state;
    struct agx_bo *gen1_rq_compact_state;
