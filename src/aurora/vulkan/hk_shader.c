@@ -34918,7 +34918,7 @@ hk_compute_pair_producer_create(struct hk_device *dev,
    p->features = features;
    p->set_layout_count = info->set_layout_count;
    for (uint32_t i = 0; i < info->set_layout_count; ++i) {
-      if (info->set_layouts[i])
+      if (info->set_layouts && info->set_layouts[i])
          p->set_layouts[i] = vk_descriptor_set_layout_ref(info->set_layouts[i]);
    }
    return p;

@@ -129,7 +129,7 @@ alloc_fake_bo(struct agx_device *dev, size_t size)
 }
 
 struct agx_bo *__wrap_hk_code_alloc(struct hk_device *dev, size_t size,
-                                    uint64_t *offset_out);
+                                    uint32_t *offset_out);
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, unsigned size,
                                     unsigned align, enum agx_bo_flags flags,
                                     const char *label);
@@ -141,7 +141,7 @@ void __wrap_hk_sampler_heap_remove(struct hk_device *dev,
                                    struct hk_rc_sampler *rc);
 
 struct agx_bo *
-__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint64_t *offset_out)
+__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset_out)
 {
    *offset_out = 0;
    return alloc_fake_bo(&dev->dev, size);
@@ -299,7 +299,7 @@ static void
 destroy_fake_device(struct hk_instance *instance,
                     struct hk_physical_device *pdev, struct hk_device *dev)
 {
-   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, false);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free(dev);
    free(pdev);
    free(instance);
