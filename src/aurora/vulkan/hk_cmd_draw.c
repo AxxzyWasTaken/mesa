@@ -41839,14 +41839,19 @@ static bool
 hk_record_mesh_launch_continuation(
    struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_shader *hw_vs,
    struct hk_linked_shader *linked_hw_vs, struct hk_shader *object, bool task,
-   const struct agx_vdm_mesh_state_info *state_tpl,
+   uint64_t obj_ptr_va, const struct agx_vdm_mesh_state_info *state_tpl,
    const struct agx_vdm_mesh_dispatch_info *dispatch)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint64_t pipeline_program =
       hk_upload_native_mesh_program(cmd, hw_vs, linked_hw_vs, false, false);
-   const uint64_t object_program = hk_upload_native_mesh_program(
-      cmd, object, object->only_linked, true, task);
+   const uint64_t object_program =
+      obj_ptr_va
+         ? hk_upload_native_mesh_object_program_ptr(cmd, object,
+                                                    object->only_linked,
+                                                    obj_ptr_va)
+         : hk_upload_native_mesh_program(cmd, object, object->only_linked, true,
+                                         task);
    if (!pipeline_program || !object_program ||
        vk_command_buffer_has_error(&cmd->vk))
       return false;
@@ -41890,6 +41895,7 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
                                     uint32_t launches, uint64_t params_gpu,
                                     size_t params_stride)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    struct hk_linked_shader *linked_hw_vs =
@@ -41904,12 +41910,108 @@ hk_record_mesh_launch_continuations(struct hk_cmd_buffer *cmd,
    const struct agx_vdm_mesh_dispatch_info dispatch =
       hk_g17p_mesh_dispatch_info(mesh_info);
 
+   /* Batch all continuation object_params pointers into one pool allocation
+    * instead of N-1 separate 8-byte hk_pool_upload() calls. */
+   uint64_t obj_ptrs_gpu = 0;
+   if (launches > 1 && agx_chip_gen1_mesh(dev->dev.chip) && !is_task) {
+      struct agx_ptr ptrs =
+         hk_pool_alloc(cmd, (size_t)(launches - 1) * sizeof(uint64_t), 8);
+      if (!ptrs.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return false;
+      }
+      uint64_t *ptrs_cpu = ptrs.cpu;
+      for (uint32_t launch = 1; launch < launches; ++launch)
+         ptrs_cpu[launch - 1] = params_gpu + (uint64_t)launch * params_stride;
+      obj_ptrs_gpu = ptrs.gpu;
+   }
+
+   if (likely(launches > 1 && launches <= HK_MESH_LAUNCHES_MAX &&
+              obj_ptrs_gpu && object)) {
+      uint64_t mesh_progs[HK_MESH_LAUNCHES_MAX - 1];
+      uint64_t obj_progs[HK_MESH_LAUNCHES_MAX - 1];
+      if (likely(hk_upload_native_mesh_continuations(
+             cmd, hw_vs, linked_hw_vs, object, object->only_linked, launches,
+             obj_ptrs_gpu, mesh_progs, obj_progs))) {
+         const uint32_t tail_count = launches - 1u;
+         uint8_t dispatch_bytes[AGX_VDM_MESH_DISPATCH_LENGTH];
+         if (!agx_vdm_mesh_dispatch_pack(dev->dev.chip, &dispatch,
+                                         dispatch_bytes)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+
+         struct agx_vdm_mesh_state_info state = state_tpl;
+         state.object_pipeline = obj_progs[0];
+         state.mesh_pipeline = mesh_progs[0];
+         uint8_t state_bytes[AGX_VDM_MESH_STATE_LENGTH];
+         if (!agx_vdm_mesh_state_pack(dev->dev.chip, &state, state_bytes)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+
+         const bool need_lazy_twin =
+            !cmd->in_meta &&
+            (hk_api_shader_is_late_lazy(gfx->shaders[MESA_SHADER_MESH]) ||
+             (is_task &&
+              hk_api_shader_is_late_lazy(gfx->shaders[MESA_SHADER_TASK])));
+         uint8_t *out = cs->current;
+         for (uint32_t i = 0; i < tail_count; ++i) {
+            if (i > 0) {
+               struct agx_vdm_state_vertex_pipeline_pair obj_pair, mesh_pair;
+               if (unlikely(!agx_vdm_state_vertex_pipeline_pair_pack(
+                               dev->dev.chip, obj_progs[i],
+                               state_tpl.raw_object_template, &obj_pair) ||
+                            !agx_vdm_state_vertex_pipeline_pair_pack(
+                               dev->dev.chip, mesh_progs[i],
+                               state_tpl.raw_mesh_template, &mesh_pair))) {
+                  gfx->mesh.launch = 0;
+                  vk_command_buffer_set_error(&cmd->vk,
+                                              VK_ERROR_FEATURE_NOT_PRESENT);
+                  return false;
+               }
+               memcpy(state_bytes + AGX_VDM_MESH_STATE_OBJECT_PAIR_OFFSET,
+                      obj_pair.bytes, 8);
+               memcpy(state_bytes + AGX_VDM_MESH_STATE_MESH_PAIR_OFFSET,
+                      mesh_pair.bytes, 8);
+            }
+            memcpy(out, state_bytes, AGX_VDM_MESH_STATE_LENGTH);
+            if (unlikely(need_lazy_twin)) {
+               gfx->mesh.launch = i + 1u;
+               hk_cmd_note_mesh_lazy_twin_sites(cmd, cs, out, is_task);
+            }
+            out += AGX_VDM_MESH_STATE_LENGTH;
+            memcpy(out, dispatch_bytes, AGX_VDM_MESH_DISPATCH_LENGTH);
+            out += AGX_VDM_MESH_DISPATCH_LENGTH;
+         }
+         cs->current = out;
+         gfx->mesh.launch = 0;
+         hk_cs_invalidate_vdm_vertex_state(cs);
+         cs->stats.calls += tail_count;
+         if (unlikely(!cmd->in_meta && gfx->physical_access_stages))
+            hk_cs_note_bda_access(cmd, cs, gfx->physical_write_stages != 0);
+         hk_note_attachmentless_draws(cmd, cs, tail_count);
+         cs->stats.cmds += tail_count;
+         cs->pass_merge_buf_tracked_cmds += tail_count;
+         cs->pass_merge_buf_reads_unsafe = true;
+         if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
+            hk_m5_superset_clear(cmd);
+         return true;
+      }
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return false;
+   }
+
    for (uint32_t launch = 1; launch < launches; ++launch) {
       gfx->mesh.launch = launch;
       gfx->mesh.object_params = params_gpu + (uint64_t)launch * params_stride;
+      const uint64_t obj_ptr_va =
+         obj_ptrs_gpu
+            ? obj_ptrs_gpu + (uint64_t)(launch - 1) * sizeof(uint64_t)
+            : 0;
       if (!hk_record_mesh_launch_continuation(cmd, cs, hw_vs, linked_hw_vs,
-                                              object, is_task, &state_tpl,
-                                              &dispatch)) {
+                                              object, is_task, obj_ptr_va,
+                                              &state_tpl, &dispatch)) {
          gfx->mesh.launch = 0;
          return false;
       }
@@ -42162,7 +42264,9 @@ hk_draw_mesh_sw_task(struct hk_cmd_buffer *cmd, uint64_t grid,
     * HK_MESH_LAUNCH_WGS mesh workgroups. */
    gfx->mesh.launch = 0;
    gfx->mesh.object_params = params_alloc.gpu;
+   gfx->mesh.object_params_one_shot = true;
    hk_record_mesh_launch(cmd, draw_id);
+   gfx->mesh.object_params_one_shot = false;
    if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
       return;
    hk_dispatch_task_kernel(cmd, task, record, grid, cpu_grid, draw_id,
@@ -42350,7 +42454,9 @@ hk_draw_mesh_g17p(struct hk_cmd_buffer *cmd, uint64_t grid,
 
    gfx->mesh.launch = 0;
    gfx->mesh.object_params = params_alloc.gpu;
+   gfx->mesh.object_params_one_shot = true;
    hk_record_mesh_launch(cmd, draw_id);
+   gfx->mesh.object_params_one_shot = false;
    if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx)
       return;
 

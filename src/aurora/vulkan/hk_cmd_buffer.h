@@ -2257,6 +2257,9 @@ enum hk_ioto_range_source {
    /* The element of a bound descriptor set that a push constant selects
     * (hk_g17p_dma_indexed_address()). */
    HK_IOTO_RANGE_SOURCE_INDEXED,
+   /* Per-launch index word (dev->rodata.mesh_launch_indices + 4 * launch) for
+    * native G17P mesh shaders. */
+   HK_IOTO_RANGE_SOURCE_MESH_LAUNCH,
    /* No replay recipe for this upload. */
    HK_IOTO_RANGE_SOURCE_UPLOADED,
 };
@@ -3326,6 +3329,10 @@ struct hk_graphics_state {
       uint64_t grid, object_program, object_params;
       /* G17P multi-launch mesh draw index (0..HK_MESH_LAUNCHES_MAX-1). */
       uint32_t launch;
+      /* Set for Launch 0 of a multi-launch draw whose object_params came from
+       * a fresh one-shot pool allocation so Launch 0 bypasses g17p_ioto[2]
+       * history lookups and MRU demotion once the object loader is warm. */
+      bool object_params_one_shot;
       /* Last uploaded G17P predicated object parameter block and the 8-byte
        * uniform0 pointer slot referencing object_params/grid. Cleared with
        * gfx->mesh on command-buffer and graphics-state resets. */
@@ -13654,6 +13661,14 @@ uint64_t hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd,
                                       struct hk_shader *s,
                                       struct hk_linked_shader *linked, bool object,
                                       bool task);
+uint64_t hk_upload_native_mesh_object_program_ptr(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked, uint64_t ptr_va);
+bool hk_upload_native_mesh_continuations(
+   struct hk_cmd_buffer *cmd, struct hk_shader *hw_vs,
+   struct hk_linked_shader *linked_hw_vs, struct hk_shader *object,
+   struct hk_linked_shader *linked_object, uint32_t launches,
+   uint64_t obj_ptrs_gpu, uint64_t *mesh_progs_out, uint64_t *obj_progs_out);
 uint64_t hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
 
