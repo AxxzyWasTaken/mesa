@@ -2988,6 +2988,9 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
    struct anv_instance *instance =
       container_of(vk_instance, struct anv_instance, vk);
 
+   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)))
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+
    const char *primary_path = drm_device->nodes[DRM_NODE_PRIMARY];
    const char *path = drm_device->nodes[DRM_NODE_RENDER];
    VkResult result;
@@ -3013,9 +3016,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
 
    bool is_virtio = ret > 0;
    if (!is_virtio) {
-      if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
-         drm_device->bustype != DRM_BUS_PCI ||
-         drm_device->deviceinfo.pci->vendor_id != 0x8086) {
+      if (drm_device->bustype != DRM_BUS_PCI ||
+          drm_device->deviceinfo.pci->vendor_id != 0x8086) {
          result = VK_ERROR_INCOMPATIBLE_DRIVER;
          goto fail_fd;
       }
