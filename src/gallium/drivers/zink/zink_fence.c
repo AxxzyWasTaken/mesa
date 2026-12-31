@@ -162,7 +162,8 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    if (screen->device_lost)
       return true;
 
-   if (pctx && mfence->deferred_ctx == pctx) {
+   /* zink_fence_server_sync() also sets deferred_ctx on imported fences, which have no batch */
+   if (pctx && mfence->fence && mfence->deferred_ctx == pctx) {
       if (mfence->fence == ctx->deferred_fence &&
           zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count) {
          zink_context(pctx)->bs->has_work = true;
