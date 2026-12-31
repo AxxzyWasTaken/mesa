@@ -1,4 +1,6 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
+#include <array>
+#include <unordered_map>
 #include <gtest/gtest.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
@@ -2673,6 +2675,384 @@ TEST(UniformStride, CrossBlockDominatingBase)
 
       EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
       nir_validate_shader(b.shader, "dom escaping neg");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(UniformStride, ShiftDistributionAndNegStrideLdimm)
+{
+   auto count_alu = [](nir_shader *s, nir_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == op)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Shifted vertical-blur taps `((y + c) * stride + x) << 2` for c in
+    *    {-7, -6, -5, -3, 0, +1, +3} distribute `<< 2` across the shared base
+    *    and uniform stride (2 shifts instead of 7) and factor negative
+    *    non-power-of-two multipliers through `ineg(stride << 2)`. Also
+    *    verifies a dominated duplicate `ishl(base + stride, 2)` in a child
+    *    block is rewritten alongside the in-block tap. */
+   {
+      nir_builder b = compute_shader("uniform-stride-shift-dist");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      const int cs[] = {-7, -6, -5, -3, 0, 1, 3};
+      nir_def *acc = nir_imm_int(&b, 0);
+      nir_def *plus1_unshifted = NULL;
+      for (int c : cs) {
+         nir_def *row = c == 0 ? y : nir_iadd_imm(&b, y, c);
+         nir_def *idx = nir_iadd(&b, nir_imul(&b, row, stride), x);
+         if (c == 1)
+            plus1_unshifted = idx;
+         nir_def *byte_off = nir_ishl_imm(&b, idx, 2);
+         acc = nir_iadd(&b, acc, byte_off);
+      }
+
+      nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      nir_def *dom_store_off = nir_ishl_imm(&b, plus1_unshifted, 2);
+      nir_store_global(&b, dom_store_off,
+                       buffer_address(&b, nir_imm_int(&b, 4)), .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_store_global(&b, acc, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shift dist");
+      EXPECT_EQ(count_alu(b.shader, nir_op_ishl), 2u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ineg), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: an unshifted escaping use of `base + stride` prevents
+    *    distributing `<< 2` across that tap (would keep the old add live). */
+   {
+      nir_builder b = compute_shader("uniform-stride-shift-escaping-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *t0 = nir_iadd(&b, x, stride);
+      nir_def *t1 = nir_iadd(&b, x, nir_imul_imm(&b, stride, 3));
+      nir_def *s0 = nir_ishl_imm(&b, t0, 2);
+      nir_def *s1 = nir_ishl_imm(&b, t1, 2);
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, s0, s1), t0),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "shift escaping neg");
+      ralloc_free(b.shader);
+   }
+}
+
+static uint32_t
+eval_single_block_store_u32(nir_shader *s, uint32_t lid_x, uint32_t lid_y,
+                            uint32_t pc0, uint32_t pc4)
+{
+   std::unordered_map<nir_def *, std::array<uint32_t, 4>> vals;
+   uint32_t stored = 0;
+   bool saw_store = false;
+
+   auto get_src = [&](const nir_src &src, unsigned comp) -> uint32_t {
+      auto it = vals.find(src.ssa);
+      EXPECT_NE(it, vals.end());
+      return it != vals.end() ? it->second[comp] : 0u;
+   };
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_block *block = nir_start_block(impl);
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_load_const) {
+         nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+         std::array<uint32_t, 4> v = {};
+         for (unsigned c = 0; c < lc->def.num_components && c < 4; ++c)
+            v[c] = lc->value[c].u32;
+         vals[&lc->def] = v;
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_local_invocation_id) {
+            vals[&intr->def] = {lid_x, lid_y, 0u, 0u};
+         } else if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+            uint32_t off = nir_src_as_uint(intr->src[0]);
+            vals[&intr->def] = {off == 0 ? pc0 : pc4, 0u, 0u, 0u};
+         } else if (intr->intrinsic == nir_intrinsic_read_first_invocation) {
+            vals[&intr->def] = {get_src(intr->src[0], 0), 0u, 0u, 0u};
+         } else if (intr->intrinsic == nir_intrinsic_store_global) {
+            stored = get_src(intr->src[0], 0);
+            saw_store = true;
+         } else if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
+            vals[&intr->def] = {0u, 0u, 0u, 0u};
+         }
+      } else if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         std::array<uint32_t, 4> v = {};
+         for (unsigned c = 0; c < alu->def.num_components && c < 4; ++c) {
+            auto s0 = [&]() { return get_src(alu->src[0].src, alu->src[0].swizzle[c]); };
+            auto s1 = [&]() { return get_src(alu->src[1].src, alu->src[1].swizzle[c]); };
+            switch (alu->op) {
+            case nir_op_mov:
+               v[c] = s0();
+               break;
+            case nir_op_vec2:
+               v[c] = get_src(alu->src[c].src, alu->src[c].swizzle[0]);
+               break;
+            case nir_op_iadd:
+               v[c] = s0() + s1();
+               break;
+            case nir_op_isub:
+               v[c] = s0() - s1();
+               break;
+            case nir_op_imul:
+               v[c] = s0() * s1();
+               break;
+            case nir_op_ineg:
+               v[c] = (uint32_t)(-(int32_t)s0());
+               break;
+            case nir_op_ishl:
+               v[c] = s0() << (s1() & 31u);
+               break;
+            default:
+               v[c] = 0u;
+               break;
+            }
+         }
+         vals[&alu->def] = v;
+      }
+   }
+   EXPECT_TRUE(saw_store);
+   return stored;
+}
+
+TEST(UniformStride, ShiftDistributionThroughMovAndVec)
+{
+   /* 1. Single-use iadd feeding mov -> ishl alongside direct strided taps:
+    *    must NOT replace the mov with the shifted value (which would leave
+    *    the ishl in place and double-shift). */
+   {
+      nir_builder b = compute_shader("uniform-stride-shift-mov-mixed");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *t0 = nir_iadd(&b, x, stride);
+      nir_def *m0 = nir_mov(&b, t0);
+      nir_def *s0 = nir_ishl_imm(&b, m0, 2);
+
+      nir_def *t1 = nir_iadd(&b, x, nir_imul_imm(&b, stride, 3));
+      nir_def *s1 = nir_ishl_imm(&b, t1, 2);
+      nir_def *t2 = nir_iadd(&b, x, nir_imul_imm(&b, stride, 5));
+      nir_def *s2 = nir_ishl_imm(&b, t2, 2);
+      nir_def *t3 = nir_iadd(&b, x, nir_imul_imm(&b, stride, 7));
+      nir_def *s3 = nir_ishl_imm(&b, t3, 2);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, s0, s1), nir_iadd(&b, s2, s3));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "shift mov mixed");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shift mov mixed dce");
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected);
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 101, 3, 19, 2),
+                (((101u + 19u) + (101u + 57u) + (101u + 95u) + (101u + 133u))
+                 << 2));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. All taps routed through mov -> ishl: pass must not fire or double-shift. */
+   {
+      nir_builder b = compute_shader("uniform-stride-shift-all-mov");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *s0 = nir_ishl_imm(&b, nir_mov(&b, nir_iadd(&b, x, stride)), 2);
+      nir_def *s1 =
+         nir_ishl_imm(&b, nir_mov(&b, nir_iadd(&b, x, nir_imul_imm(&b, stride, 3))), 2);
+      nir_def *s2 =
+         nir_ishl_imm(&b, nir_mov(&b, nir_iadd(&b, x, nir_imul_imm(&b, stride, 5))), 2);
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, s0, s1), s2),
+                       buffer_address(&b, nir_imm_int(&b, 0)), .align_mul = 4);
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_FALSE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "shift all mov");
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Single-use iadd packed into vec2 whose .x directly feeds ishl:
+    *    must NOT replace the 2-component vec2 with a 1-component scalar. */
+   {
+      nir_builder b = compute_shader("uniform-stride-shift-vec2");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *t0 = nir_iadd(&b, x, stride);
+      nir_def *v0 = nir_vec2(&b, t0, y);
+
+      /* Build scalar ishl(v0.x, 2) directly without an intervening mov. */
+      nir_alu_instr *shl0 = nir_alu_instr_create(b.shader, nir_op_ishl);
+      nir_def_init(&shl0->instr, &shl0->def, 1, 32);
+      shl0->src[0].src = nir_src_for_ssa(v0);
+      shl0->src[0].swizzle[0] = 0;
+      shl0->src[1].src = nir_src_for_ssa(nir_imm_int(&b, 2));
+      nir_builder_instr_insert(&b, &shl0->instr);
+      nir_def *s0 = &shl0->def;
+
+      nir_def *s1 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, stride, 3)), 2);
+      nir_def *s2 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, stride, 5)), 2);
+      nir_def *s3 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, stride, 7)), 2);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, s0, s1), nir_iadd(&b, s2, s3));
+      sum = nir_iadd(&b, sum, nir_channel(&b, v0, 1));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader));
+      nir_validate_shader(b.shader, "shift vec2");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shift vec2 dce");
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(UniformStride, ShiftDistributionChainedGroups)
+{
+   auto count_alu = [](nir_shader *s, nir_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == op)
+                  ++n;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Chained groups in the same block where Group 2 uses Group 1's shl0 as
+    *    its base (both without and with a leading bare tap on shl0). */
+   for (bool with_bare : {false, true}) {
+      nir_builder b = compute_shader("uniform-stride-shift-chained-base");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *s1 =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *s2 =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 32);
+
+      /* Group 1: base = x, stride = s1, sh = 2 */
+      nir_def *shl0 = nir_ishl_imm(&b, nir_iadd(&b, x, s1), 2);
+      nir_def *shl1 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, s1, 3)), 2);
+      nir_def *shl2 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, s1, 5)), 2);
+
+      /* Group 2: base = shl0, stride = s2, sh = 1 */
+      nir_def *shl3 = with_bare
+                         ? nir_ishl_imm(&b, shl0, 1)
+                         : nir_ishl_imm(&b, nir_iadd(&b, shl0, s2), 1);
+      nir_def *shl4 =
+         nir_ishl_imm(&b, nir_iadd(&b, shl0, nir_imul_imm(&b, s2, 3)), 1);
+      nir_def *shl5 =
+         nir_ishl_imm(&b, nir_iadd(&b, shl0, nir_imul_imm(&b, s2, 5)), 1);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, shl0, shl1), shl2);
+      sum = nir_iadd(&b, sum, nir_iadd(&b, nir_iadd(&b, shl3, shl4), shl5));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader))
+         << "with_bare " << with_bare;
+      nir_validate_shader(b.shader, "shift chained base");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shift chained base dce");
+      EXPECT_EQ(count_alu(b.shader, nir_op_ishl), 4u)
+         << "with_bare " << with_bare;
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected)
+         << "with_bare " << with_bare;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Chained groups in the same block where Group 2 uses Group 1's shl0 as
+    *    its stride s (both directly when pre-marked uniform and via
+    *    read_first_invocation). */
+   for (bool via_rfi : {false, true}) {
+      nir_builder b = compute_shader("uniform-stride-shift-chained-stride");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+      nir_def *s1 =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      /* Group 1: base = x, stride = s1, sh = 2 */
+      nir_def *shl0 = nir_ishl_imm(&b, nir_iadd(&b, x, s1), 2);
+      nir_def *shl1 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, s1, 3)), 2);
+      nir_def *shl2 =
+         nir_ishl_imm(&b, nir_iadd(&b, x, nir_imul_imm(&b, s1, 5)), 2);
+
+      nir_def *s2 = via_rfi ? nir_read_first_invocation(&b, shl0) : shl0;
+
+      /* Group 2: base = y, stride = s2, sh = 1 */
+      nir_def *shl3 = nir_ishl_imm(&b, nir_iadd(&b, y, s2), 1);
+      nir_def *shl4 =
+         nir_ishl_imm(&b, nir_iadd(&b, y, nir_imul_imm(&b, s2, 3)), 1);
+      nir_def *shl5 =
+         nir_ishl_imm(&b, nir_iadd(&b, y, nir_imul_imm(&b, s2, 5)), 1);
+
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, shl0, shl1), shl2);
+      sum = nir_iadd(&b, sum, nir_iadd(&b, nir_iadd(&b, shl3, shl4), shl5));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      if (!via_rfi) {
+         nir_divergence_analysis(b.shader);
+         shl0->divergent = false;
+      }
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_TRUE(agx_nir_opt_uniform_stride(b.shader))
+         << "via_rfi " << via_rfi;
+      nir_validate_shader(b.shader, "shift chained stride");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shift chained stride dce");
+      if (via_rfi) {
+         EXPECT_EQ(count_alu(b.shader, nir_op_ishl), 4u);
+      }
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected)
+         << "via_rfi " << via_rfi;
       ralloc_free(b.shader);
    }
 }

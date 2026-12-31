@@ -1591,3 +1591,174 @@ TEST(AffineIvSr, DerivedIvRespectsCustomRegisterBudget)
       ralloc_free(b.shader);
    }
 }
+
+/* Exact 32-bit integer shifted affine derived IV strength reduction:
+ *   1. ((tile_id * max_lights + i) << 1) in an innermost loop becomes a derived
+ *      IV `d = phi((tile_id * max_lights) << 1, d + 2)`, hoisting the multiply
+ *      and eliminating both the in-loop multiply-add and shift.
+ *   2. Unshifted 1-op `imad(i, #7, base)` (sh == 0) is rejected so single-op
+ *      MACs do not gain an extra live loop phi.
+ *   3. Non-constant runtime stride `(i * u_stride) << 1` is rejected so no
+ *      non-inline step register/uniform is kept live across the loop.
+ *   4. Outer loop enclosing an inner loop is rejected.
+ */
+TEST(AffineIvSr, IntShiftedAddressDerivedIvAndGuards)
+{
+   /* 1. Positive: ((tile_id * max_lights + i) << 1) in innermost loop. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "int_iv_sr_shifted_addr");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *tile_id = nir_channel(&b, lid, 0);
+      nir_def *max_lights = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_def *iv = &i_phi->def;
+
+      nir_push_if(&b, nir_ige(&b, iv, max_lights));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx =
+         nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, tile_id, max_lights), iv), 1);
+      nir_store_global(&b, idx, ptr, .align_mul = 4);
+
+      nir_def *i_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+      nir_instr_insert(nir_before_block(header), &i_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      clean_nir(b.shader);
+      EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+      clean_nir(b.shader);
+
+      nir_loop *lp = find_first_loop(b.shader);
+      ASSERT_NE(lp, nullptr);
+      EXPECT_EQ(count_loop_phis(lp), 2u);
+      EXPECT_EQ(count_loop_alu(lp, nir_op_imul), 0u);
+      EXPECT_EQ(count_loop_alu(lp, nir_op_ishl), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: unshifted 1-op `i * 7 + base` (sh == 0) must not add a phi. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "int_iv_sr_unshifted_imad_neg");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *base = nir_channel(&b, lid, 0);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_def *iv = &i_phi->def;
+
+      nir_push_if(&b, nir_ige(&b, iv, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_iadd(&b, nir_imul_imm(&b, iv, 7), base);
+      nir_store_global(&b, idx, ptr, .align_mul = 4);
+
+      nir_def *i_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+      nir_instr_insert(nir_before_block(header), &i_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      clean_nir(b.shader);
+      EXPECT_FALSE(agx_nir_opt_affine_iv_sr(b.shader));
+      nir_validate_shader(b.shader, "unshifted imad neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: runtime uniform stride `(i * u_stride) << 1` must be rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "int_iv_sr_runtime_stride_neg");
+      nir_def *u_stride = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(loop);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_def *iv = &i_phi->def;
+
+      nir_push_if(&b, nir_ige(&b, iv, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_ishl_imm(&b, nir_imul(&b, iv, u_stride), 1);
+      nir_store_global(&b, idx, ptr, .align_mul = 4);
+
+      nir_def *i_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+      nir_instr_insert(nir_before_block(header), &i_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      clean_nir(b.shader);
+      EXPECT_FALSE(agx_nir_opt_affine_iv_sr(b.shader));
+      nir_validate_shader(b.shader, "runtime stride neg");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: outer loop enclosing an inner loop must be rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "int_iv_sr_outer_loop_neg");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *base = nir_channel(&b, lid, 0);
+      nir_def *n = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_block *pre = nir_cursor_current_block(b.cursor);
+      nir_loop *outer = nir_push_loop(&b);
+      nir_block *header = nir_loop_first_block(outer);
+
+      nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+      nir_phi_instr_add_src(i_phi, pre, zero);
+      nir_def *iv = &i_phi->def;
+
+      nir_push_if(&b, nir_ige(&b, iv, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx = nir_ishl_imm(&b, nir_iadd(&b, base, iv), 1);
+
+      nir_loop *inner = nir_push_loop(&b);
+      nir_store_global(&b, idx, ptr, .align_mul = 4);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, inner);
+
+      nir_def *i_next = nir_iadd_imm(&b, iv, 1);
+      nir_phi_instr_add_src(i_phi, nir_cursor_current_block(b.cursor), i_next);
+      nir_instr_insert(nir_before_block(header), &i_phi->instr);
+      nir_pop_loop(&b, outer);
+
+      clean_nir(b.shader);
+      EXPECT_FALSE(agx_nir_opt_affine_iv_sr(b.shader));
+      nir_validate_shader(b.shader, "outer loop neg");
+      ralloc_free(b.shader);
+   }
+}

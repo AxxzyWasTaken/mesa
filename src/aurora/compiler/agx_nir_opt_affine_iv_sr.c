@@ -45,6 +45,14 @@
  *  - Countdown integer loop counter rewrite (`i = 0; i += K; i < N` ->
  *    `rem = N; rem -= K; rem > K`) for power-of-two K <= 128, eliminating the
  *    loop-invariant bound register/uniform from inside the loop.
+ *  - Exact 32-bit integer affine derived IV strength reduction for additive
+ *    counters `iv = phi(init, iv + #step)` in innermost loops: replaces
+ *    multi-instruction shifted address expressions `(inv_base + iv) << sh` or
+ *    `(iv * #stride [+ inv_base]) << sh` (1 <= sh <= 4) whose derived step
+ *    fits an inline AGX immediate (`|d_step| <= 255`) with a derived additive
+ *    IV `d = phi(d_init, d + #d_step)`, eliminating >= 1 ALU op per iteration
+ *    (and any loop-invariant multiply fused into the add) while strictly
+ *    gated by loop register pressure / occupancy headroom.
  *
  * Strictly requires nir_fp_fast_math (no exact, no_contract, no_reassoc,
  * preserve_signed_zero, preserve_inf, preserve_nan) on every transformed
@@ -807,6 +815,333 @@ try_countdown_loop_counter(nir_builder *b, nir_phi_instr *phi, nir_loop *loop,
    nir_instr_remove(&inc_alu->instr);
    nir_progress(true, header->impl, nir_metadata_control_flow);
    return true;
+}
+
+static bool
+loop_contains_nested_loop(const struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (loop_contains_nested_loop(&nif->then_list) ||
+             loop_contains_nested_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+all_uses_inside_loop(nir_def *def, const nir_loop *loop)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src)) {
+         if (!cf_node_inside(&nir_src_use_if(src)->cf_node, &loop->cf_node))
+            return false;
+      } else if (!block_inside_loop(nir_src_use_instr(src)->block, loop)) {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+single_use_const_shl_in_loop(nir_def *def, const nir_loop *loop,
+                             nir_alu_instr **shl_out, uint32_t *sh_out)
+{
+   if (!list_is_singular(&def->uses))
+      return false;
+   nir_src *only = list_first_entry(&def->uses, nir_src, use_link);
+   if (nir_src_is_if(only))
+      return false;
+   nir_instr *use = nir_src_use_instr(only);
+   if (use->type != nir_instr_type_alu || !block_inside_loop(use->block, loop))
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(use);
+   if (alu->op != nir_op_ishl || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32 || alu->src[0].src.ssa != def ||
+       alu->src[0].swizzle[0] != 0)
+      return false;
+   nir_scalar sh_s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);
+   if (!nir_scalar_is_const(sh_s))
+      return false;
+   uint32_t sh = (uint32_t)nir_scalar_as_uint(sh_s);
+   if (sh < 1u || sh > 4u)
+      return false;
+   *shl_out = alu;
+   *sh_out = sh;
+   return true;
+}
+
+static bool
+single_use_inv_iadd_in_loop(nir_def *def, nir_loop *loop, nir_block *pre,
+                            nir_block *header, struct inv_gen_cache *inv_cache,
+                            nir_alu_instr **add_out, nir_scalar *base_out)
+{
+   if (!list_is_singular(&def->uses))
+      return false;
+   nir_src *only = list_first_entry(&def->uses, nir_src, use_link);
+   if (nir_src_is_if(only))
+      return false;
+   nir_instr *use = nir_src_use_instr(only);
+   if (use->type != nir_instr_type_alu || !block_inside_loop(use->block, loop))
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(use);
+   if (alu->op != nir_op_iadd || alu->def.num_components != 1 ||
+       alu->def.bit_size != 32)
+      return false;
+   unsigned def_idx = alu->src[0].src.ssa == def ? 0u : 1u;
+   if (alu->src[def_idx].src.ssa != def || alu->src[def_idx].swizzle[0] != 0)
+      return false;
+   nir_scalar other =
+      nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1u - def_idx);
+   if (!other.def || other.def->bit_size != 32 ||
+       !def_is_loop_inv_hoistable(other.def, loop, pre, header, inv_cache, 16))
+      return false;
+   *add_out = alu;
+   *base_out = other;
+   return true;
+}
+
+struct int_iv_tap {
+   nir_alu_instr *root;
+   bool has_stride;
+   int32_t stride_const;
+   bool has_base;
+   nir_scalar base;
+   uint32_t sh;
+   int32_t d_step;
+};
+
+/* Strength-reduce exact 32-bit integer shifted affine expressions of an
+ * additive loop counter `iv = phi(pre: init, latch: iv +/- #step)` in an
+ * innermost loop into a derived additive IV `d = phi(d_init, d + #d_step)`.
+ * Only fires when the original expression takes >= 2 machine ALU ops per
+ * iteration (requiring an outer `<< sh`, 1 <= sh <= 4) and `d_step` fits an
+ * inline AGX immediate (`|d_step| <= 255`), so every rewritten tap strictly
+ * reduces loop-body instructions without adding a live step register. */
+static bool
+try_int_affine_iv_sr(nir_builder *b, nir_function_impl *impl,
+                     nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
+                     nir_block *header, struct inv_gen_cache *inv_cache,
+                     unsigned max_regs, bool *computed_peak,
+                     unsigned *loop_peak, unsigned *int_derived_count,
+                     unsigned *derived_added_halves)
+{
+   if (*int_derived_count >= 2u || phi->def.num_components != 1 ||
+       phi->def.bit_size != 32)
+      return false;
+
+   if (loop_contains_nested_loop(&loop->body) ||
+       loop_contains_nested_loop(&loop->continue_list))
+      return false;
+
+   nir_def *init_def = NULL;
+   nir_def *latch_def = NULL;
+   nir_block *latch_pred = NULL;
+   unsigned n_srcs = 0;
+
+   nir_foreach_phi_src(psrc, phi) {
+      n_srcs++;
+      if (psrc->pred == pre) {
+         init_def = psrc->src.ssa;
+      } else if (block_inside_loop(psrc->pred, loop)) {
+         latch_def = psrc->src.ssa;
+         latch_pred = psrc->pred;
+      }
+   }
+   if (n_srcs != 2 || !init_def || !latch_def || !latch_pred ||
+       block_inside_loop(nir_def_instr(init_def)->block, loop))
+      return false;
+
+   nir_instr *latch_instr = nir_def_instr(latch_def);
+   if (latch_instr->type != nir_instr_type_alu ||
+       !block_inside_loop(latch_instr->block, loop) ||
+       !nir_block_dominates(latch_instr->block, latch_pred))
+      return false;
+
+   nir_alu_instr *inc_alu = nir_instr_as_alu(latch_instr);
+   if ((inc_alu->op != nir_op_iadd && inc_alu->op != nir_op_isub) ||
+       inc_alu->def.num_components != 1 || inc_alu->def.bit_size != 32)
+      return false;
+
+   unsigned step_idx;
+   bool step_neg = false;
+   if (inc_alu->op == nir_op_isub) {
+      if (inc_alu->src[0].src.ssa != &phi->def ||
+          inc_alu->src[0].swizzle[0] != 0)
+         return false;
+      step_idx = 1;
+      step_neg = true;
+   } else if (inc_alu->src[0].src.ssa == &phi->def &&
+              inc_alu->src[0].swizzle[0] == 0) {
+      step_idx = 1;
+   } else if (inc_alu->src[1].src.ssa == &phi->def &&
+              inc_alu->src[1].swizzle[0] == 0) {
+      step_idx = 0;
+   } else {
+      return false;
+   }
+
+   nir_scalar step_s =
+      nir_scalar_chase_alu_src(nir_get_scalar(&inc_alu->def, 0), step_idx);
+   if (!step_s.def || step_s.def->bit_size != 32 || !nir_scalar_is_const(step_s))
+      return false;
+   int64_t step_val = (int32_t)nir_scalar_as_uint(step_s);
+   if (step_neg)
+      step_val = -step_val;
+   if (step_val == 0 || step_val < -255 || step_val > 255)
+      return false;
+
+   struct int_iv_tap taps[4];
+   unsigned nr_taps = 0;
+
+   nir_foreach_use(src, &phi->def) {
+      if (nr_taps >= ARRAY_SIZE(taps))
+         break;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use == &inc_alu->instr || use->type != nir_instr_type_alu ||
+          !block_inside_loop(use->block, loop))
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+         continue;
+
+      unsigned phi_idx =
+         (alu->src[0].src.ssa == &phi->def && alu->src[0].swizzle[0] == 0)
+            ? 0u
+         : (nir_op_infos[alu->op].num_inputs > 1 &&
+            alu->src[1].src.ssa == &phi->def && alu->src[1].swizzle[0] == 0)
+            ? 1u
+            : UINT32_MAX;
+      if (phi_idx == UINT32_MAX)
+         continue;
+
+      struct int_iv_tap tap = {0};
+      int64_t d_step = 0;
+      if (alu->op == nir_op_iadd) {
+         nir_scalar base = nir_scalar_chase_alu_src(
+            nir_get_scalar(&alu->def, 0), 1u - phi_idx);
+         if (!base.def || base.def->bit_size != 32 ||
+             !def_is_loop_inv_hoistable(base.def, loop, pre, header, inv_cache,
+                                        16))
+            continue;
+
+         nir_alu_instr *shl = NULL;
+         uint32_t sh = 0;
+         if (!single_use_const_shl_in_loop(&alu->def, loop, &shl, &sh))
+            continue;
+
+         d_step = step_val * ((int64_t)1 << sh);
+         tap.root = shl;
+         tap.has_base = true;
+         tap.base = base;
+         tap.sh = sh;
+      } else if (alu->op == nir_op_imul) {
+         nir_scalar stride = nir_scalar_chase_alu_src(
+            nir_get_scalar(&alu->def, 0), 1u - phi_idx);
+         if (!stride.def || stride.def->bit_size != 32 ||
+             !nir_scalar_is_const(stride))
+            continue;
+         int64_t sv = (int32_t)nir_scalar_as_uint(stride);
+         if (sv == 0 || sv < -255 || sv > 255)
+            continue;
+
+         nir_alu_instr *cur = alu;
+         tap.has_stride = true;
+         tap.stride_const = (int32_t)sv;
+
+         nir_alu_instr *add = NULL;
+         nir_scalar base = {0};
+         if (single_use_inv_iadd_in_loop(&cur->def, loop, pre, header,
+                                         inv_cache, &add, &base)) {
+            cur = add;
+            tap.has_base = true;
+            tap.base = base;
+         }
+
+         nir_alu_instr *shl = NULL;
+         uint32_t sh = 0;
+         if (!single_use_const_shl_in_loop(&cur->def, loop, &shl, &sh))
+            continue;
+
+         d_step = step_val * sv * ((int64_t)1 << sh);
+         tap.root = shl;
+         tap.sh = sh;
+      } else {
+         continue;
+      }
+
+      if (d_step == 0 || d_step < -255 || d_step > 255)
+         continue;
+      if (!tap.root || !all_uses_inside_loop(&tap.root->def, loop))
+         continue;
+
+      tap.d_step = (int32_t)d_step;
+      taps[nr_taps++] = tap;
+   }
+
+   if (!nr_taps)
+      return false;
+
+   if (!(impl->valid_metadata & nir_metadata_divergence))
+      nir_divergence_analysis_impl(
+         impl, b->shader->options ? b->shader->options->divergence_analysis_options
+                                  : 0);
+
+   bool changed = false;
+   nir_scalar init_s = nir_scalar_chase_movs(nir_get_scalar(init_def, 0));
+
+   for (unsigned ti = 0; ti < nr_taps && *int_derived_count < 2u; ++ti) {
+      if (!*computed_peak) {
+         *loop_peak = estimate_loop_peak_halves(impl, loop);
+         *computed_peak = true;
+      }
+      if (!derived_iv_fits_occupancy(*loop_peak, *derived_added_halves,
+                                     max_regs))
+         break;
+
+      struct hash_table *clone_map = _mesa_pointer_hash_table_create(NULL);
+      b->cursor = nir_after_block_before_jump(pre);
+
+      nir_def *d_init =
+         materialize_scalar_in_preheader(b, init_s, loop, clone_map);
+      if (taps[ti].has_stride)
+         d_init = nir_imul_imm(b, d_init, (uint32_t)taps[ti].stride_const);
+      if (taps[ti].has_base) {
+         nir_def *base_pre = materialize_scalar_in_preheader(
+            b, taps[ti].base, loop, clone_map);
+         d_init = nir_iadd(b, d_init, base_pre);
+      }
+      d_init = nir_ishl_imm(b, d_init, taps[ti].sh);
+      _mesa_hash_table_destroy(clone_map, NULL);
+
+      nir_phi_instr *d_phi = nir_phi_instr_create(b->shader);
+      nir_def_init(&d_phi->instr, &d_phi->def, 1, 32);
+
+      b->cursor = nir_before_instr(&inc_alu->instr);
+      nir_def *d_next =
+         taps[ti].d_step > 0
+            ? nir_iadd_imm(b, &d_phi->def, (uint32_t)taps[ti].d_step)
+            : nir_isub(b, &d_phi->def,
+                       nir_imm_int(b, (uint32_t)(-taps[ti].d_step)));
+
+      nir_phi_instr_add_src(d_phi, pre, d_init);
+      nir_phi_instr_add_src(d_phi, latch_pred, d_next);
+      nir_instr_insert(nir_before_block(header), &d_phi->instr);
+
+      nir_def_rewrite_uses(&taps[ti].root->def, &d_phi->def);
+
+      (*int_derived_count)++;
+      *derived_added_halves += 4;
+      changed = true;
+   }
+
+   if (changed)
+      nir_progress(true, impl, nir_metadata_control_flow);
+   return changed;
 }
 
 enum tap_offset_kind {
@@ -2257,8 +2592,31 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
             }
          }
 
-         /* Step 2: Analyze all FP IV candidates in this loop. */
+         /* Step 1b: Exact 32-bit integer affine derived IV strength reduction. */
          if (countdown_changed) {
+            util_dynarray_clear(&scratch->phis);
+            nir_foreach_phi(phi, header) {
+               if (phi->def.num_components == 1 && phi->def.bit_size == 32)
+                  util_dynarray_append(&scratch->phis, phi);
+            }
+         }
+         bool int_iv_changed = false;
+         bool int_computed_peak = false;
+         unsigned int_loop_peak = 0;
+         unsigned int_derived_count = 0;
+         unsigned int_derived_halves = 0;
+         util_dynarray_foreach(&scratch->phis, nir_phi_instr *, pp) {
+            if (try_int_affine_iv_sr(b, impl, *pp, loop, pre, header,
+                                     &scratch->inv_cache, scratch->max_regs,
+                                     &int_computed_peak, &int_loop_peak,
+                                     &int_derived_count, &int_derived_halves)) {
+               progress = true;
+               int_iv_changed = true;
+            }
+         }
+
+         /* Step 2: Analyze all FP IV candidates in this loop. */
+         if (int_iv_changed) {
             util_dynarray_clear(&scratch->phis);
             nir_foreach_phi(phi, header) {
                if (phi->def.num_components == 1 && phi->def.bit_size == 32)

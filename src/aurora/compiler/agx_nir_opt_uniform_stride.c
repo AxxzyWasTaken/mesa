@@ -17,6 +17,12 @@
  * preamble (with c == 1, d == 0 reusing s directly), so every tap costs one
  * add. Exact: both sides are the same 32-bit modular sum. Run before the
  * preamble is formed.
+ *
+ * When loads carry a constant element scale `<< sh` (1 <= sh <= 4) that
+ * agx_nir_lower_address could not fold into the load (e.g. r8_uint byte
+ * addressing without a proven overflow bound), also distribute `<< sh` across
+ * grouped strided taps in the same block (bit-exact modulo 2^32):
+ *   ((base + c * s + d) << sh) -> (base << sh) + c * (s << sh) + (d << sh)
  */
 
 #include "agx_nir.h"
@@ -25,6 +31,7 @@
 
 #define MAX_BLOCK_ROWS 128
 #define MAX_IMPL_ROWS 256
+#define MAX_BLOCK_SHIFTS 128
 
 struct row {
    nir_alu_instr *add;    /* iadd(imul(x [+ #c], s), y_base [+ #d]) */
@@ -316,26 +323,455 @@ scalar_is_i32_imul(nir_scalar s)
 }
 
 static bool
+match_const_shl(nir_alu_instr *alu, nir_scalar *val_out, uint32_t *sh_out)
+{
+   if (alu->op != nir_op_ishl || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1)
+      return false;
+   nir_scalar def = nir_get_scalar(&alu->def, 0);
+   nir_scalar sh = nir_scalar_chase_alu_src(def, 1);
+   if (!nir_scalar_is_const(sh))
+      return false;
+   uint32_t k = (uint32_t)nir_scalar_as_uint(sh);
+   if (k < 1u || k > 4u)
+      return false;
+   *val_out = nir_scalar_chase_alu_src(def, 0);
+   *sh_out = k;
+   return true;
+}
+
+static bool
 impl_has_uniform_stride_candidate(nir_function_impl *impl)
 {
-   unsigned count = 0;
+   unsigned mul_adds = 0;
+   unsigned const_shls = 0;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
-             alu->def.num_components != 1)
+         if (alu->def.bit_size != 32 || alu->def.num_components != 1)
             continue;
-         nir_scalar def = nir_get_scalar(&alu->def, 0);
-         if (scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 0)) ||
-             scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 1))) {
-            if (++count >= 2)
+         if (alu->op == nir_op_iadd) {
+            nir_scalar def = nir_get_scalar(&alu->def, 0);
+            if (scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 0)) ||
+                scalar_is_i32_imul(nir_scalar_chase_alu_src(def, 1))) {
+               if (++mul_adds >= 2)
+                  return true;
+            }
+         } else if (alu->op == nir_op_ishl) {
+            nir_scalar val;
+            uint32_t sh;
+            if (match_const_shl(alu, &val, &sh) && ++const_shls >= 2)
                return true;
          }
       }
    }
    return false;
+}
+
+/* Match a uniform 32-bit offset of the form `c * s + d` (with optional `s`,
+ * `c == 0` when purely constant `d`). Returns false if not uniform or not
+ * representable as an affine function of at most one uniform stride `s`. */
+static bool
+match_uniform_stride_off(nir_scalar off, nir_scalar *s_out, bool *has_s_out,
+                         uint32_t *c_out, uint32_t *d_out, unsigned depth)
+{
+   if (depth > 4 || off.def->bit_size != 32 || off.def->divergent)
+      return false;
+
+   if (nir_scalar_is_const(off)) {
+      *has_s_out = false;
+      *c_out = 0;
+      *d_out = (uint32_t)nir_scalar_as_uint(off);
+      return true;
+   }
+
+   if (nir_scalar_is_alu(off)) {
+      nir_op op = nir_scalar_alu_op(off);
+      if (op == nir_op_iadd) {
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_scalar cc = nir_scalar_chase_alu_src(off, k);
+            nir_scalar other = nir_scalar_chase_alu_src(off, 1 - k);
+            if (nir_scalar_is_const(cc)) {
+               if (!match_uniform_stride_off(other, s_out, has_s_out, c_out,
+                                             d_out, depth + 1))
+                  return false;
+               *d_out += (uint32_t)nir_scalar_as_uint(cc);
+               return true;
+            }
+         }
+      } else if (op == nir_op_isub) {
+         nir_scalar a = nir_scalar_chase_alu_src(off, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(off, 1);
+         if (nir_scalar_is_const(b)) {
+            if (!match_uniform_stride_off(a, s_out, has_s_out, c_out, d_out,
+                                          depth + 1))
+               return false;
+            *d_out -= (uint32_t)nir_scalar_as_uint(b);
+            return true;
+         }
+      } else if (op == nir_op_ineg) {
+         if (!match_uniform_stride_off(nir_scalar_chase_alu_src(off, 0), s_out,
+                                       has_s_out, c_out, d_out, depth + 1))
+            return false;
+         *c_out = -*c_out;
+         *d_out = -*d_out;
+         return true;
+      } else if (op == nir_op_imul) {
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_scalar cc = nir_scalar_chase_alu_src(off, k);
+            nir_scalar ss = nir_scalar_chase_alu_src(off, 1 - k);
+            if (nir_scalar_is_const(cc)) {
+               uint32_t cv = (uint32_t)nir_scalar_as_uint(cc);
+               if (cv == 0) {
+                  *has_s_out = false;
+                  *c_out = 0;
+                  *d_out = 0;
+                  return true;
+               }
+               *s_out = ss;
+               *has_s_out = true;
+               *c_out = cv;
+               *d_out = 0;
+               return true;
+            }
+         }
+      } else if (op == nir_op_ishl) {
+         nir_scalar ss = nir_scalar_chase_alu_src(off, 0);
+         nir_scalar cc = nir_scalar_chase_alu_src(off, 1);
+         if (nir_scalar_is_const(cc)) {
+            uint32_t sh = (uint32_t)nir_scalar_as_uint(cc);
+            if (sh >= 1u && sh <= 30u) {
+               *s_out = ss;
+               *has_s_out = true;
+               *c_out = 1u << sh;
+               *d_out = 0;
+               return true;
+            }
+         }
+      }
+   }
+
+   *s_out = off;
+   *has_s_out = true;
+   *c_out = 1u;
+   *d_out = 0;
+   return true;
+}
+
+struct shifted_base_tap {
+   nir_alu_instr *shl;
+   nir_def *add_def; /* NULL for bare ishl(base, #sh) */
+   nir_scalar base;
+   nir_scalar s;
+   bool has_s;
+   uint32_t c;
+   uint32_t d;
+   uint32_t sh;
+};
+
+static bool
+instr_same_block_after(const nir_instr *first, const nir_instr *second)
+{
+   assert(first->block == second->block);
+   for (nir_instr *cur = nir_instr_next((nir_instr *)first); cur;
+        cur = nir_instr_next(cur)) {
+      if (cur == second)
+         return true;
+   }
+   return false;
+}
+
+/* True if every use of `def` is directly a 32-bit scalar `ishl(def, #sh)`
+ * dominated by `first_shl` (either `first_shl` itself, a later instruction in
+ * the same block, or an instruction in a strictly dominated block). */
+static bool
+all_uses_are_dominated_const_shl(nir_function_impl *impl, nir_def *def,
+                                 nir_alu_instr *first_shl, uint32_t sh)
+{
+   if (def->num_components != 1 || def->bit_size != 32 ||
+       first_shl->op != nir_op_ishl || first_shl->def.num_components != 1 ||
+       first_shl->def.bit_size != 32 || first_shl->src[0].src.ssa != def ||
+       first_shl->src[0].swizzle[0] != 0)
+      return false;
+
+   bool saw_first = false;
+   bool have_dom = false;
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->op != nir_op_ishl || alu->def.bit_size != 32 ||
+          alu->def.num_components != 1 || src != &alu->src[0].src ||
+          alu->src[0].swizzle[0] != 0)
+         return false;
+      nir_scalar sh_s =
+         nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1);
+      if (!nir_scalar_is_const(sh_s) ||
+          (uint32_t)nir_scalar_as_uint(sh_s) != sh)
+         return false;
+      if (alu == first_shl) {
+         saw_first = true;
+         continue;
+      }
+      if (alu->instr.block == first_shl->instr.block) {
+         if (!instr_same_block_after(&first_shl->instr, &alu->instr))
+            return false;
+      } else {
+         if (!have_dom) {
+            nir_metadata_require(impl, nir_metadata_dominance);
+            have_dom = true;
+         }
+         if (!nir_block_dominates(first_shl->instr.block, alu->instr.block))
+            return false;
+      }
+   }
+   return saw_first;
+}
+
+static bool
+match_shifted_base_tap(nir_function_impl *impl, nir_alu_instr *alu,
+                       struct shifted_base_tap *t)
+{
+   nir_scalar val;
+   uint32_t sh;
+   if (!match_const_shl(alu, &val, &sh))
+      return false;
+
+   t->shl = alu;
+   t->sh = sh;
+
+   if (nir_scalar_is_alu(val) && val.def->num_components == 1 &&
+       all_uses_are_dominated_const_shl(impl, val.def, alu, sh)) {
+      nir_op op = nir_scalar_alu_op(val);
+      if (op == nir_op_iadd) {
+         for (unsigned k = 0; k < 2; ++k) {
+            nir_scalar base = nir_scalar_chase_alu_src(val, k);
+            nir_scalar off = nir_scalar_chase_alu_src(val, 1 - k);
+            if (!base.def->divergent || off.def->divergent)
+               continue;
+            if (match_uniform_stride_off(off, &t->s, &t->has_s, &t->c, &t->d,
+                                         0)) {
+               t->add_def = val.def;
+               t->base = base;
+               return true;
+            }
+         }
+      } else if (op == nir_op_isub) {
+         nir_scalar base = nir_scalar_chase_alu_src(val, 0);
+         nir_scalar off = nir_scalar_chase_alu_src(val, 1);
+         if (base.def->divergent && !off.def->divergent &&
+             match_uniform_stride_off(off, &t->s, &t->has_s, &t->c, &t->d, 0)) {
+            t->add_def = val.def;
+            t->base = base;
+            t->c = -t->c;
+            t->d = -t->d;
+            return true;
+         }
+      }
+   }
+
+   if (val.def->divergent) {
+      t->add_def = NULL;
+      t->base = val;
+      t->has_s = false;
+      t->c = 0;
+      t->d = 0;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+is_small_neg_non_pow2(uint32_t c)
+{
+   int32_t sc = (int32_t)c;
+   if (sc > -3 || sc < -255)
+      return false;
+   uint32_t k = (uint32_t)(-sc);
+   return (k & (k - 1u)) != 0;
+}
+
+/* Case A: distribute `<< sh` across grouped taps sharing `(base, sh)` and a
+ * uniform affine offset `c * s + d`:
+ *   ((base + c * s + d) << sh) -> (base << sh) + c * (s << sh) + (d << sh) */
+static bool
+opt_shift_strided_base_block(nir_builder *b, nir_function_impl *impl,
+                             nir_block *block)
+{
+   struct shifted_base_tap taps[MAX_BLOCK_SHIFTS];
+   unsigned n = 0;
+
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_alu && n < MAX_BLOCK_SHIFTS &&
+          match_shifted_base_tap(impl, nir_instr_as_alu(instr), &taps[n]))
+         ++n;
+   }
+   if (n < 2)
+      return false;
+
+   bool progress = false;
+   bool need_refresh = false;
+   for (unsigned i = 0; i < n; ++i) {
+      if (!taps[i].shl)
+         continue;
+      if (need_refresh) {
+         /* A rewritten group replaced its shifts' results, which a remaining
+          * tap may use as its base, stride, or shifted sum: re-match every
+          * remaining tap from the live IR. */
+         for (unsigned j = 0; j < n; ++j) {
+            if (taps[j].shl &&
+                !match_shifted_base_tap(impl, taps[j].shl, &taps[j]))
+               taps[j].shl = NULL;
+         }
+         need_refresh = false;
+      }
+      if (!taps[i].shl || !taps[i].add_def)
+         continue;
+
+      bool in_group[MAX_BLOCK_SHIFTS] = {false};
+      bool group_has_s = taps[i].has_s;
+      nir_scalar group_s = taps[i].s;
+      unsigned group_count = 0;
+      int bare_idx = -1;
+      unsigned first_idx = n;
+      unsigned first_s_idx = n;
+      unsigned neg_non_pow2_count = 0;
+
+      for (unsigned j = 0; j < n; ++j) {
+         if (!taps[j].shl)
+            continue;
+         if (taps[j].sh != taps[i].sh ||
+             !same_scalar(taps[j].base, taps[i].base))
+            continue;
+         if (taps[j].has_s) {
+            if (!group_has_s) {
+               group_has_s = true;
+               group_s = taps[j].s;
+            } else if (!same_scalar(taps[j].s, group_s)) {
+               continue;
+            }
+            if (j < first_s_idx)
+               first_s_idx = j;
+         }
+         in_group[j] = true;
+         ++group_count;
+         if (j < first_idx)
+            first_idx = j;
+         if (!taps[j].add_def && bare_idx < 0)
+            bare_idx = (int)j;
+         if (taps[j].has_s && is_small_neg_non_pow2(taps[j].c))
+            ++neg_non_pow2_count;
+      }
+
+      const unsigned new_shifts =
+         (bare_idx == (int)first_idx ? 0u : 1u) + (group_has_s ? 1u : 0u);
+      if (group_count < 2 || group_count <= new_shifts)
+         continue;
+
+      const uint32_t sh = taps[i].sh;
+      nir_def *base_s;
+      if (bare_idx == (int)first_idx) {
+         base_s = &taps[first_idx].shl->def;
+      } else {
+         b->cursor = nir_before_instr(&taps[first_idx].shl->instr);
+         nir_def *base_def = nir_mov_scalar(b, taps[i].base);
+         base_def->divergent = true;
+         base_s = nir_ishl_imm(b, base_def, sh);
+         base_s->divergent = true;
+      }
+
+      nir_def *s_s = NULL;
+      nir_def *neg_s_s = NULL;
+      if (group_has_s) {
+         assert(first_s_idx < n);
+         b->cursor = nir_before_instr(&taps[first_s_idx].shl->instr);
+         nir_def *s_def = nir_mov_scalar(b, group_s);
+         s_def->divergent = false;
+         s_s = nir_ishl_imm(b, s_def, sh);
+         s_s->divergent = false;
+         if (neg_non_pow2_count >= 2) {
+            neg_s_s = nir_ineg(b, s_s);
+            neg_s_s->divergent = false;
+         }
+      }
+
+      for (unsigned j = 0; j < n; ++j) {
+         if (!in_group[j] || !taps[j].shl)
+            continue;
+         if ((int)j == bare_idx && bare_idx == (int)first_idx) {
+            taps[j].shl = NULL;
+            continue;
+         }
+
+         b->cursor = nir_before_instr(&taps[j].shl->instr);
+         const uint32_t c = taps[j].has_s ? taps[j].c : 0u;
+         const uint32_t d_s = taps[j].d << sh;
+         nir_def *rep;
+
+         if (c == 0 && d_s == 0) {
+            rep = base_s;
+         } else if (c == 0) {
+            rep = nir_iadd_imm(b, base_s, d_s);
+            rep->divergent = true;
+         } else if (c == 1u && d_s == 0) {
+            rep = nir_iadd(b, base_s, s_s);
+            rep->divergent = true;
+         } else if (c == UINT32_MAX && d_s == 0) {
+            rep = nir_isub(b, base_s, s_s);
+            rep->divergent = true;
+         } else {
+            nir_def *off;
+            if (neg_s_s && is_small_neg_non_pow2(c)) {
+               uint32_t k = (uint32_t)(-(int32_t)c);
+               off = nir_imul(b, nir_imm_int(b, k), neg_s_s);
+            } else if (c == 1u) {
+               off = s_s;
+            } else {
+               off = nir_imul(b, nir_imm_int(b, c), s_s);
+            }
+            off->divergent = false;
+            if (d_s != 0) {
+               off = nir_iadd_imm(b, off, d_s);
+               off->divergent = false;
+            }
+            rep = nir_iadd(b, base_s, off);
+            rep->divergent = true;
+         }
+
+         nir_def *add_def = taps[j].add_def;
+         if (add_def) {
+            /* Replace every dominated ishl(add_def, #sh) use so add_def dies. */
+            nir_foreach_use_safe(use_src, add_def) {
+               assert(!nir_src_is_if(use_src));
+               nir_instr *use_instr = nir_src_use_instr(use_src);
+               assert(use_instr->type == nir_instr_type_alu);
+               nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
+               assert(use_alu->op == nir_op_ishl &&
+                      use_src == &use_alu->src[0].src &&
+                      use_alu->def.num_components == 1);
+               for (unsigned k = 0; k < n; ++k) {
+                  if (taps[k].shl == use_alu)
+                     taps[k].shl = NULL;
+               }
+               nir_def_replace(&use_alu->def, rep);
+            }
+            assert(taps[j].shl == NULL);
+         } else {
+            nir_def_replace(&taps[j].shl->def, rep);
+            taps[j].shl = NULL;
+         }
+      }
+
+      progress = true;
+      need_refresh = true;
+   }
+   return progress;
 }
 
 /* Cross-block reuse of an already-computed base row `base = x * s + y`
@@ -500,8 +936,10 @@ agx_nir_opt_uniform_stride(nir_shader *shader)
 
       nir_builder b = nir_builder_create(impl);
       bool progress = opt_dominating_base_groups(&b, impl, &rows);
-      nir_foreach_block(block, impl)
+      nir_foreach_block(block, impl) {
          progress |= opt_block(&b, block, &rows);
+         progress |= opt_shift_strided_base_block(&b, impl, block);
+      }
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
    }
    util_dynarray_fini(&rows);
