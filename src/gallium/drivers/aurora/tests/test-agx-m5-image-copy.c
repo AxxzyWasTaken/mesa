@@ -6,22 +6,31 @@
  * drawn by the GPU. A copy with transfer maps waits until the GPU has finished
  * the source. Check under the no-op DRM shim that such a copy maps nothing,
  * that it draws, and that no render is dropped, for every kind of image, level
- * and layer. Check also that the copies that the GPU cannot do still arrive.
+ * and layer. Check also that the copies that the GPU cannot do still arrive:
+ * those to an image that it cannot store, and those inside one buffer.
  * This test does not execute GPU work or compare rendered pixels.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #include "aurora/lib/agx_chip.h"
+#include "drm-uapi/asahi_drm.h"
+#include "drm-uapi/dma-buf.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "frontend/winsys_handle.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/box.h"
 #include "util/driconf.h"
 #include "util/format/u_format.h"
+#include "util/libsync.h"
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
 #include "agx_public.h"
@@ -33,6 +42,54 @@
       exit(1); \
    } \
 } while (0)
+
+/* The shim has no dma-bufs. A file stands for one, always idle, with a BO that
+ * every import of it gets.
+ */
+static int import_fd = -1;
+static uint32_t import_handle;
+
+int
+drmIoctl(int fd, unsigned long request, void *arg)
+{
+   switch (request) {
+   case DMA_BUF_IOCTL_EXPORT_SYNC_FILE:
+      ((struct dma_buf_export_sync_file *)arg)->fd =
+         open("/dev/null", O_RDWR | O_CLOEXEC);
+      return 0;
+   case SYNC_IOC_FILE_INFO:
+      ((struct sync_file_info *)arg)->status = 1;
+      return 0;
+   case DMA_BUF_IOCTL_IMPORT_SYNC_FILE:
+   case DMA_BUF_IOCTL_SYNC:
+      return 0;
+   case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD:
+      ((struct drm_syncobj_handle *)arg)->fd =
+         open("/dev/null", O_RDWR | O_CLOEXEC);
+      return 0;
+   default:
+      break;
+   }
+
+   int ret;
+   do {
+      ret = ioctl(fd, request, arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   return ret;
+}
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
+{
+   (void)fd;
+   if (prime_fd < 0 || prime_fd != import_fd) {
+      errno = ENOENT;
+      return -1;
+   }
+
+   *handle = import_handle;
+   return 0;
+}
 
 static __typeof__(((struct pipe_context *)NULL)->texture_map) real_map;
 static pipe_draw_func real_draw;
@@ -94,40 +151,66 @@ create(struct pipe_screen *screen, struct pipe_resource templ)
 }
 
 static void
+copy_drawn(struct pipe_context *pipe, struct pipe_resource *dst,
+           unsigned dst_level, unsigned x, unsigned y, unsigned z,
+           struct pipe_resource *src, unsigned src_level,
+           const struct pipe_box *box)
+{
+   maps = draws = 0;
+   pipe->resource_copy_region(pipe, dst, dst_level, x, y, z, src, src_level,
+                              box);
+   const bool dropped = flush_drops(pipe);
+
+   if (maps || draws < box->depth || dropped) {
+      fprintf(stderr,
+              "%s target %u bind %x level %u to %u at %u,%u,%u: %u maps, "
+              "%u draws, dropped %d\n",
+              util_format_short_name(dst->format), dst->target, dst->bind,
+              src_level, dst_level, x, y, z, maps, draws, dropped);
+   }
+   CHECK(maps == 0);
+   CHECK(draws >= box->depth);
+   CHECK(!dropped);
+}
+
+static void
 check_drawn(struct pipe_context *pipe, struct pipe_resource templ)
 {
    const bool zs = util_format_is_depth_or_stencil(templ.format);
-   templ.bind = PIPE_BIND_SAMPLER_VIEW |
-                (zs ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET);
+   templ.bind |= PIPE_BIND_SAMPLER_VIEW |
+                 (zs ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET);
    CHECK(pipe->screen->is_format_supported(pipe->screen, templ.format,
                                            templ.target, 0, 0, templ.bind));
-   struct pipe_resource *src = create(pipe->screen, templ);
    struct pipe_resource *dst = create(pipe->screen, templ);
+   templ.bind &= ~PIPE_BIND_LINEAR;
+   struct pipe_resource *src = create(pipe->screen, templ);
 
    for (unsigned level = 0; level <= templ.last_level; ++level) {
       const unsigned w = u_minify(templ.width0, level);
       const unsigned h = u_minify(templ.height0, level);
       const unsigned layers = util_num_layers(src, level);
+      struct pipe_box box;
 
-      /* All layers of the level, then a part of the last one */
-      for (unsigned part = 0; part < 2; ++part) {
-         struct pipe_box box;
-         if (part)
-            u_box_3d(w / 2, h / 2, layers - 1, w - w / 2, h - h / 2, 1, &box);
-         else
-            u_box_3d(0, 0, 0, w, h, layers, &box);
+      /* All layers of the level */
+      u_box_3d(0, 0, 0, w, h, layers, &box);
+      copy_drawn(pipe, dst, level, 0, 0, 0, src, level, &box);
 
-         maps = draws = 0;
-         pipe->resource_copy_region(pipe, dst, level, 0, 0, box.z, src, level,
-                                    &box);
-         if (maps || draws < box.depth) {
-            fprintf(stderr, "%s target %u level %u: %u maps, %u draws\n",
-                    util_format_short_name(templ.format), templ.target, level,
-                    maps, draws);
-         }
-         CHECK(maps == 0);
-         CHECK(draws >= box.depth);
-         CHECK(!flush_drops(pipe));
+      /* A part of the last layer to the start of the first, and back */
+      u_box_3d(w / 2, h / 2, layers - 1, w - w / 2, h - h / 2, 1, &box);
+      copy_drawn(pipe, dst, level, 0, 0, 0, src, level, &box);
+      u_box_3d(0, 0, 0, w - w / 2, h - h / 2, 1, &box);
+      copy_drawn(pipe, dst, level, w / 2, h / 2, layers - 1, src, level, &box);
+
+      /* The whole next level to the end of this one, and back */
+      if (level < templ.last_level) {
+         const unsigned w1 = u_minify(w, 1), h1 = u_minify(h, 1);
+         const unsigned layers1 = util_num_layers(src, level + 1);
+
+         u_box_3d(0, 0, 0, w1, h1, layers1, &box);
+         copy_drawn(pipe, dst, level, w - w1, h - h1, layers - layers1, src,
+                    level + 1, &box);
+         u_box_3d(w - w1, h - h1, layers - layers1, w1, h1, layers1, &box);
+         copy_drawn(pipe, dst, level + 1, 0, 0, 0, src, level, &box);
       }
    }
 
@@ -161,6 +244,37 @@ check_bytes(struct pipe_context *pipe, struct pipe_resource *res, unsigned x,
    pipe->texture_unmap(pipe, transfer);
 }
 
+/* Import the dma-buf as a linear image that starts at @offset */
+static struct pipe_resource *
+import_linear(struct pipe_screen *screen, struct pipe_resource templ,
+              unsigned offset)
+{
+   struct winsys_handle handle = {
+      .type = WINSYS_HANDLE_TYPE_FD,
+      .handle = import_fd,
+      .stride = templ.width0 * 4,
+      .offset = offset,
+      .modifier = DRM_FORMAT_MOD_LINEAR,
+   };
+   struct pipe_resource *res = screen->resource_from_handle(
+      screen, &templ, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+   CHECK(res);
+   return res;
+}
+
+/* Copy @w x 8 pixels of @src, which holds @data, to @x in @dst with maps */
+static void
+copy_mapped(struct pipe_context *pipe, struct pipe_resource *dst, unsigned x,
+            struct pipe_resource *src, unsigned w, const uint8_t *data)
+{
+   struct pipe_box box;
+   u_box_2d(0, 0, w, 8, &box);
+   maps = draws = 0;
+   pipe->resource_copy_region(pipe, dst, 0, x, 0, 0, src, 0, &box);
+   CHECK(maps == 2 && draws == 0);
+   check_bytes(pipe, dst, x, data, w * 4, 8 * 4, 8);
+}
+
 static void
 check_mapped(struct pipe_context *pipe)
 {
@@ -188,18 +302,54 @@ check_mapped(struct pipe_context *pipe)
    pipe_resource_reference(&src, NULL);
    pipe_resource_reference(&dst, NULL);
 
-   /* The M5 does not read an image in the render that stores it */
    if (agx_chip_g17_m5(agx_device(pipe->screen)->chip)) {
-      templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct drm_asahi_gem_create gem = {.size = AIL_PAGESIZE};
+      FILE *file = tmpfile();
+      CHECK(file && !ftruncate(fileno(file), gem.size));
+      CHECK(!drmIoctl(agx_device(pipe->screen)->fd, DRM_IOCTL_ASAHI_GEM_CREATE,
+                      &gem));
+      import_fd = fileno(file);
+      import_handle = gem.handle;
+
       templ.width0 = templ.height0 = 8;
+      templ.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+
+      /* agx_blit() copies SNORM as integers with maps on M5 */
+      templ.format = PIPE_FORMAT_R8G8B8A8_SNORM;
+      src = create(pipe->screen, templ);
+      dst = create(pipe->screen, templ);
+      fill(pipe, src, data, 8 * 4, 8);
+      copy_mapped(pipe, dst, 0, src, 8, data);
+      pipe_resource_reference(&src, NULL);
+      pipe_resource_reference(&dst, NULL);
+
+      /* The M5 does not read an image in the render that stores it */
+      templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
       src = create(pipe->screen, templ);
       fill(pipe, src, data, 8 * 4, 8);
-      maps = draws = 0;
-      u_box_2d(0, 0, 4, 8, &box);
-      pipe->resource_copy_region(pipe, src, 0, 4, 0, 0, src, 0, &box);
-      CHECK(maps == 2 && draws == 0);
-      check_bytes(pipe, src, 4, data, 4 * 4, 8 * 4, 8);
+      copy_mapped(pipe, src, 4, src, 4, data);
+
+      /* The same for two images in one buffer */
+      struct pipe_resource *other = import_linear(pipe->screen, templ, 0);
+      dst = import_linear(pipe->screen, templ, 0);
+      CHECK(other != dst && agx_resource(other)->bo == agx_resource(dst)->bo);
+      fill(pipe, other, data, 8 * 4, 8);
+      copy_mapped(pipe, dst, 4, other, 4, data);
+      check_bytes(pipe, other, 4, data, 4 * 4, 8 * 4, 8);
+      pipe_resource_reference(&dst, NULL);
+
+      /* The M5 stores a linear image only at a multiple of 16 bytes. It drops
+       * a render to another one.
+       */
+      dst = import_linear(pipe->screen, templ, 8);
+      CHECK(!agx_level_renderable(agx_context(pipe), dst, dst->format, 0, 0));
+      fill(pipe, src, data, 8 * 4, 8);
+      copy_mapped(pipe, dst, 4, src, 4, data);
+      pipe_resource_reference(&dst, NULL);
+      pipe_resource_reference(&other, NULL);
       pipe_resource_reference(&src, NULL);
+      import_fd = -1;
+      fclose(file);
    }
    CHECK(!flush_drops(pipe));
 }
@@ -212,7 +362,7 @@ main(void)
    static const driOptionDescription descriptions[] = {
 #include "driinfo_asahi.h"
    };
-   driOptionCache info, options;
+   driOptionCache info = {0}, options = {0};
    driParseOptionInfo(&info, descriptions, ARRAY_SIZE(descriptions));
    struct pipe_screen_config config = {.options = &options,
                                        .options_info = &info};
@@ -248,13 +398,24 @@ main(void)
        .array_size = 6, .last_level = 6},
       {.target = PIPE_TEXTURE_3D, .width0 = 64, .height0 = 64, .depth0 = 4,
        .array_size = 1, .last_level = 6},
+      {.target = PIPE_TEXTURE_CUBE_ARRAY, .width0 = 64, .height0 = 64,
+       .depth0 = 1, .array_size = 12, .last_level = 6},
+      {.target = PIPE_TEXTURE_1D, .width0 = 200, .height0 = 1, .depth0 = 1,
+       .array_size = 1, .last_level = 7},
+      {.target = PIPE_TEXTURE_1D_ARRAY, .width0 = 200, .height0 = 1,
+       .depth0 = 1, .array_size = 3, .last_level = 7},
+      {.target = PIPE_TEXTURE_RECT, .width0 = 200, .height0 = 75, .depth0 = 1,
+       .array_size = 1},
+      {.target = PIPE_TEXTURE_2D, .width0 = 200, .height0 = 75, .depth0 = 1,
+       .array_size = 1, .bind = PIPE_BIND_LINEAR},
    };
 
    for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
       for (unsigned s = 0; s < ARRAY_SIZE(shapes); ++s) {
          struct pipe_resource templ = shapes[s];
          templ.format = formats[f];
-         if (templ.target == PIPE_TEXTURE_3D &&
+         if ((templ.target == PIPE_TEXTURE_3D ||
+              templ.bind & PIPE_BIND_LINEAR) &&
              util_format_is_depth_or_stencil(templ.format))
             continue;
          check_drawn(pipe, templ);
@@ -264,7 +425,8 @@ main(void)
 
    pipe->destroy(pipe);
    screen->destroy(screen);
+   const char *chip = getenv("ASAHI_SHIM_CHIP");
    printf("%s: image copies do not wait for the GPU\n",
-          getenv("ASAHI_SHIM_CHIP"));
+          chip ? chip : "default chip");
    return 0;
 }
