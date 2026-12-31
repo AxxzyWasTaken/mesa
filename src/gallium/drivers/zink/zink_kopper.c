@@ -375,6 +375,12 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
                                    : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
       cswap->scci.clipped = VK_TRUE;
    }
+   /* A replacement may inherit the old chain's flags across an interval change. */
+   const VkSwapchainCreateFlagsKHR wait_flags =
+      VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+   cswap->scci.flags &= ~wait_flags;
+   if (cdt->present_wait)
+      cswap->scci.flags |= wait_flags;
    cswap->scci.presentMode = cdt->present_mode;
    cswap->scci.minImageCount = cdt->caps.minImageCount;
    cswap->scci.preTransform = cdt->caps.currentTransform;
@@ -469,7 +475,36 @@ kopper_GetSwapchainImages(struct zink_screen *screen, struct kopper_swapchain *c
 static VkResult
 update_caps(struct zink_screen *screen, struct kopper_displaytarget *cdt)
 {
-   VkResult error = VKSCR(GetPhysicalDeviceSurfaceCapabilitiesKHR)(screen->pdev, cdt->surface, &cdt->caps);
+   VkResult error;
+   cdt->present_wait = false;
+   /* Wayland EGL already paces swaps on frame callbacks. Respect WSI
+    * overrides that can turn an interval-one swap into an uncapped one.
+    */
+   if (cdt->type == KOPPER_X11 && cdt->present_mode == VK_PRESENT_MODE_FIFO_KHR &&
+       screen->info.have_KHR_present_wait2 && !os_get_option("MESA_VK_WSI_PRESENT_MODE")) {
+      VkSurfaceCapabilitiesPresentId2KHR id = {
+         .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+      };
+      VkSurfaceCapabilitiesPresentWait2KHR wait = {
+         .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+         .pNext = &id,
+      };
+      VkSurfaceCapabilities2KHR caps = {
+         .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+         .pNext = &wait,
+      };
+      const VkPhysicalDeviceSurfaceInfo2KHR info = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+         .surface = cdt->surface,
+      };
+      error = VKSCR(GetPhysicalDeviceSurfaceCapabilities2KHR)(screen->pdev, &info, &caps);
+      if (error == VK_SUCCESS) {
+         cdt->caps = caps.surfaceCapabilities;
+         cdt->present_wait = id.presentId2Supported && wait.presentWait2Supported;
+      }
+   } else {
+      error = VKSCR(GetPhysicalDeviceSurfaceCapabilitiesKHR)(screen->pdev, cdt->surface, &cdt->caps);
+   }
    zink_screen_handle_vkresult(screen, error);
    return error;
 }
@@ -923,7 +958,22 @@ kopper_present(void *data, void *gdata, int thread_idx)
       cpi->info.waitSemaphoreCount = 0;
    }
    simple_mtx_lock(&swapchain->lock);
+   VkPresentId2KHR id = {
+      .sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+      .pNext = cpi->info.pNext,
+      .swapchainCount = 1,
+      .pPresentIds = &swapchain->present_serial,
+   };
+   if (swapchain->scci.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) {
+      swapchain->present_serial++;
+      cpi->info.pNext = &id;
+   }
    VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);
+   if (swapchain->present_serial && (error2 == VK_SUCCESS || error2 == VK_SUBOPTIMAL_KHR) &&
+       (error == VK_SUCCESS || error == VK_SUBOPTIMAL_KHR)) {
+      swapchain->prior_present_id = swapchain->queued_present_id;
+      swapchain->queued_present_id = swapchain->present_serial;
+   }
    /* under the lock, so an acquire that returns the image finds it */
    if (cpi->info.waitSemaphoreCount)
       swapchain->images[cpi->image].present = cpi->sem;
@@ -1017,6 +1067,21 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
                cdt->swapchain->images[i].age += 1;
       }
    }
+   struct kopper_swapchain *swapchain = cpi->swapchain;
+   uint64_t previous = 0;
+   if (swapchain->scci.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) {
+      /* The fence orders submissions but may be checked with a relaxed load.
+       * Read the successful ID under the same lock as the submitter.
+       */
+      if (cdt->async) {
+         util_queue_fence_wait(&swapchain->present_fence);
+         simple_mtx_lock(&swapchain->lock);
+         previous = swapchain->prior_present_id;
+         simple_mtx_unlock(&swapchain->lock);
+      } else {
+         previous = swapchain->prior_present_id;
+      }
+   }
    if (cdt->async) {
       p_atomic_inc(&cpi->swapchain->async_presents);
       struct pipe_resource *pres = NULL;
@@ -1027,6 +1092,29 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
       if (screen->threaded_submit)
          util_queue_finish(&screen->flush_queue);
       kopper_present(cpi, screen, -1);
+   }
+   /* Leave room for an image at the X server and one rendering on the
+    * GPU. Wait for the older accepted swap before the next input poll.
+    * Do not block a worker or hold the queue or swapchain lock here.
+    */
+   if (previous) {
+      /* Older X11 PutImage implementations advertise present wait but
+       * never signal IDs. Until the first successful present completes,
+       * sample its status without blocking. Always query the same ID:
+       * the most recent submission may still be pending on every swap.
+       */
+      if (!swapchain->first_present_id)
+         swapchain->first_present_id = previous;
+      const VkPresentWait2InfoKHR wait = {
+         .sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+         .presentId = swapchain->present_progress ? previous : swapchain->first_present_id,
+         .timeout = swapchain->present_progress ? UINT64_MAX : 0,
+      };
+      VkResult ret = VKSCR(WaitForPresent2KHR)(screen->dev, swapchain->swapchain, &wait);
+      if (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR)
+         swapchain->present_progress = true;
+      else if (ret != VK_TIMEOUT)
+         zink_screen_handle_vkresult(screen, ret);
    }
    res->obj->indefinite_acquire = false;
    cdt->present_count++;

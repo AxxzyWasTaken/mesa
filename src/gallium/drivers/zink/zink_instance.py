@@ -44,6 +44,8 @@ EXTENSIONS = [
     Extension("VK_MVK_moltenvk",
         nonstandard=True),
     Extension("VK_KHR_surface"),
+    Extension("VK_KHR_get_surface_capabilities2",
+        conditions=["have_KHR_surface"]),
     Extension("VK_EXT_headless_surface",
         conditions=["have_KHR_surface"]),
     Extension("VK_KHR_wayland_surface"),
