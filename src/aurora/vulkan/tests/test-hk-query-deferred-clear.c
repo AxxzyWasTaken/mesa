@@ -7931,7 +7931,9 @@ fini_rpack_fold_cmd(struct hk_cmd_pool *pool, struct hk_cmd_buffer *cmd)
    }
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->oq_ends);
-   util_dynarray_fini(&cmd->lazy_twin_sites);
+   hk_cmd_buffer_reset_lazy_twin_sites(cmd);
+   free(cmd->lazy_twin_sites.chunks);
+   cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->render_pack_undef_alias_va);
    util_dynarray_fini(&cmd->render_pack_undef_alias_images);

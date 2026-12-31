@@ -9506,8 +9506,7 @@ retry_eval:
             /* Every recorded lazy-twin FS site on this stream must correspond
              * to an upgraded superset site so commit can migrate its link_key,
              * tilebuffer, and HAL200 fields in lockstep with the PPP patch. */
-            util_dynarray_foreach(&cmd->lazy_twin_sites,
-                                  struct hk_lazy_twin_site, lt) {
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, lt) {
                if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
                   continue;
                bool found = false;
@@ -10448,8 +10447,7 @@ retry_eval:
       /* Migrate any recorded lazy-twin FS sites on this stream to the upgraded
        * tilebuffer and FS link key so submit-time border/minLod/minmax twin
        * patching compiles against the upgraded superset layout. */
-      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-                            lt) {
+      hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, lt) {
          if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
             continue;
          ASSERTED bool matched_lt = false;
@@ -10776,8 +10774,7 @@ retry_eval:
          for (unsigned k = 0; k < cmd->m5_superset.pass_type_site_count; ++k)
             hk_m5_superset_demote_pass_type_word(
                cmd->m5_superset.pass_type_sites[k]);
-         util_dynarray_foreach(&cmd->lazy_twin_sites,
-                               struct hk_lazy_twin_site, lt) {
+         hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, lt) {
             if (lt->cs != cs || !hk_lazy_twin_site_is_ppp_fs(lt->kind))
                continue;
             if (lt->fs.pass_type == AGX_PASS_TYPE_OPAQUE)
@@ -29875,94 +29872,94 @@ hk_cmd_note_vs_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    assert(gfx->fast_link_vs.valid);
    assert(hk_bound_hw_vs(gfx) == hk_bound_sw_vs(gfx));
 
-   struct hk_lazy_twin_site site = {
-      .kind = kind,
-      .ref = api->lazy_twin_ref,
-      .cs = cs,
-      .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask = api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask = api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .store_window_unemulated_mask =
-         hk_api_shader_store_window_unemulated_mask(api),
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
-      .root_gpu = gfx->root,
-      .root_cpu = gfx->root_cpu,
-      .root_size = gfx->root_size,
-      .rq_range = gfx->gen1_rq_range[0],
-      .vs = {
-         .link_key = gfx->fast_link_vs.key,
-         .draw_params = gfx->draw_params,
-         .draw_id_ptr = gfx->draw_id_ptr,
-      },
-   };
-   static_assert(sizeof(site.vs.set_sizes) ==
+   struct hk_lazy_twin_site *site = hk_cmd_buffer_begin_lazy_twin_site(cmd);
+   if (!site)
+      return;
+
+   site->kind = kind;
+   site->ref = api->lazy_twin_ref;
+   site->cs = cs;
+   site->record = record;
+   site->needs_border = api->border_source != NULL;
+   site->needs_minmax = api->minmax_source != NULL;
+   site->lod_bias_trigger_mask =
+      api->lod_bias_source ? api->lod_bias_trigger_mask : 0;
+   site->long_texel_trigger_mask =
+      api->long_texel_source ? api->long_texel_trigger_mask : 0;
+   site->store_window_unemulated_mask =
+      hk_api_shader_store_window_unemulated_mask(api);
+   site->min_lod_unemulated_mask =
+      api->min_lod_source
+         ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+         : 0;
+   site->root_gpu = gfx->root;
+   site->root_cpu = gfx->root_cpu;
+   site->root_size = gfx->root_size;
+   site->rq_range = gfx->gen1_rq_range[0];
+   site->vs.link_key = gfx->fast_link_vs.key;
+   site->vs.draw_params = gfx->draw_params;
+   site->vs.draw_id_ptr = gfx->draw_id_ptr;
+   static_assert(sizeof(site->vs.set_sizes) ==
                  sizeof(gfx->descriptors.set_sizes), "copied whole");
-   memcpy(site.vs.set_sizes, gfx->descriptors.set_sizes,
-          sizeof(site.vs.set_sizes));
+   memcpy(site->vs.set_sizes, gfx->descriptors.set_sizes,
+          sizeof(site->vs.set_sizes));
    if (gfx->lazy_vs_bypass.active) {
-      site.vs.vb_base_cpu = gfx->lazy_vs_bypass.vb_base_cpu;
-      site.vs.vb_base_B = gfx->lazy_vs_bypass.vb_base_B;
-      site.vs.vb_clamp_cpu = gfx->lazy_vs_bypass.vb_clamp_cpu;
-      site.vs.vb_clamp_B = gfx->lazy_vs_bypass.vb_clamp_B;
-      site.vs.push_cpu = gfx->lazy_vs_bypass.push_cpu;
-      site.vs.push_min_B = gfx->lazy_vs_bypass.push_min_B;
-      site.vs.push_size_B = gfx->lazy_vs_bypass.push_size_B;
+      site->vs.vb_base_cpu = gfx->lazy_vs_bypass.vb_base_cpu;
+      site->vs.vb_base_B = gfx->lazy_vs_bypass.vb_base_B;
+      site->vs.vb_clamp_cpu = gfx->lazy_vs_bypass.vb_clamp_cpu;
+      site->vs.vb_clamp_B = gfx->lazy_vs_bypass.vb_clamp_B;
+      site->vs.push_cpu = gfx->lazy_vs_bypass.push_cpu;
+      site->vs.push_min_B = gfx->lazy_vs_bypass.push_min_B;
+      site->vs.push_size_B = gfx->lazy_vs_bypass.push_size_B;
    }
    if (key) {
-      site.vs.draw_path = key->draw_path;
-      site.vs.rasterization_enabled = key->rasterization_enabled;
-      site.vs.provoking = key->provoking;
-      site.vs.primitive_id = key->primitive_id;
-      site.vs.ordinary = key->ordinary;
-      site.vs.selector_valid = key->selector_valid;
-      site.vs.selector = key->selector;
+      site->vs.draw_path = key->draw_path;
+      site->vs.rasterization_enabled = key->rasterization_enabled;
+      site->vs.provoking = key->provoking;
+      site->vs.primitive_id = key->primitive_id;
+      site->vs.ordinary = key->ordinary;
+      site->vs.selector_valid = key->selector_valid;
+      site->vs.selector = key->selector;
    }
-   hk_cmd_lazy_twin_site_init_border(cmd, &site, &gfx->descriptors,
+   hk_cmd_lazy_twin_site_init_border(cmd, site, &gfx->descriptors,
                                      api->border_set_mask);
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+   hk_cmd_lazy_twin_site_init_minmax(cmd, site, &gfx->descriptors,
                                      api->minmax_set_mask);
-   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   hk_cmd_buffer_commit_lazy_twin_site(cmd, site);
 }
 
-/* A site of a stage of the bound graphics shaders: what follows from the
- * shader and the root that the draw uploaded. */
-static struct hk_lazy_twin_site
-hk_gfx_lazy_twin_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                      enum hk_lazy_twin_site_kind kind, void *record,
-                      const struct hk_api_shader *api)
+/* Populate a site of a stage of the bound graphics shaders in place: what
+ * follows from the shader and the root that the draw uploaded. */
+static void
+hk_gfx_lazy_twin_site_init(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           enum hk_lazy_twin_site_kind kind, void *record,
+                           const struct hk_api_shader *api,
+                           struct hk_lazy_twin_site *site)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_lazy_twin_site site = {
-      .kind = kind,
-      .ref = api->lazy_twin_ref,
-      .cs = cs,
-      .record = record,
-      .needs_border = api->border_source != NULL,
-      .needs_minmax = api->minmax_source != NULL,
-      .lod_bias_trigger_mask =
-         api->lod_bias_source ? api->lod_bias_trigger_mask : 0,
-      .long_texel_trigger_mask =
-         api->long_texel_source ? api->long_texel_trigger_mask : 0,
-      .store_window_unemulated_mask =
-         hk_api_shader_store_window_unemulated_mask(api),
-      .min_lod_unemulated_mask =
-         api->min_lod_source
-            ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
-            : 0,
-      .root_gpu = gfx->root,
-      .root_cpu = gfx->root_cpu,
-      .root_size = gfx->root_size,
-   };
-   hk_cmd_lazy_twin_site_init_border(cmd, &site, &gfx->descriptors,
+   site->kind = kind;
+   site->ref = api->lazy_twin_ref;
+   site->cs = cs;
+   site->record = record;
+   site->needs_border = api->border_source != NULL;
+   site->needs_minmax = api->minmax_source != NULL;
+   site->lod_bias_trigger_mask =
+      api->lod_bias_source ? api->lod_bias_trigger_mask : 0;
+   site->long_texel_trigger_mask =
+      api->long_texel_source ? api->long_texel_trigger_mask : 0;
+   site->store_window_unemulated_mask =
+      hk_api_shader_store_window_unemulated_mask(api);
+   site->min_lod_unemulated_mask =
+      api->min_lod_source
+         ? (api->min_lod_candidate_mask & ~api->min_lod_emulated_mask)
+         : 0;
+   site->root_gpu = gfx->root;
+   site->root_cpu = gfx->root_cpu;
+   site->root_size = gfx->root_size;
+   hk_cmd_lazy_twin_site_init_border(cmd, site, &gfx->descriptors,
                                      api->border_set_mask);
-   hk_cmd_lazy_twin_site_init_minmax(cmd, &site, &gfx->descriptors,
+   hk_cmd_lazy_twin_site_init_minmax(cmd, site, &gfx->descriptors,
                                      api->minmax_set_mask);
-   return site;
 }
 
 /* `record` is the state record of a native mesh launch, `task` whether its
@@ -29971,25 +29968,31 @@ void
 hk_cmd_note_mesh_lazy_twin_sites(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                  void *record, bool task)
 {
-   if (cmd->in_meta)
+   if (cmd->in_meta || !record)
       return;
 
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_api_shader *mesh_api = gfx->shaders[MESA_SHADER_MESH];
    if (hk_api_shader_is_late_lazy(mesh_api)) {
-      struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
-         cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_MESH, record, mesh_api);
-      site.mesh.launch = gfx->mesh.launch;
-      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      struct hk_lazy_twin_site *site = hk_cmd_buffer_begin_lazy_twin_site(cmd);
+      if (site) {
+         hk_gfx_lazy_twin_site_init(cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_MESH,
+                                    record, mesh_api, site);
+         site->mesh.launch = gfx->mesh.launch;
+         hk_cmd_buffer_commit_lazy_twin_site(cmd, site);
+      }
    }
 
    /* The object that replays a task kernel's record is the driver's. */
    const struct hk_api_shader *task_api = gfx->shaders[MESA_SHADER_TASK];
    if (task && hk_api_shader_is_late_lazy(task_api) &&
        !task_api->variants[HK_TASK_VARIANT_MAIN].info.mesh.m5_task_replay) {
-      const struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
-         cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_TASK, record, task_api);
-      hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+      struct hk_lazy_twin_site *site = hk_cmd_buffer_begin_lazy_twin_site(cmd);
+      if (site) {
+         hk_gfx_lazy_twin_site_init(cmd, cs, HK_LAZY_TWIN_SITE_AGX3_VDM_TASK,
+                                    record, task_api, site);
+         hk_cmd_buffer_commit_lazy_twin_site(cmd, site);
+      }
    }
 }
 
@@ -30001,7 +30004,7 @@ hk_cmd_note_mesh_kernel_lazy_twin_site(
    void *record, struct agx_grid grid, struct agx_workgroup local_size,
    uint64_t texture_pointers, const struct agx3_ioto_uniform_range *rq_range)
 {
-   if (cmd->in_meta ||
+   if (cmd->in_meta || !record ||
        (s->info.stage != MESA_SHADER_TASK && s->info.stage != MESA_SHADER_MESH))
       return;
 
@@ -30015,23 +30018,26 @@ hk_cmd_note_mesh_kernel_lazy_twin_site(
       return;
 
    const bool indirect = agx_is_indirect(grid);
-   struct hk_lazy_twin_site site = hk_gfx_lazy_twin_site(
+   struct hk_lazy_twin_site *site = hk_cmd_buffer_begin_lazy_twin_site(cmd);
+   if (!site)
+      return;
+   hk_gfx_lazy_twin_site_init(
       cmd, cs,
       indirect ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
                : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
-      record, api);
+      record, api, site);
    if (rq_range)
-      site.rq_range = *rq_range;
-   site.comp.texture_pointers = texture_pointers;
-   site.comp.local_size[0] = local_size.x;
-   site.comp.local_size[1] = local_size.y;
-   site.comp.local_size[2] = local_size.z;
+      site->rq_range = *rq_range;
+   site->comp.texture_pointers = texture_pointers;
+   site->comp.local_size[0] = local_size.x;
+   site->comp.local_size[1] = local_size.y;
+   site->comp.local_size[2] = local_size.z;
    if (!indirect)
-      memcpy(site.comp.global_size, grid.count, sizeof(site.comp.global_size));
-   site.comp.g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev);
+      memcpy(site->comp.global_size, grid.count, sizeof(site->comp.global_size));
+   site->comp.g15_hal200_launch = agx_dev_g15_spill_launch(&dev->dev);
    assert(s >= api->variants && s < api->variants + UINT8_MAX);
-   site.comp.variant = s - api->variants;
-   hk_cmd_buffer_note_lazy_twin_site(cmd, &site);
+   site->comp.variant = s - api->variants;
+   hk_cmd_buffer_commit_lazy_twin_site(cmd, site);
 }
 
 static inline bool

@@ -5635,9 +5635,8 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
    /* Repoint any late-descriptor lazy-twin sites recorded on `c` to `a` before
     * recycling `c` so patching never dereferences a recycled control stream
     * and updates `a`'s scratch and resource state. */
-   if (cmd->lazy_twin_sites.size) {
-      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-                            site) {
+   if (hk_lazy_twin_site_count(&cmd->lazy_twin_sites)) {
+      hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, site) {
          if (site->cs == c)
             site->cs = a;
       }

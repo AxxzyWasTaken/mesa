@@ -530,7 +530,7 @@ fixture_init(struct scoped_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.large_bos, NULL);
    util_dynarray_init(&f->cmd.alias_sites, NULL);
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
-   util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_init(&f->cmd.lazy_twin_refs, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
@@ -588,7 +588,13 @@ fixture_finish(struct scoped_fixture *f)
    util_dynarray_fini(&f->cmd.large_bos);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
-   util_dynarray_fini(&f->cmd.lazy_twin_sites);
+   free(f->cmd.lazy_twin_sites.chunks);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
+   for (uint32_t i = 0; i < f->pool.num_free_lazy_twin_chunks; ++i) {
+      free(f->pool.free_lazy_twin_chunks[i]);
+      f->pool.free_lazy_twin_chunks[i] = NULL;
+   }
+   f->pool.num_free_lazy_twin_chunks = 0;
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
    util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
@@ -1926,9 +1932,9 @@ test_chip_scoped_custom_border(enum agx_chip chip)
          hk_CmdDispatchBase(vk_cmd, 0, 0, 0, i + 1, 1, 1);
       }
 
-      CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                       struct hk_lazy_twin_site) == 4);
-      struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+      CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 4);
+      struct hk_lazy_twin_site *sites =
+         hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
       for (unsigned i = 0; i < 3; ++i) {
          CHECK(sites[i].border_scoped && sites[i].needs_border &&
                sites[i].border_uab_count == 1);

@@ -338,6 +338,8 @@ hk_g17p_vdm_low_window_enabled(const struct agx_device *dev)
    return agx_chip_native_agx3(dev->chip);
 }
 
+#define HK_LAZY_TWIN_POOL_FREE_MAX 4u
+
 struct hk_cmd_pool {
    struct vk_command_pool vk;
 
@@ -368,6 +370,10 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+   /** Recyclable 64-entry hk_lazy_twin_site chunks (~43 KiB each, capped per
+    * pool so idle command buffers retain 0 bytes of lazy_twin_sites). */
+   void *free_lazy_twin_chunks[HK_LAZY_TWIN_POOL_FREE_MAX];
+   uint32_t num_free_lazy_twin_chunks;
    /* Two CPU-only uniform schedules, one each for mesh and object/task.
     * Externally synchronized with command recording on this pool. */
    struct agx3_g17g_mesh_body_cache *mesh_bodies;

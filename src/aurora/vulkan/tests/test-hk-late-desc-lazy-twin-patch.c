@@ -701,7 +701,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.large_bos, NULL);
    util_dynarray_init(&f->cmd.alias_sites, NULL);
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
-   util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
@@ -766,7 +766,13 @@ static void
 fixture_finish(struct patch_fixture *f)
 {
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
-   util_dynarray_fini(&f->cmd.lazy_twin_sites);
+   free(f->cmd.lazy_twin_sites.chunks);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
+   for (uint32_t i = 0; i < f->pool.num_free_lazy_twin_chunks; ++i) {
+      free(f->pool.free_lazy_twin_chunks[i]);
+      f->pool.free_lazy_twin_chunks[i] = NULL;
+   }
+   f->pool.num_free_lazy_twin_chunks = 0;
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
    util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
@@ -838,7 +844,8 @@ test_nested_cdm_site_moves(void)
    uint8_t *dst = f->cs.current;
    CHECK(hk_cs_merge_cdm(&f->cs, &streams[0]));
    CHECK(f->cs.lazy_twin_sites == 3);
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    CHECK(sites[0].cs == &f->cs && sites[0].record == dst + 16);
    CHECK(sites[1].cs == &f->cs && sites[1].record == dst + 64 + 16 - skip);
    CHECK(sites[2].cs == &streams[2] && sites[2].record == bytes[2] + 16);
@@ -959,9 +966,7 @@ test_compute_end_to_end(enum agx_chip chip)
    }
 
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   const unsigned n_sites =
-      util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                 struct hk_lazy_twin_site);
+   const unsigned n_sites = hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites);
    CHECK(n_sites == 3);
    CHECK(f->cs.lazy_twin_sites == 3);
    /* The command buffer has one reference for all three sites. */
@@ -971,7 +976,8 @@ test_compute_end_to_end(enum agx_chip chip)
    CHECK(f->cmd.lazy_twin_needs_border);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_2d_float) != 0);
 
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    uint8_t before[3][40];
    for (unsigned i = 0; i < 3; ++i)
       memcpy(before[i], sites[i].record, 40);
@@ -1305,7 +1311,8 @@ test_edge_cases_g17p(void)
    f->cmd.current_cs.cs = &cs_b;
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
    CHECK(cs_b.lazy_twin_sites == 1);
-   struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+   struct hk_lazy_twin_site *site =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    CHECK(site->cs == &cs_b);
    void *old_rec = site->record;
 
@@ -1337,8 +1344,7 @@ test_edge_cases_g17p(void)
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
    CHECK(cs_jump.lazy_twin_sites == 1);
    struct hk_lazy_twin_site *jump_site =
-      util_dynarray_element(&f->cmd.lazy_twin_sites, struct hk_lazy_twin_site,
-                            1);
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 1);
    CHECK(jump_site->cs == &cs_jump);
    void *jump_old_rec = jump_site->record;
 
@@ -1349,8 +1355,7 @@ test_edge_cases_g17p(void)
    CHECK(jump_site->record == jump_old_rec);
 
    /* 2. Test alias_host_wait eager full patch while device flags are still 0. */
-   site = util_dynarray_element(&f->cmd.lazy_twin_sites,
-                                struct hk_lazy_twin_site, 0);
+   site = hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    const uint64_t va_before = decode_agx3_cdm_program_va(site->record);
    CHECK(hk_cmd_buffer_patch_lazy_twin_sites(&f->cmd, true) == VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
@@ -1373,9 +1378,9 @@ test_edge_cases_g17p(void)
    f->cmd.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
    f->cmd.vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 1);
-   struct hk_lazy_twin_site *sim_site = f->cmd.lazy_twin_sites.data;
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 1);
+   struct hk_lazy_twin_site *sim_site =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    const uint64_t sim_va_before = decode_agx3_cdm_program_va(sim_site->record);
    CHECK(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&f->cmd)) == VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
@@ -1437,8 +1442,7 @@ test_edge_cases_g17p(void)
    f->cs.current = f->cs.start;
    f->cmd.current_cs.cs = &f->cs;
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 1);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 1);
    hk_api_shader_destroy(&f->dev.vk, &cs_api->vk, &f->dev.vk.alloc);
 
    /* Patching after shader destruction must skip cleanly with zero UAF. */
@@ -1629,9 +1633,9 @@ test_g17p_fast_direct_set_rebind(void)
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
 
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 2);
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 2);
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
 
    /* Both sites must have their own root_cpu reflecting set A and set B
     * respectively (never stale set A on dispatch 2). */
@@ -1715,10 +1719,10 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 3, 1, 1);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 2);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 2);
 
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    for (unsigned i = 0; i < 2; ++i) {
       CHECK(sites[i].comp.split_local);
       CHECK(sites[i].comp.local_size[0] == 16 &&
@@ -1782,10 +1786,9 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 3, 1, 1);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 2);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 2);
 
-   sites = f->cmd.lazy_twin_sites.data;
+   sites = hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    for (unsigned i = 0; i < 2; ++i) {
       CHECK(!sites[i].comp.split_local);
       uint32_t g[3], l[3];
@@ -1853,8 +1856,7 @@ test_unsignaled_external_wait_patching(void)
    f->cmd.usage_flags = 0;
    f->cmd.state.alias_host_wait = false;
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 2, 1, 1);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 1);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 1);
 
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    struct vk_queue_submit submit_plain = {
@@ -2409,9 +2411,9 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
          gfx->lazy_fs_root_cpu == gfx->root_cpu);
    hk_cmd_note_fs_lazy_twin_site(&f->cmd, &f->gfx_cs, site_kind, rec3, NULL);
 
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 3);
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 3);
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    CHECK(sites[0].root_gpu == r1 &&
          ((const struct hk_root_descriptor_table *)sites[0].root_cpu)->sets[0] ==
             set_a_va);
@@ -2734,9 +2736,9 @@ test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == SITES);
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == SITES);
    CHECK(captured_compute.block_count == SITES);
    const struct agx3_ioto_uniform_range *blocks = captured_compute.blocks;
    uint64_t recorded_va[SITES];
@@ -3560,8 +3562,7 @@ test_agx3_indirect_multi_late_texel_buffer_vs(enum agx_chip chip, bool integer)
    };
    hk_cmd_note_vs_lazy_twin_site(
       &f->cmd, &f->gfx_cs, HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec, &vdm_key);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == integer);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == integer);
 
    const uint64_t buffer = UINT64_C(0x78000000);
    const uint32_t stride = sizeof(VkDrawIndirectCommand);
@@ -3764,9 +3765,9 @@ test_agx3_root_bypass_fs_with_late_lazy(enum agx_chip chip)
       agx_chip_g17_m5(chip) ? HK_LAZY_TWIN_SITE_HAL300_PPP_FS
                             : HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
       rec, NULL);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 1);
-   const struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 1);
+   const struct hk_lazy_twin_site *site =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    CHECK(site->root_gpu == root);
 
    /* What the application sets for later draws is not in this one. */
@@ -4187,8 +4188,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
       },
    };
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 1);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 1);
    CHECK(f->cs.lazy_twin_sites == 1);
    CHECK(f->cmd.lazy_twin_needs_border);
    if (!agx2)
@@ -4293,7 +4293,8 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
    memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, rec_sz);
    hk_cmd_buffer_move_lazy_twin_sites(&dst_cs, &f->cs, moved_buf,
                                       rec_off + rec_sz, rec_off);
-   struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
    CHECK(sites[0].cs == &dst_cs && sites[0].record == moved_buf);
 
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
@@ -4878,9 +4879,9 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
       f->cmd.state.cs.shader = cs_dyn;
       hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
 
-      CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                       struct hk_lazy_twin_site) == 2);
-      struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+      CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 2);
+      struct hk_lazy_twin_site *sites =
+         hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
       CHECK(sites[0].lod_bias_trigger_mask == HK_LOD_BIAS_EMU_ALL);
       CHECK(sites[1].lod_bias_trigger_mask ==
             (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY));
@@ -4986,7 +4987,8 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
       f->cmd.state.cs.shader = cs_dyn;
       hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
 
-      struct hk_lazy_twin_site *site = f->cmd.lazy_twin_sites.data;
+      struct hk_lazy_twin_site *site =
+         hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
       struct vk_command_buffer *cmd_vk = &f->cmd.vk;
       const uint32_t gen0 = p_atomic_read(&f->cmd.pack_gen);
 
@@ -5599,9 +5601,9 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
                        bool force_full, const unsigned *launches,
                        unsigned count)
 {
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == count);
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == count);
    uint8_t before[8][AGX3_CDM_DIRECT_LAUNCH_SIZE];
    size_t record_sizes[8];
    CHECK(count <= ARRAY_SIZE(before) &&
@@ -5679,9 +5681,9 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, uint64_t features,
    r = parse_cdm_records(f->cs.start, f->cs.current);
    check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
 
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == BATCH);
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == BATCH);
    CHECK(f->cs.lazy_twin_sites == BATCH);
    for (unsigned i = 0; i < BATCH; ++i) {
       CHECK(sites[i].kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT);
@@ -5805,9 +5807,9 @@ test_batched_indirect_mixed(enum agx_chip chip, uint64_t features)
    } expected[] = {
       {0, 3, 0}, {2, 5, 2}, {3, 6, 3}, {4, 9, 4}, {5, 10, 5},
    };
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) ==
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) ==
          ARRAY_SIZE(expected));
    unsigned launches[ARRAY_SIZE(expected)];
    for (unsigned i = 0; i < ARRAY_SIZE(expected); ++i) {
@@ -5876,9 +5878,9 @@ test_batched_indirect_local(enum agx_chip chip, uint64_t features,
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
    check_kinds(&r, native_groups ? "IGIG" : "DDIIII");
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) ==
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) ==
          ARRAY_SIZE(modes));
    for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
       const uint8_t *record = sites[i].record;
@@ -5993,9 +5995,9 @@ test_batched_indirect_full_batch(enum agx_chip chip, uint64_t features)
 
    const uint8_t *chunk = streams->_map;
    CHECK(f->cs.chunk.cpu == chunk);
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 3);
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 3);
    CHECK(sites[0].record == chunk);
    CHECK(sites[1].record ==
          chunk + (limit - 1) * AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE);
@@ -6060,9 +6062,9 @@ test_batched_indirect_merge(enum agx_chip chip, uint64_t features)
    static const unsigned batched_records[] = {1, 4, 5};
    static const unsigned native_records[] = {0, 1, 2};
    const unsigned *records = native_groups ? native_records : batched_records;
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 3);
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 3);
    for (unsigned i = 0; i < 3; ++i) {
       CHECK(sites[i].cs == &f->cs);
       CHECK(sites[i].record == r.at[records[i]]);
@@ -6114,9 +6116,9 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip, uint64_t features)
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
    check_kinds(&r, native_groups ? "GG" : "DDII");
-   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
-   CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) == 2);
+   const struct hk_lazy_twin_site *sites =
+      hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 2);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
          HK_LONG_TEXEL_SAMPLED);
    CHECK(captured_compute.program_count == 2);
@@ -6368,7 +6370,8 @@ test_batched_indirect_late_float(enum agx_chip chip, uint64_t features)
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    r = parse_cdm_records(f->cs.start, f->cs.current);
    check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
-   CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 0 &&
+         f->cs.lazy_twin_sites == 0);
 
    need_emulation(f, LAZY_LONG_TEXEL);
    const void *end = f->cs.current;
@@ -6392,7 +6395,8 @@ test_batched_indirect_late_float(enum agx_chip chip, uint64_t features)
       native_groups ? (const uint8_t *)end - AGX3_CDM_BARRIER_SIZE : end;
    r = parse_cdm_records(tail_start, f->cs.current);
    check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
-   CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 0 &&
+         f->cs.lazy_twin_sites == 0);
 
    free(before);
    hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
@@ -7123,14 +7127,13 @@ test_reset_trims_oversized_lazy_twin_arrays(void)
    };
    struct hk_lazy_twin_ref *ref_ptr = &ref;
    struct util_dynarray *arrays[] = {
-      &f->cmd.lazy_twin_sites,
       &f->cmd.lazy_twin_refs,
       &f->cmd.lazy_twin_border_uab_sets,
       &f->cmd.lazy_twin_minmax_uab_sets,
       &f->cmd.lazy_twin_bos,
    };
 
-   /* Steady-state capacities (<= 128 KiB) stay warm across reset. */
+   /* Steady-state capacities (<= 64 KiB) stay warm across reset. */
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       CHECK(util_dynarray_ensure_cap(arrays[i], 64u * 1024u) != NULL);
    util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
@@ -7145,7 +7148,7 @@ test_reset_trims_oversized_lazy_twin_arrays(void)
       CHECK(arrays[i]->data != NULL);
    }
 
-   /* Oversized burst capacities (> 128 KiB) are released on reset. */
+   /* Oversized burst capacities (> 64 KiB) are released on reset. */
    p_atomic_set(&ref.refcnt, 2);
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       CHECK(util_dynarray_ensure_cap(arrays[i], 256u * 1024u) != NULL);
@@ -7161,6 +7164,169 @@ test_reset_trims_oversized_lazy_twin_arrays(void)
       CHECK(arrays[i]->data == NULL);
    }
 
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_lazy_twin_sites_chunked_pool_recycling(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_lazy_twin_ref *ref = hk_lazy_twin_ref_create(NULL);
+   CHECK(ref);
+
+   const unsigned total = HK_LAZY_TWIN_CHUNK_SITES * 4u + 44u;
+   uint8_t dummy[512] = {0};
+   struct hk_lazy_twin_site *p0 = NULL;
+   struct hk_lazy_twin_site *p64 = NULL;
+
+   for (unsigned i = 0; i < total; ++i) {
+      struct hk_lazy_twin_site *slot =
+         hk_cmd_buffer_begin_lazy_twin_site(&f->cmd);
+      CHECK(slot != NULL);
+      *slot = (struct hk_lazy_twin_site){
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = ref,
+         .cs = &f->cs,
+         .record = dummy + i,
+         .needs_border = true,
+      };
+      const uint32_t idx = hk_cmd_buffer_commit_lazy_twin_site(&f->cmd, slot);
+      CHECK(idx == i + 1u);
+      if (i == 0)
+         p0 = slot;
+      if (i == HK_LAZY_TWIN_CHUNK_SITES)
+         p64 = slot;
+   }
+
+   /* Fixed chunks never relocate earlier sites across growth. */
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == total);
+   CHECK(f->cmd.lazy_twin_sites.chunk_count == 5u);
+   CHECK(hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 0) == p0);
+   CHECK(hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites,
+                              HK_LAZY_TWIN_CHUNK_SITES) == p64);
+
+   unsigned seen = 0;
+   hk_lazy_twin_sites_foreach(&f->cmd.lazy_twin_sites, s) {
+      CHECK(s->record == dummy + seen);
+      seen++;
+   }
+   CHECK(seen == total);
+
+   /* Resetting the CB releases all chunks: capped pool freelist keeps at most
+    * HK_LAZY_TWIN_POOL_FREE_MAX chunks and frees the overflow immediately. */
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(hk_lazy_twin_site_count(&f->cmd.lazy_twin_sites) == 0);
+   CHECK(f->cmd.lazy_twin_sites.chunk_count == 0);
+   CHECK(f->pool.num_free_lazy_twin_chunks == HK_LAZY_TWIN_POOL_FREE_MAX);
+
+   /* Subsequent recordings reuse chunks from the pool freelist without malloc. */
+   for (unsigned i = 0; i < HK_LAZY_TWIN_CHUNK_SITES + 5u; ++i) {
+      struct hk_lazy_twin_site site = {
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = ref,
+         .cs = &f->cs,
+         .record = dummy + i,
+         .needs_border = true,
+      };
+      CHECK(hk_cmd_buffer_add_lazy_twin_site(&f->cmd, &site) == i + 1u);
+   }
+   CHECK(f->cmd.lazy_twin_sites.chunk_count == 2u);
+   CHECK(f->pool.num_free_lazy_twin_chunks == HK_LAZY_TWIN_POOL_FREE_MAX - 2u);
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(f->cmd.lazy_twin_sites.chunk_count == 0);
+   CHECK(f->pool.num_free_lazy_twin_chunks == HK_LAZY_TWIN_POOL_FREE_MAX);
+
+   hk_lazy_twin_ref_unref(ref);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_lazy_twin_sites_foreach_break(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_lazy_twin_ref *ref = hk_lazy_twin_ref_create(NULL);
+   CHECK(ref);
+
+   const unsigned total = HK_LAZY_TWIN_CHUNK_SITES * 2u + 17u;
+   uint8_t dummy[256] = {0};
+   for (unsigned i = 0; i < total; ++i) {
+      struct hk_lazy_twin_site *slot =
+         hk_cmd_buffer_begin_lazy_twin_site(&f->cmd);
+      CHECK(slot != NULL);
+      *slot = (struct hk_lazy_twin_site){
+         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+         .ref = ref,
+         .cs = &f->cs,
+         .record = dummy + i,
+         .needs_border = true,
+      };
+      CHECK(hk_cmd_buffer_commit_lazy_twin_site(&f->cmd, slot) == i + 1u);
+   }
+
+   /* Break within the first chunk stops immediately. */
+   unsigned visited = 0;
+   struct hk_lazy_twin_site *stopped = NULL;
+   hk_lazy_twin_sites_foreach(&f->cmd.lazy_twin_sites, s) {
+      visited++;
+      if (s->record == dummy + 5) {
+         stopped = s;
+         break;
+      }
+   }
+   CHECK(visited == 6u);
+   CHECK(stopped == hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, 5));
+
+   /* Break right on a chunk boundary stops immediately without entering chunk 1. */
+   visited = 0;
+   stopped = NULL;
+   hk_lazy_twin_sites_foreach(&f->cmd.lazy_twin_sites, s) {
+      visited++;
+      if (s->record == dummy + (HK_LAZY_TWIN_CHUNK_SITES - 1u)) {
+         stopped = s;
+         break;
+      }
+   }
+   CHECK(visited == HK_LAZY_TWIN_CHUNK_SITES);
+   CHECK(stopped == hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites,
+                                         HK_LAZY_TWIN_CHUNK_SITES - 1u));
+
+   /* Break in a subsequent chunk stops immediately across chunk boundaries. */
+   const unsigned cross_idx = HK_LAZY_TWIN_CHUNK_SITES + 7u;
+   visited = 0;
+   stopped = NULL;
+   hk_lazy_twin_sites_foreach(&f->cmd.lazy_twin_sites, s) {
+      visited++;
+      if (s->record == dummy + cross_idx) {
+         stopped = s;
+         break;
+      }
+   }
+   CHECK(visited == cross_idx + 1u);
+   CHECK(stopped == hk_lazy_twin_site_at(&f->cmd.lazy_twin_sites, cross_idx));
+
+   /* continue advances normally across chunks without triggering early break. */
+   unsigned odd_count = 0;
+   visited = 0;
+   hk_lazy_twin_sites_foreach(&f->cmd.lazy_twin_sites, s) {
+      visited++;
+      if (((uintptr_t)((const uint8_t *)s->record - dummy) & 1u) == 0u)
+         continue;
+      odd_count++;
+   }
+   CHECK(visited == total);
+   CHECK(odd_count == total / 2u);
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_lazy_twin_ref_unref(ref);
    fixture_finish(f);
    free(f);
 }
@@ -7275,6 +7441,8 @@ main(int argc, char **argv)
    test_g18g_native_indirect_dispatch_coalescing();
    test_fs2cs_deferred_emulation_twin_after_fast_bind_only();
    test_g18g_combined_tables_rejects_uab_pool_layout();
+   test_lazy_twin_sites_chunked_pool_recycling();
+   test_lazy_twin_sites_foreach_break();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;
