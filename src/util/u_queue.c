@@ -704,6 +704,9 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
          if (queue->jobs[i].cleanup)
             queue->jobs[i].cleanup(queue->jobs[i].job, queue->global_data, -1);
 
+         /* Account for the cancelled job before clearing its size. */
+         queue->total_jobs_size -= queue->jobs[i].job_size;
+
          /* Just clear it. The threads will treat as a no-op job. */
          memset(&queue->jobs[i], 0, sizeof(queue->jobs[i]));
          removed = true;
