@@ -1262,6 +1262,228 @@ test_bounded_guard_page_exact_partial_oob_semantics(void)
    }
 }
 
+/* Multi-component dynamic robust clusters (such as SPV_NV_raw_access_chains
+ * vec3/vec4 structured instance pulls with wrapping stride imul(idx, 144) or
+ * masked per-component vertex pulls) must version with one coarse range guard
+ * so the fast arm emits unguarded vector loads with zero bounds_agx and the
+ * cold else arm preserves the exact original vector bounded loads. */
+static void
+test_bounded_versions_multi_comp_dynamic_clusters(void)
+{
+   /* Case 1: Divergent wrapping stride imul(vertex_id, 144) + 3x vec4
+    * ACCESS_ROBUST_PER_ELEMENT loads -> 2-arm versioning with zero bounds_agx
+    * in the fast arm and exact vec4 bounded loads in the else arm. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g16_multi_comp_per_elem");
+      b.shader->info.io_lowered = true;
+
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *row = nir_imul_imm(&b, vid, 144);
+
+      nir_def *v0 = nir_load_global_bounded(
+         &b, 4, 32, base, row, size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      nir_def *v1 = nir_load_global_bounded(
+         &b, 4, 32, base, nir_iadd_imm(&b, row, 16), size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      nir_def *v2 = nir_load_global_bounded(
+         &b, 4, 32, base, nir_iadd_imm(&b, row, 32), size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      store_at(&b, 0x200000000ull, nir_fadd(&b, nir_fadd(&b, v0, v1), v2));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_multi_comp_per_elem");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.if_count == 1);
+      CHECK(c.load_global == 3);
+      CHECK(c.load_global_vec == 3);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.load_global_bounded == 3);
+
+      unsigned bounds_cnt = 0;
+      unsigned usub_sat_47 = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx)
+               bounds_cnt++;
+            else if (alu->op == nir_op_usub_sat &&
+                     nir_src_is_const(alu->src[1].src) &&
+                     nir_src_as_uint(alu->src[1].src) == 47u)
+               usub_sat_47++;
+         }
+      }
+      CHECK(bounds_cnt == 0);
+      CHECK(usub_sat_47 == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: Divergent masked vertex pull iand(imul(vid, 48), 0x0ffffff0) +
+    * vec3 (+0) / vec3 (+16) / vec2 (+32) ACCESS_ROBUST_PER_COMPONENT loads ->
+    * 2-arm versioning (zero bounds_agx on the fast path). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g16_multi_comp_per_comp");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *row = nir_iand_imm(&b, nir_imul_imm(&b, vid, 48), 0x0ffffff0u);
+
+      nir_def *p = nir_load_global_bounded(
+         &b, 3, 32, base, row, size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_COMPONENT);
+      nir_def *n = nir_load_global_bounded(
+         &b, 3, 32, base, nir_iadd_imm(&b, row, 16), size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_COMPONENT);
+      nir_def *uv = nir_load_global_bounded(
+         &b, 2, 32, base, nir_iadd_imm(&b, row, 32), size, .align_mul = 8,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_COMPONENT);
+      nir_def *sum = nir_fadd(&b, p, n);
+      store_at(&b, 0x200000000ull,
+               nir_vec4(&b, nir_channel(&b, sum, 0), nir_channel(&b, sum, 1),
+                        nir_channel(&b, uv, 0), nir_channel(&b, uv, 1)));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_multi_comp_per_comp");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.if_count == 1);
+      CHECK(c.load_global == 3);
+      CHECK(c.load_global_vec == 3);
+      CHECK(c.load_global_bounded == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3: Uniform multi-component ACCESS_ROBUST_PER_ELEMENT cluster with
+    * proven no-wrap ubfe(raw, 0, 28) uses branchless guard-page lowering and
+    * checks EVERY component (including component 0 at delta == 0) against the
+    * whole-element byte end (16 and 32), compiling cleanly on AGX3B. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g16_multi_comp_uniform");
+      b.shader->info.io_lowered = true;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 64),
+         .align_mul = 16,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *size = nir_channel(&b, desc, 2);
+      nir_def *raw = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, root, 128),
+         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+      nir_def *x = nir_ubfe_imm(&b, raw, 0, 28);
+
+      nir_def *v0 = nir_load_global_bounded(
+         &b, 4, 32, base, x, size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      nir_def *v1 = nir_load_global_bounded(
+         &b, 4, 32, base, nir_iadd_imm(&b, x, 16), size, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      store_at(&b, 0x200000000ull, nir_fadd(&b, v0, v1));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_multi_comp_uniform");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.if_count == 0);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 2);
+      CHECK(c.load_global_vec == 2);
+
+      unsigned need16 = 0, need32 = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx) {
+               CHECK(nir_src_is_const(alu->src[1].src));
+               uint32_t need = nir_src_as_uint(alu->src[1].src);
+               if (need == 16u)
+                  need16++;
+               else if (need == 32u)
+                  need32++;
+               else
+                  CHECK(false);
+            }
+         }
+      }
+      CHECK(need16 == 4);
+      CHECK(need32 == 4);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {
+            .encoding = AGX_ISA_ENCODING_AGX3B,
+            .chip = AGX_CHIP_G16G,
+         },
+         .reserved_preamble = 4,
+         .agx3_native_cprog = true,
+         .g17p_native_uniforms = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.scratch_size == 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 4 (negative control): overlapping multi-component loads at +0 (vec4)
+    * and +8 (vec4) must NOT be grouped into one cluster. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g16_multi_comp_overlap");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *vid = nir_load_vertex_id(&b);
+      nir_def *row = nir_imul_imm(&b, vid, 32);
+
+      nir_def *v0 = nir_load_global_bounded(
+         &b, 4, 32, base, row, size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      nir_def *v1 = nir_load_global_bounded(
+         &b, 4, 32, base, nir_iadd_imm(&b, row, 8), size, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                   ACCESS_ROBUST_PER_ELEMENT);
+      store_at(&b, 0x200000000ull, nir_fadd(&b, v0, v1));
+
+      CHECK(!run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_multi_comp_overlap");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.if_count == 0);
+      CHECK(c.load_global == 0);
+      CHECK(c.load_global_bounded == 2);
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1283,5 +1505,6 @@ main(void)
    test_bounded_merges_16b_aligned_vec3_and_normalized_ior_iadd();
    test_bounded_guard_page_cluster_per_component_robustness();
    test_bounded_guard_page_exact_partial_oob_semantics();
+   test_bounded_versions_multi_comp_dynamic_clusters();
    return 0;
 }

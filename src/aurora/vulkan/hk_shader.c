@@ -3295,8 +3295,10 @@ struct m5_dyn_cluster {
    uint32_t span_bytes;
    bool grp_constant;
    bool is_uniform;
+   bool has_multi_comp;
    unsigned nr_reads;
    nir_intrinsic_instr *loads[M5_DYN_CLUSTER_MAX_READS];
+   unsigned nr_comps[M5_DYN_CLUSTER_MAX_READS];
    uint32_t deltas[M5_DYN_CLUSTER_MAX_READS];
    uint32_t unsat_deltas[M5_DYN_CLUSTER_MAX_READS];
    uint32_t sat_ks[M5_DYN_CLUSTER_MAX_READS];
@@ -3586,6 +3588,7 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
             : M5_DYN_CLUSTER_MIN_READS;
       util_dynarray_clear(&reads);
       util_dynarray_clear(&clusters);
+      unsigned block_total_comps = 0;
 
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -3593,8 +3596,9 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
          if ((in->intrinsic != nir_intrinsic_load_global_bounded &&
               in->intrinsic != nir_intrinsic_load_global_constant_bounded) ||
-             in->num_components != 1 || in->def.bit_size != 32 ||
-             !g16_load_is_mergeable(in) || nir_intrinsic_align(in) < 4)
+             in->num_components < 1 || in->num_components > 4 ||
+             in->def.bit_size != 32 || !g16_load_is_mergeable(in) ||
+             nir_intrinsic_align(in) < 4)
             continue;
 
          nir_def *base = in->src[0].ssa;
@@ -3615,11 +3619,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          if (!r.offset.valid || m5_offset_is_const(&r.offset))
             continue;
          r.unsat_const = r.offset.constant - sat_k;
+         block_total_comps += in->num_components;
          util_dynarray_append(&reads, r);
       }
 
       unsigned n = util_dynarray_num_elements(&reads, struct m5_word_read);
-      if (n < block_min_reads)
+      if (n < 2 || block_total_comps < block_min_reads)
          continue;
 
       struct m5_word_read *r = reads.data;
@@ -3661,16 +3666,19 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          unsigned fg_end = g_end;
          if (!grp_uniform && (is_compute || is_fragment)) {
             unsigned dst = g;
-            uint32_t prev_off = 0;
+            uint32_t prev_end = 0;
             bool has_prev = false;
             for (unsigned k = g; k < g_end; k++) {
                const uint32_t cur_off = r[k].offset.constant;
-               const bool adj_prev = has_prev && cur_off == prev_off + 4;
+               const uint32_t cur_end =
+                  cur_off + r[k].load->num_components * 4u;
+               const bool is_vec = r[k].load->num_components > 1;
+               const bool adj_prev = has_prev && cur_off == prev_end;
                const bool adj_next =
-                  k + 1 < g_end && r[k + 1].offset.constant == cur_off + 4;
-               prev_off = cur_off;
+                  k + 1 < g_end && r[k + 1].offset.constant == cur_end;
+               prev_end = cur_end;
                has_prev = true;
-               if (adj_prev || adj_next)
+               if (is_vec || adj_prev || adj_next)
                   r[dst++] = r[k];
             }
             fg_end = dst;
@@ -3678,21 +3686,52 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
 
          for (unsigned c_start = g; c_start < fg_end;) {
             uint32_t min_unsat = r[c_start].unsat_const;
+            uint64_t span_bytes64 =
+               (uint64_t)(uint32_t)(r[c_start].offset.constant - min_unsat) +
+               r[c_start].load->num_components * 4u;
+            unsigned total_comps = r[c_start].load->num_components;
+            bool has_multi_comp = r[c_start].load->num_components > 1;
             unsigned c_end = c_start + 1;
             while (c_end < fg_end &&
                    c_end - c_start < max_reads &&
                    r[c_end].offset.constant > r[c_end - 1].offset.constant) {
-               uint32_t next_min = MIN2(min_unsat, r[c_end].unsat_const);
-               if ((uint64_t)(r[c_end].offset.constant - next_min) + 4 >
-                   max_span)
+               const uint64_t prev_end =
+                  (uint64_t)r[c_end - 1].offset.constant +
+                  r[c_end - 1].load->num_components * 4u;
+               if (r[c_end].offset.constant < prev_end)
+                  break;
+               const uint32_t next_min = MIN2(min_unsat, r[c_end].unsat_const);
+               const uint64_t next_span =
+                  (uint64_t)(uint32_t)(r[c_end].offset.constant - next_min) +
+                  r[c_end].load->num_components * 4u;
+               if (next_span > max_span)
                   break;
                min_unsat = next_min;
+               span_bytes64 = next_span;
+               total_comps += r[c_end].load->num_components;
+               has_multi_comp |= r[c_end].load->num_components > 1;
                c_end++;
             }
 
             const unsigned nr = c_end - c_start;
-            const uint32_t span_bytes =
-               (r[c_end - 1].offset.constant - min_unsat) + 4;
+            const uint32_t span_bytes = (uint32_t)span_bytes64;
+
+            bool valid_sat = true;
+            for (unsigned k = c_start; k < c_end; k++) {
+               const uint32_t delta = r[k].offset.constant - min_unsat;
+               const uint32_t unsat_delta = r[k].unsat_const - min_unsat;
+               const uint32_t sat_k = r[k].offset.constant - r[k].unsat_const;
+               if ((uint64_t)unsat_delta + sat_k != delta ||
+                   (uint64_t)delta + r[k].load->num_components * 4u >
+                      span_bytes) {
+                  valid_sat = false;
+                  break;
+               }
+            }
+            if (!valid_sat) {
+               c_start = c_end;
+               continue;
+            }
 
             /* Check whether the cluster qualifies for the branchless
              * guard-page path (!soft_fault, zero sat_k, deltas[0] == 0,
@@ -3717,28 +3756,39 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                                    : ((can_guard_page && is_vertex)
                                          ? 4u
                                          : M5_DYN_CLUSTER_MIN_READS);
-            if (nr < min_reads) {
+            if (has_multi_comp) {
+               if (nr < 2 || total_comps < (use_uniform_relaxed ? 4u : 6u)) {
+                  c_start = c_end;
+                  continue;
+               }
+            } else if (nr < min_reads) {
                c_start = c_end;
                continue;
             }
 
-            unsigned nr_vec = 0;
-            for (unsigned k = c_start; k < c_end;) {
-               const uint32_t base_off = r[k].offset.constant;
-               unsigned cnt = 1;
-               while (k + cnt < c_end &&
-                      r[k + cnt].offset.constant - base_off <= 12 &&
-                      ((r[k + cnt].offset.constant - base_off) & 3) == 0)
-                  cnt++;
-               nr_vec++;
-               k += cnt;
+            if (!has_multi_comp) {
+               unsigned nr_vec = 0;
+               for (unsigned k = c_start; k < c_end;) {
+                  const uint32_t base_off = r[k].offset.constant;
+                  unsigned cnt = 1;
+                  while (k + cnt < c_end &&
+                         r[k + cnt].offset.constant - base_off <= 12 &&
+                         ((r[k + cnt].offset.constant - base_off) & 3) == 0)
+                     cnt++;
+                  nr_vec++;
+                  k += cnt;
+               }
+
+               if (nr_vec * 2 > nr) {
+                  c_start = c_end;
+                  continue;
+               }
             }
 
-            if (nr_vec * 2 > nr ||
-                (nir_def_is_const(r[c_start].bound) &&
-                 nir_instr_as_load_const(nir_def_instr(r[c_start].bound))
-                       ->value[0]
-                       .u32 < span_bytes)) {
+            if (nir_def_is_const(r[c_start].bound) &&
+                nir_instr_as_load_const(nir_def_instr(r[c_start].bound))
+                      ->value[0]
+                      .u32 < span_bytes) {
                c_start = c_end;
                continue;
             }
@@ -3787,10 +3837,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                .span_bytes = span_bytes,
                .grp_constant = grp_constant,
                .is_uniform = use_uniform_relaxed,
+               .has_multi_comp = has_multi_comp,
                .nr_reads = nr,
             };
             for (unsigned k = 0; k < nr; k++) {
                c.loads[k] = r[c_start + k].load;
+               c.nr_comps[k] = r[c_start + k].load->num_components;
                c.deltas[k] = r[c_start + k].offset.constant - min_unsat;
                c.unsat_deltas[k] = r[c_start + k].unsat_const - min_unsat;
                c.sat_ks[k] =
@@ -3859,7 +3911,15 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                nir, ranges, nir_scalar_resolved(x, 0), c->span_bytes - 1, 12);
          }
 
-         if (can_guard_page) {
+         /* Divergent multi-component clusters prefer the 2-arm coarse range
+          * guard over the branchless guard-page path so the fast arm drops all
+          * per-component bounds_agx and bcsel checks without needing a static
+          * no-wrap proof. Keep branchless guard-page for uniform multi-comp
+          * clusters so they hoist cleanly into the preamble. */
+         const bool use_guard_page =
+            can_guard_page && (!c->has_multi_comp || c->is_uniform);
+
+         if (use_guard_page) {
             /* Branchless guard-page path (!soft_fault):
              * - rem >= 4 iff x + 4 <= bound (word 0 is strictly in-bounds and
              *   all bytes in [x, x + span_bytes) land in the mapped BO or its
@@ -3868,11 +3928,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
              * - rem < 4 (including null descriptor bound == 0): redirects base
              *   to AGX_ZERO_PAGE_ADDRESS and offset to 0, so every vector load
              *   reads zero from [AGX_ZERO_PAGE_ADDRESS, +4096) < 64 KiB.
-             * - Word 0 (delta == 0) needs zero bounds_agx: in-bounds when
+             * - Word 0 (need == 4) needs zero bounds_agx: in-bounds when
              *   rem >= 4 and already loaded as 0 from zero page when rem < 4.
-             * - Words with delta > 0 apply one branchless bounds_agx against
-             *   rem, preserving exact VK_EXT_robustness2 per-component zeroing
-             *   with zero branches, zero phis, and zero duplicate loads. */
+             * - All words with need > 4 apply one branchless bounds_agx
+             *   against rem, preserving exact VK_EXT_robustness2 per-component
+             *   and per-element zeroing with zero branches, zero phis, and
+             *   zero duplicate loads. */
             nir_def *rem = nir_usub_sat(&b, bound, x);
             nir_def *any_valid = nir_uge_imm(&b, rem, 4);
             m5_clear_checked_nowrap(x, 4);
@@ -3886,13 +3947,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
 
             for (unsigned k = 0; k < c->nr_reads;) {
                const uint32_t base_delta = c->deltas[k];
+               const unsigned first_comps = c->nr_comps[k];
                unsigned cnt = 1;
-               while (k + cnt < c->nr_reads &&
-                      c->deltas[k + cnt] - base_delta <= 12 &&
-                      ((c->deltas[k + cnt] - base_delta) & 3) == 0)
-                  cnt++;
-               const unsigned load_comps =
-                  (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               unsigned load_comps = first_comps;
+               if (first_comps == 1) {
+                  while (k + cnt < c->nr_reads &&
+                         c->nr_comps[k + cnt] == 1 &&
+                         c->deltas[k + cnt] - base_delta <= 12 &&
+                         ((c->deltas[k + cnt] - base_delta) & 3) == 0)
+                     cnt++;
+                  load_comps =
+                     (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               }
 
                nir_intrinsic_instr *low = c->loads[k];
                enum gl_access_qualifier access =
@@ -3914,14 +3980,31 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                   &b, c->grp_constant, load_comps, 32, addr,
                   nir_intrinsic_align_mul(low), nir_intrinsic_align_offset(low),
                   access);
-               for (unsigned j = 0; j < cnt; j++) {
-                  const uint32_t d = c->deltas[k + j];
-                  const unsigned comp = (d - base_delta) / 4;
-                  nir_def *val =
-                     load_comps == 1 ? v : nir_channel(&b, v, comp);
-                  if (d != 0)
-                     val = bounds_check(&b, val, nir_imm_int(&b, d + 4), rem);
-                  nir_def_replace(&c->loads[k + j]->def, val);
+               if (first_comps > 1) {
+                  const bool per_element =
+                     (nir_intrinsic_access(low) & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
+                     (nir_intrinsic_access(low) & ACCESS_ROBUST_PER_COMPONENT) == 0;
+                  nir_def *comps[4];
+                  for (unsigned comp = 0; comp < first_comps; comp++) {
+                     nir_def *el = nir_channel(&b, v, comp);
+                     const uint32_t need =
+                        per_element ? (base_delta + first_comps * 4u)
+                                    : (base_delta + (comp + 1u) * 4u);
+                     if (need > 4u)
+                        el = bounds_check(&b, el, nir_imm_int(&b, need), rem);
+                     comps[comp] = el;
+                  }
+                  nir_def_replace(&low->def, nir_vec(&b, comps, first_comps));
+               } else {
+                  for (unsigned j = 0; j < cnt; j++) {
+                     const uint32_t d = c->deltas[k + j];
+                     const unsigned comp = (d - base_delta) / 4;
+                     nir_def *val =
+                        load_comps == 1 ? v : nir_channel(&b, v, comp);
+                     if (d != 0)
+                        val = bounds_check(&b, val, nir_imm_int(&b, d + 4), rem);
+                     nir_def_replace(&c->loads[k + j]->def, val);
+                  }
                }
                k += cnt;
             }
@@ -3938,13 +4021,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
             nir_def *base_plus_x = nir_iadd(&b, base, nir_u2u64(&b, x));
             for (unsigned k = 0; k < c->nr_reads;) {
                const uint32_t base_delta = c->deltas[k];
+               const unsigned first_comps = c->nr_comps[k];
                unsigned cnt = 1;
-               while (k + cnt < c->nr_reads &&
-                      c->deltas[k + cnt] - base_delta <= 12 &&
-                      ((c->deltas[k + cnt] - base_delta) & 3) == 0)
-                  cnt++;
-               const unsigned load_comps =
-                  (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               unsigned load_comps = first_comps;
+               if (first_comps == 1) {
+                  while (k + cnt < c->nr_reads &&
+                         c->nr_comps[k + cnt] == 1 &&
+                         c->deltas[k + cnt] - base_delta <= 12 &&
+                         ((c->deltas[k + cnt] - base_delta) & 3) == 0)
+                     cnt++;
+                  load_comps =
+                     (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               }
 
                nir_intrinsic_instr *low = c->loads[k];
                enum gl_access_qualifier access =
@@ -3963,10 +4051,14 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                   &b, c->grp_constant, load_comps, 32, addr,
                   nir_intrinsic_align_mul(low), nir_intrinsic_align_offset(low),
                   access);
-               for (unsigned j = 0; j < cnt; j++) {
-                  const unsigned comp = (c->deltas[k + j] - base_delta) / 4;
-                  fast_vals[k + j] =
-                     load_comps == 1 ? v : nir_channel(&b, v, comp);
+               if (first_comps > 1) {
+                  fast_vals[k] = v;
+               } else {
+                  for (unsigned j = 0; j < cnt; j++) {
+                     const unsigned comp = (c->deltas[k + j] - base_delta) / 4;
+                     fast_vals[k + j] =
+                        load_comps == 1 ? v : nir_channel(&b, v, comp);
+                  }
                }
                k += cnt;
             }
@@ -3984,12 +4076,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                slow_vals[k] =
                   c->grp_constant
                      ? nir_load_global_constant_bounded(
-                          &b, 1, 32, base, k_off, bound,
+                          &b, c->nr_comps[k], 32, base, k_off, bound,
                           .align_mul = nir_intrinsic_align_mul(orig),
                           .align_offset = nir_intrinsic_align_offset(orig),
                           .access = nir_intrinsic_access(orig))
                      : nir_load_global_bounded(
-                          &b, 1, 32, base, k_off, bound,
+                          &b, c->nr_comps[k], 32, base, k_off, bound,
                           .align_mul = nir_intrinsic_align_mul(orig),
                           .align_offset = nir_intrinsic_align_offset(orig),
                           .access = nir_intrinsic_access(orig));
@@ -5064,11 +5156,21 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
          util_dynarray_clear(&reads);
          util_dynarray_clear(&planned);
          util_dynarray_clear(&replacements);
+         unsigned block_multi_comp_dyn = 0;
 
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->num_components > 1 && in->num_components <= 4 &&
+                in->def.bit_size == 32 &&
+                (in->intrinsic == nir_intrinsic_load_global_bounded ||
+                 in->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
+                g16_load_is_mergeable(in) && nir_intrinsic_align(in) >= 4 &&
+                !nir_src_is_const(in->src[1])) {
+               block_multi_comp_dyn++;
+               continue;
+            }
             if (in->num_components != 1 || !g16_load_is_mergeable(in))
                continue;
             const unsigned bit_size = in->def.bit_size;
@@ -5114,6 +5216,11 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                util_dynarray_append(&reads, r);
             }
          }
+
+         if (block_multi_comp_dyn >= 2 ||
+             (block_multi_comp_dyn >= 1 &&
+              util_dynarray_num_elements(&reads, struct g16_word_read) >= 1))
+            has_unmerged_dynamic_cluster = true;
 
          unsigned n = util_dynarray_num_elements(&reads, struct g16_word_read);
          if (n < 2)
