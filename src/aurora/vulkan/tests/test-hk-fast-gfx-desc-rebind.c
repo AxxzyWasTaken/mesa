@@ -3395,6 +3395,143 @@ test_can_retain_desc_root_fastpath(void)
    printf("PASS test_can_retain_desc_root_fastpath\n");
 }
 
+static void
+test_fast_single_set_dynbuf_bind(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   /* Give set 0 a single dynamic UBO so single-set dynamic-offset rebinds
+    * hit hk_bind_gfx_dynbuf_only_fast(). */
+   f.dsl0.vk.dynamic_descriptor_count = 1;
+   f.pl.dynamic_descriptor_offset[0] = 0;
+   f.pl.dynamic_descriptor_offset[1] = 1;
+   f.set0_a->dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x71000000),
+      .size = 256,
+   };
+
+   VkDescriptorSet s0a = hk_descriptor_set_to_handle(f.set0_a);
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
+   uint32_t dyn_off = 0;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x71000000));
+   CHECK((desc->dynbuf_valid_mask & BITFIELD_BIT(0)) != 0);
+   CHECK(desc->dynamic_buffer_end == 1);
+
+   hk_root_mark_clean(desc);
+   gfx->shaders_dirty = 0;
+   fast->valid = true;
+   fast->can_retain_desc_root = true;
+   fast->fs_api = f.fs_api;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+   cmd->current_cs.gfx = &f.cs;
+
+   /* 1. Positive: steady-state single-set dynamic-offset change hits fast path,
+    *    updates base_addr and dynbuf dirty mask without bumping
+    *    non_dynbuf_generation. */
+   const uint64_t binds0 = cmd->state.upload_stats.descriptor_binds;
+   const uint64_t noops0 = cmd->state.upload_stats.descriptor_noops;
+   const uint64_t gen0 = desc->generation;
+   const uint64_t np_gen0 = desc->non_push_generation;
+   const uint64_t nd_gen0 = desc->non_dynbuf_generation;
+   dyn_off = 256;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x71000100));
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(0));
+   CHECK(desc->generation == gen0 + 1);
+   CHECK(desc->non_push_generation == np_gen0 + 1);
+   CHECK(desc->non_dynbuf_generation == nd_gen0);
+   CHECK(cmd->state.upload_stats.descriptor_binds == binds0 + 1);
+   CHECK(cmd->state.upload_stats.descriptor_noops == noops0);
+
+   /* 2. Positive no-op: identical dynamic offset counts descriptor_noops and
+    *    leaves generations and dirty mask untouched. */
+   hk_root_mark_clean(desc);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK(desc->root_change.dirty_mask == 0);
+   CHECK(desc->generation == gen0 + 1);
+   CHECK(desc->non_push_generation == np_gen0 + 1);
+   CHECK(cmd->state.upload_stats.descriptor_binds == binds0 + 2);
+   CHECK(cmd->state.upload_stats.descriptor_noops == noops0 + 1);
+
+   /* 3. Negative: set update_seq change falls back to slow path, refreshes
+    *    set_update_seq, and advances non_dynbuf_generation. */
+   f.set0_a->update_seq++;
+   dyn_off = 512;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x71000200));
+   CHECK(desc->set_update_seq[0] == f.set0_a->update_seq);
+   CHECK(desc->non_dynbuf_generation == nd_gen0 + 1);
+
+   /* 4. Negative: set->has_alias_fd falls back to slow path and notes alias_fd. */
+   hk_root_mark_clean(desc);
+   __atomic_store_n(&f.set0_a->has_alias_fd, true, __ATOMIC_RELAXED);
+   cmd->state.touches_alias_fd = false;
+   dyn_off = 768;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK(cmd->state.touches_alias_fd);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x71000300));
+   __atomic_store_n(&f.set0_a->has_alias_fd, false, __ATOMIC_RELAXED);
+
+   /* 5. Negative: m5_ordered_needs_att_split without layout_proof falls back
+    *    to slow path and runs hk_m5_pass_merge_note_sets_bind(). */
+   f.cs.m5_ordered_needs_att_split = true;
+   f.cs.m5_layout_proof = false;
+   f.cs.m5_ordered_att_bloom = UINT64_MAX;
+   cmd->state.m5_ordered_split = false;
+   dyn_off = 1024;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK(cmd->state.m5_ordered_split);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x71000400));
+   f.cs.m5_ordered_needs_att_split = false;
+
+   /* 6. Negative: any_variant_combined_sampler flipping true falls back to
+    *    slow path (marks HK_ROOT_DIRTY_OTHER and advances non_dynbuf_gen). */
+   hk_root_mark_clean(desc);
+   f.set1_a->update_seq++;
+   const uint64_t nd_before = desc->non_dynbuf_generation;
+   p_atomic_set(&f.vs_api->any_variant_combined_sampler, true);
+   dyn_off = 1280;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 1,
+                            &dyn_off);
+   CHECK((desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
+   CHECK(desc->non_dynbuf_generation == nd_before + 1);
+   p_atomic_set(&f.vs_api->any_variant_combined_sampler, false);
+
+   fixture_fini(&f);
+   printf("PASS test_fast_single_set_dynbuf_bind\n");
+}
+
 int
 main(void)
 {
@@ -3419,5 +3556,6 @@ main(void)
    test_bypass_dynbuf_sync_and_2slot_fail_mask();
    test_fs_bypass_ioto_template_and_fresh_ppp();
    test_can_retain_desc_root_fastpath();
+   test_fast_single_set_dynbuf_bind();
    return 0;
 }

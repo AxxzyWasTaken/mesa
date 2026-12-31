@@ -35979,9 +35979,9 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    };
 }
 
-void
-hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
-                          struct hk_addr_range addr_range)
+static ALWAYS_INLINE void
+hk_cmd_bind_vertex_buffer_inline(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
+                                 struct hk_addr_range addr_range)
 {
    static_assert(AGX_MAX_VBUFS <= 32, "bound_vb_mask is a 32-bit mask");
    assert(vb_idx < ARRAY_SIZE(cmd->state.gfx.vb));
@@ -36002,6 +36002,77 @@ hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
    cmd->state.gfx.vertex_buffer_generation++;
 }
 
+void
+hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
+                          struct hk_addr_range addr_range)
+{
+   hk_cmd_bind_vertex_buffer_inline(cmd, vb_idx, addr_range);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                      VkDeviceSize offset, VkIndexType indexType)
+{
+   hk_CmdBindIndexBuffer2KHR(commandBuffer, buffer, offset, VK_WHOLE_SIZE,
+                             indexType);
+}
+
+static ATTRIBUTE_NOINLINE void
+hk_cmd_bind_vertex_buffers_slow(struct hk_cmd_buffer *cmd,
+                                uint32_t firstBinding, uint32_t bindingCount,
+                                const VkBuffer *pBuffers,
+                                const VkDeviceSize *pOffsets)
+{
+   hk_fs2cs_before_state_change(cmd);
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
+      hk_cmd_note_alias_fd_buffer(cmd, buffer);
+      hk_buffer_note_qcopy_gpu_bound(dev, buffer);
+      const struct hk_addr_range addr_range =
+         hk_buffer_addr_range(buffer, pOffsets[i], VK_WHOLE_SIZE, true);
+      hk_cmd_bind_vertex_buffer_inline(cmd, firstBinding + i, addr_range);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                        uint32_t bindingCount, const VkBuffer *pBuffers,
+                        const VkDeviceSize *pOffsets)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   if (likely(bindingCount == 1 && cmd->used_gfx &&
+              !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear)) {
+      VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[0]);
+      if (likely(buffer != NULL && !buffer->alias_fd &&
+                 !buffer->qcopy_dst_mem && !buffer->va)) {
+         assert(firstBinding < ARRAY_SIZE(cmd->state.gfx.vb));
+         const VkDeviceSize offset = pOffsets[0];
+         const struct hk_addr_range addr_range = {
+            .addr = vk_buffer_address(&buffer->vk, offset),
+            .range = vk_buffer_range(&buffer->vk, offset, VK_WHOLE_SIZE),
+         };
+         struct hk_graphics_state *gfx = &cmd->state.gfx;
+         if (gfx->vb[firstBinding].addr != addr_range.addr ||
+             gfx->vb[firstBinding].range != addr_range.range) {
+            gfx->vb[firstBinding] = addr_range;
+            if (likely(addr_range.range))
+               gfx->bound_vb_mask |= BITFIELD_BIT(firstBinding);
+            else
+               gfx->bound_vb_mask &= ~BITFIELD_BIT(firstBinding);
+            gfx->dirty |= HK_DIRTY_VB;
+            gfx->vertex_buffer_generation++;
+         }
+         return;
+      }
+   }
+
+   hk_cmd_bind_vertex_buffers_slow(cmd, firstBinding, bindingCount, pBuffers,
+                                   pOffsets);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                          uint32_t bindingCount, const VkBuffer *pBuffers,
@@ -36017,17 +36088,18 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                                         pStrides);
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(hk_buffer, buffer, pBuffers[i]);
       hk_cmd_note_alias_fd_buffer(cmd, buffer);
-      hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
+      hk_buffer_note_qcopy_gpu_bound(dev, buffer);
       uint32_t idx = firstBinding + i;
 
       uint64_t size = pSizes ? pSizes[i] : VK_WHOLE_SIZE;
       const struct hk_addr_range addr_range =
          hk_buffer_addr_range(buffer, pOffsets[i], size, true);
 
-      hk_cmd_bind_vertex_buffer(cmd, idx, addr_range);
+      hk_cmd_bind_vertex_buffer_inline(cmd, idx, addr_range);
    }
 }
 
@@ -37913,7 +37985,7 @@ hk_agx3_fast_direct_draw_bypass_fs(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return HK_AGX3_BYPASS_DONE;
 }
 
-static ALWAYS_INLINE enum hk_agx3_bypass_result
+static ATTRIBUTE_NOINLINE __attribute__((hot)) enum hk_agx3_bypass_result
 hk_agx3_fast_direct_draw_push_inline_imm(struct hk_cmd_buffer *cmd,
                                          struct hk_cs *cs,
                                          struct hk_agx3_direct_draw_fast *fast,
@@ -38196,6 +38268,364 @@ hk_agx3_fast_direct_draw_push_only(struct hk_cmd_buffer *cmd,
    fast->last_vs_program = ioto_va;
 
    hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
+   hk_root_mark_bypass_launched(desc);
+   return HK_AGX3_BYPASS_DONE;
+}
+
+/* Lean bypass helper for vertex-buffer + optional dynamic-buffer updates
+ * (the DX11 dynoff_vb / vb-only hot path). Avoids the full generic bypass
+ * frame (AGX_MAX_VBUFS/64-range stack arrays, push/indexed/FS logic) while
+ * preserving exact decline-before-mutation semantics. */
+static ATTRIBUTE_NOINLINE __attribute__((hot)) enum hk_agx3_bypass_result
+hk_agx3_fast_direct_draw_vb_dynbuf(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                   struct hk_agx3_direct_draw_fast *fast,
+                                   bool vb_dirty, uint8_t **out_p)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   const uint8_t dirty_mask = desc->root_change.dirty_mask;
+
+   uint64_t new_vb_base[8];
+   uint32_t new_vb_clamp[8];
+   const unsigned vb_slot_count = fast->vb_slot_count;
+   assert(vb_slot_count > 0 && vb_slot_count <= ARRAY_SIZE(new_vb_base));
+   if (unlikely(vb_slot_count == 0 || vb_slot_count > ARRAY_SIZE(new_vb_base)))
+      return HK_AGX3_BYPASS_UNSUPPORTED;
+   bool vb_base_changed = false;
+   bool vb_clamp_changed = false;
+   if (likely(vb_dirty)) {
+      for (unsigned s = 0; s < vb_slot_count; ++s) {
+         const struct hk_agx3_vb_slot *vs = &fast->vb_slots[s];
+         uint64_t base;
+         uint32_t clamp;
+         if (likely(vs->valid)) {
+            const struct hk_addr_range vb = gfx->vb[vs->binding];
+            const uint32_t size_B = (uint32_t)vb.range;
+            if (likely(size_B >= vs->subtracted_B)) {
+               base = vb.addr + vs->offset;
+               if (likely(vs->stride_shift >= 0))
+                  clamp = (size_B - vs->subtracted_B) >> vs->stride_shift;
+               else if (vs->stride)
+                  clamp = (size_B - vs->subtracted_B) / vs->stride;
+               else
+                  clamp = UINT32_MAX;
+            } else {
+               base = AGX_ZERO_PAGE_ADDRESS;
+               clamp = 0;
+            }
+         } else {
+            base = AGX_ZERO_PAGE_ADDRESS;
+            clamp = 0;
+         }
+         vb_base_changed |= desc->root.draw.attrib_base[s] != base;
+         vb_clamp_changed |= desc->root.draw.attrib_clamps[s] != clamp;
+         new_vb_base[s] = base;
+         new_vb_clamp[s] = clamp;
+      }
+   }
+
+   const bool bypass_unlaunched = !desc->root_change.bypass_launched;
+   const bool need_dynbuf =
+      bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) != 0;
+   const bool need_vb_base =
+      vb_base_changed ||
+      (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_BASE) != 0);
+   const bool need_vb_clamp =
+      vb_clamp_changed ||
+      (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_CLAMP) != 0);
+   const bool need_bypass = need_dynbuf || need_vb_base || need_vb_clamp;
+
+   if (unlikely(!need_bypass)) {
+      if (likely(vb_dirty)) {
+         gfx->dirty &= ~HK_DIRTY_VB;
+         gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+         fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+      }
+      return HK_AGX3_BYPASS_DONE;
+   }
+
+   if (unlikely((need_dynbuf && !fast->dynbuf_bypass_ready) ||
+                (need_vb_base && !fast->vb_base_bypass_ready) ||
+                (need_vb_clamp && !fast->vb_clamp_bypass_ready)))
+      return HK_AGX3_BYPASS_UNSUPPORTED;
+
+   const bool patch_dynbuf = need_dynbuf && fast->dynbuf_range_count != 0;
+   const bool patch_vb_base = need_vb_base && fast->vb_has_base_source;
+   const bool patch_vb_clamp = need_vb_clamp && fast->vb_has_clamp_source;
+
+   uint64_t dynbuf_addrs[4];
+   bool dynbuf_changed = false;
+   if (patch_dynbuf) {
+      const unsigned range_count = fast->dynbuf_range_count;
+      for (unsigned d = 0; d < range_count; ++d) {
+         const struct hk_agx3_dynbuf_range_sync *dr = &fast->dynbuf_ranges[d];
+         struct hk_buffer_address buf;
+         memcpy(&buf, (const uint8_t *)&desc->root + dr->descriptor_B,
+                sizeof(buf));
+         const uint64_t span_B = (uint64_t)dr->size_halfs * 2u;
+         if (unlikely(!dr->size_halfs || !buf.base_addr ||
+                      (buf.base_addr & 3u) != 0 || (dr->offset & 3u) != 0 ||
+                      dr->offset > UINT64_MAX - span_B))
+            return HK_AGX3_BYPASS_UNSUPPORTED;
+         const uint64_t end_B = dr->offset + span_B;
+         if (unlikely(ALIGN_POT((uint64_t)buf.size, UINT64_C(4)) < end_B ||
+                      buf.base_addr > UINT64_MAX - end_B))
+            return HK_AGX3_BYPASS_UNSUPPORTED;
+         const uint64_t addr = buf.base_addr + dr->offset;
+         dynbuf_addrs[d] = addr;
+         if (addr != cached->loader_ranges[dr->range].address)
+            dynbuf_changed = true;
+      }
+   }
+
+   if (likely(dynbuf_changed || patch_vb_base || patch_vb_clamp)) {
+      struct hk_uploader *up = &cmd->uploader.main;
+      const bool need_main_upload = patch_vb_base || patch_vb_clamp;
+      uint32_t cur_off = 0;
+      uint32_t vb_base_off = 0;
+      uint32_t vb_clamp_off = 0;
+      uint64_t vb_base_va = 0;
+      uint64_t vb_clamp_va = 0;
+      if (need_main_upload) {
+         cur_off = align(up->offset, patch_vb_base ? 8 : 4);
+         if (unlikely(!up->map || cur_off > up->capacity))
+            return HK_AGX3_BYPASS_NO_SPACE;
+      }
+      if (patch_vb_base) {
+         const uint32_t vb_base_size = fast->vb_base_size_B;
+         vb_base_off = cur_off;
+         if (unlikely(vb_base_size > up->capacity - vb_base_off))
+            return HK_AGX3_BYPASS_NO_SPACE;
+         vb_base_va = up->base + vb_base_off;
+         cur_off = align(vb_base_off + vb_base_size, 4);
+         for (unsigned r = 0; r < fast->vb_base_reloc_count; ++r) {
+            const struct hk_agx3_push_ioto_reloc *rel =
+               &fast->vb_base_relocs[r];
+            if (rel->short_mask &&
+                !hk_ioto_patch_reloc_fits(rel->short_mask,
+                                          vb_base_va + rel->delta))
+               return HK_AGX3_BYPASS_UNSUPPORTED;
+         }
+      }
+      if (patch_vb_clamp) {
+         const uint32_t vb_clamp_size = fast->vb_clamp_size_B;
+         vb_clamp_off = cur_off;
+         if (unlikely(vb_clamp_off > up->capacity ||
+                      vb_clamp_size > up->capacity - vb_clamp_off))
+            return HK_AGX3_BYPASS_NO_SPACE;
+         vb_clamp_va = up->base + vb_clamp_off;
+         cur_off = align(vb_clamp_off + vb_clamp_size, 4);
+         for (unsigned r = 0; r < fast->vb_clamp_reloc_count; ++r) {
+            const struct hk_agx3_push_ioto_reloc *rel =
+               &fast->vb_clamp_relocs[r];
+            if (rel->short_mask &&
+                !hk_ioto_patch_reloc_fits(rel->short_mask,
+                                          vb_clamp_va + rel->delta))
+               return HK_AGX3_BYPASS_UNSUPPORTED;
+         }
+      }
+      if (patch_dynbuf) {
+         for (unsigned r = 0; r < fast->dynbuf_reloc_count; ++r) {
+            const struct hk_agx3_dynbuf_ioto_reloc *rel =
+               &fast->dynbuf_relocs[r];
+            if (rel->short_mask &&
+                !hk_ioto_patch_reloc_fits(
+                   rel->short_mask,
+                   dynbuf_addrs[rel->dynbuf_idx] + rel->delta))
+               return HK_AGX3_BYPASS_UNSUPPORTED;
+         }
+      }
+
+      struct hk_ioto_arena *arena = &cmd->ioto;
+      const uint32_t ioto_len = fast->ioto_length;
+      const uint32_t mask = HK_IOTO_PROGRAM_ALIGNMENT - 1;
+      if (unlikely(!arena->map || arena->cursor > arena->capacity ||
+                   arena->cursor > UINT32_MAX - mask)) {
+         if (unlikely(!hk_ioto_arena_try_grow(cmd, ioto_len) || !arena->map ||
+                      arena->cursor > arena->capacity ||
+                      arena->cursor > UINT32_MAX - mask))
+            return HK_AGX3_BYPASS_NO_SPACE;
+      }
+      uint32_t ioto_off = (arena->cursor + mask) & ~mask;
+      if (unlikely(ioto_off > arena->capacity ||
+                   ioto_len > arena->capacity - ioto_off)) {
+         if (unlikely(!hk_ioto_arena_try_grow(cmd, ioto_len) || !arena->map ||
+                      arena->cursor > arena->capacity ||
+                      arena->cursor > UINT32_MAX - mask))
+            return HK_AGX3_BYPASS_NO_SPACE;
+         ioto_off = (arena->cursor + mask) & ~mask;
+         if (unlikely(ioto_off > arena->capacity ||
+                      ioto_len > arena->capacity - ioto_off))
+            return HK_AGX3_BYPASS_NO_SPACE;
+      }
+      const uint64_t ioto_va = arena->base + ioto_off;
+      if (unlikely(!ioto_va || ioto_va >= (UINT64_C(1) << 48) ||
+                   (ioto_va & UINT64_C(0x3f)) != 0))
+         return HK_AGX3_BYPASS_UNSUPPORTED;
+
+      if (need_main_upload)
+         up->offset = cur_off;
+      bool vb_base_committed = false;
+      bool vb_clamp_committed = false;
+      if (patch_vb_base) {
+         const uint32_t vb_base_size = fast->vb_base_size_B;
+         uint8_t *dst = up->map + vb_base_off;
+         if (vb_base_changed) {
+            const uint32_t n =
+               MIN2(vb_base_size,
+                    vb_slot_count * (uint32_t)sizeof(uint64_t));
+            if (likely(n == vb_slot_count * (uint32_t)sizeof(uint64_t) &&
+                       n == vb_base_size)) {
+               if (vb_slot_count == 1) {
+                  memcpy(dst, &new_vb_base[0], sizeof(uint64_t));
+                  desc->root.draw.attrib_base[0] = new_vb_base[0];
+               } else if (vb_slot_count == 2) {
+                  memcpy(dst, new_vb_base, 2 * sizeof(uint64_t));
+                  memcpy(desc->root.draw.attrib_base, new_vb_base,
+                         2 * sizeof(uint64_t));
+               } else {
+                  for (unsigned s = 0; s < vb_slot_count; ++s) {
+                     memcpy(dst + s * sizeof(uint64_t), &new_vb_base[s],
+                            sizeof(uint64_t));
+                     desc->root.draw.attrib_base[s] = new_vb_base[s];
+                  }
+               }
+               vb_base_committed = true;
+            } else {
+               memcpy(dst, new_vb_base, n);
+               if (unlikely(n < vb_base_size))
+                  memcpy(dst + n,
+                         (const uint8_t *)desc->root.draw.attrib_base + n,
+                         vb_base_size - n);
+            }
+         } else {
+            memcpy(dst, desc->root.draw.attrib_base, vb_base_size);
+         }
+      }
+      if (patch_vb_clamp) {
+         const uint32_t vb_clamp_size = fast->vb_clamp_size_B;
+         uint8_t *dst = up->map + vb_clamp_off;
+         if (vb_clamp_changed) {
+            const uint32_t n =
+               MIN2(vb_clamp_size,
+                    vb_slot_count * (uint32_t)sizeof(uint32_t));
+            if (likely(n == vb_slot_count * (uint32_t)sizeof(uint32_t) &&
+                       n == vb_clamp_size)) {
+               if (vb_slot_count == 1) {
+                  memcpy(dst, &new_vb_clamp[0], sizeof(uint32_t));
+                  desc->root.draw.attrib_clamps[0] = new_vb_clamp[0];
+               } else if (vb_slot_count == 2) {
+                  memcpy(dst, new_vb_clamp, 2 * sizeof(uint32_t));
+                  memcpy(desc->root.draw.attrib_clamps, new_vb_clamp,
+                         2 * sizeof(uint32_t));
+               } else {
+                  for (unsigned s = 0; s < vb_slot_count; ++s) {
+                     memcpy(dst + s * sizeof(uint32_t), &new_vb_clamp[s],
+                            sizeof(uint32_t));
+                     desc->root.draw.attrib_clamps[s] = new_vb_clamp[s];
+                  }
+               }
+               vb_clamp_committed = true;
+            } else {
+               memcpy(dst, new_vb_clamp, n);
+               if (unlikely(n < vb_clamp_size))
+                  memcpy(dst + n,
+                         (const uint8_t *)desc->root.draw.attrib_clamps + n,
+                         vb_clamp_size - n);
+            }
+         } else {
+            memcpy(dst, desc->root.draw.attrib_clamps, vb_clamp_size);
+         }
+      }
+
+      uint8_t *ioto_cpu = arena->map + ioto_off;
+      arena->cursor = ioto_off + ioto_len;
+      arena->programs++;
+      arena->program_bytes += ioto_len;
+      if (unlikely(!fast->cached_cmd_mem))
+         agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
+
+      const bool sync_template = fast->vs_sync_template;
+      if (!sync_template)
+         hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+      uint8_t *const patch_dst = sync_template ? fast->ioto_bytes : ioto_cpu;
+
+      if (patch_vb_base) {
+         for (unsigned r = 0; r < fast->vb_base_reloc_count; ++r) {
+            const struct hk_agx3_push_ioto_reloc *rel =
+               &fast->vb_base_relocs[r];
+            hk_ioto_patch_reloc_apply(patch_dst, rel->offset, rel->short_mask,
+                                      rel->dest[0], rel->dest[1],
+                                      vb_base_va + rel->delta);
+         }
+         cached->loader_ranges[fast->vb_base_range].address = vb_base_va;
+      }
+      if (patch_vb_clamp) {
+         for (unsigned r = 0; r < fast->vb_clamp_reloc_count; ++r) {
+            const struct hk_agx3_push_ioto_reloc *rel =
+               &fast->vb_clamp_relocs[r];
+            hk_ioto_patch_reloc_apply(patch_dst, rel->offset, rel->short_mask,
+                                      rel->dest[0], rel->dest[1],
+                                      vb_clamp_va + rel->delta);
+         }
+         cached->loader_ranges[fast->vb_clamp_range].address = vb_clamp_va;
+      }
+      if (patch_dynbuf) {
+         for (unsigned r = 0; r < fast->dynbuf_reloc_count; ++r) {
+            const struct hk_agx3_dynbuf_ioto_reloc *rel =
+               &fast->dynbuf_relocs[r];
+            hk_ioto_patch_reloc_apply(
+               patch_dst, rel->offset, rel->short_mask, rel->dest[0],
+               rel->dest[1], dynbuf_addrs[rel->dynbuf_idx] + rel->delta);
+         }
+         for (unsigned d = 0; d < fast->dynbuf_range_count; ++d) {
+            cached->loader_ranges[fast->dynbuf_ranges[d].range].address =
+               dynbuf_addrs[d];
+         }
+      }
+      if (sync_template)
+         hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+
+      cached->loader = fast->loader;
+      fast->arm_loader = fast->loader;
+      cached->inline_push_loader = NULL;
+      cached->loader_program = ioto_va;
+      cached->mru_digest_program = 0;
+      cached->loader_range_count = fast->loader_range_count;
+      cached->inline_push_count = 0;
+      cached->inline_has_draw_params = false;
+      fast->last_vs_program = ioto_va;
+
+      hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
+
+      if (likely(vb_dirty)) {
+         if (unlikely(vb_base_changed && !vb_base_committed))
+            memcpy(desc->root.draw.attrib_base, new_vb_base,
+                   vb_slot_count * sizeof(uint64_t));
+         if (unlikely(vb_clamp_changed && !vb_clamp_committed))
+            memcpy(desc->root.draw.attrib_clamps, new_vb_clamp,
+                   vb_slot_count * sizeof(uint32_t));
+         if (vb_base_changed || vb_clamp_changed)
+            hk_root_mark_vb_dirty(desc, vb_base_changed, vb_clamp_changed);
+         gfx->dirty &= ~HK_DIRTY_VB;
+         gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+         fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+      }
+   } else if (likely(vb_dirty)) {
+      if (vb_base_changed)
+         memcpy(desc->root.draw.attrib_base, new_vb_base,
+                vb_slot_count * sizeof(uint64_t));
+      if (vb_clamp_changed)
+         memcpy(desc->root.draw.attrib_clamps, new_vb_clamp,
+                vb_slot_count * sizeof(uint32_t));
+      if (vb_base_changed || vb_clamp_changed)
+         hk_root_mark_vb_dirty(desc, vb_base_changed, vb_clamp_changed);
+      gfx->dirty &= ~HK_DIRTY_VB;
+      gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+      fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
+   }
+
    hk_root_mark_bypass_launched(desc);
    return HK_AGX3_BYPASS_DONE;
 }
@@ -39553,18 +39983,16 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                 ((gfx->dirty & ~HK_DIRTY_VB) | gfx->shaders_dirty |
                  gfx->linked_dirty) != 0 ||
                 (fast->linked_fs && fast->linked_fs->host_unif.n_out) ||
-                (dev->g17p_storage_decomp.enabled &&
-                 gfx->shaders_use_storage_images &&
+                (gfx->shaders_use_storage_images &&
                  (cmd->state.m5_g17p_storage_merged ||
-                  cmd->g17p_storage.dormant_untracked ||
-                  hk_g17p_storage_cmd_has_pending_dirty(cmd))) ||
+                  (dev->g17p_storage_decomp.enabled &&
+                   (cmd->g17p_storage.dormant_untracked ||
+                    hk_g17p_storage_cmd_has_pending_dirty(cmd))))) ||
                 cmd->in_meta || cmd->state.conditional.active ||
                 gfx->occlusion.pending_pool != NULL ||
                 gfx->occlusion.mode != AGX_VISIBILITY_MODE_NONE ||
                 gfx->xfb_enabled || desc->root.draw.pipeline_stats_flags != 0 ||
                 gfx->prims_generated_query[0] != 0 ||
-                (cmd->state.m5_g17p_storage_merged &&
-                 gfx->shaders_use_storage_images) ||
                 (cs->m5_ordered &&
                  (!fast->m5_ordered || cmd->state.m5_ordered_split ||
                   gfx->shaders_write_memory)) ||
@@ -39633,7 +40061,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
       return false;
 
    if (any_bypass) {
-      if (!vb_dirty && !patch_draw_params && !fast->vs_template_pending &&
+      if (!patch_draw_params && !fast->vs_template_pending &&
           !fast->vs_template_stale &&
           !(fast->bypass_fail_streak | fast->bypass_fail_streak2) &&
           hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
@@ -39643,7 +40071,8 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                                       fast->vs_dynbuf_reads,
                                       fast->vs_push_read_dwords, desc)) &&
           gfx->g17p_ioto[0].loader_linked == fast->linked_vs) {
-         if (dirty_mask == HK_ROOT_DIRTY_PUSH && fast->push_bypass_ready) {
+         if (!vb_dirty && dirty_mask == HK_ROOT_DIRTY_PUSH &&
+             fast->push_bypass_ready) {
             if (fast->push_inline_imm && !fast->draw_params_inline_imm) {
                if (likely(hk_agx3_fast_direct_draw_push_inline_imm(
                              cmd, cs, fast, &out) == HK_AGX3_BYPASS_DONE)) {
@@ -39670,7 +40099,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                }
                return false;
             }
-         } else if (dirty_mask == HK_ROOT_DIRTY_DYNBUF &&
+         } else if (!vb_dirty && dirty_mask == HK_ROOT_DIRTY_DYNBUF &&
                     fast->dynbuf_bypass_ready && !fast->push_inline_imm &&
                     fast->dynbuf_range_count > 0 &&
                     fast->dynbuf_range_count <= 4 &&
@@ -39685,6 +40114,37 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
                    cmd, cs, fast, res, HK_ROOT_DIRTY_DYNBUF,
                    fast->desc_rebind_ready, base_vertex, base_instance, false,
                    false, draw_bytes, &out)) {
+               *out_p = out;
+               return true;
+            }
+            return false;
+         } else if ((dirty_mask & ~(HK_ROOT_DIRTY_DYNBUF |
+                                    HK_ROOT_DIRTY_VB_BASE |
+                                    HK_ROOT_DIRTY_VB_CLAMP)) == 0 &&
+                    !fast->push_inline_imm && fast->vb_attribs_read &&
+                    !fast->vb_needs_unaligned_check &&
+                    fast->vb_slot_count > 0 && fast->vb_slot_count <= 8 &&
+                    fast->dynbuf_range_count <= 4 &&
+                    !(fast->fs_root_reads &
+                      (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)) &&
+                    (!fast->vs_has_general_root ||
+                     !(fast->vs_root_reads &
+                       (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT))) &&
+                    gfx->g17p_ioto[0].loader == fast->arm_loader) {
+            const enum hk_agx3_bypass_result res =
+               hk_agx3_fast_direct_draw_vb_dynbuf(cmd, cs, fast, vb_dirty,
+                                                  &out);
+            if (likely(res == HK_AGX3_BYPASS_DONE)) {
+               *out_p = out;
+               return true;
+            }
+            const uint8_t eff_vb_mask =
+               (dirty_mask & allowed_root_dirty) |
+               (vb_dirty ? BITFIELD_BIT(6) : 0);
+            if (hk_agx3_fast_direct_draw_bypass_fail(
+                   cmd, cs, fast, res, eff_vb_mask, fast->desc_rebind_ready,
+                   base_vertex, base_instance, vb_dirty, false, draw_bytes,
+                   &out)) {
                *out_p = out;
                return true;
             }
@@ -39754,19 +40214,26 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
 /* Shared by the single and the multi-draw emitters. Always inlined: a second
  * caller must not cost vkCmdDraw() a function call per draw. Counts until the
  * bound is above every number that it is compared with. */
+static ATTRIBUTE_NOINLINE void
+hk_agx3_fast_direct_draw_note_primitives_slow(struct hk_cmd_buffer *cmd,
+                                              struct hk_cs *cs,
+                                              uint32_t count0, uint32_t count1)
+{
+   struct agx_draw tmp = {.b = agx_3d(count0, count1, 1)};
+   const uint64_t bound = hk_draw_primitive_bound(cmd, &tmp);
+   cs->g17p_primitive_bound =
+      bound > UINT64_MAX - cs->g17p_primitive_bound
+         ? UINT64_MAX
+         : cs->g17p_primitive_bound + bound;
+}
+
 static ALWAYS_INLINE void
 hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
                                          struct hk_cs *cs, uint32_t count0,
                                          uint32_t count1)
 {
-   if (unlikely(cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES)) {
-      struct agx_draw tmp = {.b = agx_3d(count0, count1, 1)};
-      const uint64_t bound = hk_draw_primitive_bound(cmd, &tmp);
-      cs->g17p_primitive_bound =
-         bound > UINT64_MAX - cs->g17p_primitive_bound
-            ? UINT64_MAX
-            : cs->g17p_primitive_bound + bound;
-   }
+   if (unlikely(cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES))
+      hk_agx3_fast_direct_draw_note_primitives_slow(cmd, cs, count0, count1);
 }
 
 static bool
@@ -40313,10 +40780,27 @@ hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_note_pass_merge_buf_reads_fast(cmd, cs, indexed, draws);
    if (unlikely(cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
-   fast->arm_state = HK_AGX3_ARM_USED;
+   if (unlikely(fast->arm_state != HK_AGX3_ARM_USED))
+      fast->arm_state = HK_AGX3_ARM_USED;
    /* hk_agx3_arm_direct_draw_fast() refuses attachmentless passes, and an
     * attachment-bearing stream cannot become attachmentless mid-pass. */
    hk_upload_stat(cmd, draws, draws);
+}
+
+static ATTRIBUTE_NOINLINE uint8_t *
+hk_agx3_fast_direct_draw_record_fallback(
+   const struct hk_agx3_direct_draw_fast *fast, struct hk_cmd_buffer *cmd,
+   uint8_t *out, uint32_t vertexCount, uint32_t instanceCount,
+   uint32_t firstVertex)
+{
+   const struct agx_draw draw = {
+      .b = agx_3d(vertexCount, instanceCount, 1),
+      .start = firstVertex,
+   };
+   return (uint8_t *)agx_vdm_draw(
+      (uint32_t *)out,
+      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
+      draw, (enum agx_primitive)fast->topology, 0);
 }
 
 static ALWAYS_INLINE uint8_t *
@@ -40347,14 +40831,8 @@ hk_agx3_fast_direct_draw_record(const struct hk_agx3_direct_draw_fast *fast,
       return out + sizeof(w);
    }
 
-   const struct agx_draw draw = {
-      .b = agx_3d(vertexCount, instanceCount, 1),
-      .start = firstVertex,
-   };
-   return (uint8_t *)agx_vdm_draw(
-      (uint32_t *)out,
-      agx_vdm_index_list_record_chip(hk_cmd_buffer_device(cmd)->dev.chip),
-      draw, (enum agx_primitive)fast->topology, 0);
+   return hk_agx3_fast_direct_draw_record_fallback(fast, cmd, out, vertexCount,
+                                                   instanceCount, firstVertex);
 }
 
 /* The draw's index range must lie inside the cached index buffer. */
@@ -42581,12 +43059,11 @@ hk_try_defer_fs2cs(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                                            first_instance));
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
-           uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+static ATTRIBUTE_NOINLINE void
+hk_cmd_draw_slow(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
+                 uint32_t instanceCount, uint32_t firstVertex,
+                 uint32_t firstInstance)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-
    if (unlikely(cmd->state.fs2cs.pending || cmd->state.fs2cs.pending_clear)) {
       if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
                              firstVertex, 0, firstInstance))
@@ -42597,16 +43074,9 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                    hk_agx3_try_fast_direct_draw(cmd, vertexCount, instanceCount,
                                                 firstVertex, firstInstance)))
          return;
-   } else {
-      /* An armed fast-draw stream already holds >= 1 draw (stats.cmds > 0), so
-       * hk_try_defer_fs2cs() cannot match while fast direct draw succeeds. */
-      if (likely(!HK_TEST_INDIRECTS &&
-                 hk_agx3_try_fast_direct_draw(cmd, vertexCount, instanceCount,
-                                              firstVertex, firstInstance)))
-         return;
-      if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
-                             firstVertex, 0, firstInstance))
-         return;
+   } else if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
+                                 firstVertex, 0, firstInstance)) {
+      return;
    }
 
    struct agx_draw draw;
@@ -42629,6 +43099,24 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    }
 
    hk_draw(cmd, 0, draw);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+           uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* An armed fast-draw stream already holds >= 1 draw (stats.cmds > 0), so
+    * hk_try_defer_fs2cs() cannot match while fast direct draw succeeds. */
+   if (likely(!HK_TEST_INDIRECTS &&
+              !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear &&
+              hk_agx3_try_fast_direct_draw(cmd, vertexCount, instanceCount,
+                                           firstVertex, firstInstance)))
+      return;
+
+   hk_cmd_draw_slow(cmd, vertexCount, instanceCount, firstVertex,
+                    firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL
