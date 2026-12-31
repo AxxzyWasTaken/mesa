@@ -520,6 +520,12 @@ TEST(AGX3IntegerFusion, NegatedSubTapsUseLiveDominatingSources)
       }
       }
       nir_store_global(&b, out, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+      /* Direct imsubshl fusion requires a uniform shifted operand. NIR
+       * definitions default to divergent until divergence is analyzed. */
+      if (mode == 5) {
+         nir_divergence_analysis(b.shader);
+         ASSERT_FALSE(x->divergent);
+      }
       EXPECT_EQ(agx_nir_fuse_neg_imul_subs(b.shader), mode != 4);
       /* Check same-block definitions even in a build with validation off. */
       std::set<nir_def *> seen;
