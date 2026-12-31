@@ -43798,8 +43798,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        * agx_nir_opt_ubo_zero_page_clusters so single-block zero-page pointer
        * clusters are collapsed first without double-versioning. */
       bool coarse_dyn = false;
-      NIR_PASS(coarse_dyn, nir, agx_nir_opt_coarse_dynamic_bounds,
-               agx_encoding_is_agx3(key->dev.encoding));
+      const unsigned coarse_max_regs =
+         agx_register_file_halves(&key->dev) ? agx_register_file_halves(&key->dev)
+                                             : 192u;
+      NIR_PASS(coarse_dyn, nir, agx_nir_opt_coarse_dynamic_bounds_ex,
+               agx_encoding_is_agx3(key->dev.encoding), coarse_max_regs);
       if (coarse_dyn) {
          NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
          NIR_PASS(_, nir, nir_opt_copy_prop);
