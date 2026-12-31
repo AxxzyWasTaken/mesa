@@ -128,6 +128,22 @@ static_assert(offsetof(struct hk_storage_buffer_address, base) == 0,
 static_assert(offsetof(struct hk_storage_buffer_address, size64) == 16,
               "64-bit indexing loads size64 at offset 16");
 
+/* Backing BO chunks for VkDescriptorPool are allocated lazily on first
+ * vkAllocateDescriptorSets() and grow geometrically up to the pool's declared
+ * capacity so oversized mostly-empty pools do not eagerly pin memory upfront. */
+#define HK_DESC_POOL_INITIAL_CHUNK_SIZE (64u * 1024u)
+#define HK_DESC_POOL_MAX_CHUNK_SIZE     (4u * 1024u * 1024u)
+
+struct hk_descriptor_pool_chunk {
+   struct agx_bo *bo;
+   uint8_t *mapped_ptr;
+   struct util_vma_heap heap;
+   uint64_t linear_offset;
+   uint64_t dirty_offset;
+   uint64_t used_bytes;
+   bool used_since_reset;
+};
+
 struct hk_descriptor_pool {
    struct vk_object_base base;
 
@@ -136,6 +152,10 @@ struct hk_descriptor_pool {
     * on free/reset. They still own what hk_descriptor_set_release() frees. */
    struct list_head free_sets;
 
+   /* Chunk 0 lives inline so single-chunk pools avoid extra heap allocations
+    * and synthetic test pools can attach pool->bo directly. Additional chunks
+    * live behind pointers in extra_chunks so each chunk's intrusive
+    * util_vma_heap list_head keeps a stable address across growth/removal. */
    struct agx_bo *bo;
    uint8_t *mapped_ptr;
    struct util_vma_heap heap;
@@ -152,6 +172,22 @@ struct hk_descriptor_pool {
    bool linear;
    uint64_t linear_offset;
    uint64_t dirty_offset;
+
+   struct util_dynarray extra_chunks;
+   uint64_t chunk0_used_bytes;
+   bool chunk0_used_since_reset;
+
+   /* Logical byte capacity declared at hk_CreateDescriptorPool() (0 for
+    * synthetic test pools that attach pool->bo manually), total bytes
+    * allocated to live sets, total backing BO bytes across all chunks,
+    * geometric growth cursor, active linear chunk index (0 = inline chunk 0),
+    * and whether any set has been freed since pool creation/reset. */
+   uint64_t capacity;
+   uint64_t used_bytes;
+   uint64_t allocated_bytes;
+   uint64_t next_chunk_size;
+   uint32_t cur_chunk;
+   bool has_freed_sets;
 
    /* Only for linear pools, whose sets all end together: a reference on each
     * layout the sets use, instead of one for each set. The last ones added are

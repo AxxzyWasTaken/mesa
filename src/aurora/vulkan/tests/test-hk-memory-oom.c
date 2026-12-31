@@ -1651,7 +1651,9 @@ main(void)
    }
    close(import_info.fd);
 
-   /* Map-OOM in hk_CreateDescriptorPool must release its BO and host object. */
+   /* Descriptor pool creation is lazy (zero BOs pinned upfront); map-OOM on
+    * the first hk_AllocateDescriptorSets() must release the failed chunk BO
+    * and leave the pool clean without leaking host or BO allocations. */
    const VkDescriptorPoolSize pool_size = {
       .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
       .descriptorCount = 16,
@@ -1665,9 +1667,38 @@ main(void)
    VkDescriptorPool dpool = VK_NULL_HANDLE;
    passing = 16;
    assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &dp_info,
-                                  &allocator, &dpool) ==
-          VK_ERROR_OUT_OF_DEVICE_MEMORY);
-   assert(dpool == VK_NULL_HANDLE);
+                                  &allocator, &dpool) == VK_SUCCESS);
+   assert(dpool != VK_NULL_HANDLE);
+   assert(!pinned && hk_descriptor_pool_from_handle(dpool)->bo == NULL);
+
+   const VkDescriptorSetLayoutBinding dp_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_ALL,
+   };
+   const VkDescriptorSetLayoutCreateInfo dp_lci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &dp_binding,
+   };
+   VkDescriptorSetLayout dp_layout = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &dp_lci, NULL,
+                                       &dp_layout) == VK_SUCCESS);
+   VkDescriptorSet dp_set = VK_NULL_HANDLE;
+   const VkDescriptorSetAllocateInfo dp_alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dp_layout,
+   };
+   assert(hk_AllocateDescriptorSets(hk_device_to_handle(dev), &dp_alloc,
+                                    &dp_set) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(dp_set == VK_NULL_HANDLE);
+   assert(hk_descriptor_pool_from_handle(dpool)->bo == NULL);
+   vk_descriptor_set_layout_unref(
+      &dev->vk, &hk_descriptor_set_layout_from_handle(dp_layout)->vk);
+   hk_DestroyDescriptorPool(hk_device_to_handle(dev), dpool, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !host_live && !dev->dev.bo_cache.size);
 

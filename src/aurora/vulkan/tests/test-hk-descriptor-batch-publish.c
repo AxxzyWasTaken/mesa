@@ -5150,6 +5150,7 @@ test_cs_image_bloom_tracking(void)
 struct pool_zero_bo_mock {
    uint32_t next_handle;
    unsigned alloc_calls;
+   bool fail_alloc;
 };
 
 static struct pool_zero_bo_mock pool_zero_mock;
@@ -5160,6 +5161,8 @@ pool_zero_mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
 {
    (void)va;
    pool_zero_mock.alloc_calls++;
+   if (pool_zero_mock.fail_alloc)
+      return NULL;
    const uint32_t handle = ++pool_zero_mock.next_handle;
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, handle);
@@ -5287,13 +5290,12 @@ test_agx3_hal300_and_g18g_pool_and_set_zeroing(void)
              VK_SUCCESS);
       struct hk_descriptor_pool *free_pool =
          hk_descriptor_pool_from_handle(free_pool_h);
-      assert(free_pool->bo != NULL && free_pool->mapped_ptr != NULL);
-      assert(free_pool->bo->handle == cached_handle);
+      /* Lazy allocation: zero BOs claimed at pool creation time. */
+      assert(free_pool->bo == NULL && free_pool->mapped_ptr == NULL);
       assert(pool_zero_mock.alloc_calls == allocs_before);
-      for (size_t i = 0; i < free_pool->bo->size; ++i)
-         assert(free_pool->mapped_ptr[i] == (expect_zero ? 0 : 0xde));
 
-      /* 2. Freed set zeroing on non-linear (FREE_DESCRIPTOR_SET_BIT) pool. */
+      /* 2. First allocation claims the cached BO (with AGX_BO_ZERO_ON_REUSE on
+       *    AGX3), and freed-set re-allocation zeroes stale bytes on AGX3. */
       const VkDescriptorSetLayoutBinding b_img = {
          0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_ALL, NULL,
       };
@@ -5308,6 +5310,11 @@ test_agx3_hal300_and_g18g_pool_and_set_zeroing(void)
       };
       VkDescriptorSet ds = VK_NULL_HANDLE;
       assert(hk_AllocateDescriptorSets(dev, &ai_free, &ds) == VK_SUCCESS);
+      assert(free_pool->bo != NULL && free_pool->mapped_ptr != NULL);
+      assert(free_pool->bo->handle == cached_handle);
+      assert(pool_zero_mock.alloc_calls == allocs_before);
+      for (size_t i = 0; i < free_pool->bo->size; ++i)
+         assert(free_pool->mapped_ptr[i] == (expect_zero ? 0 : 0xde));
       struct hk_descriptor_set *s = hk_descriptor_set_from_handle(ds);
       const uint64_t addr0 = s->addr;
       const uint32_t sz0 = s->size;
@@ -5398,6 +5405,398 @@ test_agx3_hal300_and_g18g_pool_and_set_zeroing(void)
       hk_DestroyDescriptorPool(dev, uab_pool_h, NULL);
 
       vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+      agx_bo_cache_evict_all(d);
+      util_vma_heap_finish(&d->main_heap);
+      util_sparse_array_finish(&d->bo_map);
+      simple_mtx_destroy(&d->usc_vma_lock);
+      simple_mtx_destroy(&d->vma_lock);
+      simple_mtx_destroy(&d->bo_cache.lock);
+      simple_mtx_destroy(&d->bo_map_lock);
+      destroy_env(e);
+   }
+}
+
+static void
+test_lazy_chunked_descriptor_pool(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G13G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool expect_zero = agx_chip_agx3_path(chip);
+
+      struct test_env *e = create_env(chip, agx_chip_g17_m5(chip));
+      struct agx_device *d = &e->dev.dev;
+      memset(&pool_zero_mock, 0, sizeof(pool_zero_mock));
+      d->fd = -1;
+      d->guard_size = AIL_PAGESIZE;
+      d->ops.bo_alloc = pool_zero_mock_bo_alloc;
+      d->ops.bo_mmap = pool_zero_mock_bo_mmap;
+      d->ops.bo_munmap = pool_zero_mock_bo_munmap;
+      d->ops.bo_free = pool_zero_mock_bo_free;
+      d->ops.bo_madvise = pool_zero_mock_bo_madvise;
+      simple_mtx_init(&d->bo_map_lock, mtx_plain);
+      simple_mtx_init(&d->bo_cache.lock, mtx_plain);
+      simple_mtx_init(&d->vma_lock, mtx_plain);
+      simple_mtx_init(&d->usc_vma_lock, mtx_plain);
+      util_sparse_array_init(&d->bo_map, sizeof(struct agx_bo), 64);
+      list_inithead(&d->bo_cache.lru);
+      for (unsigned i = 0; i < ARRAY_SIZE(d->bo_cache.buckets); ++i)
+         list_inithead(&d->bo_cache.buckets[i]);
+      util_vma_heap_init(&d->main_heap, UINT64_C(0x10000000),
+                         UINT64_C(0x40000000));
+
+      VkDevice dev = hk_device_to_handle(&e->dev);
+
+      /* Layout whose set size is 8 KiB so crossing 64 KiB + 128 KiB chunks
+       * takes only a handful of sets. */
+      const VkDescriptorSetLayoutBinding b_big = {
+         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512, VK_SHADER_STAGE_ALL, NULL,
+      };
+      struct hk_descriptor_set_layout *big_layout =
+         create_layout(e, 0, &b_big, 1, NULL);
+      VkDescriptorSetLayout big_lh =
+         hk_descriptor_set_layout_to_handle(big_layout);
+      const uint32_t big_sz = align64(big_layout->non_variable_descriptor_buffer_size,
+                                      HK_MIN_UBO_ALIGNMENT);
+      assert(big_sz == 8192);
+
+      /* 1. Huge 4 MiB linear pool allocates 0 BOs at creation time and grows
+       *    geometrically (64 KiB -> 128 KiB -> 256 KiB) on demand. */
+      const VkDescriptorPoolSize big_pool_sz = {
+         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 262144, /* >= 4 MiB */
+      };
+      const VkDescriptorPoolCreateInfo lin_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = 0,
+         .maxSets = 512,
+         .poolSizeCount = 1,
+         .pPoolSizes = &big_pool_sz,
+      };
+      VkDescriptorPool lin_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &lin_ci, NULL, &lin_h) == VK_SUCCESS);
+      struct hk_descriptor_pool *lin = hk_descriptor_pool_from_handle(lin_h);
+      assert(lin->bo == NULL && lin->allocated_bytes == 0);
+      assert(lin->capacity >= 4u * 1024u * 1024u);
+      assert(pool_zero_mock.alloc_calls == 0);
+
+      VkDescriptorSet sets[32];
+      VkDescriptorSetLayout layouts[32];
+      for (unsigned i = 0; i < ARRAY_SIZE(layouts); ++i)
+         layouts[i] = big_lh;
+
+      /* Allocate 8 sets (64 KiB) -> stays within Chunk 0 (64 KiB). */
+      const VkDescriptorSetAllocateInfo ai8 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_h,
+         .descriptorSetCount = 8,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai8, sets) == VK_SUCCESS);
+      assert(lin->bo != NULL && lin->bo->size == HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      assert(lin->allocated_bytes == HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      assert(lin->used_bytes == 8u * big_sz);
+
+      /* Allocate 17 more sets (136 KiB) -> grows Extra 0 (128 KiB) + Extra 1 (256 KiB). */
+      const VkDescriptorSetAllocateInfo ai17 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_h,
+         .descriptorSetCount = 17,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai17, sets) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 2);
+      struct hk_descriptor_pool_chunk *ex0 =
+         *util_dynarray_element(&lin->extra_chunks,
+                                struct hk_descriptor_pool_chunk *, 0);
+      struct hk_descriptor_pool_chunk *ex1 =
+         *util_dynarray_element(&lin->extra_chunks,
+                                struct hk_descriptor_pool_chunk *, 1);
+      assert(ex0->bo->size == 128u * 1024u);
+      assert(ex1->bo->size == 256u * 1024u);
+      assert(lin->allocated_bytes == (64u + 128u + 256u) * 1024u);
+      /* Dirty first set of Extra 0 to verify lazy AGX3 zeroing across chunks. */
+      memset(ex0->mapped_ptr, 0x5a, big_sz);
+
+      /* 2. Linear reset keeps chunks touched in cycle 1 warm, then reclaims
+       *    idle extra chunks after cycle 2 only touches Chunk 0. */
+      const unsigned allocs_before_reset = pool_zero_mock.alloc_calls;
+      assert(hk_ResetDescriptorPool(dev, lin_h, 0) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 2);
+      assert(ex0->dirty_offset == 128u * 1024u);
+      assert(ex1->dirty_offset == big_sz);
+
+      /* Cycle 2: allocate 9 sets (fills Chunk 0 + 1 set in Extra 0). Zero new
+       * BOs allocated; Extra 0's recycled bytes are zeroed on AGX3. */
+      const VkDescriptorSetAllocateInfo ai9 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_h,
+         .descriptorSetCount = 9,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai9, sets) == VK_SUCCESS);
+      assert(pool_zero_mock.alloc_calls == allocs_before_reset);
+      struct hk_descriptor_set *s8 = hk_descriptor_set_from_handle(sets[8]);
+      assert(s8->mapped_ptr == ex0->mapped_ptr);
+      for (uint32_t i = 0; i < big_sz; ++i)
+         assert(((const uint8_t *)s8->mapped_ptr)[i] ==
+                (expect_zero ? 0 : 0x5a));
+
+      /* Reset after cycle 2: Extra 1 went completely idle and must be freed;
+       * Chunk 0 and Extra 0 stay warm. */
+      assert(hk_ResetDescriptorPool(dev, lin_h, 0) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 1);
+      assert(lin->allocated_bytes == (64u + 128u) * 1024u);
+
+      /* Cycle 3: allocate 1 set (only Chunk 0 touched), then reset -> Extra 0
+       * is now reclaimed too, leaving only Chunk 0 warm. */
+      const VkDescriptorSetAllocateInfo ai1 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_h,
+         .descriptorSetCount = 1,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai1, sets) == VK_SUCCESS);
+      assert(hk_ResetDescriptorPool(dev, lin_h, 0) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      assert(lin->allocated_bytes == HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      assert(lin->next_chunk_size == 128u * 1024u);
+
+      /* 3. BO alloc failure during chunk growth rolls back cleanly. */
+      assert(hk_AllocateDescriptorSets(dev, &ai8, sets) == VK_SUCCESS);
+      assert(lin->used_bytes == 8u * big_sz);
+      pool_zero_mock.fail_alloc = true;
+      agx_bo_cache_evict_all(d);
+      VkDescriptorSet fail_sets[2] = {
+         (VkDescriptorSet)(uintptr_t)0x1, (VkDescriptorSet)(uintptr_t)0x2,
+      };
+      const VkDescriptorSetAllocateInfo ai2 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_h,
+         .descriptorSetCount = 2,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai2, fail_sets) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(fail_sets[0] == VK_NULL_HANDLE && fail_sets[1] == VK_NULL_HANDLE);
+      assert(lin->used_bytes == 8u * big_sz);
+      assert(util_dynarray_num_elements(&lin->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      pool_zero_mock.fail_alloc = false;
+      hk_DestroyDescriptorPool(dev, lin_h, NULL);
+
+      /* 4. Multi-set rollback across a newly created chunk boundary on exact
+       *    capacity exhaustion (VK_ERROR_OUT_OF_POOL_MEMORY). */
+      agx_bo_cache_evict_all(d);
+      const VkDescriptorPoolSize cap_sz = {
+         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 5120, /* ~80 KiB -> capacity = 96 KiB */
+      };
+      const VkDescriptorPoolCreateInfo cap_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = 0,
+         .maxSets = 12,
+         .poolSizeCount = 1,
+         .pPoolSizes = &cap_sz,
+      };
+      VkDescriptorPool cap_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &cap_ci, NULL, &cap_h) == VK_SUCCESS);
+      struct hk_descriptor_pool *cap = hk_descriptor_pool_from_handle(cap_h);
+      const uint32_t max_big_sets = (uint32_t)(cap->capacity / big_sz);
+      assert(max_big_sets > 8 && max_big_sets < 16);
+      const VkDescriptorSetAllocateInfo ai_cap8 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = cap_h,
+         .descriptorSetCount = 8,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_cap8, sets) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&cap->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      const uint32_t overflow_n = max_big_sets - 8 + 1;
+      const VkDescriptorSetAllocateInfo ai_over = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = cap_h,
+         .descriptorSetCount = overflow_n,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_over, sets) ==
+             VK_ERROR_OUT_OF_POOL_MEMORY);
+      for (uint32_t i = 0; i < overflow_n; ++i)
+         assert(sets[i] == VK_NULL_HANDLE);
+      assert(util_dynarray_num_elements(&cap->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      assert(cap->used_bytes == 8u * big_sz);
+      assert(cap->cur_chunk == 0 && cap->linear_offset == 8u * big_sz);
+      const VkDescriptorSetAllocateInfo ai_exact = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = cap_h,
+         .descriptorSetCount = max_big_sets - 8,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_exact, sets) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&cap->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 1);
+      hk_DestroyDescriptorPool(dev, cap_h, NULL);
+
+      /* 5. Linear UAB multi-chunk reset bulk-zeroes and flushes all touched chunks. */
+      agx_bo_cache_evict_all(d);
+      const VkDescriptorPoolCreateInfo uab_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+         .maxSets = 32,
+         .poolSizeCount = 1,
+         .pPoolSizes = &big_pool_sz,
+      };
+      VkDescriptorPool uab_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &uab_ci, NULL, &uab_h) == VK_SUCCESS);
+      struct hk_descriptor_pool *uab = hk_descriptor_pool_from_handle(uab_h);
+      const VkDescriptorSetAllocateInfo ai_uab10 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = uab_h,
+         .descriptorSetCount = 10,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_uab10, sets) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&uab->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 1);
+      struct hk_descriptor_pool_chunk *uab_ex0 =
+         *util_dynarray_element(&uab->extra_chunks,
+                                struct hk_descriptor_pool_chunk *, 0);
+      memset(uab->mapped_ptr, 0xbb, big_sz);
+      memset(uab_ex0->mapped_ptr, 0xcc, big_sz);
+      hk_desc_clear_unfence_flush();
+      reset_flushes();
+      assert(hk_ResetDescriptorPool(dev, uab_h, 0) == VK_SUCCESS);
+      if (expect_zero) {
+         assert(uab->dirty_offset == 0 && uab_ex0->dirty_offset == 0);
+         assert(uab->mapped_ptr[0] == 0 && uab_ex0->mapped_ptr[0] == 0);
+         if ((uab->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops()) {
+            assert(flush_count == 2 && fence_count == 0 &&
+                   hk_desc_flush_fence_pending);
+            assert(flushes_cover(uab->mapped_ptr, 8u * big_sz));
+            assert(flushes_cover(uab_ex0->mapped_ptr, 2u * big_sz));
+            hk_desc_drain_flush_fence();
+         }
+      }
+      hk_DestroyDescriptorPool(dev, uab_h, NULL);
+
+      /* 6. FREE_DESCRIPTOR_SET_BIT chunk growth, empty-chunk hysteresis, and
+       *    VK_ERROR_FRAGMENTED_POOL enforcement on single-chunk pool. */
+      agx_bo_cache_evict_all(d);
+      const VkDescriptorPoolCreateInfo free_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+         .maxSets = 512,
+         .poolSizeCount = 1,
+         .pPoolSizes = &big_pool_sz,
+      };
+      VkDescriptorPool free_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &free_ci, NULL, &free_h) == VK_SUCCESS);
+      struct hk_descriptor_pool *fp = hk_descriptor_pool_from_handle(free_h);
+      assert(fp->bo == NULL);
+
+      const VkDescriptorSetAllocateInfo ai_f25 = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = free_h,
+         .descriptorSetCount = 25,
+         .pSetLayouts = layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_f25, sets) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&fp->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 2);
+      assert(hk_FreeDescriptorSets(dev, free_h, 17, &sets[8]) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&fp->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 1);
+      assert(hk_FreeDescriptorSets(dev, free_h, 8, &sets[0]) == VK_SUCCESS);
+      assert(util_dynarray_num_elements(&fp->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      assert(fp->allocated_bytes == HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      assert(fp->used_bytes == 0);
+      hk_DestroyDescriptorPool(dev, free_h, NULL);
+
+      agx_bo_cache_evict_all(d);
+      const VkDescriptorSetLayoutBinding b_small = {
+         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64, VK_SHADER_STAGE_ALL, NULL,
+      };
+      const VkDescriptorSetLayoutBinding b_dbl = {
+         0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128, VK_SHADER_STAGE_ALL, NULL,
+      };
+      struct hk_descriptor_set_layout *small_layout =
+         create_layout(e, 0, &b_small, 1, NULL);
+      struct hk_descriptor_set_layout *dbl_layout =
+         create_layout(e, 0, &b_dbl, 1, NULL);
+      const uint32_t small_sz =
+         align64(small_layout->non_variable_descriptor_buffer_size,
+                 HK_MIN_UBO_ALIGNMENT);
+      const uint32_t dbl_sz =
+         align64(dbl_layout->non_variable_descriptor_buffer_size,
+                 HK_MIN_UBO_ALIGNMENT);
+      assert(small_sz == 1024 && dbl_sz == 2048);
+
+      const VkDescriptorPoolSize frag_pool_sz = {
+         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1024, /* 16 KiB + 32*64 -> 32 KiB single chunk */
+      };
+      const VkDescriptorPoolCreateInfo frag_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+         .maxSets = 32,
+         .poolSizeCount = 1,
+         .pPoolSizes = &frag_pool_sz,
+      };
+      VkDescriptorPool frag_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &frag_ci, NULL, &frag_h) == VK_SUCCESS);
+      struct hk_descriptor_pool *frag = hk_descriptor_pool_from_handle(frag_h);
+      assert(frag->capacity <= HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      const uint32_t n_small = (uint32_t)(frag->capacity / small_sz);
+      assert(n_small >= 16 && n_small <= 32);
+      VkDescriptorSetLayout small_lh =
+         hk_descriptor_set_layout_to_handle(small_layout);
+      VkDescriptorSetLayout dbl_lh =
+         hk_descriptor_set_layout_to_handle(dbl_layout);
+      VkDescriptorSet frag_sets[32];
+      VkDescriptorSetLayout frag_layouts[32];
+      for (uint32_t i = 0; i < n_small; ++i)
+         frag_layouts[i] = small_lh;
+      const VkDescriptorSetAllocateInfo ai_frag = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = frag_h,
+         .descriptorSetCount = n_small,
+         .pSetLayouts = frag_layouts,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_frag, frag_sets) == VK_SUCCESS);
+      assert(frag->bo != NULL && frag->bo->size == frag->capacity);
+      for (uint32_t i = 0; i < n_small; i += 2)
+         assert(hk_FreeDescriptorSets(dev, frag_h, 1, &frag_sets[i]) ==
+                VK_SUCCESS);
+      VkDescriptorSet dbl_set = VK_NULL_HANDLE;
+      const VkDescriptorSetAllocateInfo ai_dbl = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = frag_h,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &dbl_lh,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_dbl, &dbl_set) ==
+             VK_ERROR_FRAGMENTED_POOL);
+      assert(dbl_set == VK_NULL_HANDLE);
+      assert(util_dynarray_num_elements(&frag->extra_chunks,
+                                        struct hk_descriptor_pool_chunk *) == 0);
+      hk_DestroyDescriptorPool(dev, frag_h, NULL);
+
+      vk_descriptor_set_layout_unref(&e->dev.vk, &dbl_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &small_layout->vk);
+      vk_descriptor_set_layout_unref(&e->dev.vk, &big_layout->vk);
       agx_bo_cache_evict_all(d);
       util_vma_heap_finish(&d->main_heap);
       util_sparse_array_finish(&d->bo_map);
@@ -5503,6 +5902,7 @@ main(int argc, char **argv)
    test_lazy_reset_uab_rollback_and_recycle_guards();
    test_cs_image_bloom_tracking();
    test_agx3_hal300_and_g18g_pool_and_set_zeroing();
+   test_lazy_chunked_descriptor_pool();
    printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

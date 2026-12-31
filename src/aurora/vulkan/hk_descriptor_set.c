@@ -3613,6 +3613,110 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    }
 }
 
+static inline uint32_t
+hk_descriptor_pool_extra_chunk_count(const struct hk_descriptor_pool *pool)
+{
+   return util_dynarray_num_elements(&pool->extra_chunks,
+                                     struct hk_descriptor_pool_chunk *);
+}
+
+static inline struct hk_descriptor_pool_chunk *
+hk_descriptor_pool_extra_chunk(const struct hk_descriptor_pool *pool,
+                               uint32_t extra_idx)
+{
+   return *util_dynarray_element(&pool->extra_chunks,
+                                 struct hk_descriptor_pool_chunk *, extra_idx);
+}
+
+static void
+hk_descriptor_pool_chunk_destroy(struct hk_device *dev,
+                                 struct hk_descriptor_pool *pool,
+                                 struct hk_descriptor_pool_chunk *chunk)
+{
+   if (chunk->bo) {
+      assert(pool->allocated_bytes >= chunk->bo->size);
+      pool->allocated_bytes -= chunk->bo->size;
+   }
+   util_vma_heap_finish(&chunk->heap);
+   agx_bo_unreference(&dev->dev, chunk->bo);
+   vk_free(&dev->vk.alloc, chunk);
+}
+
+static void
+hk_descriptor_pool_destroy_chunk0(struct hk_device *dev,
+                                  struct hk_descriptor_pool *pool)
+{
+   if (pool->bo) {
+      assert(pool->allocated_bytes >= pool->bo->size);
+      pool->allocated_bytes -= pool->bo->size;
+      agx_bo_unreference(&dev->dev, pool->bo);
+      pool->bo = NULL;
+   }
+   pool->mapped_ptr = NULL;
+   pool->linear_offset = 0;
+   pool->dirty_offset = 0;
+   pool->chunk0_used_bytes = 0;
+   pool->chunk0_used_since_reset = false;
+   util_vma_heap_finish(&pool->heap);
+   util_vma_heap_init(&pool->heap, 0, 0);
+}
+
+static void
+hk_descriptor_pool_recalibrate_next_chunk(struct hk_descriptor_pool *pool)
+{
+   uint64_t max_bo = pool->bo ? pool->bo->size : 0;
+   util_dynarray_foreach(&pool->extra_chunks, struct hk_descriptor_pool_chunk *,
+                         cp) {
+      if ((*cp)->bo && (*cp)->bo->size > max_bo)
+         max_bo = (*cp)->bo->size;
+   }
+   const uint64_t doubled =
+      max_bo >= (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE / 2
+         ? (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE
+         : max_bo * 2;
+   const uint64_t next = CLAMP(doubled,
+                               (uint64_t)HK_DESC_POOL_INITIAL_CHUNK_SIZE,
+                               (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE);
+   pool->next_chunk_size = MIN2(pool->capacity, next);
+}
+
+static void
+hk_descriptor_pool_reclaim_empty_chunks(struct hk_device *dev,
+                                        struct hk_descriptor_pool *pool)
+{
+   if (pool->linear || pool->capacity == 0)
+      return;
+
+   const uint32_t count = hk_descriptor_pool_extra_chunk_count(pool);
+   if (count == 0)
+      return;
+
+   struct hk_descriptor_pool_chunk **chunks = pool->extra_chunks.data;
+   /* Keep at most one empty chunk across the pool as hysteresis against
+    * allocation/free thrashing at a chunk boundary; chunk 0 itself counts when
+    * empty so an idle pool shrinks back to chunk 0 alone. */
+   uint32_t empty_kept = (pool->bo && pool->chunk0_used_bytes == 0) ? 1u : 0u;
+   uint32_t dst = 0;
+   bool freed_any = false;
+   for (uint32_t i = 0; i < count; i++) {
+      struct hk_descriptor_pool_chunk *chunk = chunks[i];
+      if (chunk->used_bytes == 0) {
+         if (empty_kept == 0) {
+            empty_kept = 1;
+            chunks[dst++] = chunk;
+         } else {
+            hk_descriptor_pool_chunk_destroy(dev, pool, chunk);
+            freed_any = true;
+         }
+      } else {
+         chunks[dst++] = chunk;
+      }
+   }
+   pool->extra_chunks.size = dst * sizeof(struct hk_descriptor_pool_chunk *);
+   if (freed_any)
+      hk_descriptor_pool_recalibrate_next_chunk(pool);
+}
+
 static void
 hk_destroy_descriptor_pool(struct hk_device *dev,
                            const VkAllocationCallbacks *pAllocator,
@@ -3633,6 +3737,11 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
          vk_free(&dev->vk.alloc, set);
       }
    }
+
+   util_dynarray_foreach(&pool->extra_chunks, struct hk_descriptor_pool_chunk *,
+                         cp)
+      hk_descriptor_pool_chunk_destroy(dev, pool, *cp);
+   util_dynarray_fini(&pool->extra_chunks);
 
    util_vma_heap_finish(&pool->heap);
    agx_bo_unreference(&dev->dev, pool->bo);
@@ -3670,6 +3779,7 @@ hk_CreateDescriptorPool(VkDevice _device,
    list_inithead(&pool->sets);
    list_inithead(&pool->free_sets);
    util_dynarray_init(&pool->layouts, NULL);
+   util_dynarray_init(&pool->extra_chunks, NULL);
    pool->recycle_sets = true;
    pool->linear =
       !(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
@@ -3810,48 +3920,12 @@ hk_CreateDescriptorPool(VkDevice _device,
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
-      /* Descriptor-set memory is never fully written: a binding the
-       * application declares and never updates -- PARTIALLY_BOUND, an
-       * unwritten array element, the deliberately over-allocated
-       * variable-count tail -- is still dereferenced by the shader.  On AGX2
-       * an unmapped or nonsense address read out of those bytes is absorbed
-       * by hardware soft fault; AGX3 chips without soft faults halt with a
-       * GMMU fault and take the device with them, so the bytes have to be
-       * predictable.  A recycled cache BO carries whatever the previous
-       * owner (a command slab, an upload pool, a geometry heap) left behind,
-       * which is exactly the shape of a wild descriptor address.
-       */
-      /* M3 and later: write descriptors through the CPU cache; write-combined
-       * stores of every descriptor and of the per-allocation zeroing above
-       * stalled the recording core. Written ranges are cleaned and invalidated
-       * (dc civac) at update/allocation/bind time (and bulk-cleaned on linear
-       * UAB pool resets) with completion fences hoisted to command-buffer
-       * publication or submission boundaries so GPU descriptor loads do not
-       * snoop CPU L2. */
-      const enum agx_bo_flags pool_flags =
-         (agx_chip_agx3_path(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
-         (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
-      pool->bo =
-         agx_bo_create(&dev->dev, bo_size, 0, pool_flags, "Descriptor pool");
-      if (!pool->bo) {
-         hk_destroy_descriptor_pool(dev, pAllocator, pool);
-         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      }
-
-      pool->mapped_ptr = agx_bo_map(pool->bo);
-      if (!pool->mapped_ptr || !pool->bo->va || pool->bo->size < bo_size) {
-         hk_destroy_descriptor_pool(dev, pAllocator, pool);
-         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      }
-
-      /* The BO may be larger thanks to GPU page alignment.  We may as well
-       * make that extra space available to the client.
-       */
-      if (!pool->linear) {
-         /* Re-initialising is safe: the heap above was created empty, so there
-          * are no holes to leak here. */
-         util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
-      }
+      /* Round declared capacity up to GPU page alignment, matching the backing
+       * granularity while deferring all BO allocation until sets are actually
+       * allocated from this pool. */
+      pool->capacity = align64(bo_size, AIL_PAGESIZE);
+      pool->next_chunk_size =
+         MIN2(pool->capacity, (uint64_t)HK_DESC_POOL_INITIAL_CHUNK_SIZE);
    }
 
    *pDescriptorPool = hk_descriptor_pool_to_handle(pool);
@@ -3859,34 +3933,329 @@ hk_CreateDescriptorPool(VkDevice _device,
 }
 
 static VkResult
-hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
-                         uint64_t alignment, uint64_t *addr_out, void **map_out)
+hk_descriptor_pool_grow(struct hk_device *dev, struct hk_descriptor_pool *pool,
+                        uint64_t min_size, uint64_t max_chunk_limit)
 {
-   if (!pool || !pool->bo || !pool->bo->va || !pool->mapped_ptr || size == 0)
+   const uint64_t remaining = pool->capacity - pool->used_bytes;
+   uint64_t target = pool->next_chunk_size;
+   if (target == 0)
+      target = HK_DESC_POOL_INITIAL_CHUNK_SIZE;
+   if (target > remaining)
+      target = remaining;
+   if (target < min_size)
+      target = min_size;
+   target = align64(target, AIL_PAGESIZE);
+   if (target > max_chunk_limit)
+      target = max_chunk_limit;
+   assert(target >= min_size);
+   if (target > SIZE_MAX - (AIL_PAGESIZE - 1))
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   /* Descriptor-set memory is never fully written: a binding the application
+    * declares and never updates -- PARTIALLY_BOUND, an unwritten array
+    * element, the deliberately over-allocated variable-count tail -- is still
+    * dereferenced by the shader.  On AGX2 an unmapped or nonsense address read
+    * out of those bytes is absorbed by hardware soft fault; AGX3 chips without
+    * soft faults halt with a GMMU fault and take the device with them, so the
+    * bytes have to be predictable.  A recycled cache BO carries whatever the
+    * previous owner (a command slab, an upload pool, a geometry heap) left
+    * behind, which is exactly the shape of a wild descriptor address.
+    *
+    * M3 and later: write descriptors through the CPU cache; write-combined
+    * stores of every descriptor and of the per-allocation zeroing stalled the
+    * recording core. Written ranges are cleaned and invalidated (dc civac) at
+    * update/allocation/bind time (and bulk-cleaned on linear UAB pool resets)
+    * with completion fences hoisted to command-buffer publication or
+    * submission boundaries so GPU descriptor loads do not snoop CPU L2. */
+   const enum agx_bo_flags pool_flags =
+      (agx_chip_agx3_path(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
+      (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
+
+   struct agx_bo *bo;
+   if (!pool->bo) {
+      bo = agx_bo_create(&dev->dev, target, 0, pool_flags, "Descriptor pool");
+      if (!bo)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+      uint8_t *mapped = agx_bo_map(bo);
+      if (!mapped || !bo->va || bo->size < target) {
+         agx_bo_unreference(&dev->dev, bo);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+
+      pool->bo = bo;
+      pool->mapped_ptr = mapped;
+      pool->linear_offset = 0;
+      pool->dirty_offset = 0;
+      pool->chunk0_used_bytes = 0;
+      pool->chunk0_used_since_reset = false;
+      if (!pool->linear) {
+         util_vma_heap_finish(&pool->heap);
+         util_vma_heap_init(&pool->heap, bo->va->addr, bo->size);
+      }
+   } else {
+      struct hk_descriptor_pool_chunk *chunk =
+         vk_zalloc(&dev->vk.alloc, sizeof(*chunk), 8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!chunk)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      util_vma_heap_init(&chunk->heap, 0, 0);
+
+      bo = agx_bo_create(&dev->dev, target, 0, pool_flags, "Descriptor pool");
+      if (!bo) {
+         util_vma_heap_finish(&chunk->heap);
+         vk_free(&dev->vk.alloc, chunk);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+
+      uint8_t *mapped = agx_bo_map(bo);
+      if (!mapped || !bo->va || bo->size < target) {
+         util_vma_heap_finish(&chunk->heap);
+         agx_bo_unreference(&dev->dev, bo);
+         vk_free(&dev->vk.alloc, chunk);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+
+      struct hk_descriptor_pool_chunk **slot = util_dynarray_grow(
+         &pool->extra_chunks, struct hk_descriptor_pool_chunk *, 1);
+      if (!slot) {
+         util_vma_heap_finish(&chunk->heap);
+         agx_bo_unreference(&dev->dev, bo);
+         vk_free(&dev->vk.alloc, chunk);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      chunk->bo = bo;
+      chunk->mapped_ptr = mapped;
+      if (!pool->linear) {
+         util_vma_heap_finish(&chunk->heap);
+         util_vma_heap_init(&chunk->heap, bo->va->addr, bo->size);
+      }
+      *slot = chunk;
+   }
+
+   pool->allocated_bytes += bo->size;
+   const uint64_t next_grown =
+      pool->next_chunk_size >= (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE / 2
+         ? (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE
+         : MAX2(pool->next_chunk_size * 2,
+                (uint64_t)HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+   pool->next_chunk_size = MIN2(pool->capacity, next_grown);
+   return VK_SUCCESS;
+}
+
+static bool
+hk_descriptor_pool_try_linear_chunk(struct hk_device *dev, struct agx_bo *bo,
+                                    uint8_t *mapped_ptr,
+                                    uint64_t *linear_offset,
+                                    uint64_t dirty_offset,
+                                    bool *used_since_reset, uint64_t size,
+                                    uint64_t alignment, uint64_t *addr_out,
+                                    void **map_out, bool *cpu_cached_out,
+                                    uint32_t *zero_len_out)
+{
+   if (!bo || !bo->va || !mapped_ptr)
+      return false;
+
+   const uint64_t offset = align64(*linear_offset, alignment);
+   if (offset < *linear_offset || offset > bo->size || size > bo->size - offset)
+      return false;
+
+   *linear_offset = offset + size;
+   if (used_since_reset)
+      *used_since_reset = true;
+   *addr_out = bo->va->addr + offset;
+   *map_out = mapped_ptr + offset;
+   *cpu_cached_out = (bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops();
+   if (agx_chip_agx3_path(dev->dev.chip) && offset < dirty_offset)
+      *zero_len_out = (uint32_t)MIN2(size, dirty_offset - offset);
+   else
+      *zero_len_out = 0;
+   return true;
+}
+
+static bool
+hk_descriptor_pool_try_heap_chunk(struct hk_device *dev, struct agx_bo *bo,
+                                  uint8_t *mapped_ptr,
+                                  struct util_vma_heap *heap,
+                                  uint64_t *chunk_used_bytes,
+                                  bool *used_since_reset, uint64_t size,
+                                  uint64_t alignment, uint64_t *addr_out,
+                                  void **map_out, bool *cpu_cached_out,
+                                  uint32_t *zero_len_out)
+{
+   if (!bo || !bo->va || !mapped_ptr)
+      return false;
+
+   const uint64_t addr = util_vma_heap_alloc(heap, size, alignment);
+   if (addr == 0)
+      return false;
+
+   assert(addr >= bo->va->addr);
+   assert(addr + size <= bo->va->addr + bo->size);
+   *chunk_used_bytes += size;
+   if (used_since_reset)
+      *used_since_reset = true;
+   *addr_out = addr;
+   *map_out = mapped_ptr + (addr - bo->va->addr);
+   *cpu_cached_out = (bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops();
+   *zero_len_out = agx_chip_agx3_path(dev->dev.chip) ? (uint32_t)size : 0;
+   return true;
+}
+
+static VkResult
+hk_descriptor_pool_alloc(struct hk_device *dev, struct hk_descriptor_pool *pool,
+                         uint64_t size, uint64_t alignment, uint64_t *addr_out,
+                         void **map_out, bool *cpu_cached_out,
+                         uint32_t *zero_len_out)
+{
+   if (!pool || size == 0)
+      return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+   /* Synthetic test pools attach pool->bo directly with pool->capacity == 0. */
+   if (pool->capacity == 0) {
+      if (pool->linear) {
+         return hk_descriptor_pool_try_linear_chunk(
+                   dev, pool->bo, pool->mapped_ptr, &pool->linear_offset,
+                   pool->dirty_offset, &pool->chunk0_used_since_reset, size,
+                   alignment, addr_out, map_out, cpu_cached_out, zero_len_out)
+                   ? VK_SUCCESS
+                   : VK_ERROR_OUT_OF_POOL_MEMORY;
+      }
+      return hk_descriptor_pool_try_heap_chunk(
+                dev, pool->bo, pool->mapped_ptr, &pool->heap,
+                &pool->chunk0_used_bytes, &pool->chunk0_used_since_reset, size,
+                alignment, addr_out, map_out, cpu_cached_out, zero_len_out)
+                ? VK_SUCCESS
+                : VK_ERROR_OUT_OF_POOL_MEMORY;
+   }
+
+   if (size > pool->capacity - pool->used_bytes)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
 
    if (pool->linear) {
-      const uint64_t offset = align64(pool->linear_offset, alignment);
-      if (offset < pool->linear_offset || offset > pool->bo->size ||
-          size > pool->bo->size - offset)
-         return VK_ERROR_OUT_OF_POOL_MEMORY;
-      pool->linear_offset = offset + size;
-      *addr_out = pool->bo->va->addr + offset;
-      *map_out = pool->mapped_ptr + offset;
+      const uint32_t extra_count = hk_descriptor_pool_extra_chunk_count(pool);
+      if (pool->cur_chunk == 0 && pool->bo) {
+         if (hk_descriptor_pool_try_linear_chunk(
+                dev, pool->bo, pool->mapped_ptr, &pool->linear_offset,
+                pool->dirty_offset, &pool->chunk0_used_since_reset, size,
+                alignment, addr_out, map_out, cpu_cached_out, zero_len_out)) {
+            pool->used_bytes += size;
+            return VK_SUCCESS;
+         }
+      }
+
+      /* Advance monotonically through any already-warm extra chunks from prior
+       * reset cycles so multi-set rollback only ever needs to rewind chunks
+       * from saved_cur_chunk onward. */
+      const uint32_t start_extra = pool->cur_chunk > 0 ? pool->cur_chunk - 1 : 0;
+      for (uint32_t i = start_extra; i < extra_count; i++) {
+         struct hk_descriptor_pool_chunk *chunk =
+            hk_descriptor_pool_extra_chunk(pool, i);
+         if (hk_descriptor_pool_try_linear_chunk(
+                dev, chunk->bo, chunk->mapped_ptr, &chunk->linear_offset,
+                chunk->dirty_offset, &chunk->used_since_reset, size, alignment,
+                addr_out, map_out, cpu_cached_out, zero_len_out)) {
+            pool->cur_chunk = i + 1;
+            pool->used_bytes += size;
+            return VK_SUCCESS;
+         }
+      }
+
+      VkResult res = hk_descriptor_pool_grow(dev, pool, size, UINT64_MAX);
+      if (res != VK_SUCCESS)
+         return res;
+
+      const uint32_t new_extra = hk_descriptor_pool_extra_chunk_count(pool);
+      if (new_extra == 0) {
+         pool->cur_chunk = 0;
+         const bool ok = hk_descriptor_pool_try_linear_chunk(
+            dev, pool->bo, pool->mapped_ptr, &pool->linear_offset,
+            pool->dirty_offset, &pool->chunk0_used_since_reset, size, alignment,
+            addr_out, map_out, cpu_cached_out, zero_len_out);
+         assert(ok);
+      } else {
+         pool->cur_chunk = new_extra;
+         struct hk_descriptor_pool_chunk *chunk =
+            hk_descriptor_pool_extra_chunk(pool, new_extra - 1);
+         const bool ok = hk_descriptor_pool_try_linear_chunk(
+            dev, chunk->bo, chunk->mapped_ptr, &chunk->linear_offset,
+            chunk->dirty_offset, &chunk->used_since_reset, size, alignment,
+            addr_out, map_out, cpu_cached_out, zero_len_out);
+         assert(ok);
+      }
+      pool->used_bytes += size;
       return VK_SUCCESS;
    }
 
-   uint64_t addr = util_vma_heap_alloc(&pool->heap, size, alignment);
-   if (addr == 0)
-      return VK_ERROR_OUT_OF_POOL_MEMORY;
+   if (pool->bo &&
+       hk_descriptor_pool_try_heap_chunk(
+          dev, pool->bo, pool->mapped_ptr, &pool->heap,
+          &pool->chunk0_used_bytes, &pool->chunk0_used_since_reset, size,
+          alignment, addr_out, map_out, cpu_cached_out, zero_len_out)) {
+      pool->used_bytes += size;
+      return VK_SUCCESS;
+   }
 
-   assert(addr >= pool->bo->va->addr);
-   assert(addr + size <= pool->bo->va->addr + pool->bo->size);
-   uint64_t offset = addr - pool->bo->va->addr;
+   util_dynarray_foreach(&pool->extra_chunks, struct hk_descriptor_pool_chunk *,
+                         cp) {
+      struct hk_descriptor_pool_chunk *chunk = *cp;
+      if (hk_descriptor_pool_try_heap_chunk(
+             dev, chunk->bo, chunk->mapped_ptr, &chunk->heap,
+             &chunk->used_bytes, &chunk->used_since_reset, size, alignment,
+             addr_out, map_out, cpu_cached_out, zero_len_out)) {
+         pool->used_bytes += size;
+         return VK_SUCCESS;
+      }
+   }
 
-   *addr_out = addr;
-   *map_out = pool->mapped_ptr + offset;
+   /* Cap backing growth once sets have been freed so pathological checkerboard
+    * fragmentation reports VK_ERROR_FRAGMENTED_POOL instead of growing chunks
+    * without bound. Single-chunk pools that already back the full capacity get
+    * zero slack; multi-chunk pools allow modest chunk-boundary slack. */
+   uint64_t max_chunk_limit = UINT64_MAX;
+   if (pool->has_freed_sets) {
+      const uint64_t slack =
+         (pool->bo && pool->bo->size >= pool->capacity)
+            ? 0
+            : align64(MIN2(pool->capacity / 4,
+                           (uint64_t)HK_DESC_POOL_MAX_CHUNK_SIZE),
+                      AIL_PAGESIZE);
+      const uint64_t max_backing =
+         slack > UINT64_MAX - pool->capacity ? UINT64_MAX
+                                             : pool->capacity + slack;
+      const uint64_t min_chunk = align64(size, AIL_PAGESIZE);
+      const uint64_t avail_aligned =
+         pool->allocated_bytes < max_backing
+            ? ((max_backing - pool->allocated_bytes) &
+               ~((uint64_t)AIL_PAGESIZE - 1))
+            : 0;
+      if (min_chunk > avail_aligned)
+         return VK_ERROR_FRAGMENTED_POOL;
+      max_chunk_limit = avail_aligned;
+   }
 
+   VkResult res = hk_descriptor_pool_grow(dev, pool, size, max_chunk_limit);
+   if (res != VK_SUCCESS)
+      return res;
+
+   const uint32_t new_extra = hk_descriptor_pool_extra_chunk_count(pool);
+   if (new_extra == 0) {
+      const bool ok = hk_descriptor_pool_try_heap_chunk(
+         dev, pool->bo, pool->mapped_ptr, &pool->heap,
+         &pool->chunk0_used_bytes, &pool->chunk0_used_since_reset, size,
+         alignment, addr_out, map_out, cpu_cached_out, zero_len_out);
+      assert(ok);
+   } else {
+      struct hk_descriptor_pool_chunk *chunk =
+         hk_descriptor_pool_extra_chunk(pool, new_extra - 1);
+      const bool ok = hk_descriptor_pool_try_heap_chunk(
+         dev, chunk->bo, chunk->mapped_ptr, &chunk->heap, &chunk->used_bytes,
+         &chunk->used_since_reset, size, alignment, addr_out, map_out,
+         cpu_cached_out, zero_len_out);
+      assert(ok);
+   }
+   pool->used_bytes += size;
    return VK_SUCCESS;
 }
 
@@ -3894,11 +4263,40 @@ static void
 hk_descriptor_pool_free(struct hk_descriptor_pool *pool, uint64_t addr,
                         uint64_t size)
 {
-   if (!pool || !pool->bo || !pool->bo->va || size == 0)
+   if (!pool || size == 0)
       return;
-   assert(addr >= pool->bo->va->addr);
-   assert(addr + size <= pool->bo->va->addr + pool->bo->size);
-   util_vma_heap_free(&pool->heap, addr, size);
+
+   if (pool->bo && pool->bo->va && addr >= pool->bo->va->addr &&
+       addr + size <= pool->bo->va->addr + pool->bo->size) {
+      util_vma_heap_free(&pool->heap, addr, size);
+      if (pool->chunk0_used_bytes >= size)
+         pool->chunk0_used_bytes -= size;
+      else
+         pool->chunk0_used_bytes = 0;
+      if (pool->used_bytes >= size)
+         pool->used_bytes -= size;
+      else
+         pool->used_bytes = 0;
+      pool->has_freed_sets = true;
+      return;
+   }
+
+   util_dynarray_foreach(&pool->extra_chunks, struct hk_descriptor_pool_chunk *,
+                         cp) {
+      struct hk_descriptor_pool_chunk *chunk = *cp;
+      if (chunk->bo && chunk->bo->va && addr >= chunk->bo->va->addr &&
+          addr + size <= chunk->bo->va->addr + chunk->bo->size) {
+         util_vma_heap_free(&chunk->heap, addr, size);
+         assert(chunk->used_bytes >= size);
+         chunk->used_bytes -= size;
+         assert(pool->used_bytes >= size);
+         pool->used_bytes -= size;
+         pool->has_freed_sets = true;
+         return;
+      }
+   }
+
+   assert(!"descriptor set address not found in any pool chunk");
 }
 
 static VkResult
@@ -3996,9 +4394,13 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    }
    set->size = set_size;
 
+   bool cpu_cached = false;
+   uint32_t zero_len = 0;
    if (set->size > 0) {
-      result = hk_descriptor_pool_alloc(pool, set->size, HK_MIN_UBO_ALIGNMENT,
-                                        &set->addr, &set->mapped_ptr);
+      result = hk_descriptor_pool_alloc(dev, pool, set->size,
+                                        HK_MIN_UBO_ALIGNMENT, &set->addr,
+                                        &set->mapped_ptr, &cpu_cached,
+                                        &zero_len);
       if (result != VK_SUCCESS) {
          free(reused_backings);
          vk_object_free(&dev->vk, NULL, set);
@@ -4032,8 +4434,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       pool->update_after_bind ||
       hk_descriptor_set_layout_allows_update_after_bind(layout);
    pool->has_uab_sets |= set->update_after_bind;
-   set->cpu_cached =
-      pool->bo && (pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops();
+   set->cpu_cached = cpu_cached;
 
    /* Record what backs each ordinary compute-visible storage buffer binding on
     * every chip: the compute alternates and pair fusion check it before they
@@ -4053,23 +4454,12 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       }
    }
 
-   /* Fresh linear AGX3 pool BOs are zeroed and evicted upfront by
-    * AGX_BO_ZERO_ON_REUSE. After a non-UAB hk_ResetDescriptorPool(),
-    * pool->dirty_offset records the high-water mark of recycled bytes so we
+   /* Fresh linear AGX3 pool chunks are zeroed and evicted upfront by
+    * AGX_BO_ZERO_ON_REUSE. After a non-UAB hk_ResetDescriptorPool(), each
+    * chunk's dirty_offset records the high-water mark of recycled bytes so we
     * zero only ranges overlapping [0, dirty_offset) on demand here (keeping
     * lines L1-hot for the immediately following descriptor update) instead of
     * bulk-zeroing and evicting the whole pool at reset time. */
-   uint32_t zero_len = 0;
-   if (set->size > 0 && agx_chip_agx3_path(dev->dev.chip)) {
-      if (!pool->linear) {
-         zero_len = set->size;
-      } else if (pool->bo && pool->bo->va) {
-         const uint64_t set_off = set->addr - pool->bo->va->addr;
-         if (set_off < pool->dirty_offset)
-            zero_len =
-               (uint32_t)MIN2((uint64_t)set->size, pool->dirty_offset - set_off);
-      }
-   }
    if (zero_len > 0)
       memset(set->mapped_ptr, 0, zero_len);
 
@@ -4169,7 +4559,20 @@ hk_AllocateDescriptorSets(VkDevice device,
 
    VkResult result = VK_SUCCESS;
    uint32_t i;
-   const uint64_t saved_linear_offset = pool->linear_offset;
+   const uint32_t saved_cur_chunk = pool->cur_chunk;
+   const uint32_t saved_extra_chunks =
+      hk_descriptor_pool_extra_chunk_count(pool);
+   const bool saved_had_chunk0 = pool->bo != NULL;
+   const uint64_t saved_used_bytes = pool->used_bytes;
+   const uint64_t saved_next_chunk_size = pool->next_chunk_size;
+   const bool saved_has_freed_sets = pool->has_freed_sets;
+   const uint64_t saved_linear_offset =
+      saved_cur_chunk == 0
+         ? pool->linear_offset
+         : (saved_cur_chunk <= saved_extra_chunks
+               ? hk_descriptor_pool_extra_chunk(pool, saved_cur_chunk - 1)
+                    ->linear_offset
+               : 0);
 
    struct hk_descriptor_set *set = NULL;
    struct hk_desc_flush_batch flush_batch = {0};
@@ -4213,13 +4616,46 @@ hk_AllocateDescriptorSets(VkDevice device,
             hk_descriptor_set_destroy(dev, pool, rolled, false, true);
       }
       if (pool->linear) {
-         if (pool->linear_offset > saved_linear_offset && pool->bo) {
-            const uint64_t end = MIN2(pool->linear_offset, pool->bo->size);
-            if (end > pool->dirty_offset)
-               pool->dirty_offset = end;
+         if (saved_had_chunk0 && pool->bo) {
+            if (saved_cur_chunk == 0) {
+               if (pool->linear_offset > saved_linear_offset) {
+                  const uint64_t end = MIN2(pool->linear_offset, pool->bo->size);
+                  if (end > pool->dirty_offset)
+                     pool->dirty_offset = end;
+               }
+               pool->linear_offset = saved_linear_offset;
+            }
          }
-         pool->linear_offset = saved_linear_offset;
+         for (uint32_t idx = saved_cur_chunk > 0 ? saved_cur_chunk - 1 : 0;
+              idx < saved_extra_chunks; idx++) {
+            struct hk_descriptor_pool_chunk *chunk =
+               hk_descriptor_pool_extra_chunk(pool, idx);
+            const uint64_t base_off =
+               (idx + 1 == saved_cur_chunk) ? saved_linear_offset : 0;
+            if (chunk->bo && chunk->linear_offset > base_off) {
+               const uint64_t end = MIN2(chunk->linear_offset, chunk->bo->size);
+               if (end > chunk->dirty_offset)
+                  chunk->dirty_offset = end;
+            }
+            chunk->linear_offset = base_off;
+         }
+         pool->cur_chunk = saved_cur_chunk;
+         pool->used_bytes = saved_used_bytes;
       }
+
+      /* Release any chunks newly created during this failed allocation batch. */
+      const uint32_t cur_extra_chunks =
+         hk_descriptor_pool_extra_chunk_count(pool);
+      for (uint32_t idx = saved_extra_chunks; idx < cur_extra_chunks; idx++) {
+         hk_descriptor_pool_chunk_destroy(
+            dev, pool, hk_descriptor_pool_extra_chunk(pool, idx));
+      }
+      pool->extra_chunks.size =
+         saved_extra_chunks * sizeof(struct hk_descriptor_pool_chunk *);
+      if (!saved_had_chunk0 && pool->bo)
+         hk_descriptor_pool_destroy_chunk0(dev, pool);
+      pool->next_chunk_size = saved_next_chunk_size;
+      pool->has_freed_sets = saved_has_freed_sets;
       if (flush_batch.flushed)
          hk_desc_note_unfence_flush();
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
@@ -4245,6 +4681,7 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
       if (set)
          hk_descriptor_set_destroy(dev, pool, set, true, true);
    }
+   hk_descriptor_pool_reclaim_empty_chunks(dev, pool);
    return VK_SUCCESS;
 }
 
@@ -4291,6 +4728,11 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    hk_descriptor_pool_drop_layouts(dev, pool);
    pool->has_dynamic_sets = false;
    pool->has_uab_sets = false;
+   pool->used_bytes = 0;
+   pool->has_freed_sets = false;
+   pool->cur_chunk = 0;
+   pool->chunk0_used_bytes = 0;
+   pool->chunk0_used_since_reset = false;
    if (!pool->linear) {
       util_vma_heap_finish(&pool->heap);
       if (pool->bo && pool->bo->va && pool->bo->size > 0)
@@ -4317,6 +4759,54 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       }
    }
    pool->linear_offset = 0;
+
+   /* Keep extra chunks that were touched during the just-finished cycle warm
+    * for steady-state zero-BO-churn resets; reclaim any extra chunks that went
+    * an entire cycle idle (e.g. after a loading spike). */
+   const uint32_t extra_count = hk_descriptor_pool_extra_chunk_count(pool);
+   if (extra_count > 0) {
+      struct hk_descriptor_pool_chunk **chunks = pool->extra_chunks.data;
+      uint32_t dst = 0;
+      bool freed_any = false;
+      for (uint32_t i = 0; i < extra_count; i++) {
+         struct hk_descriptor_pool_chunk *chunk = chunks[i];
+         if (!chunk->used_since_reset) {
+            hk_descriptor_pool_chunk_destroy(dev, pool, chunk);
+            freed_any = true;
+            continue;
+         }
+         chunk->used_bytes = 0;
+         chunk->used_since_reset = false;
+         if (!pool->linear) {
+            util_vma_heap_finish(&chunk->heap);
+            if (chunk->bo && chunk->bo->va && chunk->bo->size > 0)
+               util_vma_heap_init(&chunk->heap, chunk->bo->va->addr,
+                                  chunk->bo->size);
+            else
+               util_vma_heap_init(&chunk->heap, 0, 0);
+         } else if (chunk->bo) {
+            const uint64_t used = MIN2(chunk->linear_offset, chunk->bo->size);
+            const uint64_t clean_len = MAX2(used, chunk->dirty_offset);
+            if (bump_uab && clean_len > 0 &&
+                agx_chip_agx3_path(dev->dev.chip) && chunk->mapped_ptr) {
+               memset(chunk->mapped_ptr, 0, clean_len);
+               if ((chunk->bo->flags & AGX_BO_WRITEBACK) &&
+                   util_has_cache_ops()) {
+                  util_flush_inval_range_no_fence(chunk->mapped_ptr, clean_len);
+                  hk_desc_note_unfence_flush();
+               }
+               chunk->dirty_offset = 0;
+            } else {
+               chunk->dirty_offset = clean_len;
+            }
+         }
+         chunk->linear_offset = 0;
+         chunks[dst++] = chunk;
+      }
+      pool->extra_chunks.size = dst * sizeof(struct hk_descriptor_pool_chunk *);
+      if (freed_any)
+         hk_descriptor_pool_recalibrate_next_chunk(pool);
+   }
 
    return VK_SUCCESS;
 }
