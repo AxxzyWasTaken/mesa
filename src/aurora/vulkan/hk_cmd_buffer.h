@@ -4922,6 +4922,24 @@ struct hk_cs {
     * cr.{zls_control,depth,stencil}; guards render_pack_full_zls_* below. */
    uint8_t render_pack_zls_elided_aspects;
 
+   /* Pre-recorded closing state for a suspending render pass stream so
+    * submit-time render packing can close a single-CB (or multi-CB) suspended
+    * pass in O(1) onto its submit-local packet copy when immediately followed
+    * by a matching empty RESUMING fixup CB in the same submission, without
+    * ever mutating the recorded command buffer in place. Guards
+    * rpack_closing_{eot_main,zls_control} in Section 3 below. */
+   bool rpack_has_closing;
+   bool rpack_closing_eot_drops_store;
+   bool rpack_closing_zls_precise;
+   bool rpack_closing_depth_covered;
+   bool rpack_closing_cover_depth;
+   /* Aspects with explicit VK_ATTACHMENT_STORE_OP_DONT_CARE at the end of a
+    * suspending stream (VK_IMAGE_ASPECT_DEPTH_BIT / STENCIL_BIT), distinguishing
+    * explicit discard from STORE_OP_NONE when closing a multi-member run. */
+   uint8_t rpack_closing_zls_drop_store;
+   uint8_t rpack_closing_eot_stored_mask;
+   uint8_t rpack_closing_eot_full_stored_mask;
+
    /* CDM stream: set if a meta or non-pre/post-graphics internal helper
     * dispatch ran in this stream. */
    bool render_pack_compute_internal;
@@ -5408,6 +5426,11 @@ struct hk_cs {
    struct agx_zls_control_packed render_pack_full_zls_control;
    struct hk_render_depth_state render_pack_full_depth;
    struct hk_render_stencil_state render_pack_full_stencil;
+
+   /* Pre-recorded closing EOT program and pre-elision closing ZLS control word
+    * for a suspending render stream; guarded by rpack_has_closing above. */
+   struct hk_bg_eot rpack_closing_eot_main;
+   struct agx_zls_control_packed rpack_closing_zls_control;
 
    /* Per-VDM snapshot for intra-command-buffer pass hoisting and continuation
     * packing; guarded by intra_pack_has_first / intra_pack_valid above. */

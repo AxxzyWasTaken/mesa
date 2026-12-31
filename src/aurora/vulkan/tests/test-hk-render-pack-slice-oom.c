@@ -19,12 +19,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_draw_coverage.h"
 #include "hk_queue.h"
 #include "hk_render_pack.h"
 #include "util/ralloc.h"
@@ -1877,6 +1879,875 @@ test_prefix_slice_stale_alias_restores_usc_inval(struct hk_device *dev)
    dev->buffer_alias_mem_gen = saved_alias_gen;
 }
 
+static struct hk_cmd_buffer *
+make_suspended_cb(struct hk_device *dev, unsigned draws,
+                  uint8_t saved_term[AGX_VDM_STREAM_LINK_CORE_LENGTH],
+                  bool simultaneous, VkAttachmentStoreOp depth_store_op,
+                  bool depth_covered, bool cover_depth)
+{
+   struct hk_cmd_buffer *cb = make_single_split(dev, draws, saved_term);
+   if (simultaneous)
+      cb->usage_flags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   cb->render_pack.head_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+   cb->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+   cb->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op = depth_store_op;
+   cb->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op = depth_store_op;
+   struct hk_cs *cs =
+      list_first_entry(&cb->control_streams, struct hk_cs, node);
+   cs->g17p_pass_ends = false;
+   cs->cr.eot.partial.usc = eot_usc;
+   cs->cr.eot.main.usc = eot_usc;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = true;
+   }
+   cs->rpack_has_closing = true;
+   cs->rpack_closing_eot_main.usc = eot_usc + 0x40;
+   cs->rpack_closing_zls_precise = true;
+   cs->rpack_closing_depth_covered = depth_covered;
+   cs->rpack_closing_cover_depth = cover_depth;
+   cs->rpack_closing_zls_drop_store =
+      (depth_store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+         ? VK_IMAGE_ASPECT_DEPTH_BIT
+         : 0;
+   cs->rpack_closing_eot_stored_mask = 0x7;
+   cs->rpack_closing_eot_full_stored_mask = 0x7;
+   agx_pack(&cs->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = (depth_store_op == VK_ATTACHMENT_STORE_OP_STORE);
+   }
+   return cb;
+}
+
+static struct hk_cmd_buffer *
+make_empty_fixup_cb(struct hk_device *dev, bool is_resume,
+                    VkAttachmentStoreOp depth_store_op)
+{
+   struct hk_cmd_buffer *cb = new_cb(dev);
+   cb->render_pack.empty_resume = is_resume;
+   cb->render_pack.empty_suspend = !is_resume;
+   init_pass(&cb->render_pack.empty_pass);
+   cb->render_pack.empty_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+      depth_store_op;
+   return cb;
+}
+
+static void
+test_single_cb_suspend_resume_close(struct hk_device *dev)
+{
+   /* (a) Reusable AND SIMULTANEOUS_USE suspended CB immutability:
+    * submit 1 with matching empty_resume closes submit-local packet copy
+    * (g17p_pass_ends=true, closing EOT, z_store=false, cover_draw.depth=true),
+    * leaving original cb->cs and VDM terminate bytes 100% untouched;
+    * submit 2 standalone stays unclosed; submit 3 with real drawing RESUMING
+    * continuation (for non-simultaneous) packs cleanly as 2-CB run. */
+   for (unsigned sim = 0; sim < 2; ++sim) {
+      uint8_t saved_term[AGX_VDM_STREAM_LINK_CORE_LENGTH];
+      struct hk_cmd_buffer *cb_susp =
+         make_suspended_cb(dev, 4, saved_term, sim != 0,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, true);
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct hk_cs *orig_cs =
+         list_first_entry(&cb_susp->control_streams, struct hk_cs, node);
+      const struct hk_cs cs_snapshot = *orig_cs;
+
+      /* Submit 1: [cb_susp, empty_resume] -> closed 1-member packet. */
+      struct vk_command_buffer *cbs1[] = {&cb_susp->vk, &fix_res->vk};
+      struct vk_queue_submit sub1 = {
+         .command_buffers = cbs1,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff1 = {0};
+      struct hk_queue q1 = {0};
+      q1.cover_inputs_ready = true;
+      assert(hk_render_pack_runs(dev, &q1, &sub1, &eff1));
+      assert(eff1.command_buffer_count == 1);
+      struct hk_cmd_buffer *pkt1 =
+         container_of(eff1.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs1 =
+         list_first_entry(&pkt1->control_streams, struct hk_cs, node);
+      agx_unpack(NULL, &pcs1->cr.zls_control, ZLS_CONTROL, zc1);
+      assert(pcs1->g17p_pass_ends);
+      assert(pcs1->cr.eot.main.usc == eot_usc + 0x40);
+      assert(!zc1.z_store && zc1.z_load);
+      assert(pcs1->cover_draw.depth);
+      assert(!pcs1->m5_continued_pass);
+      assert(pcs1->render_pack_members == 1);
+      assert(pcs1->stream_owner == cb_susp);
+
+      /* Original CB and its VDM stream MUST remain 100% immutable! */
+      assert(memcmp(orig_cs, &cs_snapshot, sizeof(*orig_cs)) == 0);
+      assert(cb_susp->render_pack.linked == 0);
+      assert(memcmp(cb_susp->render_pack.terminate, saved_term,
+                    sizeof(saved_term)) == 0);
+      cleanup_queue_rpack(&q1);
+
+      /* Submit 2 (cross-submit): [cb_susp] alone -> stays unclosed. */
+      struct vk_command_buffer *cbs2[] = {&cb_susp->vk};
+      struct vk_queue_submit sub2 = {
+         .command_buffers = cbs2,
+         .command_buffer_count = 1,
+      };
+      struct vk_queue_submit eff2 = {0};
+      struct hk_queue q2 = {0};
+      assert(!hk_render_pack_runs(dev, &q2, &sub2, &eff2));
+      assert(!orig_cs->g17p_pass_ends);
+      assert(orig_cs->cr.eot.main.usc == eot_usc);
+      assert(!orig_cs->cover_draw.depth);
+      agx_unpack(NULL, &orig_cs->cr.zls_control, ZLS_CONTROL, zc2);
+      assert(zc2.z_store && zc2.z_load);
+      cleanup_queue_rpack(&q2);
+
+      /* Submit 3: [cb_susp, cb_draw_resume] for reusable CB -> packs 2-CB run. */
+      if (!sim) {
+         struct hk_cmd_buffer *cb_res = make_single_split(dev, 5, NULL);
+         cb_res->render_pack.head_pass.flags = VK_RENDERING_RESUMING_BIT;
+         cb_res->render_pack.tail_pass.flags = VK_RENDERING_RESUMING_BIT;
+         cb_res->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         cb_res->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         struct hk_cs *rcs =
+            list_first_entry(&cb_res->control_streams, struct hk_cs, node);
+         rcs->g17p_pass_begins = false;
+         rcs->g17p_pass_ends = true;
+         rcs->cr.eot.main.usc = eot_usc + 0x80;
+         agx_pack(&rcs->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = false;
+         }
+         struct vk_command_buffer *cbs3[] = {&cb_susp->vk, &cb_res->vk};
+         struct vk_queue_submit sub3 = {
+            .command_buffers = cbs3,
+            .command_buffer_count = 2,
+         };
+         struct vk_queue_submit eff3 = {0};
+         struct hk_queue q3 = {0};
+         assert(hk_render_pack_runs(dev, &q3, &sub3, &eff3));
+         assert(eff3.command_buffer_count == 1);
+         struct hk_cmd_buffer *pkt3 =
+            container_of(eff3.command_buffers[0], struct hk_cmd_buffer, vk);
+         struct hk_cs *pcs3 =
+            list_first_entry(&pkt3->control_streams, struct hk_cs, node);
+         assert(pcs3->g17p_pass_ends && pcs3->render_pack_members == 2);
+         assert(pcs3->cr.eot.main.usc == eot_usc + 0x80);
+         assert(!orig_cs->g17p_pass_ends);
+         cleanup_queue_rpack(&q3);
+      }
+   }
+
+   /* (b) Read-only z32f:L-:c depth + rpack_closing_depth_covered clears both
+    * z_store and z_load on the closed packet copy while leaving source intact. */
+   {
+      struct hk_cmd_buffer *cb_cov =
+         make_suspended_cb(dev, 1, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, true, false);
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct hk_cs *orig =
+         list_first_entry(&cb_cov->control_streams, struct hk_cs, node);
+      struct vk_command_buffer *cbs[] = {&cb_cov->vk, &fix_res->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 1);
+      struct hk_cmd_buffer *pkt =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs =
+         list_first_entry(&pkt->control_streams, struct hk_cs, node);
+      agx_unpack(NULL, &pcs->cr.zls_control, ZLS_CONTROL, zc);
+      assert(pcs->g17p_pass_ends && !zc.z_store && !zc.z_load);
+      assert((pcs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT) !=
+             0);
+      agx_unpack(NULL, &orig->cr.zls_control, ZLS_CONTROL, zo);
+      assert(!orig->g17p_pass_ends && zo.z_store && zo.z_load);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (c) Intervening non-bridge work (compute or render CB) prevents close. */
+   {
+      struct hk_cmd_buffer *cb_susp =
+         make_suspended_cb(dev, 3, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *cb_cdm = new_cb(dev);
+      struct hk_cs *cdm = talloc(sizeof(*cdm));
+      cdm->cmd = cb_cdm;
+      cdm->type = HK_CS_CDM;
+      cdm->stats.cmds = 1;
+      cdm->sync.kind = HK_SYNC_COMPUTE;
+      cdm->sync.seq = 1;
+      list_addtail(&cdm->node, &cb_cdm->control_streams);
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+
+      struct vk_command_buffer *cbs[] = {
+         &cb_susp->vk, &cb_cdm->vk, &fix_res->vk,
+      };
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (d) Multi-CB suspended run (real_count >= 2) + empty_resume applies
+    * closing EOT and ZLS control while never dropping z_load or arming
+    * cover_draw.depth. */
+   {
+      struct hk_cmd_buffer *cb1 =
+         make_suspended_cb(dev, 3, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *cb2 =
+         make_suspended_cb(dev, 4, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, true, true);
+      cb2->render_pack.head_pass.flags =
+         VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      cb2->render_pack.tail_pass.flags =
+         VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      struct hk_cs *cs2 =
+         list_first_entry(&cb2->control_streams, struct hk_cs, node);
+      cs2->g17p_pass_begins = false;
+      cs2->rpack_closing_eot_main.usc = eot_usc + 0xc0;
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+
+      struct vk_command_buffer *cbs[] = {&cb1->vk, &cb2->vk, &fix_res->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 1);
+      struct hk_cmd_buffer *pkt =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs =
+         list_first_entry(&pkt->control_streams, struct hk_cs, node);
+      agx_unpack(NULL, &pcs->cr.zls_control, ZLS_CONTROL, zc);
+      assert(pcs->g17p_pass_ends && pcs->render_pack_members == 2);
+      assert(pcs->cr.eot.main.usc == eot_usc + 0xc0);
+      assert(!zc.z_store && zc.z_load);
+      assert(!pcs->cover_draw.depth && pcs->m5_continued_pass);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (e) Multi-stream CB [prefix, tail_vdm(SUSP)] + empty_resume:
+    * emits [prefix_slice, pkt], preserves sync.req, restores usc_inval_elided
+    * on non-SIMULTANEOUS_USE, and refuses close on SIMULTANEOUS_USE with
+    * usc_inval_elided without touching the barrier word. */
+   for (unsigned sim = 0; sim < 2; ++sim) {
+      const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+      const uint32_t word_inval =
+         AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+      uint32_t bar_word = word_plain;
+
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      if (sim)
+         cb0->usage_flags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      struct hk_cs *v_pref = add_vdm(cb0, dev->dev.chip, 2, NULL, false);
+      struct hk_cs *v_tail = add_vdm(cb0, dev->dev.chip, 3, NULL, true);
+      add_pass_record(cb0, v_pref);
+      add_pass_record(cb0, v_tail);
+      v_tail->g17p_pass_ends = false;
+      v_tail->rpack_has_closing = true;
+      v_tail->rpack_closing_eot_main.usc = eot_usc + 0x40;
+      v_tail->rpack_closing_zls_precise = true;
+      agx_pack(&v_tail->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+      }
+      agx_pack(&v_tail->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+      }
+      v_tail->sync.usc_inval_elided = true;
+      v_tail->sync.usc_inval_anchor = v_pref;
+      v_tail->agx3_vdm_barrier_ptr = &bar_word;
+      cb0->sync.has_usc_inval_elided = true;
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+      cb0->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      cb0->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      const unsigned k_comp = util_logbase2(HK_SYNC_COMPUTE);
+      cb0->sync.req[k_comp][HK_SYNC_VDM].cut = v_tail;
+      cb0->sync.req[k_comp][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &fix_res->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      if (sim) {
+         assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+         assert(bar_word == word_plain);
+         assert(v_tail->sync.usc_inval_elided);
+      } else {
+         assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+         assert(eff.command_buffer_count == 2);
+         assert(bar_word == word_inval);
+         assert(!v_tail->sync.usc_inval_elided);
+         struct hk_cmd_buffer *pkt =
+            container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+         struct hk_cs *pcs =
+            list_first_entry(&pkt->control_streams, struct hk_cs, node);
+         assert(pcs->g17p_pass_ends);
+         assert(pkt->sync.req[k_comp][HK_SYNC_VDM].cut == pcs);
+         assert((pkt->sync.req[k_comp][HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+      }
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (f) step == 3 fallback: [cb1(SUSP), empty_resume, empty_suspend,
+    * cb2(RESUMING, incompatible)] -> closes cb1 at empty_resume and leaves
+    * empty_suspend + cb2 intact. */
+   {
+      struct hk_cmd_buffer *cb1 =
+         make_suspended_cb(dev, 3, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct hk_cmd_buffer *fix_susp =
+         make_empty_fixup_cb(dev, false, VK_ATTACHMENT_STORE_OP_STORE);
+      struct hk_cmd_buffer *cb2 = make_single_split(dev, 4, NULL);
+      cb2->render_pack.head_pass.flags = VK_RENDERING_RESUMING_BIT;
+      cb2->render_pack.tail_pass.flags = VK_RENDERING_RESUMING_BIT;
+      cb2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      /* Different renderArea makes cb2 incompatible with cb1, forcing step==3
+       * rejection and fallback to closing cb1 with fix_res! */
+      cb2->render_pack.head_pass.area.extent.width = 1024;
+      fix_susp->render_pack.empty_pass.area.extent.width = 1024;
+      struct hk_cs *cs2 =
+         list_first_entry(&cb2->control_streams, struct hk_cs, node);
+      cs2->g17p_pass_begins = false;
+      cs2->cr.width = 1024;
+
+      struct vk_command_buffer *cbs[] = {
+         &cb1->vk, &fix_res->vk, &fix_susp->vk, &cb2->vk,
+      };
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 4,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 3);
+      struct hk_cmd_buffer *pkt1 =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs1 =
+         list_first_entry(&pkt1->control_streams, struct hk_cs, node);
+      assert(pcs1->g17p_pass_ends && pcs1->render_pack_members == 1);
+      assert(eff.command_buffers[1] == &fix_susp->vk);
+      assert(eff.command_buffers[2] == &cb2->vk);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (g) Contrasting worst-case workload: mismatched Suspend Store fixup,
+    * sideband empty_resume, or missing rpack_has_closing MUST NOT close,
+    * and repeated rejected submits stay O(1) with zero mutations. */
+   {
+      struct hk_cmd_buffer *cb_susp =
+         make_suspended_cb(dev, 3, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *bad_store_fix =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_STORE);
+      struct hk_cmd_buffer *sideband_fix =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      sideband_fix->sync.host_flush_kinds = HK_SYNC_GFX;
+      struct hk_cmd_buffer *good_fix =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct hk_cs *orig =
+         list_first_entry(&cb_susp->control_streams, struct hk_cs, node);
+
+      struct hk_queue q = {0};
+      struct vk_queue_submit eff = {0};
+
+      /* Mismatched storeOp fixup refused across 256 contrasting iterations. */
+      struct vk_command_buffer *cbs_bad[] = {&cb_susp->vk, &bad_store_fix->vk};
+      struct vk_queue_submit sub_bad = {
+         .command_buffers = cbs_bad,
+         .command_buffer_count = 2,
+      };
+      for (unsigned iter = 0; iter < 256; ++iter) {
+         assert(!hk_render_pack_runs(dev, &q, &sub_bad, &eff));
+         assert(!orig->g17p_pass_ends);
+      }
+
+      /* Sideband empty_resume refused. */
+      struct vk_command_buffer *cbs_sb[] = {&cb_susp->vk, &sideband_fix->vk};
+      struct vk_queue_submit sub_sb = {
+         .command_buffers = cbs_sb,
+         .command_buffer_count = 2,
+      };
+      assert(!hk_render_pack_runs(dev, &q, &sub_sb, &eff));
+      assert(!orig->g17p_pass_ends);
+
+      /* Missing rpack_has_closing refused. */
+      orig->rpack_has_closing = false;
+      struct vk_command_buffer *cbs_no[] = {&cb_susp->vk, &good_fix->vk};
+      struct vk_queue_submit sub_no = {
+         .command_buffers = cbs_no,
+         .command_buffer_count = 2,
+      };
+      assert(!hk_render_pack_runs(dev, &q, &sub_no, &eff));
+      assert(!orig->g17p_pass_ends);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (h) Multi-member STORE -> NONE -> NONE(SUSP) + empty_resume(NONE) MUST
+    * preserve earlier member's depth and stencil stores, while explicit
+    * DONT_CARE and all-NONE chains drop stores cleanly. */
+   for (unsigned aspect_mode = 0; aspect_mode < 2; ++aspect_mode) {
+      const bool test_stencil = aspect_mode == 1;
+      const unsigned slot =
+         test_stencil ? HK_RENDER_PACK_STENCIL : HK_RENDER_PACK_DEPTH;
+
+      /* Case h1: A(STORE) -> B(NONE) -> C(NONE, SUSP) + empty_resume(NONE) */
+      struct hk_cmd_buffer *a = make_single_split(dev, 3, NULL);
+      struct hk_cmd_buffer *b = make_single_split(dev, 3, NULL);
+      struct hk_cmd_buffer *c = make_single_split(dev, 3, NULL);
+      struct hk_cmd_buffer *fix =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_NONE);
+      struct hk_cmd_buffer *members[3] = {a, b, c};
+      for (unsigned m = 0; m < 3; ++m) {
+         if (test_stencil) {
+            members[m]->render_pack.head_pass.att[slot] =
+               members[m]->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+            members[m]->render_pack.tail_pass.att[slot] =
+               members[m]->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+         }
+      }
+      if (test_stencil) {
+         fix->render_pack.empty_pass.att[slot] =
+            fix->render_pack.empty_pass.att[HK_RENDER_PACK_DEPTH];
+         fix->render_pack.empty_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_STORE;
+      }
+      a->render_pack.head_pass.att[slot].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      a->render_pack.tail_pass.att[slot].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      b->render_pack.head_pass.att[slot].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      b->render_pack.tail_pass.att[slot].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      c->render_pack.head_pass.att[slot].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      c->render_pack.tail_pass.att[slot].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      c->render_pack.head_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      c->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      fix->render_pack.empty_pass.att[slot].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+
+      struct hk_cs *ca =
+         list_first_entry(&a->control_streams, struct hk_cs, node);
+      struct hk_cs *cb_cs =
+         list_first_entry(&b->control_streams, struct hk_cs, node);
+      struct hk_cs *cc =
+         list_first_entry(&c->control_streams, struct hk_cs, node);
+      if (test_stencil) {
+         ca->cr.stencil.buffer = UINT64_C(0x4000000);
+         cb_cs->cr.stencil.buffer = UINT64_C(0x4000000);
+         cc->cr.stencil.buffer = UINT64_C(0x4000000);
+      }
+      agx_pack(&ca->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = test_stencil;
+         cfg.s_store = test_stencil;
+      }
+      agx_pack(&cb_cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = test_stencil;
+         cfg.s_load = test_stencil;
+         cfg.s_store = false;
+      }
+      cc->g17p_pass_ends = false;
+      agx_pack(&cc->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = test_stencil;
+         cfg.s_store = test_stencil;
+      }
+      cc->rpack_has_closing = true;
+      cc->rpack_closing_eot_main = cc->cr.eot.main;
+      cc->rpack_closing_zls_precise = true;
+      cc->rpack_closing_zls_drop_store = 0; /* STORE_OP_NONE, not DONT_CARE */
+      agx_pack(&cc->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = test_stencil;
+         cfg.s_load = test_stencil;
+         cfg.s_store = false;
+      }
+
+      struct vk_command_buffer *cbs[] = {&a->vk, &b->vk, &c->vk, &fix->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 4,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 1);
+      struct hk_cmd_buffer *pkt =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs =
+         list_first_entry(&pkt->control_streams, struct hk_cs, node);
+      agx_unpack(NULL, &pcs->cr.zls_control, ZLS_CONTROL, zp);
+      assert(pcs->g17p_pass_ends && pcs->render_pack_members == 3);
+      if (test_stencil)
+         assert(zp.z_store && zp.s_store);
+      else
+         assert(zp.z_store);
+      cleanup_queue_rpack(&q);
+
+      /* Case h2: A(NONE, SUSP) -> B(NONE, RESUMING|SUSP) + empty_resume(NONE):
+       * no earlier member stored, so forced partial store drops cleanly. */
+      struct hk_cmd_buffer *na =
+         make_suspended_cb(dev, 3, NULL, false, VK_ATTACHMENT_STORE_OP_NONE,
+                           false, false);
+      struct hk_cmd_buffer *nb =
+         make_suspended_cb(dev, 3, NULL, false, VK_ATTACHMENT_STORE_OP_NONE,
+                           false, false);
+      nb->render_pack.head_pass.flags =
+         VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      nb->render_pack.tail_pass.flags =
+         VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      struct hk_cs *cs_na =
+         list_first_entry(&na->control_streams, struct hk_cs, node);
+      struct hk_cs *cs_nb =
+         list_first_entry(&nb->control_streams, struct hk_cs, node);
+      cs_nb->g17p_pass_begins = false;
+      if (test_stencil) {
+         na->render_pack.head_pass.att[slot] =
+            na->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+         na->render_pack.tail_pass.att[slot] =
+            na->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+         nb->render_pack.head_pass.att[slot] =
+            nb->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+         nb->render_pack.tail_pass.att[slot] =
+            nb->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+         na->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_STORE;
+         na->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_STORE;
+         nb->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_STORE;
+         nb->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+            VK_ATTACHMENT_STORE_OP_STORE;
+         cs_na->cr.stencil.buffer = cs_nb->cr.stencil.buffer =
+            UINT64_C(0x4000000);
+         agx_pack(&cs_na->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = true;
+            cfg.s_load = true;
+            cfg.s_store = true;
+         }
+         cs_nb->cr.zls_control = cs_na->cr.zls_control;
+         agx_pack(&cs_na->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = true;
+            cfg.s_load = true;
+            cfg.s_store = false;
+         }
+         cs_nb->rpack_closing_zls_control = cs_na->rpack_closing_zls_control;
+      }
+      struct vk_command_buffer *cbs2[] = {&na->vk, &nb->vk, &fix->vk};
+      struct vk_queue_submit sub2 = {
+         .command_buffers = cbs2,
+         .command_buffer_count = 3,
+      };
+      struct vk_queue_submit eff2 = {0};
+      struct hk_queue q2 = {0};
+      assert(hk_render_pack_runs(dev, &q2, &sub2, &eff2));
+      assert(eff2.command_buffer_count == 1);
+      struct hk_cmd_buffer *pkt2 =
+         container_of(eff2.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cs *pcs2 =
+         list_first_entry(&pkt2->control_streams, struct hk_cs, node);
+      agx_unpack(NULL, &pcs2->cr.zls_control, ZLS_CONTROL, zp2);
+      assert(pcs2->g17p_pass_ends && pcs2->render_pack_members == 2);
+      if (test_stencil)
+         assert(zp2.z_store && !zp2.s_store);
+      else
+         assert(!zp2.z_store);
+      cleanup_queue_rpack(&q2);
+   }
+
+   /* (i) Contrasting losing workloads (agent-guidelines#27):
+    *   i1: 16-stream CB whose last pass is suspended with ALL attachments STORE
+    *       and no cover benefit + empty_resume -> stays on zero-slice fast path.
+    *   i2: Same 16-stream all-STORE CB with speculative rpack_closing_cover_depth
+    *       but cover_inputs_ready == false (pending wait) -> refused at zero
+    *       slice/packet cost!
+    *   i3: Same 16-stream all-STORE CB with cover_inputs_ready == true but
+    *       cover proof fails at submit time (hk_cover_cs_applies_ordered() ->
+    *       false) -> measures worst-case failed-evaluation slice + packet cost. */
+   {
+      struct hk_cmd_buffer *cb_multi = new_cb(dev);
+      for (unsigned s = 0; s < 15; ++s) {
+         struct hk_cs *vp = add_vdm(cb_multi, dev->dev.chip, 2, NULL, false);
+         add_pass_record(cb_multi, vp);
+      }
+      struct hk_cs *vt = add_vdm(cb_multi, dev->dev.chip, 4, NULL, true);
+      add_pass_record(cb_multi, vt);
+      vt->g17p_pass_ends = false;
+      vt->cr.eot.partial.usc = eot_usc;
+      vt->cr.eot.main.usc = eot_usc;
+      agx_pack(&vt->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+      }
+      vt->rpack_has_closing = true;
+      vt->rpack_closing_eot_main.usc = eot_usc + 0x40;
+      vt->rpack_closing_eot_drops_store = false;
+      vt->rpack_closing_zls_precise = true;
+      vt->rpack_closing_zls_control = vt->cr.zls_control;
+      vt->rpack_closing_depth_covered = false;
+      vt->rpack_closing_cover_depth = false;
+      cb_multi->render_pack.tail = true;
+      cb_multi->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb_multi->render_pack.tail_pass);
+      cb_multi->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      cb_multi->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+
+      struct hk_cmd_buffer *fix_store =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_STORE);
+      struct vk_command_buffer *cbs[] = {&cb_multi->vk, &fix_store->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+
+      /* i1: all-STORE losing input (benefit gate refuses). */
+      struct timespec t0, t1;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      for (unsigned iter = 0; iter < 256; ++iter) {
+         assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+         assert(q.rpack.packets == NULL);
+         assert(q.rpack.slices == NULL);
+      }
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      const double ns_all_store =
+         ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) /
+         256.0;
+
+      /* i2: speculative rpack_closing_cover_depth with cover_inputs_ready=false
+       * (pending external/host wait) -> benefit gate refuses with 0 slices/packets. */
+      vt->rpack_closing_cover_depth = true;
+      q.cover_inputs_ready = false;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      for (unsigned iter = 0; iter < 256; ++iter) {
+         assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+         assert(q.rpack.packets == NULL);
+         assert(q.rpack.slices == NULL);
+      }
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      const double ns_wait_blocked =
+         ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) /
+         256.0;
+
+      /* i3: speculative rpack_closing_cover_depth with cover_inputs_ready=true
+       * but failed submit-time cover evaluation -> measures slice + packet cost. */
+      q.cover_inputs_ready = true;
+      /* Warm scratch buffers once (steady-state reuse), then time 256 submits. */
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 2);
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      for (unsigned iter = 0; iter < 256; ++iter) {
+         assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+         assert(eff.command_buffer_count == 2);
+         struct hk_cmd_buffer *pkt =
+            container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+         struct hk_cs *pcs =
+            list_first_entry(&pkt->control_streams, struct hk_cs, node);
+         assert(pcs->cover_draw.depth);
+         const char *miss = NULL;
+         /* Cover draw has empty/invalid proof inputs so submit-time eval fails. */
+         assert(!hk_cover_cs_applies_ordered(
+            pcs, q.cover_inputs_ready, (struct hk_cover_order){0}, &miss));
+      }
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      const double ns_cover_fail =
+         ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) /
+         256.0;
+
+      /* Baseline proxy: exact same 16-stream CB paired with a non-matching
+       * empty_resume (width mismatch -> never considers single close). */
+      fix_store->render_pack.empty_pass.area.extent.width = 1024;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      for (unsigned iter = 0; iter < 256; ++iter) {
+         assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+      }
+      clock_gettime(CLOCK_MONOTONIC, &t1);
+      const double ns_baseline =
+         ((double)(t1.tv_sec - t0.tv_sec) * 1e9 + (double)(t1.tv_nsec - t0.tv_nsec)) /
+         256.0;
+
+      if (dev->dev.chip == AGX_CHIP_G17P) {
+         printf("  [bench %s] 16-stream losing inputs (256x): all-STORE=%.1f ns/submit (0 slices), "
+                "cover+wait-blocked=%.1f ns/submit (0 slices), cover-eval-fail=%.1f ns/submit (1 slice+1 pkt), "
+                "mismatch-baseline=%.1f ns/submit\n",
+                agx_chip_name(dev->dev.chip), ns_all_store, ns_wait_blocked,
+                ns_cover_fail, ns_baseline);
+      }
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (j) G17P compressed storage-decompression attachment refusal vs allowed
+    * uncompressed EOT. */
+   {
+      struct hk_cmd_buffer *cb_st =
+         make_suspended_cb(dev, 3, NULL, false,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *fix_st =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      cb_st->render_pack.tail_pass.att[0].g17p_storage_decomp = true;
+      cb_st->render_pack.tail_pass.att[0].g17p_uncompressed_eot = false;
+      fix_st->render_pack.empty_pass.att[0].g17p_storage_decomp = true;
+      fix_st->render_pack.empty_pass.att[0].g17p_uncompressed_eot = false;
+
+      struct vk_command_buffer *cbs[] = {&cb_st->vk, &fix_st->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &sub, &eff));
+
+      cb_st->render_pack.tail_pass.att[0].g17p_uncompressed_eot = true;
+      fix_st->render_pack.empty_pass.att[0].g17p_uncompressed_eot = true;
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 1);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (k) Multi-stream prefix slice retains cover-pending eligibility
+    * (!stream_owner || render_pack_members <= 1) and preserves a tail sync.req
+    * cut targeting a prefix stream. */
+   {
+      const unsigned k_comp = util_logbase2(HK_SYNC_COMPUTE);
+      struct hk_cmd_buffer *cb0 = new_cb(dev);
+      struct hk_cs *v_pref = add_vdm(cb0, dev->dev.chip, 2, NULL, false);
+      struct hk_cs *v_tail = add_vdm(cb0, dev->dev.chip, 3, NULL, true);
+      v_pref->cover_draw.depth = true;
+      add_pass_record(cb0, v_pref);
+      add_pass_record(cb0, v_tail);
+      v_tail->g17p_pass_ends = false;
+      v_tail->rpack_has_closing = true;
+      v_tail->rpack_closing_eot_main.usc = eot_usc + 0x40;
+      v_tail->rpack_closing_zls_precise = true;
+      agx_pack(&v_tail->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+      }
+      agx_pack(&v_tail->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+      }
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+      cb0->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      cb0->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      /* Tail requirement names prefix stream v_pref directly. */
+      cb0->sync.req[k_comp][HK_SYNC_VDM].cut = v_pref;
+      cb0->sync.req[k_comp][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &fix_res->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(hk_render_pack_runs(dev, &q, &sub, &eff));
+      assert(eff.command_buffer_count == 2);
+      struct hk_cmd_buffer *pref_slice =
+         container_of(eff.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cmd_buffer *pkt =
+         container_of(eff.command_buffers[1], struct hk_cmd_buffer, vk);
+      struct hk_cs *pref_cs =
+         list_first_entry(&pref_slice->control_streams, struct hk_cs, node);
+      assert(pref_cs->stream_owner == cb0);
+      assert(pref_cs->render_pack_members == 0);
+      assert(pref_cs->cover_draw.depth);
+      assert((pkt->sync.req[k_comp][HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* (l) Cross-submit (Submit 1 = [cb_susp], Submit 2 = [empty_resume]) AND
+    * concurrent two-queue SIMULTANEOUS_USE submits stay isolated and sound. */
+   {
+      struct hk_cmd_buffer *cb_sim =
+         make_suspended_cb(dev, 4, NULL, true,
+                           VK_ATTACHMENT_STORE_OP_DONT_CARE, false, false);
+      struct hk_cmd_buffer *fix_res =
+         make_empty_fixup_cb(dev, true, VK_ATTACHMENT_STORE_OP_DONT_CARE);
+      struct hk_cs *orig =
+         list_first_entry(&cb_sim->control_streams, struct hk_cs, node);
+      const struct hk_cs snap = *orig;
+
+      /* Cross-submit: submit 1 [cb_sim], submit 2 [fix_res]. */
+      struct hk_queue q_cross = {0};
+      struct vk_command_buffer *c1[] = {&cb_sim->vk};
+      struct vk_command_buffer *c2[] = {&fix_res->vk};
+      struct vk_queue_submit s1 = {.command_buffers = c1, .command_buffer_count = 1};
+      struct vk_queue_submit s2 = {.command_buffers = c2, .command_buffer_count = 1};
+      struct vk_queue_submit e1 = {0}, e2 = {0};
+      assert(!hk_render_pack_runs(dev, &q_cross, &s1, &e1));
+      assert(!hk_render_pack_runs(dev, &q_cross, &s2, &e2));
+      assert(memcmp(orig, &snap, sizeof(*orig)) == 0);
+      cleanup_queue_rpack(&q_cross);
+
+      /* Two independent queues concurrently holding closed submit-local packets
+       * from the SAME SIMULTANEOUS_USE command buffer. */
+      struct hk_queue qa = {0}, qb = {0};
+      struct vk_command_buffer *pair[] = {&cb_sim->vk, &fix_res->vk};
+      struct vk_queue_submit sub = {
+         .command_buffers = pair,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit ea = {0}, eb = {0};
+      assert(hk_render_pack_runs(dev, &qa, &sub, &ea));
+      assert(hk_render_pack_runs(dev, &qb, &sub, &eb));
+      assert(ea.command_buffer_count == 1 && eb.command_buffer_count == 1);
+      struct hk_cmd_buffer *pa =
+         container_of(ea.command_buffers[0], struct hk_cmd_buffer, vk);
+      struct hk_cmd_buffer *pb =
+         container_of(eb.command_buffers[0], struct hk_cmd_buffer, vk);
+      assert(pa != pb && pa != cb_sim && pb != cb_sim);
+      struct hk_cs *pcs_a =
+         list_first_entry(&pa->control_streams, struct hk_cs, node);
+      struct hk_cs *pcs_b =
+         list_first_entry(&pb->control_streams, struct hk_cs, node);
+      assert(pcs_a->g17p_pass_ends && pcs_b->g17p_pass_ends);
+      assert(memcmp(orig, &snap, sizeof(*orig)) == 0);
+      cleanup_queue_rpack(&qa);
+      cleanup_queue_rpack(&qb);
+   }
+}
+
 int
 main(void)
 {
@@ -1903,6 +2774,7 @@ main(void)
       test_barrier_chain(&dev);
       test_restore_usc_inval_on_commit(&dev);
       test_prefix_slice_stale_alias_restores_usc_inval(&dev);
+      test_single_cb_suspend_resume_close(&dev);
       test_scissor_dbias_table_merge(chips[i]);
    }
    test_scissor_dbias_table_merge(AGX_CHIP_G13G);

@@ -7134,6 +7134,395 @@ test_suffix_scoped_member_tail_sync(void)
    }
 }
 
+static void
+test_single_cb_suspend_resume_close_helpers(void)
+{
+   /* 1. hk_render_pack_apply_closing() on single-member vs multi-member. */
+   {
+      struct hk_cmd_buffer *cb = split(3);
+      struct hk_cs *src = first_cs(cb);
+      src->g17p_pass_ends = false;
+      src->cr.eot.main.usc = UINT64_C(0x1000080);
+      src->cr.eot.partial.usc = UINT64_C(0x1000080);
+      agx_pack(&src->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      src->rpack_has_closing = true;
+      src->rpack_closing_eot_main.usc = UINT64_C(0x10000c0);
+      src->rpack_closing_zls_precise = true;
+      src->rpack_closing_depth_covered = true;
+      src->rpack_closing_cover_depth = false;
+      src->rpack_closing_zls_drop_store =
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      src->rpack_closing_eot_stored_mask = 0x5;
+      src->rpack_closing_eot_full_stored_mask = 0x1;
+      agx_pack(&src->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = false;
+      }
+
+      const struct hk_cs saved_src = *src;
+      struct hk_cs dst = *src;
+      hk_render_pack_apply_closing(&dst, src, true, 0);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zd);
+      T("apply_closing: single-member upgrades EOT, ZLS stores, depth_covered, and masks",
+        dst.g17p_pass_ends && dst.cr.eot.main.usc == UINT64_C(0x10000c0) &&
+           dst.eot_stored_mask == 0x5 && dst.eot_full_stored_mask == 0x1 &&
+           !zd.z_store && !zd.s_store && !zd.z_load &&
+           (dst.render_pack_zls_elided_load & VK_IMAGE_ASPECT_DEPTH_BIT) != 0);
+      T("apply_closing: source hk_cs remains byte-identical",
+        memcmp(src, &saved_src, sizeof(*src)) == 0);
+
+      /* Single-member with rpack_closing_cover_depth arms cover_draw.depth. */
+      src->rpack_closing_depth_covered = false;
+      src->rpack_closing_cover_depth = true;
+      src->cover_draw.depth = false;
+      dst = *src;
+      hk_render_pack_apply_closing(&dst, src, true, 0);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zd_cov);
+      T("apply_closing: single-member arms cover_draw.depth without mutating source",
+        dst.g17p_pass_ends && !zd_cov.z_store && zd_cov.z_load &&
+           dst.cover_draw.depth && !src->cover_draw.depth);
+
+      /* Multi-member (single_member=false) NEVER drops z_load or arms
+       * cover_draw.depth; explicit DONT_CARE (rpack_closing_zls_drop_store)
+       * drops stores even when prior_zs_stored is set. */
+      src->rpack_closing_depth_covered = true;
+      src->rpack_closing_cover_depth = true;
+      dst = *src;
+      dst.m5_continued_pass = true;
+      hk_render_pack_apply_closing(
+         &dst, src, false,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zm);
+      T("apply_closing: multi-member explicit DONT_CARE drops stores while keeping z_load",
+        dst.g17p_pass_ends && !zm.z_store && !zm.s_store && zm.z_load &&
+           !dst.cover_draw.depth);
+
+      /* Multi-member STORE -> NONE -> NONE(SUSP): prior_zs_stored is set and
+       * rpack_closing_zls_drop_store == 0 (STORE_OP_NONE, not DONT_CARE) MUST
+       * preserve earlier member's depth and stencil stores! */
+      src->rpack_closing_zls_drop_store = 0;
+      dst = *src;
+      dst.m5_continued_pass = true;
+      hk_render_pack_apply_closing(
+         &dst, src, false,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zm_keep);
+      T("apply_closing: multi-member STORE->NONE->NONE(SUSP) preserves prior depth & stencil stores",
+        dst.g17p_pass_ends && zm_keep.z_store && zm_keep.s_store &&
+           zm_keep.z_load && !dst.cover_draw.depth);
+
+      /* Multi-member mixed aspect: prior depth stored (NONE), stencil DONT_CARE. */
+      src->rpack_closing_zls_drop_store = VK_IMAGE_ASPECT_STENCIL_BIT;
+      dst = *src;
+      dst.m5_continued_pass = true;
+      hk_render_pack_apply_closing(
+         &dst, src, false,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zm_mix);
+      T("apply_closing: multi-member preserves depth STORE->NONE while dropping stencil DONT_CARE",
+        zm_mix.z_store && !zm_mix.s_store);
+
+      /* Multi-member NONE -> NONE(SUSP) with prior_zs_stored == 0 drops forced
+       * partial stores on both aspects. */
+      src->rpack_closing_zls_drop_store = 0;
+      dst = *src;
+      dst.m5_continued_pass = true;
+      hk_render_pack_apply_closing(&dst, src, false, 0);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zm_ro);
+      T("apply_closing: multi-member NONE->NONE(SUSP) with no prior store drops forced stores",
+        !zm_ro.z_store && !zm_ro.s_store && zm_ro.z_load);
+
+      /* Multi-member read-only elided store (za.z_store=false) stays false even
+       * when closing zls_control has z_store=true (STORE_OP_STORE). */
+      agx_pack(&src->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      dst = *src;
+      agx_pack(&dst.cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      hk_render_pack_apply_closing(&dst, src, false, VK_IMAGE_ASPECT_STENCIL_BIT);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, zm2);
+      T("apply_closing: preserves read-only elided z_store=false and STORE s_store=true",
+        !zm2.z_store && zm2.s_store);
+
+      /* Elided depth aspect or elided color attachments are left untouched. */
+      dst = *src;
+      dst.render_pack_elided = 0x1;
+      dst.render_pack_zls_elided_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      agx_pack(&src->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = false;
+      }
+      hk_render_pack_apply_closing(&dst, src, true, 0);
+      agx_unpack(NULL, &dst.cr.zls_control, ZLS_CONTROL, ze);
+      T("apply_closing: respects render_pack_elided and render_pack_zls_elided_aspects",
+        dst.cr.eot.main.usc == UINT64_C(0x1000080) && ze.z_store && ze.z_load &&
+           !ze.s_store && !dst.cover_draw.depth);
+   }
+
+   /* 1b. hk_render_pack_single_close_has_benefit() gate. */
+   {
+      struct hk_cmd_buffer *cb = split(2);
+      struct hk_cs *cs = first_cs(cb);
+      cs->g17p_pass_ends = false;
+      cs->cr.eot.main.usc = UINT64_C(0x1000080);
+      cs->cr.eot.main.rsrc_spec = 0x10;
+      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      cs->rpack_has_closing = true;
+      cs->rpack_closing_eot_main = cs->cr.eot.main;
+      cs->rpack_closing_zls_precise = true;
+      cs->rpack_closing_zls_control = cs->cr.zls_control;
+      cs->rpack_closing_depth_covered = false;
+      cs->rpack_closing_cover_depth = false;
+      T("single_close_has_benefit: all-STORE no-op close returns false",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+
+      cs->rpack_closing_eot_main.usc = UINT64_C(0x10000c0);
+      cs->rpack_closing_eot_drops_store = false;
+      T("single_close_has_benefit: distinct EOT slot without store drop returns false",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+      cs->rpack_closing_eot_drops_store = true;
+      T("single_close_has_benefit: differing EOT dropping store returns true",
+        hk_render_pack_single_close_has_benefit(cs, false));
+      cs->render_pack_elided = 0x1;
+      T("single_close_has_benefit: differing EOT with render_pack_elided returns false",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+      cs->render_pack_elided = 0;
+      cs->rpack_closing_eot_drops_store = false;
+      cs->rpack_closing_eot_main = cs->cr.eot.main;
+
+      agx_pack(&cs->rpack_closing_zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      T("single_close_has_benefit: dropped z_store returns true",
+        hk_render_pack_single_close_has_benefit(cs, false));
+      cs->render_pack_zls_elided_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      T("single_close_has_benefit: elided depth aspect ignores z_store drop",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+      cs->render_pack_zls_elided_aspects = 0;
+      cs->rpack_closing_zls_control = cs->cr.zls_control;
+
+      cs->rpack_closing_depth_covered = true;
+      T("single_close_has_benefit: depth_covered with z_load returns true",
+        hk_render_pack_single_close_has_benefit(cs, false));
+      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = false;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      T("single_close_has_benefit: depth_covered without z_load returns false",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+      agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+      }
+      cs->rpack_closing_depth_covered = false;
+
+      cs->rpack_closing_cover_depth = true;
+      T("single_close_has_benefit: cover_depth requires cover_inputs_ready",
+        !hk_render_pack_single_close_has_benefit(cs, false));
+      T("single_close_has_benefit: cover_depth on non-continued pass with cover_ready returns true",
+        hk_render_pack_single_close_has_benefit(cs, true));
+      cs->m5_continued_pass = true;
+      T("single_close_has_benefit: cover_depth on continued pass returns false",
+        !hk_render_pack_single_close_has_benefit(cs, true));
+   }
+
+   /* 1c. hk_render_pack_fixup_matches() G17P storage-decompression gate. */
+   {
+      struct hk_render_pack_pass a, b;
+      gbuffer(&a);
+      gbuffer(&b);
+      a.att[0].g17p_storage_decomp = true;
+      a.att[0].g17p_uncompressed_eot = false;
+      T("fixup_matches: compressed G17P storage_decomp on fixup refuses",
+        !hk_render_pack_fixup_matches(&a, &b));
+      gbuffer(&a);
+      b.att[0].g17p_storage_decomp = true;
+      b.att[0].g17p_uncompressed_eot = false;
+      T("fixup_matches: compressed G17P storage_decomp on member refuses",
+        !hk_render_pack_fixup_matches(&a, &b));
+      b.att[0].g17p_uncompressed_eot = true;
+      T("fixup_matches: uncompressed-EOT G17P storage_decomp matches",
+        hk_render_pack_fixup_matches(&a, &b));
+   }
+
+   /* 2. hk_render_pack_is_empty_fixup() sideband rejection. */
+   {
+      bool is_res = false, is_susp = false;
+      for (unsigned k = 0; k < 23; ++k) {
+         struct hk_cmd_buffer *f = new_cmd();
+         f->render_pack.empty_resume = true;
+         gbuffer(&f->render_pack.empty_pass);
+         if (k == 0) {
+            T("empty_fixup: clean empty_resume accepted",
+              hk_render_pack_is_empty_fixup(f, &is_res, &is_susp) && is_res &&
+                 !is_susp);
+            continue;
+         }
+         if (k == 1)
+            f->sync.lead_ts.handle = 1;
+         else if (k == 2)
+            f->sync.host_flush_kinds = HK_SYNC_GFX;
+         else if (k == 3)
+            f->qcopy_had_untracked_host_xfer = true;
+         else if (k == 4)
+            f->oq_ends.size = 8;
+         else if (k == 5)
+            f->cclear.expose_all = true;
+         else if (k == 6)
+            f->cclear.expose_range_count = 1;
+         else if (k == 7)
+            f->cclear.att_only_expose_count = 1;
+         else if (k == 8)
+            f->cclear.att_only_expose_all_gen = 1;
+         else if (k == 9)
+            f->cclear.sync_event_count = 1;
+         else if (k == 10)
+            f->cclear.sync_event_overflow_gen = 1;
+         else if (k == 11)
+            f->zclear.wrote_unknown_gen = 1;
+         else if (k == 12)
+            f->qcopy_xfer_mem_barrier_gen = 1;
+         else if (k == 13)
+            f->qcopy_xfer_exec_barrier_gen = 1;
+         else if (k == 14)
+            f->sync.cdm_img_bloom = 1;
+         else if (k == 15)
+            f->sync.buf_barrier_skipped_gfx_img = true;
+         else if (k == 16)
+            f->g17p_storage.dirty.size = 8;
+         else if (k == 17)
+            f->g17p_storage.dormant_dirty.size = 8;
+         else if (k == 18)
+            f->g17p_storage.decompresses.size = 8;
+         else if (k == 19)
+            f->g17p_storage.exposing.size = 8;
+         else if (k == 20)
+            f->g17p_storage.exposed.size = 8;
+         else if (k == 21)
+            f->g17p_storage.uses.size = 8;
+         else if (k == 22)
+            f->g17p_storage.barrier_ops.size = 8;
+         T("empty_fixup: sideband state rejected",
+           !hk_render_pack_is_empty_fixup(f, &is_res, &is_susp));
+      }
+
+      struct hk_cmd_buffer *f_bloom = new_cmd();
+      f_bloom->render_pack.empty_resume = true;
+      f_bloom->sync.used_alias_att_bloom = true;
+      f_bloom->sync.alias_att_bloom_gen = 1;
+      T("empty_fixup: benign used_alias_att_bloom accepted when no streams/reqs",
+        hk_render_pack_is_empty_fixup(f_bloom, &is_res, &is_susp) && is_res &&
+           !is_susp);
+   }
+
+   /* 3. hk_render_pack_init() preserves m5_continued_pass=false for 1-member
+    * close packets while STILL clearing unsafe zclear on continued passes. */
+   {
+      struct hk_cmd_buffer *cb = split(2);
+      struct hk_cmd_buffer *fix = new_cmd();
+      fix->render_pack.empty_resume = true;
+      gbuffer(&fix->render_pack.empty_pass);
+      first_cs(cb)->m5_continued_pass = false;
+      first_cs(cb)->zclear.depth.use = HK_ZCLEAR_USE_ENTRY;
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      struct hk_cmd_buffer *members[2] = {cb, fix};
+      hk_render_pack_init(pkt, pcs, members, 2);
+      T("rpack_init: 1-member close packet keeps m5_continued_pass=false and zclear",
+        !pcs->m5_continued_pass &&
+           pcs->zclear.depth.use == HK_ZCLEAR_USE_ENTRY);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+
+      /* In-buffer continued pass with !zclear_continued_ok MUST still clear
+       * zclear even for a 1-member close packet (since render_pack_members > 0). */
+      first_cs(cb)->m5_continued_pass = true;
+      first_cs(cb)->zclear_continued_ok = false;
+      first_cs(cb)->zclear.depth.use = HK_ZCLEAR_USE_ENTRY;
+      first_cs(cb)->zclear.stencil.use = HK_ZCLEAR_USE_ENTRY;
+      pkt = new_cmd();
+      pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      hk_render_pack_init(pkt, pcs, members, 2);
+      T("rpack_init: 1-member continued pass with !zclear_continued_ok clears zclear",
+        pcs->m5_continued_pass && pcs->zclear.depth.use == HK_ZCLEAR_USE_NONE &&
+           pcs->zclear.stencil.use == HK_ZCLEAR_USE_NONE);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+
+   /* 4. hk_render_pack_add_ex_suffix() on 1-member multi-stream tail-edge with
+    * hoisted post stream (first==true && last==true && next!=head): MUST NOT
+    * treat hoisted post as a separate suffix slice that drops source->sync.req! */
+   {
+      const unsigned k_comp = util_logbase2(HK_SYNC_COMPUTE);
+      struct hk_cmd_buffer *cb = new_cmd();
+      struct hk_cs *pref = add_stream(cb, true);
+      pref->stats.cmds = 1;
+      struct hk_cs *vdm = add_stream(cb, false);
+      vdm->stats.cmds = vdm->stats.calls = 2;
+      vdm->g17p_pass_begins = true;
+      vdm->g17p_pass_ends = false;
+      struct hk_cs *post = add_stream(cb, true);
+      post->sync.heap_reset_only = true;
+      cb->render_pack.tail = true;
+      gbuffer(&cb->render_pack.tail_pass);
+      cb->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      cb->sync.req[k_comp][HK_SYNC_VDM].cut = vdm;
+      cb->sync.req[k_comp][HK_SYNC_VDM].prior = HK_SYNC_GFX;
+
+      struct hk_cmd_buffer *fix = new_cmd();
+      fix->render_pack.empty_resume = true;
+      gbuffer(&fix->render_pack.empty_pass);
+      struct hk_cmd_buffer *members[2] = {cb, fix};
+
+      struct hk_cmd_buffer *pkt = new_cmd();
+      struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+      util_dynarray_init(&pcs->render_resources, NULL);
+      hk_render_pack_init(pkt, pcs, members, 2);
+      uint16_t prec = 0;
+      const struct hk_render_pack_suffix_sync sfx_zero = {0};
+      T("add_ex_suffix: 1-member multi-stream tail-edge with post preserves source->sync.req",
+        hk_render_pack_add_ex_suffix(pkt, pcs, cb, vdm, true, true, &prec,
+                                     false, &sfx_zero) &&
+           pkt->sync.req[k_comp][HK_SYNC_VDM].cut == pcs &&
+           (pkt->sync.req[k_comp][HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
+      util_dynarray_fini(&pcs->render_resources);
+      util_dynarray_fini(&pkt->sync_pass_records);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -7214,6 +7603,7 @@ main(int argc, char **argv)
       test_slice_remaps_fallback_pointers();
       test_packed_vtx_img_dims_narrowing();
       test_suffix_scoped_member_tail_sync();
+      test_single_cb_suspend_resume_close_helpers();
    }
 
    ralloc_free(test_context);

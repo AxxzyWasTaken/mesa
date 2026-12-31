@@ -728,6 +728,25 @@ void hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet,
 bool hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
                                   const struct hk_render_pack_pass *other);
 
+/* Whether closing a single suspended stream `cs` via a trailing empty RESUMING
+ * fixup CB changes GPU work (EOT store drop, ZLS store drop, or depth-load
+ * elision), justifying the submit-local packet/slice overhead. `cover_ready`
+ * mirrors `queue->cover_inputs_ready` so speculative buffered depth cover is
+ * only counted when the submit can actually evaluate cover proofs. */
+bool hk_render_pack_single_close_has_benefit(const struct hk_cs *cs,
+                                             bool cover_ready);
+
+/* Upgrades a submit-local packet stream `cs` to closed (g17p_pass_ends = true)
+ * when a trailing empty RESUMING fixup CB closes the suspended pass in the same
+ * submission, applying `last_real`'s pre-recorded closing EOT/ZLS/depth-cover
+ * state without mutating `last_real`. `prior_zs_stored` names depth/stencil
+ * aspects stored by earlier members of a multi-member run so STORE -> NONE
+ * continuations never drop an earlier member's store. */
+void hk_render_pack_apply_closing(struct hk_cs *cs,
+                                  const struct hk_cs *last_real,
+                                  bool single_member,
+                                  uint8_t prior_zs_stored);
+
 /* Whether `cmd`'s tail may be written: recorded without SIMULTANEOUS_USE,
  * with room for a stream link at its terminate record. */
 bool hk_render_pack_tail_writable(const struct hk_cmd_buffer *cmd);

@@ -12657,12 +12657,15 @@ check_ts_aliases:
                order.detail = &detail;
             }
             if (unlikely(queue->cover_pending && hk_cover_cs_pending(cs) &&
-                         cs->cmd == cmdbuf && !cs->stream_owner)) {
+                         cs->cmd == cmdbuf &&
+                         (!cs->stream_owner || cs->render_pack_members <= 1))) {
                /* Segments can trim or renumber command buffers. Compare
                 * original indices, using the first occurrence on replay. */
+               const struct vk_command_buffer *orig_vk =
+                  cs->stream_owner ? &cs->stream_owner->vk : &cmdbuf->vk;
                const struct vk_queue_submit *orig = queue->cover_submit;
                for (unsigned j = 0; j < orig->command_buffer_count; ++j) {
-                  if (orig->command_buffers[j] == &cmdbuf->vk) {
+                  if (orig->command_buffers[j] == orig_vk) {
                      order.pending = queue->cover_pending;
                      order.cmd_index = j;
                      break;
@@ -19389,7 +19392,9 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (!first && i + 1 < n)
          hk_render_pack_note_boundary(dev, cmds, i, i, true, NULL);
 
+      bool close_fallback = false;
       while (first && i + run.count < n) {
+         close_fallback = false;
          const unsigned next = i + run.count;
          unsigned b = next;
          unsigned step = 1;
@@ -19401,6 +19406,15 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
               VK_RENDERING_SUSPENDING_BIT) &&
              hk_render_pack_fixup_matches(&cmds[next]->render_pack.empty_pass,
                                           &cmds[prev]->render_pack.tail_pass)) {
+            const bool can_close =
+               run.real_count >= 2 ||
+               (run.real_count == 1 &&
+                hk_render_pack_single_close_has_benefit(
+                   first, queue->cover_inputs_ready) &&
+                !(first->sync.usc_inval_elided &&
+                  (!first->agx3_vdm_barrier_ptr ||
+                   (cmds[i]->usage_flags &
+                    VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))));
             bool next_res = false, next_susp = false;
             if (next + 2 < n &&
                 hk_render_pack_is_empty_fixup(cmds[next + 1], &next_res,
@@ -19413,7 +19427,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                    &cmds[next + 2]->render_pack.head_pass)) {
                b = next + 2;
                step = 3;
-            } else if (run.real_count >= 2) {
+               close_fallback = can_close;
+            } else if (can_close) {
                run.count++;
                run.ends_pass = true;
                break;
@@ -19683,6 +19698,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          stamps = next_stamps;
          end_aliasable = next_end_aliasable;
          run.overflow_stamps += extra_stamps;
+         close_fallback = false;
          prev = b;
          run.count += step;
          run.real_count++;
@@ -19691,9 +19707,14 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
             break;
          }
       }
+      if (close_fallback) {
+         run.count++;
+         run.ends_pass = true;
+      }
 
-      if (run.real_count >= 2) {
+      if (run.real_count >= 2 || (run.real_count == 1 && run.ends_pass)) {
          run.detach_lead_ts =
+            run.real_count >= 2 &&
             overflow_stamps_ok && !queue->sync.serialize &&
             queue->sync.exact_prior && !run.first_multi &&
             first->sync.lead_ts_defer && first->timestamp.vtx_end.handle &&
@@ -19988,6 +20009,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       }
       uint16_t preceding = 0;
       unsigned added = 0;
+      const struct hk_cs *last_real = NULL;
+      uint8_t prior_zs_stored = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
       /* What the members so far make each class of a hoisted compute stream
        * wait for, with the chains between them (hk_render_pack_add_ex()). */
@@ -20318,6 +20341,26 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                }
             }
          }
+         if (last_real) {
+            if (!last_real->rpack_has_closing) {
+               agx_unpack(NULL, &last_real->cr.zls_control, ZLS_CONTROL, lz);
+               if (lz.z_store)
+                  prior_zs_stored |= VK_IMAGE_ASPECT_DEPTH_BIT;
+               if (lz.s_store)
+                  prior_zs_stored |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            } else if (last_real->rpack_closing_zls_precise) {
+               agx_unpack(NULL, &last_real->rpack_closing_zls_control,
+                          ZLS_CONTROL, lz);
+               if (lz.z_store)
+                  prior_zs_stored |= VK_IMAGE_ASPECT_DEPTH_BIT;
+               if (lz.s_store)
+                  prior_zs_stored |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            } else {
+               prior_zs_stored |=
+                  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            }
+         }
+         last_real = item;
          added++;
          const bool skip_tail_req = (m + 1 == run->count && run->last_multi);
          if (!skip_tail_req) {
@@ -20388,7 +20431,8 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
        * with, which only overflow_stamps_ok admits. */
       assert(n_stamps == run->overflow_stamps);
       if (run->ends_pass)
-         p->cs.g17p_pass_ends = true;
+         hk_render_pack_apply_closing(&p->cs, last_real, run->real_count == 1,
+                                      prior_zs_stored);
       if (run->merge_scissor)
          assert(run_sc_cur == run->scissor_bytes);
       if (run->merge_zbias)

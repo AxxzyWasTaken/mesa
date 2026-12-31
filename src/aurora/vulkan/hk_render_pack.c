@@ -1795,12 +1795,35 @@ hk_render_pack_is_empty_fixup(const struct hk_cmd_buffer *cmd,
    if (is_suspend)
       *is_suspend = false;
 
+   /* Note: cmd->sync.used_alias_att_bloom is intentionally NOT rejected here:
+    * hk_begin_rendering() calls hk_image_att_bloom_cmd() for every normal
+    * va_bind_tracked VkImage, and used_alias_att_bloom is dead when
+    * control_streams is empty and all carried sync requirements below are zero
+    * (hk_sync_dag_boundary() only inspects stale_images when a carried
+    * HK_SYNC_GFX_IMG edge is present). */
    if (!cmd || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        !list_is_empty(&cmd->control_streams) || cmd->state.uses_events ||
        cmd->uses_heap || cmd->sync.pending_start_ts.handle ||
-       cmd->sync.has_unordered_start_ts || cmd->sync.has_gpu_query_reset ||
-       cmd->sync.stamp_copy_count || cmd->state.deferred_clear_count ||
-       cmd->sync_pass_records.size != 0)
+       cmd->sync.lead_ts.handle || cmd->sync.has_unordered_start_ts ||
+       cmd->sync.has_gpu_query_reset || cmd->sync.stamp_copy_count ||
+       cmd->sync.host_flush_kinds || cmd->qcopy_had_untracked_host_xfer ||
+       cmd->qcopy_xfer_mem_barrier_gen || cmd->qcopy_xfer_exec_barrier_gen ||
+       cmd->sync.cdm_img_bloom || cmd->sync.buf_barrier_skipped_gfx_img ||
+       cmd->state.deferred_clear_count ||
+       cmd->sync_pass_records.size != 0 || cmd->oq_ends.size != 0 ||
+       cmd->cclear.expose_all || cmd->cclear.expose_range_count ||
+       cmd->cclear.att_only_expose_count ||
+       cmd->cclear.att_only_expose_all_gen ||
+       cmd->cclear.sync_event_count ||
+       cmd->cclear.sync_event_overflow_gen ||
+       cmd->zclear.wrote_unknown_gen ||
+       cmd->g17p_storage.dirty.size != 0 ||
+       cmd->g17p_storage.dormant_dirty.size != 0 ||
+       cmd->g17p_storage.decompresses.size != 0 ||
+       cmd->g17p_storage.exposing.size != 0 ||
+       cmd->g17p_storage.exposed.size != 0 ||
+       cmd->g17p_storage.uses.size != 0 ||
+       cmd->g17p_storage.barrier_ops.size != 0)
       return false;
 
    const bool res = cmd->render_pack.empty_resume;
@@ -2348,6 +2371,12 @@ hk_render_pack_fixup_matches(const struct hk_render_pack_pass *fixup,
           y->resolve_mode != VK_RESOLVE_MODE_NONE || x->flags != y->flags ||
           x->layout != y->layout)
          return false;
+      /* Match hk_render_pack_continues(): do not absorb suspend/resume fixups
+       * for compressed G17P storage-decompression colour attachments. */
+      if (i < fixup->color_count &&
+          ((x->g17p_storage_decomp && !x->g17p_uncompressed_eot) ||
+           (y->g17p_storage_decomp && !y->g17p_uncompressed_eot)))
+         return false;
    }
    return attachments > 0;
 }
@@ -2464,12 +2493,14 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    bool has_fs = false;
    bool atts_exact = true;
    bool any_atts = false;
+   unsigned real_members = 0;
    struct hk_sync_att_list written_atts = {0};
    struct hk_sync_att_list excl_atts = {0};
    for (unsigned m = 0; m < count; ++m) {
       if (!members[m] || list_is_empty(&members[m]->control_streams) ||
           hk_render_pack_is_timestamp_only_cb(members[m], NULL))
          continue;
+      real_members++;
       const struct hk_cs *item =
          m == 0 ? hk_render_pack_find_tail_vdm(members[m], NULL, NULL)
          : m + 1 == count
@@ -2662,14 +2693,18 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
     * makes it (hk_m5_pass_merge_begin()): no whole-pass render flags. If the
     * first member was already an in-buffer continued pass that did not
     * preserve ZLS clear loads, do not let render_pack_members > 0 re-enable
-    * zclear on the packed stream. */
+    * zclear on the packed stream. A single-member close packet wraps one API
+    * stream without continuing another, so keep its original continuation flag
+    * (preserving cover_draw.depth and zclear eligibility). */
    if (first->m5_continued_pass && !first->zclear_continued_ok) {
       cs->zclear.depth.use = HK_ZCLEAR_USE_NONE;
       cs->zclear.stencil.use = HK_ZCLEAR_USE_NONE;
    }
-   cs->m5_continued_pass = true;
-   cs->zclear_continued_ok =
-      !first->m5_continued_pass || first->zclear_continued_ok;
+   if (real_members > 1) {
+      cs->m5_continued_pass = true;
+      cs->zclear_continued_ok =
+         !first->m5_continued_pass || first->zclear_continued_ok;
+   }
 
    hk_sync_reset(packet);
    list_inithead(&packet->control_streams);
@@ -3052,7 +3087,8 @@ hk_render_pack_add_ex_suffix(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    const bool has_prefix =
       first && !single_vdm_cb && item->node.prev != &source->control_streams;
    const bool has_suffix =
-      last && !single_vdm_cb && item->node.next != &source->control_streams;
+      !first && last && !single_vdm_cb &&
+      item->node.next != &source->control_streams;
    const uint16_t carry =
       suffix ? suffix->carry : hk_sync_full_kinds(cs->sync.kind);
    const uint16_t ta_carry =
@@ -3292,6 +3328,113 @@ hk_render_pack_add(struct hk_cmd_buffer *packet, struct hk_cs *cs,
 {
    return hk_render_pack_add_ex(packet, cs, source, item, first, last,
                                 preceding_kinds, false);
+}
+
+bool
+hk_render_pack_single_close_has_benefit(const struct hk_cs *cs,
+                                        bool cover_ready)
+{
+   if (!cs || !cs->rpack_has_closing)
+      return false;
+
+   /* hk_build_bg_eot_program() allocates separate device-cache slots for
+    * eot.main and eot.partial even when every colour attachment is stored, so
+    * require rpack_closing_eot_drops_store in addition to a distinct closing
+    * program before counting an EOT swap as a real GPU benefit. */
+   if (!cs->render_pack_elided && cs->rpack_closing_eot_drops_store &&
+       (cs->rpack_closing_eot_main.usc != cs->cr.eot.main.usc ||
+        cs->rpack_closing_eot_main.rsrc_spec != cs->cr.eot.main.rsrc_spec))
+      return true;
+
+   if (cs->rpack_closing_zls_precise) {
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
+      agx_unpack(NULL, &cs->rpack_closing_zls_control, ZLS_CONTROL, zb);
+      if (!(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          za.z_load &&
+          (cs->rpack_closing_depth_covered ||
+           (cover_ready && cs->rpack_closing_cover_depth &&
+            !cs->m5_continued_pass)))
+         return true;
+      if (!(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          za.z_store && !zb.z_store)
+         return true;
+      if (!(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+          za.s_store && !zb.s_store)
+         return true;
+   }
+   return false;
+}
+
+void
+hk_render_pack_apply_closing(struct hk_cs *cs, const struct hk_cs *last_real,
+                             bool single_member, uint8_t prior_zs_stored)
+{
+   if (!cs)
+      return;
+
+   cs->g17p_pass_ends = true;
+   if (!last_real || !last_real->rpack_has_closing)
+      return;
+
+   /* Suspending streams never elide untouched colour attachments, so the
+    * pre-recorded closing EOT matches the packet's tilebuffer layout whenever
+    * neither the packet nor the closing member elided colour attachments. */
+   if (!last_real->render_pack_elided && !cs->render_pack_elided) {
+      cs->cr.eot.main = last_real->rpack_closing_eot_main;
+      cs->eot_stored_mask = last_real->rpack_closing_eot_stored_mask;
+      cs->eot_full_stored_mask = last_real->rpack_closing_eot_full_stored_mask;
+   }
+
+   if (last_real->rpack_closing_zls_precise) {
+      agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
+      agx_unpack(NULL, &last_real->rpack_closing_zls_control, ZLS_CONTROL, zb);
+      bool changed = false;
+      if (!(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+         /* For multi-member runs, STORE -> NONE preserves an earlier member's
+          * depth store (zs_store_keep): drop za.z_store only on explicit
+          * DONT_CARE or when no earlier member stored depth. */
+         const bool drop_z =
+            !zb.z_store &&
+            (single_member ||
+             (last_real->rpack_closing_zls_drop_store &
+              VK_IMAGE_ASPECT_DEPTH_BIT) ||
+             !(prior_zs_stored & VK_IMAGE_ASPECT_DEPTH_BIT));
+         if (za.z_store && drop_z) {
+            za.z_store = false;
+            changed = true;
+         }
+         if (single_member && last_real->rpack_closing_depth_covered &&
+             za.z_load) {
+            za.z_load = false;
+            cs->render_pack_zls_elided_load |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            changed = true;
+         }
+      }
+      if (!(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         const bool drop_s =
+            !zb.s_store &&
+            (single_member ||
+             (last_real->rpack_closing_zls_drop_store &
+              VK_IMAGE_ASPECT_STENCIL_BIT) ||
+             !(prior_zs_stored & VK_IMAGE_ASPECT_STENCIL_BIT));
+         if (za.s_store && drop_s) {
+            za.s_store = false;
+            changed = true;
+         }
+      }
+      if (changed) {
+         agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg = za;
+         }
+      }
+      if (single_member && last_real->rpack_closing_cover_depth &&
+          !cs->m5_continued_pass &&
+          !(cs->render_pack_zls_elided_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zcur);
+         if (zcur.z_load)
+            cs->cover_draw.depth = true;
+      }
+   }
 }
 
 static struct hk_cs *

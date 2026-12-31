@@ -1043,7 +1043,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       if (!cover_miss)
          cover_miss = cs->anatomy_cover_miss;
       if (!cover_miss) {
-         cover_miss = cs->render_pack_members ? "draw_state(render_pack)"
+         cover_miss = cs->render_pack_members > 1 ? "draw_state(render_pack)"
                     : cs->m5_continued_pass ? "draw_state(continued)"
                     : !cs->g17p_pass_begins ? "draw_state(stream)"
                     : !cs->g17p_pass_ends ? "draw_state(split)"

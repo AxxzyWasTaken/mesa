@@ -11026,6 +11026,16 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    cs->render_pack_zls_elided_store = 0;
    cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(prev);
    cs->render_pack_zls_elided_aspects = 0;
+   if (cs->rpack_closing_cover_depth)
+      cs->cover_draw.depth = true;
+   cs->rpack_has_closing = false;
+   cs->rpack_closing_eot_drops_store = false;
+   cs->rpack_closing_zls_precise = false;
+   cs->rpack_closing_depth_covered = false;
+   cs->rpack_closing_cover_depth = false;
+   cs->rpack_closing_zls_drop_store = 0;
+   cs->rpack_closing_eot_stored_mask = 0;
+   cs->rpack_closing_eot_full_stored_mask = 0;
    cs->g17p_pass_ends = false;
    cs->intra_pack_has_first = false;
    cs->intra_pack_valid = false;
@@ -12649,9 +12659,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cmd, pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT);
 
    render->flags = pRenderingInfo->flags;
+   const bool resuming = (render->flags & VK_RENDERING_RESUMING_BIT) != 0;
    /* The preceding suspended instance may have written storage memory. */
-   render->barrier_shader_writes =
-      (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+   render->barrier_shader_writes = resuming;
    if (render->barrier_shader_writes)
       hk_note_render_stores(cmd, HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG);
    render->area = pRenderingInfo->renderArea;
@@ -12720,7 +12730,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
                                att->layout, render->area, footprint_layers,
                                preserve_layers,
-                               att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                               resuming ||
+                                  att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
                                   att->undef_load);
       hk_note_render_footprint(cmd, att->resolve_iview,
                                VK_IMAGE_ASPECT_COLOR_BIT,
@@ -12764,12 +12775,14 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_note_render_footprint(cmd, depth->iview, VK_IMAGE_ASPECT_DEPTH_BIT,
                             depth->layout, render->area, footprint_layers,
                             preserve_layers,
-                            depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                            resuming ||
+                               depth->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
                                depth->undef_load);
    hk_note_render_footprint(cmd, stencil->iview, VK_IMAGE_ASPECT_STENCIL_BIT,
                             stencil->layout, render->area, footprint_layers,
                             preserve_layers,
-                            stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                            resuming ||
+                               stencil->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
                                stencil->undef_load);
    if (depth->resolve_iview || stencil->resolve_iview)
       hk_sync_pass_footprint_inexact(cmd);
@@ -12824,6 +12837,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             &pRenderingInfo->pColorAttachments[i];
 
          const bool reload =
+            resuming ||
             att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
             (att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
              att->storeOp == VK_ATTACHMENT_STORE_OP_NONE);
@@ -13278,7 +13292,6 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    hk_render_sync_atts(render, app_info, layer_count, false);
    render->g17p_zls_elide_mask = 0;
    render->g17p_zls_elide_store_mask = 0;
-   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
    if (ds_precise && (render->flags & (VK_RENDERING_SUSPENDING_BIT |
                                        VK_RENDERING_RESUMING_BIT))) {
       if (z_layout && hk_g17p_zls_portion_loads(attach_z, resuming)) {
@@ -13349,7 +13362,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       u_foreach_bit(i, render->active_color_mask) {
          const VkRenderingAttachmentInfo *att_info =
             &pRenderingInfo->pColorAttachments[i];
-         if (att_info->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+         if (resuming || att_info->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE)
             render->bg_live_mask |= BITFIELD_BIT(i);
          if (allow_clear_fill &&
              att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -14592,6 +14605,47 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          if (!cs->g17p_pass_begins &&
              (render->g17p_direct_color_resolve || render->agx2_resolve_mask))
             cs->cr.process_empty_tiles = true;
+      } else {
+         /* Pre-record the closing EOT and ZLS state on this suspended stream
+          * while keeping cs->cr in its safe suspended state (eot.partial and
+          * forced partial ZLS stores). Submit-time render packing can then
+          * upgrade a submit-local packet copy in O(1) when an immediately
+          * following matching empty RESUMING fixup CB closes the pass in the
+          * same submission, leaving reusable / SIMULTANEOUS_USE CBs untouched. */
+         cs->rpack_has_closing = true;
+         cs->rpack_closing_eot_main = render->cr.eot.main;
+         bool eot_drops_store = false;
+         for (unsigned i = 0; i < render->color_att_count; ++i) {
+            const struct hk_attachment *att = &render->color_att[i];
+            if (!att->iview || render->tilebuffer.spilled[i])
+               continue;
+            if (att->store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+                att->resolve_mode == VK_RESOLVE_MODE_NONE) {
+               eot_drops_store = true;
+               break;
+            }
+         }
+         cs->rpack_closing_eot_drops_store = eot_drops_store;
+         cs->rpack_closing_zls_precise = render->zls_precise;
+         cs->rpack_closing_zls_drop_store = 0;
+         if (render->zls_precise) {
+            if (render->depth_att.iview &&
+                render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+               cs->rpack_closing_zls_drop_store |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (render->stencil_att.iview &&
+                render->stencil_att.store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+               cs->rpack_closing_zls_drop_store |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            cs->rpack_closing_zls_control = cs == render->zls_first_cs
+                                               ? render->zls_control_only
+                                               : render->zls_control_last;
+            if (render->depth_covered && !render->depth_covered_subrect &&
+                cs == render->zls_first_cs &&
+                !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+               agx_unpack(NULL, &cs->rpack_closing_zls_control, ZLS_CONTROL, zc);
+               if (zc.z_load)
+                  cs->rpack_closing_depth_covered = true;
+            }
+         }
       }
       cs->g17p_pass_ends = !suspending_pass;
 
@@ -14651,6 +14705,14 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
          keep_cover_depth = zc.z_load;
       }
       if (!keep_cover_depth) {
+         if (suspending_pass && render->zls_precise && cs == first_cs &&
+             !cs->m5_continued_pass && !first_cs->cover_draw.depth_subrect &&
+             !cs->rpack_closing_depth_covered &&
+             !(zls_elided & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            agx_unpack(NULL, &cs->rpack_closing_zls_control, ZLS_CONTROL, zc);
+            if (zc.z_load)
+               cs->rpack_closing_cover_depth = true;
+         }
          first_cs->cover_draw.depth = false;
          first_cs->cover_draw.depth_subrect = false;
       } else if (first_cs->cover_draw.depth_subrect) {
@@ -14686,35 +14748,38 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       cs->has_conditional_render |= cmd->state.conditional.active;
       if (render->area.offset.x != 0 || render->area.offset.y != 0)
          cs->area_origin_zero = false;
-      if (!suspending_pass) {
-         uint8_t stored = cs->m5_continued_pass ? cs->eot_stored_mask : 0;
-         uint8_t full_stored =
-            cs->m5_continued_pass ? cs->eot_full_stored_mask : 0;
-         for (unsigned i = 0; i < render->color_att_count; ++i) {
-            const struct hk_attachment *att = &render->color_att[i];
-            if (!att->iview)
-               continue;
-            const uint8_t bit = BITFIELD_BIT(i);
-            const bool is_stored =
-               !(cs->render_pack_elided & bit) &&
-               att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
-               att->resolve_mode == VK_RESOLVE_MODE_NONE;
-            if (is_stored) {
-               stored |= bit;
-               if (render->area.offset.x == 0 && render->area.offset.y == 0 &&
-                   render->area.extent.width == att->iview->vk.extent.width &&
-                   render->area.extent.height == att->iview->vk.extent.height) {
-                  full_stored |= bit;
-               } else {
-                  full_stored &= ~bit;
-               }
+      uint8_t stored = cs->m5_continued_pass ? cs->eot_stored_mask : 0;
+      uint8_t full_stored =
+         cs->m5_continued_pass ? cs->eot_full_stored_mask : 0;
+      for (unsigned i = 0; i < render->color_att_count; ++i) {
+         const struct hk_attachment *att = &render->color_att[i];
+         if (!att->iview)
+            continue;
+         const uint8_t bit = BITFIELD_BIT(i);
+         const bool is_stored =
+            !(cs->render_pack_elided & bit) &&
+            att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            att->resolve_mode == VK_RESOLVE_MODE_NONE;
+         if (is_stored) {
+            stored |= bit;
+            if (render->area.offset.x == 0 && render->area.offset.y == 0 &&
+                render->area.extent.width == att->iview->vk.extent.width &&
+                render->area.extent.height == att->iview->vk.extent.height) {
+               full_stored |= bit;
             } else {
-               stored &= ~bit;
                full_stored &= ~bit;
             }
+         } else {
+            stored &= ~bit;
+            full_stored &= ~bit;
          }
+      }
+      if (!suspending_pass) {
          cs->eot_stored_mask = stored;
          cs->eot_full_stored_mask = full_stored;
+      } else {
+         cs->rpack_closing_eot_stored_mask = stored;
+         cs->rpack_closing_eot_full_stored_mask = full_stored;
       }
    }
 
@@ -15861,7 +15926,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
     * under queue->sync.stage_overlap when no explicit vertex dependency
     * exists. M5 and G18G schedule their render passes like native AGX3. */
    const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
-   if (!agx_chip_agx3_path(chip))
+   if (!agx_chip_agx3_path(chip) &&
+       !(empty_fixup_cand && !need_resolve &&
+         list_is_empty(&cmd->control_streams) &&
+         !cmd->state.deferred_clear_count))
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
    if (unlikely(cmd->state.evicted_carry_clear_count))

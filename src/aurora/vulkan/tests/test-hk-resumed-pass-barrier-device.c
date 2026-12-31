@@ -16,9 +16,11 @@
  * the passes that store before the barrier in one command buffer too: there the
  * barrier ends the render.
  */
+#include "aurora/genxml/agx_pack.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "hk_render_stores_shaders.h"
 
 #undef NDEBUG
@@ -360,6 +362,574 @@ allocate(const VkMemoryRequirements *req)
    return memory;
 }
 
+static VkPipeline
+create_pipeline_with_depth_ex(VkShaderModule vs, VkShaderModule fs,
+                              VkFormat depth_format, bool depth_write,
+                              VkCompareOp compare_op)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vs,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = fs,
+         .pName = "main",
+      },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
+   const VkRect2D scissor = {.extent = {SIZE, SIZE}};
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &viewport,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .lineWidth = 1,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE,
+      .depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE,
+      .depthCompareOp = compare_op,
+   };
+   const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 0xf};
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &blend,
+   };
+   const VkFormat format = FORMAT;
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &format,
+      .depthAttachmentFormat = depth_format,
+   };
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering,
+      .stageCount = ARRAY_SIZE(stages),
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pDepthStencilState = depth_format != VK_FORMAT_UNDEFINED ? &ds : NULL,
+      .pColorBlendState = &cb,
+      .layout = layout,
+   };
+   VkPipeline p;
+   CHECK(PROC(CreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &info, NULL,
+                                       &p) == VK_SUCCESS);
+   return p;
+}
+
+static VkPipeline
+create_pipeline_with_depth(VkShaderModule vs, VkShaderModule fs,
+                           VkFormat depth_format)
+{
+   return create_pipeline_with_depth_ex(vs, fs, depth_format, false,
+                                        VK_COMPARE_OP_LESS_OR_EQUAL);
+}
+
+static void
+test_single_cb_close_and_relaxed_resuming(VkShaderModule vs, VkShaderModule fs)
+{
+   context = "single-CB suspend/resume close + relaxed RESUMING loadOp";
+
+   const VkImageCreateInfo depth_img_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .extent = {SIZE, SIZE, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+   };
+   VkImage depth_img;
+   CHECK(PROC(CreateImage)(device, &depth_img_info, NULL, &depth_img) ==
+         VK_SUCCESS);
+   VkMemoryRequirements dreq;
+   PROC(GetImageMemoryRequirements)(device, depth_img, &dreq);
+   const VkDeviceMemory depth_mem = allocate(&dreq);
+   CHECK(PROC(BindImageMemory)(device, depth_img, depth_mem, 0) == VK_SUCCESS);
+   const VkImageViewCreateInfo dview_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = depth_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+   };
+   VkImageView depth_view;
+   CHECK(PROC(CreateImageView)(device, &dview_info, NULL, &depth_view) ==
+         VK_SUCCESS);
+   const VkPipeline depth_pipe =
+      create_pipeline_with_depth(vs, fs, VK_FORMAT_D32_SFLOAT);
+   const VkPipeline depth_cover_pipe = create_pipeline_with_depth_ex(
+      vs, fs, VK_FORMAT_D32_SFLOAT, true, VK_COMPARE_OP_ALWAYS);
+
+   VkQueue q_handle;
+   PROC(GetDeviceQueue)(device, 0, 0, &q_handle);
+   struct hk_queue *queue =
+      container_of(vk_queue_from_handle(q_handle), struct hk_queue, vk);
+
+   /* 1. Application-emitted matching pair: suspended single-CB render (color
+    * DONT_CARE + read-only depth LOAD/DONT_CARE) + matching empty RESUMING
+    * fixup CB with DONT_CARE storeOp and relaxed loadOp=CLEAR/DONT_CARE.
+    * (Note: vkd3d-proton's Suspend Store fixup resets storeOp to STORE, so
+    * vkd3d-proton does not emit this store-drop pair; see 1d below.)
+    * Verify both reusable and SIMULTANEOUS_USE CBs close onto submit-local
+    * packet copies without mutating recorded CB state, including AGX2 empty
+    * fixup barrier skip. */
+   for (unsigned sim = 0; sim < 2; ++sim) {
+      const VkCommandBufferAllocateInfo alloc = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 2,
+      };
+      VkCommandBuffer cbs[2];
+      CHECK(PROC(AllocateCommandBuffers)(device, &alloc, cbs) == VK_SUCCESS);
+      const VkCommandBufferBeginInfo begin_susp = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = sim ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0,
+      };
+      const VkCommandBufferBeginInfo begin_close = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      CHECK(PROC(BeginCommandBuffer)(cbs[0], &begin_susp) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo color_susp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingAttachmentInfo depth_susp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo ri_susp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_susp,
+         .pDepthAttachment = &depth_susp,
+      };
+      PROC(CmdBeginRendering)(cbs[0], &ri_susp);
+      PROC(CmdBindPipeline)(cbs[0], VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipe);
+      PROC(CmdBindDescriptorSets)(cbs[0], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  layout, 0, 1, &set, 0, NULL);
+      PROC(CmdDraw)(cbs[0], 3, 2, 0, 0);
+      PROC(CmdEndRendering)(cbs[0]);
+      CHECK(PROC(EndCommandBuffer)(cbs[0]) == VK_SUCCESS);
+
+      CHECK(PROC(BeginCommandBuffer)(cbs[1], &begin_close) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo color_close = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = sim ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                       : VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingAttachmentInfo depth_close = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo ri_close = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_close,
+         .pDepthAttachment = &depth_close,
+      };
+      PROC(CmdBeginRendering)(cbs[1], &ri_close);
+      PROC(CmdEndRendering)(cbs[1]);
+      CHECK(PROC(EndCommandBuffer)(cbs[1]) == VK_SUCCESS);
+
+      struct hk_cmd_buffer *cmd0 = (void *)vk_command_buffer_from_handle(cbs[0]);
+      struct hk_cmd_buffer *cmd1 = (void *)vk_command_buffer_from_handle(cbs[1]);
+      struct hk_cs *cs0 =
+         list_first_entry(&cmd0->control_streams, struct hk_cs, node);
+      CHECK(list_is_empty(&cmd1->control_streams));
+      const unsigned gfx_k = util_logbase2(HK_SYNC_GFX);
+      CHECK(!cmd1->sync.req[gfx_k][HK_SYNC_VDM].cut &&
+            !cmd1->sync.req[gfx_k][HK_SYNC_VDM].prior);
+      CHECK(cs0->type == HK_CS_VDM);
+      CHECK(!cs0->g17p_pass_ends);
+      CHECK(cs0->rpack_has_closing);
+      CHECK(cs0->cr.eot.main.usc == cs0->cr.eot.partial.usc);
+      CHECK(hk_render_pack_single_close_has_benefit(cs0, true));
+      const struct hk_cs saved_cs0 = *cs0;
+
+      if (hk_pass_merge_supported(dev->dev.chip)) {
+         bool is_res = false, is_susp = false;
+         CHECK(hk_render_pack_is_empty_fixup(cmd1, &is_res, &is_susp) &&
+               is_res && !is_susp);
+         struct vk_command_buffer *vk_cbs[2] = {
+            vk_command_buffer_from_handle(cbs[0]),
+            vk_command_buffer_from_handle(cbs[1]),
+         };
+         const struct vk_queue_submit submit = {
+            .command_buffers = vk_cbs,
+            .command_buffer_count = 2,
+         };
+         struct vk_queue_submit packed = {0};
+         CHECK(hk_render_pack_runs(dev, queue, &submit, &packed));
+         CHECK(packed.command_buffer_count == 1);
+         struct hk_cmd_buffer *pkt = (void *)packed.command_buffers[0];
+         struct hk_cs *pcs =
+            list_first_entry(&pkt->control_streams, struct hk_cs, node);
+         CHECK(pcs->g17p_pass_ends);
+         CHECK(pcs->render_pack_members == 1);
+         CHECK(!pcs->m5_continued_pass);
+         CHECK(pcs->cr.eot.main.usc == cs0->rpack_closing_eot_main.usc);
+         if (cs0->rpack_closing_zls_precise) {
+            agx_unpack(NULL, &pcs->cr.zls_control, ZLS_CONTROL, zc_pkt);
+            CHECK(!zc_pkt.z_store);
+         }
+         /* Recorded CB remains 100% immutable! */
+         CHECK(memcmp(cs0, &saved_cs0, sizeof(*cs0)) == 0);
+         CHECK(cmd0->render_pack.linked == 0);
+         hk_queue_rpack_free_packets(queue);
+      }
+
+      PROC(FreeCommandBuffers)(device, pool, 2, cbs);
+   }
+
+   /* 1b. All-STORE suspended pass with no depth-cover benefit stays on the
+    * direct-submit fast path (benefit gate refuses no-op close). */
+   {
+      VkCommandBuffer cb0 = begin_commands();
+      const VkRenderingAttachmentInfo color_st = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo depth_st = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri_st = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_st,
+         .pDepthAttachment = &depth_st,
+      };
+      PROC(CmdBeginRendering)(cb0, &ri_st);
+      PROC(CmdBindPipeline)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipe);
+      PROC(CmdBindDescriptorSets)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &set, 0, NULL);
+      PROC(CmdDraw)(cb0, 3, 2, 0, 0);
+      PROC(CmdEndRendering)(cb0);
+      CHECK(PROC(EndCommandBuffer)(cb0) == VK_SUCCESS);
+
+      VkCommandBuffer cb1 = begin_commands();
+      VkRenderingInfo ri_cl = ri_st;
+      ri_cl.flags = VK_RENDERING_RESUMING_BIT;
+      PROC(CmdBeginRendering)(cb1, &ri_cl);
+      PROC(CmdEndRendering)(cb1);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+
+      struct hk_cmd_buffer *cmd0 = (void *)vk_command_buffer_from_handle(cb0);
+      struct hk_cs *cs0 =
+         list_first_entry(&cmd0->control_streams, struct hk_cs, node);
+      CHECK(!hk_render_pack_single_close_has_benefit(cs0, true));
+      struct vk_command_buffer *vk_cbs[2] = {
+         vk_command_buffer_from_handle(cb0),
+         vk_command_buffer_from_handle(cb1),
+      };
+      const struct vk_queue_submit submit = {
+         .command_buffers = vk_cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit packed = {0};
+      CHECK(!hk_render_pack_runs(dev, queue, &submit, &packed));
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb0);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+   }
+
+   /* 1c. Real hk_end_rendering() fullscreen depth-overwrite draw produces
+    * rpack_closing_depth_covered == true and elides z_load when closed. */
+   {
+      VkCommandBuffer cb0 = begin_commands();
+      const VkRenderingAttachmentInfo color_cov = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo depth_cov = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri_cov = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_cov,
+         .pDepthAttachment = &depth_cov,
+      };
+      PROC(CmdBeginRendering)(cb0, &ri_cov);
+      PROC(CmdBindPipeline)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            depth_cover_pipe);
+      PROC(CmdBindDescriptorSets)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &set, 0, NULL);
+      /* Single fullscreen triangle (hk_render_stores_vert) with ALWAYS +
+       * depthWriteEnable covers the entire depth attachment. */
+      PROC(CmdDraw)(cb0, 3, 1, 0, 0);
+      PROC(CmdEndRendering)(cb0);
+      CHECK(PROC(EndCommandBuffer)(cb0) == VK_SUCCESS);
+
+      VkCommandBuffer cb1 = begin_commands();
+      VkRenderingInfo ri_cl = ri_cov;
+      ri_cl.flags = VK_RENDERING_RESUMING_BIT;
+      PROC(CmdBeginRendering)(cb1, &ri_cl);
+      PROC(CmdEndRendering)(cb1);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+
+      struct hk_cmd_buffer *cmd0 = (void *)vk_command_buffer_from_handle(cb0);
+      struct hk_cs *cs0 =
+         list_first_entry(&cmd0->control_streams, struct hk_cs, node);
+      if (cs0->rpack_closing_zls_precise) {
+         CHECK(cs0->rpack_closing_depth_covered);
+         CHECK(hk_render_pack_single_close_has_benefit(cs0, false));
+         agx_unpack(NULL, &cs0->cr.zls_control, ZLS_CONTROL, zc_orig);
+         CHECK(zc_orig.z_load);
+         const struct hk_cs saved_cs0 = *cs0;
+
+         if (hk_pass_merge_supported(dev->dev.chip)) {
+            struct vk_command_buffer *vk_cbs[2] = {
+               vk_command_buffer_from_handle(cb0),
+               vk_command_buffer_from_handle(cb1),
+            };
+            const struct vk_queue_submit submit = {
+               .command_buffers = vk_cbs,
+               .command_buffer_count = 2,
+            };
+            struct vk_queue_submit packed = {0};
+            CHECK(hk_render_pack_runs(dev, queue, &submit, &packed));
+            CHECK(packed.command_buffer_count == 1);
+            struct hk_cmd_buffer *pkt = (void *)packed.command_buffers[0];
+            struct hk_cs *pcs =
+               list_first_entry(&pkt->control_streams, struct hk_cs, node);
+            agx_unpack(NULL, &pcs->cr.zls_control, ZLS_CONTROL, zc_pkt);
+            CHECK(pcs->g17p_pass_ends && !zc_pkt.z_load && zc_pkt.z_store);
+            CHECK(memcmp(cs0, &saved_cs0, sizeof(*cs0)) == 0);
+            hk_queue_rpack_free_packets(queue);
+         }
+      }
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb0);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+   }
+
+   /* 1d. vkd3d-proton relax-on discard pattern: suspended pass with
+    * storeOp=DONT_CARE followed by a Suspend Store empty RESUMING fixup that
+    * forces storeOp=STORE (with relaxed loadOp=CLEAR/DONT_CARE) MUST be
+    * refused by hk_render_pack_runs() so both passes keep their forced stores
+    * intact and neither drops stores on a mismatched fixup. */
+   for (unsigned op_idx = 0; op_idx < 2; ++op_idx) {
+      const VkAttachmentLoadOp relaxed_load =
+         op_idx == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                     : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      VkCommandBuffer cb0 = begin_commands();
+      const VkRenderingAttachmentInfo color_disc = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingAttachmentInfo depth_disc = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo ri_disc = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_SUSPENDING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_disc,
+         .pDepthAttachment = &depth_disc,
+      };
+      PROC(CmdBeginRendering)(cb0, &ri_disc);
+      /* Use a depth-writing pipeline (not read-only depth_pipe) so the
+       * suspended pass actually writes depth and must retain its forced
+       * partial z_store when the mismatched STORE fixup is refused. */
+      PROC(CmdBindPipeline)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            depth_cover_pipe);
+      PROC(CmdBindDescriptorSets)(cb0, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &set, 0, NULL);
+      PROC(CmdDraw)(cb0, 3, 2, 0, 0);
+      PROC(CmdEndRendering)(cb0);
+      CHECK(PROC(EndCommandBuffer)(cb0) == VK_SUCCESS);
+
+      VkCommandBuffer cb1 = begin_commands();
+      const VkRenderingAttachmentInfo color_fix = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = relaxed_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo depth_fix = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = relaxed_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri_fix = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_fix,
+         .pDepthAttachment = &depth_fix,
+      };
+      PROC(CmdBeginRendering)(cb1, &ri_fix);
+      PROC(CmdEndRendering)(cb1);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+
+      struct hk_cmd_buffer *cmd0 = (void *)vk_command_buffer_from_handle(cb0);
+      struct hk_cs *cs0 =
+         list_first_entry(&cmd0->control_streams, struct hk_cs, node);
+      const struct hk_cs saved_cs0 = *cs0;
+      struct vk_command_buffer *vk_cbs[2] = {
+         vk_command_buffer_from_handle(cb0),
+         vk_command_buffer_from_handle(cb1),
+      };
+      const struct vk_queue_submit submit = {
+         .command_buffers = vk_cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit packed = {0};
+      CHECK(!hk_render_pack_runs(dev, queue, &submit, &packed));
+      /* Suspended pass remains unclosed and retains forced partial stores. */
+      CHECK(!cs0->g17p_pass_ends);
+      CHECK(cs0->cr.eot.main.usc == cs0->cr.eot.partial.usc);
+      agx_unpack(NULL, &cs0->cr.zls_control, ZLS_CONTROL, zc_kept);
+      CHECK(zc_kept.z_store);
+      CHECK(memcmp(cs0, &saved_cs0, sizeof(*cs0)) == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb0);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+   }
+
+   /* 2. Real drawing RESUMING_BIT CB with relaxed loadOp=CLEAR/DONT_CARE MUST
+    * still record preserve=true on all attachment sync footprints! */
+   for (unsigned op_idx = 0; op_idx < 2; ++op_idx) {
+      const VkAttachmentLoadOp relaxed_load =
+         op_idx == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                     : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      VkCommandBuffer cb = begin_commands();
+      const VkRenderingAttachmentInfo color_res = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = target,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = relaxed_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo depth_res = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = relaxed_load,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri_res = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_res,
+         .pDepthAttachment = &depth_res,
+      };
+      PROC(CmdBeginRendering)(cb, &ri_res);
+      PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_pipe);
+      PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &set, 0, NULL);
+      PROC(CmdDraw)(cb, 3, 2, 0, 0);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      struct hk_cmd_buffer *cmd = (void *)vk_command_buffer_from_handle(cb);
+      unsigned fp_count = 0;
+      util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record,
+                            rec) {
+         CHECK(rec->fp.preserve);
+         fp_count++;
+      }
+      CHECK(fp_count >= 2);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   PROC(DestroyPipeline)(device, depth_cover_pipe, NULL);
+   PROC(DestroyPipeline)(device, depth_pipe, NULL);
+   PROC(DestroyImageView)(device, depth_view, NULL);
+   PROC(DestroyImage)(device, depth_img, NULL);
+   PROC(FreeMemory)(device, depth_mem, NULL);
+   printf("%s single-CB suspend/resume close + relaxed RESUMING loadOp: OK\n",
+          agx_chip_name(dev->dev.chip));
+}
+
 int
 main(void)
 {
@@ -529,6 +1099,7 @@ main(void)
             check(&tests[i], true, whole_memory);
       }
    }
+   test_single_cb_close_and_relaxed_resuming(vs, fs[PLAIN]);
 
    context = "teardown";
    for (unsigned i = 0; i < DRAWS; ++i) {

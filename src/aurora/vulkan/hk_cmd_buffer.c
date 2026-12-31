@@ -3683,7 +3683,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
                 cs->fused_copy->has_affine_ubo)
                flags |= HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
          }
-         if (unlikely(cs->cover_draw.bg.usc != 0 || cs->cover_draw.depth))
+         if (unlikely(cs->cover_draw.bg.usc != 0 || cs->cover_draw.depth ||
+                      cs->rpack_closing_cover_depth))
             flags |= HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
          summary.est_payload_bytes +=
             sizeof(struct drm_asahi_cmd_header) +
