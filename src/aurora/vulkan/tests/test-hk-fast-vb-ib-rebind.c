@@ -2185,6 +2185,96 @@ test_agx3d_mixed_inline_vb_and_push(void)
    printf("PASS test_agx3d_mixed_inline_vb_and_push\n");
 }
 
+static void
+test_root_reads_classes_mask_and_push_constants_fast(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   /* 1. Positive-proof bits in fs_root_reads (e.g. HK_ROOT_PROVEN_NO_UVS_INDEX)
+    *    must not defeat HK_ROOT_READS_CLASSES_MASK == 0 fast check. */
+   CHECK((HK_ROOT_PROVEN_NO_UVS_INDEX & HK_ROOT_READS_CLASSES_MASK) == 0);
+   CHECK((HK_ROOT_READS_ADDRESS & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_VERTEX_INPUT & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_DYNAMIC_BUFFERS & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_PUSH & HK_ROOT_READS_CLASSES_MASK) != 0);
+
+   /* 2. hk_CmdPushConstants steady-state graphics-only fast path (4/8/16 B),
+    *    unchanged no-op, and slow fallbacks (compute, unaligned, 32 B). */
+   cmd->used_gfx = true;
+   cmd->used_cs = false;
+   cmd->used_rt = false;
+   hk_root_mark_clean(desc);
+   desc->generation = 10;
+   desc->root_value_gen = 10;
+   desc->push_written_dwords = 0;
+
+   const uint32_t v16[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(v16), v16);
+   CHECK(desc->generation == 11 && desc->root_value_gen == 11);
+   CHECK(desc->push_written_dwords == 0xfu);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_PUSH);
+   CHECK(desc->root_change.push_dirty_dwords == 0xfu);
+   CHECK(memcmp(desc->root.push, v16, sizeof(v16)) == 0);
+
+   /* Identical re-push is a no-op (does not bump generations or dirty). */
+   hk_root_mark_clean(desc);
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(v16), v16);
+   CHECK(desc->generation == 11 && desc->root_value_gen == 11);
+   CHECK(desc->root_change.dirty_mask == 0);
+
+   /* 4-byte update at offset 4 marks only dword 1 dirty. */
+   const uint32_t v4 = 0x55555555u;
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 4, sizeof(v4), &v4);
+   CHECK(desc->generation == 12);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(1));
+
+   /* 8-byte update at offset 8 via PushConstants2KHR where only dword 3 changes. */
+   hk_root_mark_clean(desc);
+   const uint32_t v8[2] = {0x33333333u, 0x66666666u};
+   const VkPushConstantsInfoKHR info8 = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .offset = 8,
+      .size = sizeof(v8),
+      .pValues = v8,
+   };
+   hk_CmdPushConstants2KHR(hk_cmd_buffer_to_handle(cmd), &info8);
+   CHECK(desc->generation == 13);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(3));
+
+   /* Slow fallbacks: compute stage & 32-byte gfx push. */
+   const uint32_t v32[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 32, sizeof(v32), v32);
+   CHECK(desc->generation == 14);
+   CHECK(memcmp(desc->root.push + 32, v32, sizeof(v32)) == 0);
+
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v4), &v4);
+   CHECK(cmd->used_cs);
+   CHECK(memcmp(cmd->state.cs.descriptors.root.push, &v4, sizeof(v4)) == 0);
+
+   /* 3. Armed fast draw with fs_root_reads == HK_ROOT_PROVEN_NO_UVS_INDEX
+    *    stays on fast path when push constants change. */
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, (struct hk_addr_range){0}, false);
+   fast->fs_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   fast->fs_dynbuf_reads = 0;
+   fast->vs_has_general_root = false;
+   CHECK(hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
+                                    fast->fs_push_read_dwords, desc));
+
+   fixture_fini(&f);
+   printf("PASS test_root_reads_classes_mask_and_push_constants_fast\n");
+}
+
 int
 main(void)
 {
@@ -2197,6 +2287,7 @@ main(void)
    test_vb_dynbuf_bypass_and_bind_entrypoints();
    test_cmd_draw_tail_paths_and_template_sync();
    test_agx3d_mixed_inline_vb_and_push();
+   test_root_reads_classes_mask_and_push_constants_fast();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S,

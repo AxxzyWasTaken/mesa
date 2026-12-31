@@ -7534,20 +7534,18 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
    desc->root_value_gen++;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
-                    VkShaderStageFlags stageFlags, uint32_t offset,
-                    uint32_t size, const void *pValues)
+static ATTRIBUTE_NOINLINE void
+hk_cmd_push_constants_slow(struct hk_cmd_buffer *cmd,
+                           VkShaderStageFlags stageFlags, uint32_t offset,
+                           uint32_t size, const void *pValues)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-                     VK_SHADER_STAGE_TASK_BIT_EXT |
-                     VK_SHADER_STAGE_MESH_BIT_EXT))
+   const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT;
+   if (stageFlags & gfx_stages)
       hk_fs2cs_before_state_change(cmd);
 
-   if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-                     VK_SHADER_STAGE_TASK_BIT_EXT |
-                     VK_SHADER_STAGE_MESH_BIT_EXT)) {
+   if (stageFlags & gfx_stages) {
       hk_cmd_mark_gfx_used(cmd);
       hk_push_constants_raw(cmd, &cmd->state.gfx.descriptors, offset, size,
                             pValues, false);
@@ -7566,40 +7564,86 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
    }
 }
 
+static ALWAYS_INLINE void
+hk_cmd_push_constants_fast(struct hk_cmd_buffer *cmd,
+                           VkShaderStageFlags stageFlags, uint32_t offset,
+                           uint32_t size, const void *pValues)
+{
+   const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT;
+   if (unlikely((stageFlags & ~gfx_stages) != 0 || stageFlags == 0 ||
+                !cmd->used_gfx ||
+                (cmd->state.fs2cs.pending && !cmd->state.fs2cs.end_held) ||
+                offset >= HK_MAX_PUSH_SIZE ||
+                size > HK_MAX_PUSH_SIZE - offset || (offset & 3u) != 0 ||
+                (size != 16 && size != 4 && size != 8))) {
+      hk_cmd_push_constants_slow(cmd, stageFlags, offset, size, pValues);
+      return;
+   }
+
+   struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const uint32_t first_dw = offset >> 2;
+   uint8_t *dst = desc->root.push + offset;
+   uint64_t changed_dwords;
+   if (size == 16) {
+      desc->push_written_dwords |= UINT64_C(0xf) << first_dw;
+      uint64_t old0, old1, new0, new1;
+      memcpy(&old0, dst, 8);
+      memcpy(&old1, dst + 8, 8);
+      memcpy(&new0, pValues, 8);
+      memcpy(&new1, (const uint8_t *)pValues + 8, 8);
+      const uint64_t diff0 = old0 ^ new0, diff1 = old1 ^ new1;
+      if ((diff0 | diff1) == 0)
+         return;
+      changed_dwords = hk_push_pair_changed_dwords(diff0) |
+                       (hk_push_pair_changed_dwords(diff1) << 2);
+      memcpy(dst, &new0, 8);
+      memcpy(dst + 8, &new1, 8);
+   } else if (size == 4) {
+      desc->push_written_dwords |= UINT64_C(1) << first_dw;
+      uint32_t old0, new0;
+      memcpy(&old0, dst, 4);
+      memcpy(&new0, pValues, 4);
+      if (old0 == new0)
+         return;
+      changed_dwords = 1;
+      memcpy(dst, &new0, 4);
+   } else {
+      desc->push_written_dwords |= UINT64_C(0x3) << first_dw;
+      uint64_t old0, new0;
+      memcpy(&old0, dst, 8);
+      memcpy(&new0, pValues, 8);
+      const uint64_t diff = old0 ^ new0;
+      if (diff == 0)
+         return;
+      changed_dwords = hk_push_pair_changed_dwords(diff);
+      memcpy(dst, &new0, 8);
+   }
+
+   hk_root_mark_push_dirty_mask(desc, changed_dwords << first_dw);
+   desc->generation++;
+   desc->root_value_gen++;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
+                    VkShaderStageFlags stageFlags, uint32_t offset,
+                    uint32_t size, const void *pValues)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_cmd_push_constants_fast(cmd, stageFlags, offset, size, pValues);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-                                         VK_SHADER_STAGE_TASK_BIT_EXT |
-                                         VK_SHADER_STAGE_MESH_BIT_EXT))
-      hk_fs2cs_before_state_change(cmd);
-
-   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-       VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {
-      hk_cmd_mark_gfx_used(cmd);
-      hk_push_constants_raw(cmd, &cmd->state.gfx.descriptors,
-                            pPushConstantsInfo->offset,
-                            pPushConstantsInfo->size,
-                            pPushConstantsInfo->pValues, false);
-   }
-
-   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      cmd->used_cs = true;
-      hk_push_constants_raw(cmd, &cmd->state.cs.descriptors,
-                            pPushConstantsInfo->offset,
-                            pPushConstantsInfo->size,
-                            pPushConstantsInfo->pValues, true);
-   }
-
-   if (unlikely(pPushConstantsInfo->stageFlags & HK_RT_SHADER_STAGES)) {
-      cmd->used_rt = true;
-      hk_push_constants_raw(cmd, &cmd->rt.descriptors,
-                            pPushConstantsInfo->offset,
-                            pPushConstantsInfo->size,
-                            pPushConstantsInfo->pValues, false);
-   }
+   hk_cmd_push_constants_fast(cmd, pPushConstantsInfo->stageFlags,
+                              pPushConstantsInfo->offset,
+                              pPushConstantsInfo->size,
+                              pPushConstantsInfo->pValues);
 }
 
 /* VK_EXT_descriptor_buffer */

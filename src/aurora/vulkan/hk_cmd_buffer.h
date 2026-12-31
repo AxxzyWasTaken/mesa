@@ -612,6 +612,11 @@ enum hk_root_reads {
    /* Push constants: vertex-only push updates leave fragment-visible root
     * bytes unchanged unless the fragment shader reads push constants. */
    HK_ROOT_READS_PUSH = BITFIELD_BIT(3),
+   /* All root-read class bits (excluding positive-proof bits below). */
+   HK_ROOT_READS_CLASSES_MASK = HK_ROOT_READS_ADDRESS |
+                                HK_ROOT_READS_VERTEX_INPUT |
+                                HK_ROOT_READS_DYNAMIC_BUFFERS |
+                                HK_ROOT_READS_PUSH,
    /* Compute-only positive proof (inverted polarity so older cached binaries
     * default to 0 = conservative): API workgroup has <= 256 invocations (a
     * multiple of 32), depends only on global invocation ID / zero base_group
