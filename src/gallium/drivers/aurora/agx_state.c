@@ -2942,7 +2942,8 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
     * last eight bytes. A buffer's word is zero; a multisampled image is a
     * linear window and has no atomic addressing yet. */
    if (packed && agx_chip_g17_m5(dev->chip) && descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 &&
-       !block_access && !emrt && tex->layout.writeable_image &&
+       !block_access && !cfg.extended &&
+       (tex->layout.writeable_image || emrt) &&
        util_res_sample_count(&tex->base.b) <= 1) {
       uint64_t sw = 0;
       if (!is_buffer && tex->layout.tiling != AIL_TILING_LINEAR) {

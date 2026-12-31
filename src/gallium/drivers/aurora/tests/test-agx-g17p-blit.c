@@ -567,6 +567,25 @@ build_image_load_r32ui_cs(void)
 }
 
 static nir_shader *
+build_image_atomic_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shared r32ui image atomic test");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_images = 1;
+   BITSET_SET(b.shader->info.images_used, 0);
+
+   nir_image_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 17, 9, 0, 0),
+                    nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                    .image_dim = GLSL_SAMPLER_DIM_2D,
+                    .format = PIPE_FORMAT_R32_UINT,
+                    .atomic_op = nir_atomic_op_iadd);
+   return b.shader;
+}
+
+static nir_shader *
 build_ssbo_write_cs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -665,6 +684,95 @@ has_rejected_active_batch(struct agx_context *ctx)
          return true;
    }
    return false;
+}
+
+/* Count the native 32-byte descriptors in the pool of @b whose 64-bit words are
+ * @want under @mask. */
+static unsigned
+batch_count_descriptors(struct agx_batch *b, const uint64_t want[4],
+                        const uint64_t mask[4])
+{
+   unsigned count = 0;
+
+   util_dynarray_foreach(&b->pool.bos, struct agx_bo *, bo_ptr) {
+      const uint8_t *data = agx_bo_map(*bo_ptr);
+      const size_t used = *bo_ptr == b->pool.transient_bo
+                             ? b->pool.transient_offset
+                             : (*bo_ptr)->size;
+
+      for (size_t off = 0; off + 32 <= used; off += 32) {
+         uint64_t word[4];
+         bool same = true;
+
+         memcpy(word, data + off, sizeof(word));
+         for (unsigned i = 0; i < 4; ++i)
+            same &= (word[i] & mask[i]) == want[i];
+         count += same;
+      }
+   }
+   return count;
+}
+
+/* imageAtomic*() on M5 takes the tile size and the layer stride of an image
+ * from the last eight bytes of its PBE. A shared compressed image is
+ * decompressed in place for it, without being a writeable image. */
+static bool
+check_m5_shared_image_atomic(struct pipe_context *pctx,
+                             struct pipe_resource *sh)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *rsrc = agx_resource(sh);
+   const struct ail_layout *layout = &rsrc->layout;
+   const struct ail_tile tile = layout->tilesize_el[0];
+   struct pipe_compute_state templ = {
+      .ir_type = PIPE_SHADER_IR_NIR,
+      .prog = build_image_atomic_cs(),
+   };
+   void *cs = pctx->create_compute_state(pctx, &templ);
+   const struct pipe_image_view view = {
+      .resource = sh,
+      .format = PIPE_FORMAT_R32_UINT,
+      .access = PIPE_IMAGE_ACCESS_READ_WRITE,
+      .shader_access = PIPE_IMAGE_ACCESS_READ_WRITE,
+   };
+   const struct pipe_grid_info grid = {.block = {1, 1, 1}, .grid = {1, 1, 1}};
+
+   pctx->flush(pctx, NULL, 0);
+   pctx->bind_compute_state(pctx, cs);
+   pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 1, 0, &view);
+   pctx->launch_grid(pctx, &grid);
+
+   struct agx_batch *b = ctx->batch;
+   const uint64_t want[4] = {
+      ((uint64_t)(sh->width0 - 1) << 24) | ((uint64_t)(sh->height0 - 1) << 39),
+      agx_map_gpu(rsrc) >> 4,
+      0,
+      ((uint64_t)util_logbase2(tile.width_el) << 27) |
+         ((uint64_t)util_logbase2(tile.height_el) << 31) |
+         ((uint64_t)(layout->layer_stride_B >> 7) << 35),
+   };
+   const uint64_t mask[4] = {
+      (BITFIELD64_MASK(15) << 24) | (BITFIELD64_MASK(15) << 39),
+      BITFIELD64_MASK(44), ~UINT64_C(0), ~UINT64_C(0),
+   };
+   const bool rejected = !b || has_rejected_active_batch(ctx);
+   const bool decompressed = batch_has_agx3_decompress(
+      ctx, b, rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+   const unsigned pbes = b ? batch_count_descriptors(b, want, mask) : 0;
+
+   pctx->flush(pctx, NULL, 0);
+   pctx->set_shader_images(pctx, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+   pctx->bind_compute_state(pctx, NULL);
+   pctx->delete_compute_state(pctx, cs);
+
+   if (rejected || !decompressed || pbes != 1 || layout->writeable_image) {
+      fprintf(stderr,
+              "shared GPU_TILED_COMPRESSED image atomic: rejected=%d decomp=%d "
+              "addressed PBEs=%u writeable=%d\n",
+              rejected, decompressed, pbes, layout->writeable_image);
+      return false;
+   }
+   return true;
 }
 
 /* The no-op shim does not implement PRIME_FD_TO_HANDLE. */
@@ -2475,6 +2583,10 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (mrt_fs_cso)
                   pctx->delete_fs_state(pctx, mrt_fs_cso);
             }
+
+            if (agx_chip_g17_m5(dev->chip) &&
+                !check_m5_shared_image_atomic(pctx, sh))
+               ok = false;
 
             /* Incompatible R32_UINT sampled texture view of BGRA8 shared
              * compressed image must decompress in place via
