@@ -2862,8 +2862,15 @@ hk_video_queue_submit(struct vk_queue *vk_queue,
    VkResult res = VK_SUCCESS;
 
    if (submit->wait_count > 0) {
-      res = vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
-                              VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      /* A video submit worker must also notice device loss while waiting on
+       * an external semaphore that may never signal. */
+      res = vk_sync_wait_many_loss_polled(&dev->vk, submit->wait_count,
+                                          submit->waits, VK_SYNC_WAIT_COMPLETE,
+                                          UINT64_MAX);
+      if (res != VK_SUCCESS)
+         goto out;
+
+      res = vk_device_check_status(&dev->vk);
       if (res != VK_SUCCESS)
          goto out;
    }
