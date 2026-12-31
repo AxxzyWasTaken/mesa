@@ -17236,6 +17236,17 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
    NIR_PASS(_, nir, agx_nir_cleanup_amul);
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      /* Gives nir_opt_uub bounds to work with. */
+      bool wave_id = false;
+      NIR_PASS(wave_id, nir, agx_nir_opt_wave_id_prologue);
+      if (wave_id) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+      }
+   }
+
    NIR_PASS(_, nir, nir_opt_uub, &(nir_opt_uub_options){0});
    NIR_PASS(_, nir, nir_opt_if_merge);
    /* Do not rewrite global_invocation_id[c] to workgroup_id[c] on size-1 axes,
