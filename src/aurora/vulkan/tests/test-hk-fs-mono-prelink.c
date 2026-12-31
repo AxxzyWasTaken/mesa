@@ -14,6 +14,8 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
+#include "util/disk_cache.h"
+#include "util/os_time.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_instance.h"
@@ -24,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(ENABLE_SHADER_CACHE) && DETECT_OS_LINUX
+#include <ftw.h>
+#endif
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -92,6 +97,108 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    (void)dev;
    (void)bo;
 }
+
+/* Gate only the optional worker, at the entry to the real AGX compiler.
+ * Unlike a sleep-based test, the main thread knows the job has acquired its
+ * budget and reached the backend before it supersedes the shader. */
+enum mono_test_mode { MONO_TEST_OFF, MONO_TEST_CANCEL, MONO_TEST_RETRY,
+                      MONO_TEST_REFUSE };
+static uint32_t mono_mode, mono_entered, mono_release, mono_aborted;
+static uint32_t mono_calls;
+static _Thread_local bool mono_main_thread;
+
+static unsigned
+mono_test_begin(void)
+{
+   unsigned mode = p_atomic_read(&mono_mode);
+   if (!mode || mono_main_thread)
+      return MONO_TEST_OFF;
+   p_atomic_inc(&mono_calls);
+   if (mode == MONO_TEST_CANCEL) {
+      p_atomic_set(&mono_entered, 1);
+      const int64_t deadline = os_time_get_nano() + 10 * INT64_C(1000000000);
+      while (!p_atomic_read(&mono_release) && os_time_get_nano() < deadline)
+         os_time_sleep(1000);
+      CHECK(p_atomic_read(&mono_release));
+   }
+   return mode;
+}
+
+static bool
+mono_test_end(unsigned mode, bool ok, const struct agx_shader_part *out)
+{
+   if (mode == MONO_TEST_CANCEL && !ok && out->aborted)
+      p_atomic_inc(&mono_aborted);
+   return ok;
+}
+
+__typeof__(agx_compile_shader_nir) __real_agx_compile_shader_nir,
+                                   __wrap_agx_compile_shader_nir;
+__typeof__(agx_compile_shader_nir_preoptimized) __real_agx_compile_shader_nir_preoptimized,
+                                                __wrap_agx_compile_shader_nir_preoptimized;
+__typeof__(agx_compile_shader_nir_postopt) __real_agx_compile_shader_nir_postopt,
+                                           __wrap_agx_compile_shader_nir_postopt;
+
+bool
+__wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                              struct agx_shader_part *out)
+{
+   unsigned mode = mono_test_begin();
+   if (mode == MONO_TEST_REFUSE)
+      return false; /* Inject a real (non-cancellation) backend refusal. */
+   return mono_test_end(mode, __real_agx_compile_shader_nir(nir, key, out), out);
+}
+
+bool
+__wrap_agx_compile_shader_nir_preoptimized(nir_shader *nir, struct agx_shader_key *key,
+                                           struct agx_shader_part *out,
+                                           bool epilog_has_alu, bool preamble_newly_enabled)
+{
+   unsigned mode = mono_test_begin();
+   if (mode == MONO_TEST_REFUSE)
+      return false;
+   return mono_test_end(mode, __real_agx_compile_shader_nir_preoptimized(
+      nir, key, out, epilog_has_alu, preamble_newly_enabled), out);
+}
+
+bool
+__wrap_agx_compile_shader_nir_postopt(nir_shader *nir, struct agx_shader_key *key,
+                                      struct agx_shader_part *out)
+{
+   unsigned mode = mono_test_begin();
+   if (mode == MONO_TEST_REFUSE)
+      return false;
+   return mono_test_end(mode, __real_agx_compile_shader_nir_postopt(nir, key, out), out);
+}
+
+#if defined(ENABLE_SHADER_CACHE) && DETECT_OS_LINUX
+static cache_key mono_first_key;
+static bool mono_first_key_valid;
+static uint32_t mono_negative;
+__typeof__(disk_cache_get) __real_disk_cache_get, __wrap_disk_cache_get;
+__typeof__(disk_cache_put) __real_disk_cache_put, __wrap_disk_cache_put;
+
+void *
+__wrap_disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+{
+   if (p_atomic_read(&mono_mode) && !mono_main_thread && !mono_first_key_valid) {
+      memcpy(mono_first_key, key, sizeof(mono_first_key));
+      mono_first_key_valid = true;
+   }
+   return __real_disk_cache_get(cache, key, size);
+}
+
+void
+__wrap_disk_cache_put(struct disk_cache *cache, const cache_key key,
+                      const void *data, size_t size,
+                      struct cache_item_metadata *metadata)
+{
+   if (p_atomic_read(&mono_mode) && !mono_main_thread &&
+       size == 8 && !memcmp(data, "hkmonoN", 8))
+      p_atomic_inc(&mono_negative);
+   __real_disk_cache_put(cache, key, data, size, metadata);
+}
+#endif
 
 /* A varying colour, so that the shader forms no uniform-colour program. */
 static struct hk_api_shader *
@@ -344,6 +451,154 @@ check_blend(struct hk_device *dev, bool blend)
    }
 }
 
+#if defined(ENABLE_SHADER_CACHE) && DETECT_OS_LINUX
+static int
+remove_cache_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+   return remove(path);
+}
+
+static void
+begin_mono_test(unsigned mode)
+{
+   mono_first_key_valid = false;
+   p_atomic_set(&mono_calls, 0);
+   p_atomic_set(&mono_entered, 0);
+   p_atomic_set(&mono_release, 0);
+   p_atomic_set(&mono_aborted, 0);
+   p_atomic_set(&mono_negative, 0);
+   p_atomic_set(&mono_mode, mode);
+}
+
+static void
+check_cancel_compile(struct hk_device *dev)
+{
+   CHECK(dev->bg_compile.initialized);
+   char cache_dir[] = "/tmp/hk-mono-cancel-XXXXXX";
+   CHECK(mkdtemp(cache_dir));
+   const char *old = getenv("MESA_SHADER_CACHE_DIR");
+   char *saved = old ? strdup(old) : NULL;
+   CHECK(!old || saved);
+   CHECK(setenv("MESA_SHADER_CACHE_DIR", cache_dir, 1) == 0);
+   struct disk_cache *cache = disk_cache_create("hk-mono-cancel", "test", 0);
+   CHECK(cache);
+   CHECK(!dev->vk.physical->disk_cache);
+   dev->vk.physical->disk_cache = cache;
+   mono_main_thread = true;
+   dev->fs_mono_at_creation = false;
+
+   struct hk_api_shader *api = compile_fs(dev);
+   struct hk_shader *fs = hk_fs_variant(api, 1);
+   prelink(dev, api, false);
+   struct hk_linked_shader *split = only_variant(fs);
+   struct hk_fast_link_key_fs key = split->fast_key.fs;
+   CHECK(split->mono_on_draw && !split->mono_job);
+   CHECK(split->b.size && split->b.bo && split->b.bo->_map);
+   void *split_code = malloc(split->b.size);
+   CHECK(split_code);
+   memcpy(split_code, split->b.bo->_map, split->b.size);
+
+   begin_mono_test(MONO_TEST_CANCEL);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   const int64_t deadline = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (!p_atomic_read(&mono_entered) && os_time_get_nano() < deadline)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&mono_entered));
+   CHECK(__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED) == 1);
+   __atomic_store_n(&fs->tier1_superseded, true, __ATOMIC_RELEASE);
+   p_atomic_set(&mono_release, 1);
+   util_queue_finish(&dev->fs_mono_queue);
+   CHECK(p_atomic_read(&mono_calls) == 1);
+   CHECK(p_atomic_read(&mono_aborted) == 1);
+   CHECK(!p_atomic_read(&mono_negative));
+   CHECK(!__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED));
+   CHECK(only_variant(fs) == split && num_retired(fs) == 0);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   CHECK(!memcmp(split_code, split->b.bo->_map, split->b.size));
+   free(split_code);
+   CHECK(mono_first_key_valid);
+   cache_key cancelled_key;
+   memcpy(cancelled_key, mono_first_key, sizeof(cancelled_key));
+   p_atomic_set(&mono_mode, MONO_TEST_OFF);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   disk_cache_wait_for_idle(cache);
+   size_t size = 0;
+   void *data = disk_cache_get(cache, cancelled_key, &size);
+   CHECK(!data);
+
+   /* A new shader with the same key must actually compile, not read hkmonoN.
+    * Existing prelink parity checks verify the resulting mono code. */
+   api = compile_fs(dev);
+   fs = hk_fs_variant(api, 1);
+   prelink(dev, api, false);
+   split = only_variant(fs);
+   CHECK(!memcmp(&key, &split->fast_key.fs, sizeof(key)));
+   CHECK(split->mono_on_draw);
+   begin_mono_test(MONO_TEST_RETRY);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   util_queue_finish(&dev->fs_mono_queue);
+   CHECK(mono_first_key_valid &&
+         !memcmp(mono_first_key, cancelled_key, sizeof(cancelled_key)));
+   CHECK(p_atomic_read(&mono_calls) > 0 && !p_atomic_read(&mono_negative));
+   CHECK(!__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED));
+   CHECK(only_variant(fs) != split && num_retired(fs) == 1);
+   p_atomic_set(&mono_mode, MONO_TEST_OFF);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   disk_cache_wait_for_idle(cache);
+   data = disk_cache_get(cache, cancelled_key, &size);
+   CHECK(data && size > 8);
+   free(data);
+
+   /* Different blend key: inject non-aborting refusal, verify the durable
+    * marker and that a subsequent identical shader skips recompilation. */
+   api = compile_fs(dev);
+   fs = hk_fs_variant(api, 1);
+   prelink(dev, api, true);
+   split = only_variant(fs);
+   key = split->fast_key.fs;
+   CHECK(split->mono_on_draw);
+   begin_mono_test(MONO_TEST_REFUSE);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   util_queue_finish(&dev->fs_mono_queue);
+   CHECK(mono_first_key_valid && p_atomic_read(&mono_calls) > 0);
+   CHECK(p_atomic_read(&mono_negative) > 0);
+   CHECK(!p_atomic_read(&mono_aborted));
+   CHECK(!__atomic_load_n(&dev->bg_compile.active, __ATOMIC_RELAXED));
+   CHECK(only_variant(fs) == split);
+   cache_key refused_key;
+   memcpy(refused_key, mono_first_key, sizeof(refused_key));
+   p_atomic_set(&mono_mode, MONO_TEST_OFF);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   disk_cache_wait_for_idle(cache);
+   data = disk_cache_get(cache, refused_key, &size);
+   CHECK(data && size == 8 && !memcmp(data, "hkmonoN", 8));
+   free(data);
+
+   api = compile_fs(dev);
+   fs = hk_fs_variant(api, 1);
+   prelink(dev, api, true);
+   split = only_variant(fs);
+   CHECK(!memcmp(&key, &split->fast_key.fs, sizeof(key)));
+   CHECK(!split->mono_on_draw && !split->mono_job);
+   begin_mono_test(MONO_TEST_RETRY);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   util_queue_finish(&dev->fs_mono_queue);
+   CHECK(!p_atomic_read(&mono_calls));
+   p_atomic_set(&mono_mode, MONO_TEST_OFF);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   dev->vk.physical->disk_cache = NULL;
+   disk_cache_destroy(cache);
+   if (saved) {
+      CHECK(setenv("MESA_SHADER_CACHE_DIR", saved, 1) == 0);
+      free(saved);
+   } else {
+      CHECK(unsetenv("MESA_SHADER_CACHE_DIR") == 0);
+   }
+   CHECK(nftw(cache_dir, remove_cache_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+   mono_main_thread = false;
+}
+#endif
+
 static void
 check_chip(enum agx_chip chip)
 {
@@ -370,6 +625,10 @@ check_chip(enum agx_chip chip)
 
    check_blend(dev, false);
    check_blend(dev, true);
+#if defined(ENABLE_SHADER_CACHE) && DETECT_OS_LINUX
+   if (chip == AGX_CHIP_G17P)
+      check_cancel_compile(dev);
+#endif
 
    hk_device_bg_compile_stop(dev);
    util_queue_destroy(&dev->fs_mono_queue);
