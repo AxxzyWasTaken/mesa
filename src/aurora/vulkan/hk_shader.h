@@ -2575,6 +2575,56 @@ hk_cmat_has_native_f16_accum(enum agx_isa_encoding enc, bool gemm16,
    return native_f16_accum8 && (size == 8 || !gemm16);
 }
 
+struct hk_cmat_wg_shape {
+   uint32_t wg_invocations;
+   uint32_t m_gran, n_gran, k_gran;
+};
+
+/* Return the supported workgroup-scope cooperative-matrix granularities.
+ * Floating-point configs expose 32x16@64 (always 16x16 per subgroup) plus
+ * 32x16@128 and 32x32@256 (whose 1x1 minimums fall back to 8x8 tiles while
+ * larger multiples use 16x16 tiles). Integer configs (iGeMM16x16x16) have no
+ * 8x8 fallback and require shapes whose 1x1 minimum splits into 16x16
+ * subgroup tiles. */
+static inline const struct hk_cmat_wg_shape *
+hk_cmat_wg_shape_table(bool gemm16, bool is_int8, unsigned *count)
+{
+   static const struct hk_cmat_wg_shape fp_shapes[] = {
+      {64, 32, 16, 16},
+      {128, 32, 16, 16},
+      {256, 32, 32, 16},
+   };
+   static const struct hk_cmat_wg_shape int8_shapes[] = {
+      {64, 32, 16, 16},
+      {128, 32, 32, 16},
+      {256, 64, 32, 16},
+   };
+   if (is_int8) {
+      if (!gemm16) {
+         *count = 0;
+         return NULL;
+      }
+      *count = ARRAY_SIZE(int8_shapes);
+      return int8_shapes;
+   }
+   *count = ARRAY_SIZE(fp_shapes);
+   return fp_shapes;
+}
+
+static inline uint32_t
+hk_cmat_max_workgroup_size(void)
+{
+   unsigned n_fp = 0, n_i8 = 0;
+   const struct hk_cmat_wg_shape *fp = hk_cmat_wg_shape_table(true, false, &n_fp);
+   const struct hk_cmat_wg_shape *i8 = hk_cmat_wg_shape_table(true, true, &n_i8);
+   uint32_t max_size = 0;
+   for (unsigned i = 0; i < n_fp; ++i)
+      max_size = MAX2(max_size, fp[i].wg_invocations);
+   for (unsigned i = 0; i < n_i8; ++i)
+      max_size = MAX2(max_size, i8[i].wg_invocations);
+   return max_size;
+}
+
 static inline bool
 hk_encoding_uses_ordered_tile_reduction(enum agx_isa_encoding enc)
 {
