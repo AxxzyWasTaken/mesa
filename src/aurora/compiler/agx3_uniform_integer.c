@@ -5,10 +5,12 @@
 
 static bool
 source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
-             bool mad, bool saturate, unsigned gprs)
+             bool mad, bool saturate, bool zext_u16_add, unsigned gprs)
 {
    const bool eff_half = half || s.half;
-   if (s.half && (!m5 || !mad || addend || s.kind != AGX3_UI_REGISTER))
+   const bool narrow_uni = zext_u16_add && s.kind == AGX3_UI_UNIFORM;
+   if (s.half && !narrow_uni &&
+       (!m5 || !mad || addend || s.kind != AGX3_UI_REGISTER))
       return false;
    if (s.sign_extend && !saturate &&
        (!m5 || !mad || addend || !s.half || s.kind != AGX3_UI_REGISTER))
@@ -49,11 +51,16 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    const bool mad = d->op == AGX3_UI_MAD;
    const bool bitwise = d->op >= AGX3_UI_AND;
    const unsigned count = mad ? 3 : 2, width = d->half ? 1 : 2;
+   const bool zext_u16_add =
+      m5 && d->op == AGX3_UI_ADD && !d->half && !d->shift && !d->saturate &&
+      d->src[0].kind == AGX3_UI_UNIFORM && d->src[0].half &&
+      !d->src[0].sign_extend && d->src[1].kind == AGX3_UI_IMMEDIATE &&
+      d->src[1].value == 0;
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
       if (!source_valid(src[i], m5, d->half, mad && i == 2, mad, d->saturate,
-                        gprs))
+                        zext_u16_add && i == 0, gprs))
          return false;
 
    /* Canonicalize commutative unshifted AGX3B forms with a uniform multiplier

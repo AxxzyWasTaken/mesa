@@ -42,6 +42,7 @@
 #include "agx3_pack.h"
 #include "agx3_rt_core.h"
 #include "agx3c_rt_core.h"
+#include "agx3_uniform_integer_instr.h"
 #include "agx3_vary_core.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -8647,10 +8648,10 @@ agx3b_native_half_iadd_imm(const agx_instr *I)
  * mixed-width AGX3 encoding (IMADs other than agx3_native_half_imad(),
  * immediate IADDs other than agx3b_native_half_iadd_imm(), uniform or
  * saturated IADDs, double-negated IADDs, shifted IADDs outside AGX3C's shift
- * 1..4 non-negated form, and negated mixed-width IADDs on AGX3D). Extend each
- * half register explicitly: AGX IR plain half sources are signed and abs
- * selects zero extension; negation and the add's shift stay on the widened
- * operation.
+ * 1..4 non-negated form, and shifted negated mixed-width IADDs on AGX3D).
+ * Extend each half register explicitly: AGX IR plain half sources are signed
+ * and abs selects zero extension; negation and the add's shift stay on the
+ * widened operation.
  *
  * On AGX3B, 32x32->64 IMAD (dest_64) also requires a 32-bit register in slot A
  * and either a 32-bit register or an 8-bit non-abs immediate in slot B (and
@@ -8681,8 +8682,8 @@ agx_lower_agx3_widening_int(agx_context *ctx)
        * with 16-bit source width (plain=sext, abs=zext) in agx3_iadd_encode().
        * AGX3C (including G18G) additionally encodes non-negated shift 0..4
        * mixed-width register+register IADD in the same form. Keep explicit
-       * widening for unsupported shifts, uniforms/immediates, or negated
-       * mixed-width IADD on G18G. */
+       * widening for unsupported shifts, uniforms/immediates, or shifted
+       * negated mixed-width IADD on G18G. */
       const bool agx3c_nonneg =
          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
          I->shift <= 4 && !I->src[0].neg && !I->src[1].neg &&
@@ -8696,8 +8697,7 @@ agx_lower_agx3_widening_int(agx_context *ctx)
          I->src[0].size == AGX_SIZE_32 && !I->src[0].abs && !I->src[0].neg &&
          I->src[1].size == AGX_SIZE_16 && !I->src[1].neg;
       if (I->op == AGX_OPCODE_IADD &&
-          ((!ctx->key->dev.emit_agx3d && I->shift == 0 &&
-            !(I->src[0].neg && I->src[1].neg)) ||
+          ((I->shift == 0 && !(I->src[0].neg && I->src[1].neg)) ||
            agx3c_nonneg || agx3b_shifted) &&
           I->src[0].type == AGX_INDEX_NORMAL && I->src[1].type == AGX_INDEX_NORMAL)
          continue;
@@ -8990,9 +8990,19 @@ agx_agx3_bitop_immediate_ok(const agx_context *ctx, const agx_instr *I)
 
    const agx_index imm = I->src[imm0 ? 0 : 1];
    const agx_index reg = I->src[imm0 ? 1 : 0];
-   return imm.value <= 0xff && !imm.abs && !imm.neg && !imm.memory &&
-          reg.type == AGX_INDEX_NORMAL && !reg.memory && !reg.abs &&
-          !reg.neg && agx_channels(reg) == 1 && reg.size == I->dest[0].size;
+   if (imm.value <= 0xff && !imm.abs && !imm.neg && !imm.memory &&
+       reg.type == AGX_INDEX_NORMAL && !reg.memory && !reg.abs &&
+       !reg.neg && agx_channels(reg) == 1 && reg.size == I->dest[0].size)
+      return true;
+
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       ctx->key->dev.emit_agx3d && !ctx->is_preamble) {
+      struct agx3_uniform_integer_desc d;
+      if (agx3_uniform_integer_for_encoding_ext(
+             ctx->key->dev.encoding, ctx->key->dev.emit_agx3d, I, false, &d))
+         return true;
+   }
+   return false;
 }
 
 /* The long AGX3B and AGX3C/AGX3D FCMPSEL endpoints have modifier bits on

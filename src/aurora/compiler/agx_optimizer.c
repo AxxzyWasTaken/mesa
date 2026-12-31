@@ -2187,7 +2187,8 @@ done:
 }
 
 static void
-agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
+agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, const uint8_t *uses,
+                       unsigned nr_uses, agx_instr *I)
 {
    agx_foreach_ssa_src(I, s) {
       agx_index src = I->src[s];
@@ -2355,8 +2356,11 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             agx3b_zext_iadd = !other.memory && agx_channels(other) == 1 &&
                               !(src.neg && other.neg) &&
                               (other_reg || other_imm);
-         } else if (agx_is_agx3d(&ctx->key->dev) && I->shift <= 4 &&
-                    !I->src[0].neg && !I->src[1].neg &&
+         } else if (agx_is_agx3d(&ctx->key->dev) &&
+                    ((I->shift == 0 && !(src.neg && other.neg) &&
+                      ((!src.neg && !other.neg) ||
+                       (uses && src.value < nr_uses && uses[src.value] == 1))) ||
+                     (I->shift <= 4 && !I->src[0].neg && !I->src[1].neg)) &&
                     other.type == AGX_INDEX_NORMAL) {
             g18g_zext_iadd =
                !other.memory && agx_channels(other) == 1 && other_reg;
@@ -3872,6 +3876,28 @@ agx_optimizer_forward(agx_context *ctx)
    if (defs == stack_defs)
       memset(stack_defs, 0, initial_alloc * sizeof(*defs));
 
+   uint8_t stack_uses[1024];
+   uint8_t *uses = NULL;
+   unsigned nr_uses = 0;
+   if (ctx->key && agx_is_agx3d(&ctx->key->dev)) {
+      uses = initial_alloc <= ARRAY_SIZE(stack_uses)
+                ? stack_uses
+                : calloc(initial_alloc, sizeof(*uses));
+      if (uses) {
+         nr_uses = initial_alloc;
+         if (uses == stack_uses)
+            memset(stack_uses, 0, initial_alloc * sizeof(*stack_uses));
+
+         agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_src(I, s) {
+               unsigned v = I->src[s].value;
+               if (v < nr_uses && uses[v] < 2)
+                  uses[v]++;
+            }
+         }
+      }
+   }
+
    agx_foreach_instr_global_safe(ctx, I) {
       struct agx_opcode_info info = agx_opcodes_info[I->op];
 
@@ -3880,7 +3906,7 @@ agx_optimizer_forward(agx_context *ctx)
       }
 
       /* Optimize moves */
-      agx_optimizer_copyprop(ctx, defs, I);
+      agx_optimizer_copyprop(ctx, defs, uses, nr_uses, I);
 
       agx_instr *folded_int = agx_optimizer_fold_constant_int(ctx, defs, I);
       if (folded_int) {
@@ -4005,6 +4031,8 @@ agx_optimizer_forward(agx_context *ctx)
 
    agx_optimizer_factor_fadd_cmp(ctx, defs, initial_alloc);
 
+   if (uses && uses != stack_uses)
+      free(uses);
    if (defs != stack_defs)
       free(defs);
 }
