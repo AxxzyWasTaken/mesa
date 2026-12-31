@@ -1151,10 +1151,8 @@ agx_register_cache_window(const agx_context *ctx)
    case AGX_ISA_ENCODING_AGX2:
       return 8;
    case AGX_ISA_ENCODING_AGX3B:
-      return 16;
    case AGX_ISA_ENCODING_AGX3C:
-      /* The AGX3D encoder shares the AGX3C IR. Not measured there. */
-      return ctx->key->dev.emit_agx3d ? 0 : 16;
+      return 16;
    default:
       return 0;
    }
@@ -1993,6 +1991,38 @@ agx_is_plain_reg_copy(const agx_instr *I, unsigned *dst_out, unsigned *src_out,
 }
 
 static bool
+agx_is_zext16_reg_copy(const agx_instr *I, unsigned *dst_out, unsigned *src_out)
+{
+   if (I->op != AGX_OPCODE_BITOP || (I->truth_table & 0xfu) != UTIL_LUT2(a) ||
+       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate || I->shift ||
+       I->invert_cond || I->memory_is_packed || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start ||
+       I->agx3_inline_stage)
+      return false;
+
+   const agx_index dst = I->dest[0];
+   const agx_index src = I->src[0];
+   const agx_index zero = I->src[1];
+   if (dst.type != AGX_INDEX_REGISTER || dst.memory || dst.abs || dst.neg ||
+       agx_channels(dst) != 1 || dst.size != AGX_SIZE_32)
+      return false;
+   if (src.type != AGX_INDEX_REGISTER || src.memory || src.abs || src.neg ||
+       src.kill || agx_channels(src) != 1 || src.size != AGX_SIZE_16)
+      return false;
+   if (zero.type != AGX_INDEX_IMMEDIATE || zero.value != 0 || zero.memory ||
+       zero.abs || zero.neg)
+      return false;
+
+   if ((dst.value & 1u) || dst.value + 2u > AGX_NUM_REGS ||
+       src.value + 1u > AGX_NUM_REGS)
+      return false;
+
+   *dst_out = dst.value;
+   *src_out = src.value;
+   return true;
+}
+
+static bool
 agx_regs_overlap(unsigned a, unsigned an, unsigned b, unsigned bn)
 {
    return a < b + bn && b < a + an;
@@ -2062,9 +2092,6 @@ agx_alu_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
       if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_REGISTER ||
           I->dest[0].memory || agx_channels(I->dest[0]) != 1)
          return false;
-      if (agx_regs_overlap(I->dest[0].value, agx_index_size_16(I->dest[0]),
-                           dst_reg, count))
-         return false;
    }
 
    if (!agx_bank_compatible(ctx, src_reg, dst_reg))
@@ -2083,6 +2110,58 @@ agx_alu_accepts_forwarded_copy(const agx_context *ctx, const agx_instr *I,
    }
 
    return true;
+}
+
+static bool
+agx_bitop16_accepts_zext16_copy(const agx_context *ctx, const agx_instr *I,
+                                unsigned s, unsigned dst_reg, unsigned src_reg)
+{
+   if (!agx_is_agx3d(&ctx->key->dev) || I->op != AGX_OPCODE_BITOP ||
+       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate || I->shift ||
+       I->invert_cond || I->memory_is_packed || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start ||
+       I->agx3_inline_stage)
+      return false;
+
+   const agx_index dst = I->dest[0];
+   if (dst.type != AGX_INDEX_REGISTER || dst.memory || dst.abs || dst.neg ||
+       agx_channels(dst) != 1 || dst.size != AGX_SIZE_16)
+      return false;
+
+   if (I->src[s].abs || I->src[s].neg)
+      return false;
+
+   if (!agx_bank_compatible(ctx, src_reg, dst_reg))
+      return false;
+
+   const unsigned tt = I->truth_table & 0xfu;
+   const agx_index other = I->src[1 - s];
+   if (tt == UTIL_LUT2(a) || tt == UTIL_LUT2(~a)) {
+      if (s != 0 || other.type != AGX_INDEX_IMMEDIATE || other.value != 0 ||
+          other.memory || other.abs || other.neg)
+         return false;
+      return true;
+   }
+
+   if (tt != UTIL_LUT2(a & b) && tt != UTIL_LUT2(a | b) &&
+       tt != UTIL_LUT2(a ^ b) && tt != 0x2u && tt != 0x4u)
+      return false;
+
+   if (other.type == AGX_INDEX_REGISTER) {
+      if (other.memory || other.abs || other.neg || other.kill ||
+          agx_channels(other) != 1 ||
+          (other.size != AGX_SIZE_16 &&
+           !(other.size == AGX_SIZE_32 && (other.value & 1u) == 0)))
+         return false;
+      const unsigned rn = agx_index_size_16(other);
+      if (agx_regs_overlap(other.value, rn, dst_reg, 2) ||
+          agx_regs_overlap(other.value, rn, src_reg, 1))
+         return false;
+      return true;
+   }
+
+   return tt == UTIL_LUT2(a & b) && other.type == AGX_INDEX_IMMEDIATE &&
+          other.value <= 0xff && !other.memory && !other.abs && !other.neg;
 }
 
 static bool
@@ -2292,6 +2371,7 @@ struct agx_dead_copy_entry {
    uint16_t dst;
    uint16_t src;
    uint8_t count;
+   uint8_t src_count;
 };
 
 struct agx_dead_def_entry {
@@ -2309,7 +2389,7 @@ agx_kill_copy_touching(struct agx_dead_copy_entry copies[AGX_NUM_REGS],
       if (!copies[r].def)
          continue;
       if (agx_regs_overlap(copies[r].dst, copies[r].count, reg, nr) ||
-          agx_regs_overlap(copies[r].src, copies[r].count, reg, nr))
+          agx_regs_overlap(copies[r].src, copies[r].src_count, reg, nr))
          copies[r].def = NULL;
    }
 }
@@ -2372,7 +2452,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
          const bool is_stack_load = is_static_stack && !stack_is_store;
 
          unsigned copy_dst = 0, copy_src = 0, copy_count = 0;
-         const bool is_copy =
+         bool is_copy =
             agx_is_plain_reg_copy(I, &copy_dst, &copy_src, &copy_count);
 
          /* 1. Forward dead copies into a killing consumer. */
@@ -2391,7 +2471,14 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                continue;
 
             bool can_forward = false;
-            if (is_stack_store && s == 0 && !src.abs && !src.neg) {
+            bool narrow_to_16 = false;
+            if (e.src_count != e.count) {
+               if (e.count == 2 && e.src_count == 1 &&
+                   agx_bitop16_accepts_zext16_copy(ctx, I, s, e.dst, e.src)) {
+                  can_forward = true;
+                  narrow_to_16 = true;
+               }
+            } else if (is_stack_store && s == 0 && !src.abs && !src.neg) {
                can_forward = true;
             } else if (is_copy && s == 0 &&
                        (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
@@ -2410,13 +2497,17 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             agx_remove_instruction(e.def);
             copies[e.dst].def = NULL;
             I->src[s].value = e.src;
+            if (narrow_to_16)
+               I->src[s].size = AGX_SIZE_16;
             I->src[s].discard = false;
             I->src[s].cache = false;
-            for (unsigned c = 0; c < e.count; ++c)
+            for (unsigned c = 0; c < e.src_count; ++c)
                last_touch[e.src + c] = seq;
             removed++;
 
-            if (is_copy && copy_dst == e.src) {
+            if ((is_copy && copy_dst == e.src) ||
+                (narrow_to_16 && (I->truth_table & 0xfu) == UTIL_LUT2(a) &&
+                 I->dest[0].value == e.src)) {
                /* Forwarding turned `r_a = mov r_b` into `r_a = mov r_a`. */
                agx_remove_instruction(I);
                removed++;
@@ -2425,6 +2516,9 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             }
             if (is_copy)
                copy_src = e.src;
+            else if (narrow_to_16)
+               is_copy = agx_is_plain_reg_copy(I, &copy_dst, &copy_src,
+                                               &copy_count);
          }
 
          if (removed_self)
@@ -2551,33 +2645,47 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             agx_kill_def_touching(defs, dest.value, n);
          }
 
+         unsigned zext_dst = 0, zext_src = 0;
          if (is_copy) {
             copies[copy_dst] = (struct agx_dead_copy_entry){
                .def = I,
                .dst = (uint16_t)copy_dst,
                .src = (uint16_t)copy_src,
                .count = (uint8_t)copy_count,
+               .src_count = (uint8_t)copy_count,
             };
-         } else if (I->nr_dests == 1 &&
-                    (I->op == AGX_OPCODE_MOV_IMM ||
-                     agx_is_plain_alu_op(I->op) ||
-                     agx_is_coalesceable_load_op(I)) &&
-                    !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
-                    !I->agx3_tex_coord_start && !I->agx3_inline_stage &&
-                    I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory &&
-                    !I->dest[0].abs && !I->dest[0].neg &&
-                    agx_channels(I->dest[0]) == 1 &&
-                    (I->dest[0].size == AGX_SIZE_16 ||
-                     I->dest[0].size == AGX_SIZE_32)) {
-            const unsigned n = I->dest[0].size == AGX_SIZE_32 ? 2u : 1u;
-            const unsigned r = I->dest[0].value;
-            if ((r & (n - 1u)) == 0 && r + n <= AGX_NUM_REGS) {
-               defs[r] = (struct agx_dead_def_entry){
+         } else {
+            if (agx_is_agx3d(&ctx->key->dev) &&
+                agx_is_zext16_reg_copy(I, &zext_dst, &zext_src)) {
+               copies[zext_dst] = (struct agx_dead_copy_entry){
                   .def = I,
-                  .dst = (uint16_t)r,
-                  .count = (uint8_t)n,
-                  .seq = seq,
+                  .dst = (uint16_t)zext_dst,
+                  .src = (uint16_t)zext_src,
+                  .count = 2,
+                  .src_count = 1,
                };
+            }
+            if (I->nr_dests == 1 &&
+                (I->op == AGX_OPCODE_MOV_IMM ||
+                 agx_is_plain_alu_op(I->op) ||
+                 agx_is_coalesceable_load_op(I)) &&
+                !I->agx3_tex_coord_stage && !I->agx3_tex_coord_component &&
+                !I->agx3_tex_coord_start && !I->agx3_inline_stage &&
+                I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory &&
+                !I->dest[0].abs && !I->dest[0].neg &&
+                agx_channels(I->dest[0]) == 1 &&
+                (I->dest[0].size == AGX_SIZE_16 ||
+                 I->dest[0].size == AGX_SIZE_32)) {
+               const unsigned n = I->dest[0].size == AGX_SIZE_32 ? 2u : 1u;
+               const unsigned r = I->dest[0].value;
+               if ((r & (n - 1u)) == 0 && r + n <= AGX_NUM_REGS) {
+                  defs[r] = (struct agx_dead_def_entry){
+                     .def = I,
+                     .dst = (uint16_t)r,
+                     .count = (uint8_t)n,
+                     .seq = seq,
+                  };
+               }
             }
          }
       next_instr:;
