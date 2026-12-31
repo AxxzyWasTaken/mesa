@@ -1014,13 +1014,13 @@ agx3_lower_scalar_cube_coordinates(agx_context *ctx)
    if (!has_candidate)
       return false;
 
-   agx_instr *stack_defs[1024];
-   BITSET_DECLARE(stack_vector_uses, 1024);
+   agx_instr *stack_defs[128];
+   BITSET_DECLARE(stack_vector_uses, 128);
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
    BITSET_WORD *vector_uses =
-      ctx->alloc <= 1024 ? stack_vector_uses : BITSET_CALLOC(ctx->alloc);
+      ctx->alloc <= 128 ? stack_vector_uses : BITSET_CALLOC(ctx->alloc);
    if (!defs || !vector_uses) {
       if (vector_uses != stack_vector_uses)
          free(vector_uses);
@@ -1216,8 +1216,8 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
    if (!has_candidate)
       return false;
 
-   agx_instr *stack_defs[1024];
-   unsigned stack_fetches[1024];
+   agx_instr *stack_defs[128];
+   unsigned stack_fetches[128];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
@@ -1808,7 +1808,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    if (!has_candidate)
       return false;
 
-   agx_instr *stack_defs[1024];
+   agx_instr *stack_defs[128];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
@@ -2457,9 +2457,9 @@ agx3_fuse_fma_texture_publications_ex(agx_context *ctx, bool *liveness_valid)
    }
    if (!has_pub)
       return false;
-   agx_instr *stack_defs[1024];
-   agx_block *stack_def_block[1024];
-   unsigned stack_uses[1024];
+   agx_instr *stack_defs[64];
+   agx_block *stack_def_block[64];
+   unsigned stack_uses[64];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
@@ -2881,9 +2881,9 @@ agx3_fuse_inline_staging_ex(agx_context *ctx, bool *liveness_valid)
    if (!has_consumer)
       return false;
 
-   agx_instr *stack_defs[1024];
-   agx_block *stack_def_block[1024];
-   unsigned stack_uses[1024];
+   agx_instr *stack_defs[64];
+   agx_block *stack_def_block[64];
+   unsigned stack_uses[64];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));

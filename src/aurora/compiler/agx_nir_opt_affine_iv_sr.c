@@ -62,7 +62,7 @@
 #define MAX_AFFINE_SCALES       4
 #define MAX_DERIVED_IVS_PER_LOOP 4
 #define MAX_VERSION_LOOP_INSTRS 160
-#define INV_GEN_STACK_SSA       2048
+#define INV_GEN_STACK_SSA       512
 
 /* Reusable function-level generation-stamped cache for loop-invariant
  * hoistability queries. Each epoch reserves two consecutive generations:

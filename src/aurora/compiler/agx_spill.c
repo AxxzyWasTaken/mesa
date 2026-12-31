@@ -2622,7 +2622,13 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
     * affect the sorted order, practically this matters for correctness with
     * rematerialization. See the dist=0 test in cmp_dist.
     */
-   struct candidate *candidates = alloca(ctx->nW * sizeof(struct candidate));
+   struct candidate stack_candidates[256];
+   struct candidate *candidates =
+      ctx->nW <= ARRAY_SIZE(stack_candidates)
+         ? stack_candidates
+         : malloc(ctx->nW * sizeof(struct candidate));
+   if (!candidates)
+      return;
    unsigned j = 0;
 
    /* cmp_dist() breaks ties by node, so the order of W_list does not matter */
@@ -2716,6 +2722,9 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
          /* We keep going in case we can pack in a scalar */
       }
    }
+
+   if (candidates != stack_candidates)
+      free(candidates);
 }
 
 /* Whether any still-pending repeatable edge reload transitively depends on

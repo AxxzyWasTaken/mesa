@@ -661,7 +661,7 @@ agx_compute_liveness(agx_context *ctx)
             BLOCK_HAS_PHI = 1 << 0,
             BLOCK_VISITED = 1 << 1,
          };
-         uint64_t stack_slab[2048];
+         uint64_t stack_slab[256];
          uint8_t stack_flags[64];
          bool slab_is_tls = false;
          bool slab_is_heap = false;
@@ -691,18 +691,18 @@ agx_compute_liveness(agx_context *ctx)
             uint64_t *tmp = live_out + total64;
 
             const unsigned wl_cap = ctx->num_blocks;
-            agx_block *stack_wl_entries[128];
-            BITSET_DECLARE(stack_wl_present, 128);
-            uint32_t stack_bounds[128 * 8];
+            agx_block *stack_wl_entries[32];
+            BITSET_DECLARE(stack_wl_present, 32);
+            uint32_t stack_bounds[32 * 8];
             agx_block **wl_entries =
                wl_cap <= ARRAY_SIZE(stack_wl_entries)
                   ? stack_wl_entries
                   : malloc(wl_cap * sizeof(agx_block *));
             BITSET_WORD *wl_present =
-               wl_cap <= 128 ? stack_wl_present : BITSET_CALLOC(wl_cap);
+               wl_cap <= 32 ? stack_wl_present : BITSET_CALLOC(wl_cap);
             uint32_t *bounds =
-               wl_cap <= 128 ? stack_bounds
-                             : malloc((size_t)wl_cap * 8 * sizeof(uint32_t));
+               wl_cap <= 32 ? stack_bounds
+                            : malloc((size_t)wl_cap * 8 * sizeof(uint32_t));
             if (!wl_entries || !wl_present || !bounds) {
                if (bounds != stack_bounds)
                   free(bounds);

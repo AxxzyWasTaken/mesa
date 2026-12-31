@@ -148,6 +148,10 @@ struct ra_ctx {
    /* Optional loop-header phi target for back-edge sources and RMW chains. */
    agx_instr *const *rmw_phi;
 
+   /* Reusable scratch for transient texture model simulations (owned by
+    * agx_ra_with_liveness, allocated lazily on first use). */
+   void **tex_model_scratch;
+
    /* Registers owned by enclosing loop-header phis for the current block;
     * avoid stealing them for unrelated temps or bank-conflict detours. */
    const BITSET_WORD *loop_phi_targets;
@@ -1962,11 +1966,11 @@ g17p_build_coread_table(agx_context *ctx, const uint8_t *ncomps,
       return NULL;
 
    const unsigned blk_sz = MAX2(nr_blocks, 1u);
-   bool stack_in_loop[128];
-   uint16_t stack_alu_uses[1024];
-   uint32_t stack_split_parent[1024];
-   uint8_t stack_split_offset[1024];
-   uint32_t stack_phi_init[1024];
+   bool stack_in_loop[32];
+   uint16_t stack_alu_uses[128];
+   uint32_t stack_split_parent[128];
+   uint8_t stack_split_offset[128];
+   uint32_t stack_phi_init[128];
 
    bool *in_loop = !any_loop ? NULL
                              : (blk_sz <= ARRAY_SIZE(stack_in_loop)
@@ -3890,6 +3894,35 @@ texture_region_retired(struct ra_ctx *rctx, agx_instr *I, unsigned reg,
 }
 
 static bool
+ra_tex_model_acquire(struct ra_ctx *rctx, struct ra_ctx *model)
+{
+   const unsigned alloc = rctx->shader->alloc;
+   const size_t ssa_bytes = align(alloc * sizeof(uint16_t), 8);
+   const size_t vis_bytes = align(BITSET_BYTES(alloc), 8);
+   const size_t web_bytes = alloc * sizeof(struct phi_web_node);
+   const size_t total = ssa_bytes + vis_bytes + web_bytes;
+
+   uint8_t *buf = NULL;
+   if (rctx->tex_model_scratch) {
+      if (!*rctx->tex_model_scratch)
+         *rctx->tex_model_scratch = malloc(total);
+      buf = *rctx->tex_model_scratch;
+   } else {
+      buf = malloc(total);
+   }
+   if (!buf)
+      return false;
+
+   model->ssa_to_reg = (uint16_t *)buf;
+   model->visited = (BITSET_WORD *)(buf + ssa_bytes);
+   model->phi_web = (struct phi_web_node *)(buf + ssa_bytes + vis_bytes);
+   memcpy(model->ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
+   memcpy(model->visited, rctx->visited, BITSET_BYTES(alloc));
+   memcpy(model->phi_web, rctx->phi_web, web_bytes);
+   return true;
+}
+
+static bool
 texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
                   unsigned reg, unsigned *peak, unsigned *copies)
 {
@@ -3899,27 +3932,21 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   const unsigned alloc = rctx->shader->alloc;
-   uint16_t stack_ssa_to_reg[1024];
-   BITSET_DECLARE(stack_visited, 1024);
-   struct phi_web_node stack_phi_web[1024];
-   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
-      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.ssa_to_reg = stack_ssa_to_reg;
-      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
-      model.visited = stack_visited;
-      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
-      model.phi_web = stack_phi_web;
-   } else {
-      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
-      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
-   }
+   model.ssa_to_reg = NULL;
+   model.visited = NULL;
+   model.phi_web = NULL;
    unsigned footprint = *rctx->count[RA_GPR], moves = 0;
    model.count[RA_GPR] = &footprint;
    model.transient_texture_used = true;
    bool ok = false;
-   if (!model.ssa_to_reg || !model.visited || !model.phi_web)
+
+   agx_index stack_sources[16], stack_dests[16];
+   unsigned stack_source_regs[16];
+   agx_index *heap_sources = NULL, *heap_dests = NULL;
+   unsigned *heap_source_regs = NULL;
+   unsigned heap_srcs_cap = 0, heap_dests_cap = 0;
+
+   if (!ra_tex_model_acquire(rctx, &model))
       goto done;
    assign_regs(&model, I->dest[0], reg);
    agx_foreach_ssa_src(I, q) {
@@ -3927,12 +3954,41 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
          BITSET_CLEAR_COUNT(used, model.ssa_to_reg[I->src[q].value],
                             model.ncomps[I->src[q].value]);
    }
+
    for (struct list_head *node = &split->link;
         node != &rctx->block->instructions; node = node->next) {
       agx_instr *next = list_entry(node, agx_instr, link);
       agx_instr proxy = *next;
       agx_instr *proxy_ptr = &proxy;
-      agx_index sources[256], destinations[256];
+      agx_index *sources = stack_sources;
+      unsigned *source_regs = stack_source_regs;
+      if (next->nr_srcs > ARRAY_SIZE(stack_sources)) {
+         if (next->nr_srcs > heap_srcs_cap) {
+            agx_index *ns = realloc(heap_sources, next->nr_srcs * sizeof(*ns));
+            unsigned *nr =
+               realloc(heap_source_regs, next->nr_srcs * sizeof(*nr));
+            if (ns)
+               heap_sources = ns;
+            if (nr)
+               heap_source_regs = nr;
+            if (!ns || !nr)
+               goto done;
+            heap_srcs_cap = next->nr_srcs;
+         }
+         sources = heap_sources;
+         source_regs = heap_source_regs;
+      }
+      agx_index *destinations = stack_dests;
+      if (next->nr_dests > ARRAY_SIZE(stack_dests)) {
+         if (next->nr_dests > heap_dests_cap) {
+            agx_index *nd = realloc(heap_dests, next->nr_dests * sizeof(*nd));
+            if (!nd)
+               goto done;
+            heap_dests = nd;
+            heap_dests_cap = next->nr_dests;
+         }
+         destinations = heap_dests;
+      }
       memcpy(sources, next->src, next->nr_srcs * sizeof(agx_index));
       memcpy(destinations, next->dest, next->nr_dests * sizeof(agx_index));
       proxy.src = sources;
@@ -3957,7 +4013,6 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
           proxy.op == AGX_OPCODE_BFEIL || proxy.op == AGX_OPCODE_BITOP ||
           proxy.op == AGX_OPCODE_IADD)
          goto done;
-      unsigned source_regs[256];
       agx_foreach_ssa_src(proxy_ptr, q)
          source_regs[q] = model.ssa_to_reg[proxy.src[q].value];
       model.early_killed = false;
@@ -4026,12 +4081,11 @@ texture_tail_cost(struct ra_ctx *rctx, agx_instr *I, agx_instr *split,
    *peak = footprint;
    *copies = moves;
 done:
-   if (model.ssa_to_reg != stack_ssa_to_reg)
+   free(heap_sources);
+   free(heap_dests);
+   free(heap_source_regs);
+   if (!rctx->tex_model_scratch)
       free(model.ssa_to_reg);
-   if (model.visited != stack_visited)
-      free(model.visited);
-   if (model.phi_web != stack_phi_web)
-      free(model.phi_web);
    return ok;
 }
 
@@ -4094,26 +4148,13 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
    model.used_regs[RA_GPR] = used;
    model.touched_ssa = NULL;
    model.touched_async = NULL;
-   const unsigned alloc = rctx->shader->alloc;
-   uint16_t stack_ssa_to_reg[1024];
-   BITSET_DECLARE(stack_visited, 1024);
-   struct phi_web_node stack_phi_web[1024];
-   if (alloc <= ARRAY_SIZE(stack_ssa_to_reg)) {
-      memcpy(stack_ssa_to_reg, rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.ssa_to_reg = stack_ssa_to_reg;
-      memcpy(stack_visited, rctx->visited, BITSET_BYTES(alloc));
-      model.visited = stack_visited;
-      memcpy(stack_phi_web, rctx->phi_web, alloc * sizeof(struct phi_web_node));
-      model.phi_web = stack_phi_web;
-   } else {
-      model.ssa_to_reg = mem_dup(rctx->ssa_to_reg, alloc * sizeof(uint16_t));
-      model.visited = mem_dup(rctx->visited, BITSET_BYTES(alloc));
-      model.phi_web = mem_dup(rctx->phi_web, alloc * sizeof(struct phi_web_node));
-   }
+   model.ssa_to_reg = NULL;
+   model.visited = NULL;
+   model.phi_web = NULL;
    unsigned footprint = *rctx->count[RA_GPR];
    model.count[RA_GPR] = &footprint;
    bool ok = false;
-   if (!model.ssa_to_reg || !model.visited || !model.phi_web)
+   if (!ra_tex_model_acquire(rctx, &model))
       goto done;
    assign_regs(&model, I->dest[0], reg);
    agx_foreach_ssa_src(I, q) {
@@ -4170,12 +4211,8 @@ pick_transient_texture_region(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       assign_regs(&model, next->dest[0], chosen);
    }
 done:
-   if (model.ssa_to_reg != stack_ssa_to_reg)
+   if (!rctx->tex_model_scratch)
       free(model.ssa_to_reg);
-   if (model.visited != stack_visited)
-      free(model.visited);
-   if (model.phi_web != stack_phi_web)
-      free(model.phi_web);
    if (ok) {
       unsigned candidate_peak, baseline_peak, candidate_copies, baseline_copies;
       ok = standard != ~0u &&
@@ -6401,7 +6438,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       ALIGN_POT((size_t)alloc * sizeof(uint8_t), 8) +
       11u * ALIGN_POT((size_t)alloc_words * sizeof(BITSET_WORD), 8);
-   uint64_t ra_stack_slab[16384 / sizeof(uint64_t)];
+   uint64_t ra_stack_slab[2048 / sizeof(uint64_t)];
    uint8_t *ra_slab = ra_slab_bytes <= sizeof(ra_stack_slab)
                          ? (uint8_t *)ra_stack_slab
                          : calloc(1, ra_slab_bytes ? ra_slab_bytes : 1);
@@ -6441,7 +6478,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    }
 
    if (!list_is_singular(&ctx->blocks)) {
-      uint32_t stack_phi_edge_owner[512];
+      uint32_t stack_phi_edge_owner[128];
       uint32_t *phi_edge_owner =
          alloc <= ARRAY_SIZE(stack_phi_edge_owner)
             ? stack_phi_edge_owner
@@ -6508,11 +6545,11 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    unsigned *loop_last = NULL;
    if (any_loop_header) {
       const unsigned blk_sz = MAX2(nr_blocks, 1u);
-      int32_t stack_innermost_hdr[128];
-      unsigned stack_innermost_span[128];
-      agx_instr *stack_rmw_defs[1024];
-      unsigned stack_def_blk[1024];
-      uint32_t stack_use_cnt[1024];
+      int32_t stack_innermost_hdr[32];
+      unsigned stack_innermost_span[32];
+      agx_instr *stack_rmw_defs[64];
+      unsigned stack_def_blk[64];
+      uint32_t stack_use_cnt[64];
 
       rmw_phi = calloc(ctx->alloc, sizeof(*rmw_phi));
       loop_last = calloc(blk_sz, sizeof(unsigned));
@@ -6743,7 +6780,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
    }
 
    if (any_matrix) {
-      agx_instr *stack_defs[1024];
+      agx_instr *stack_defs[64];
       agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                             ? stack_defs
                             : calloc(ctx->alloc, sizeof(*defs));
@@ -7510,7 +7547,10 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
     * to a NIR invariant, so we do not need special handling for this.
     */
    BITSET_WORD *dest_read = any_enter_query_m5 ? agx_values_read(ctx) : NULL;
-   uint16_t stack_pred_ssa_to_reg[1024];
+   uint16_t stack_pred_ssa_to_reg[128];
+   /* Heap-allocate the scratch pointer holder before setjmp so cleanup: reads
+    * only pointer values that never change after setjmp (survives longjmp). */
+   void **tex_model_scratch = calloc(1, sizeof(*tex_model_scratch));
    uint16_t *pred_ssa_to_reg =
       list_is_singular(&ctx->blocks)
          ? NULL
@@ -7656,6 +7696,7 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          .early_scalar_export = early_scalar_export,
          .phi_web = phi_web,
          .rmw_phi = rmw_phi,
+         .tex_model_scratch = tex_model_scratch,
          .loop_phi_targets = has_enclosing_phis ? enclosing_phi_targets : NULL,
          .loop_header_phi_out =
             (hdr_phi_targets && block->loop_header && block->index < nr_blocks)
@@ -7789,7 +7830,15 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          unsigned base = ins->dest[0].value;
          unsigned width = agx_size_align_16(ins->src[0].size);
 
-         struct agx_copy *copies = alloca(sizeof(copies[0]) * ins->nr_srcs);
+         struct agx_copy stack_copies[16];
+         struct agx_copy *copies =
+            ins->nr_srcs <= ARRAY_SIZE(stack_copies)
+               ? stack_copies
+               : malloc(sizeof(copies[0]) * ins->nr_srcs);
+         if (!copies) {
+            ctx->ra_failed = true;
+            goto cleanup;
+         }
          unsigned n = 0;
 
          /* Move the sources */
@@ -7806,6 +7855,8 @@ agx_ra_with_liveness(agx_context *ctx, bool liveness_valid)
          }
 
          agx_emit_parallel_copies(&b, copies, n);
+         if (copies != stack_copies)
+            free(copies);
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -7909,6 +7960,10 @@ cleanup:
    }
    if (pred_ssa_to_reg != stack_pred_ssa_to_reg)
       free(pred_ssa_to_reg);
+   if (tex_model_scratch) {
+      free(*tex_model_scratch);
+      free(tex_model_scratch);
+   }
    free(rmw_phi);
    free(loop_last);
    free(hdr_phi_targets);

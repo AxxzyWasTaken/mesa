@@ -15255,10 +15255,11 @@ struct fold_cand {
 static bool
 agx_fold_shared_block(nir_builder *b, nir_block *block)
 {
-   struct fold_cand cands[512];
+   enum { MAX_FOLD_CANDS = 512 };
+   struct fold_cand *cands = NULL;
    unsigned n = 0;
    nir_foreach_instr(instr, block) {
-      if (instr->type != nir_instr_type_intrinsic || n == ARRAY_SIZE(cands))
+      if (instr->type != nir_instr_type_intrinsic || n == MAX_FOLD_CANDS)
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       unsigned oi;
@@ -15273,6 +15274,11 @@ agx_fold_shared_block(nir_builder *b, nir_block *block)
       nir_def *addr = intr->src[oi].ssa;
       if (addr->bit_size != 16)
          continue;
+      if (!cands) {
+         cands = malloc(MAX_FOLD_CANDS * sizeof(*cands));
+         if (!cands)
+            return false;
+      }
       int64_t c = 0;
       nir_scalar stripped = agx_peel_const(nir_scalar_resolved(addr, 0), &c);
       unsigned bits = intr->intrinsic == nir_intrinsic_load_shared
@@ -15285,12 +15291,20 @@ agx_fold_shared_block(nir_builder *b, nir_block *block)
       cands[n++] = (struct fold_cand){intr, oi, stripped, key, c,
                                       4 * (int64_t)(bits / 8)};
    }
+   if (n < 2) {
+      free(cands);
+      return false;
+   }
+   unsigned *members = malloc(n * sizeof(*members));
+   if (!members) {
+      free(cands);
+      return false;
+   }
    bool progress = false;
    for (unsigned i = 0; i < n; i++) {
       if (!cands[i].intr)
          continue;
       /* collect the group sharing this stripped address */
-      unsigned members[512];
       unsigned m = 0;
       for (unsigned j = i; j < n; j++) {
          if (cands[j].intr && cands[j].key.def == cands[i].key.def &&
@@ -15355,6 +15369,8 @@ agx_fold_shared_block(nir_builder *b, nir_block *block)
          cd->intr = NULL;
       }
    }
+   free(members);
+   free(cands);
    return progress;
 }
 
@@ -26363,10 +26379,10 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
 
 
    agx_context *ctx = NULL;
-   if (can_use_snap && snap->ctx) {
+   if (can_use_snap && snap->ctx && snap->out) {
       const struct agx_sched_snapshot *sched =
          agx_find_sched_snapshot(snap, &sched_params);
-      *out = sched ? sched->out : snap->out;
+      *out = sched ? sched->out : *snap->out;
       *key = sched ? sched->key : snap->key;
       ctx =
          agx_clone_pre_ilp_ctx(sched ? sched->ctx : snap->ctx, nir, key, out);
@@ -26857,12 +26873,19 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (can_use_snap && !snap->ctx && !occupancy_remat_cap && !ra_budget_cut &&
        !force_spill_pcopy_prefix) {
       snap->sched = NULL;
+      snap->out = NULL;
       snap->ctx = agx_clone_pre_ilp_ctx(ctx, nir, NULL, NULL);
       if (snap->ctx) {
-         snap->out = *out;
-         snap->key = *key;
-         snap->sched = rzalloc_array(snap->ctx, struct agx_sched_snapshot,
-                                     AGX_SCHED_SNAPSHOTS);
+         snap->out = ralloc(snap->ctx, struct agx_shader_info);
+         if (snap->out) {
+            *snap->out = *out;
+            snap->key = *key;
+            snap->sched = rzalloc_array(snap->ctx, struct agx_sched_snapshot,
+                                        AGX_SCHED_SNAPSHOTS);
+         } else {
+            ralloc_free(snap->ctx);
+            snap->ctx = NULL;
+         }
       }
    }
 

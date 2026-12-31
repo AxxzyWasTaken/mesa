@@ -110,9 +110,9 @@ find_completions(const struct agx3_slot_instr *base, unsigned n,
    const unsigned end_depth = depth;
 
    enum {
-      STACK_TOKENS = 256,
-      STACK_DEPTH = 8,
-      STACK_ARENA = 2048,
+      STACK_TOKENS = 64,
+      STACK_DEPTH = 4,
+      STACK_ARENA = 256,
    };
    const unsigned max_cf_depth = 65536u;
    const size_t max_arena_elems = (size_t)1u << 20;
@@ -336,7 +336,7 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
 
    const size_t val_n = value_count ? value_count : 1;
    const size_t ins_n = instruction_count ? instruction_count : 1;
-   enum { STACK_VALS = 64, STACK_INS = 256 };
+   enum { STACK_VALS = 16, STACK_INS = 16 };
    struct interval stack_live[STACK_VALS];
    struct interval stack_order[STACK_VALS];
    struct agx3_slot_instr stack_lowered[STACK_INS];

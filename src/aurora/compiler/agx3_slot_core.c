@@ -226,8 +226,8 @@ agx3_slot_compute_first_use(const struct agx3_slot_instr *instrs, unsigned n,
    if (n < 2 || !token_count)
       return;
 
-   uint32_t stack_next_use[1024];
-   uint32_t stack_next_write[1024];
+   uint32_t stack_next_use[256];
+   uint32_t stack_next_write[256];
    uint32_t *next_use = token_count <= ARRAY_SIZE(stack_next_use)
                            ? stack_next_use
                            : malloc(token_count * sizeof(uint32_t));
@@ -405,8 +405,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
     * result may currently live in half-register r, or 0 if r was last written
     * by a synchronous op (or never). One path names one slot; after the arms
     * of an if join, r may hold the result of either arm's op. */
-   uint16_t stack_reg_slots[1024];
-   uint16_t stack_reader_slots[1024];
+   uint16_t stack_reg_slots[256];
+   uint16_t stack_reader_slots[256];
    uint16_t *reg_slots = token_count <= ARRAY_SIZE(stack_reg_slots)
                             ? stack_reg_slots
                             : malloc(token_count * sizeof(uint16_t));
@@ -421,7 +421,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       return false;
    }
    bool ok = false;
-   uint32_t stack_first_use[512];
+   uint32_t stack_first_use[128];
    uint32_t *first_use = NULL;
    uint32_t entry_first_use[9];
    if (n >= 2) {
@@ -1471,8 +1471,7 @@ agx3_slot_assign_initial(const struct agx3_slot_instr *instrs, unsigned n,
       stride = MAX2(stride, (unsigned)live[i].first + live[i].count);
    stride = MIN2(stride, AGX3_SLOT_NUM_TOKENS);
 
-   struct agx3_slot_level stack_levels[8];
-   uint16_t stack_arena[4096];
+   uint16_t stack_arena[512];
    struct agx3_slot_levels lv = {.max_depth = max_depth};
    uint16_t *arena = NULL;
    if (max_depth) {
@@ -1487,21 +1486,16 @@ agx3_slot_assign_initial(const struct agx3_slot_instr *instrs, unsigned n,
       const size_t arena_elems = states * state_elems;
       if (arena_elems > SIZE_MAX / sizeof(uint16_t))
          return false;
-      lv.levels = max_depth <= ARRAY_SIZE(stack_levels)
-                     ? stack_levels
-                     : calloc(max_depth, sizeof(*lv.levels));
+      lv.levels = calloc(max_depth, sizeof(*lv.levels));
       arena = arena_elems <= ARRAY_SIZE(stack_arena)
                  ? stack_arena
                  : calloc(arena_elems, sizeof(uint16_t));
       if (!lv.levels || !arena) {
-         if (lv.levels != stack_levels)
-            free(lv.levels);
+         free(lv.levels);
          if (arena != stack_arena)
             free(arena);
          return false;
       }
-      if (lv.levels == stack_levels)
-         memset(stack_levels, 0, max_depth * sizeof(*lv.levels));
       uint16_t *base = arena;
       lv.scratch.reg_slots = base;
       lv.scratch.reader_slots = base + stride;
@@ -1519,8 +1513,7 @@ agx3_slot_assign_initial(const struct agx3_slot_instr *instrs, unsigned n,
 
    const bool ok = agx3_slot_assign_core(instrs, n, nslots, entry, entry_count,
                                          live, live_count, out, &lv, stride);
-   if (lv.levels != stack_levels)
-      free(lv.levels);
+   free(lv.levels);
    if (arena != stack_arena)
       free(arena);
    return ok;

@@ -2621,7 +2621,9 @@ struct agx_sched_snapshot {
 
 struct agx_pre_ilp_snapshot {
    agx_context *ctx;
-   struct agx_shader_info out;
+   /* Owned by ctx (ralloc child) to keep snapshot locals off the stack in
+    * agx_compile_function_core, which holds several snapshots live at once. */
+   struct agx_shader_info *out;
    struct agx_shader_key key;
 
    /* Set by callers whose trials share schedules. A caller with a single retry
