@@ -2023,3 +2023,186 @@ TEST(RegisterCache, PostraBackwardLoadCoalescing)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST(RegisterCache, DeadRaStackStoreEliminationAndCompaction)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 4;
+      b->shader->scratch_size_B = 16;
+
+      /* Slot #0 belongs to NIR scratch (< spill_base_B) and must never be
+       * deleted or relocated even with no reader. */
+      agx_instr *nir_st =
+         agx_stack_store(b, reg(0), agx_immediate(0), AGX_FORMAT_I32, 1);
+
+      /* Slot #4 is an RA spill slot whose only reader is forwarded to a
+       * register by agx_opt_register_cache(), leaving the store dead. */
+      agx_stack_store(b, reg(2), agx_immediate(4), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(4), agx_immediate(4), AGX_FORMAT_I32, 1);
+
+      /* Slot #8 is a dead RA spill slot with zero readers. */
+      agx_stack_store(b, reg(6), agx_immediate(8), AGX_FORMAT_I32, 1);
+
+      /* Slot #12 stays live across a barrier and should compact down to #4. */
+      agx_instr *live_st =
+         agx_stack_store(b, reg(4), agx_immediate(12), AGX_FORMAT_I32, 1);
+      agx_threadgroup_barrier(b);
+      agx_instr *live_ld =
+         agx_stack_load_to(b, reg(8), agx_immediate(12), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(10), reg(8), reg(0), 0);
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 2u);
+      EXPECT_EQ(b->shader->scratch_size_B, 8u);
+      EXPECT_EQ(nir_st->src[1].value, 0u);
+      EXPECT_EQ(live_st->src[1].value, 4u);
+      EXPECT_EQ(live_ld->src[0].value, 4u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST(RegisterCache, DeadRaStackStoreDynamicOffsetBailout)
+{
+   Shader s;
+   agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->spill_base_B = 0;
+   b->shader->scratch_size_B = 8;
+
+   /* With spill_base_B == 0, a dynamic stack load may alias any slot, so the
+    * pass must bail out conservatively and preserve both the store and size. */
+   agx_stack_store(b, reg(2), agx_immediate(4), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(4), reg(0), AGX_FORMAT_I32, 1);
+   agx_stop(b);
+
+   EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+   EXPECT_EQ(b->shader->scratch_size_B, 8u);
+}
+
+TEST(RegisterCache, DeadRaStackStoreCfgLivenessReusedSlot)
+{
+   Shader s;
+   agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->spill_base_B = 0;
+   b->shader->scratch_size_B = 4;
+
+   /* Block 0: live range 1 stores to slot #0 and its intra-block load is
+    * forwarded by agx_opt_register_cache(), leaving store 1 intact because
+    * agx_opt_register_cache() is block-local. Block 1 then overwrites slot #0
+    * for a disjoint live range before reloading it across a barrier. Cross-
+    * block backward byte-liveness proves store 1 is dead even though slot #0
+    * still has a reader in block 1. */
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+
+   b->cursor = agx_after_block(b0);
+   agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(4), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_iadd_to(b, reg(6), reg(4), reg(2), 0);
+
+   b->cursor = agx_after_block(b1);
+   agx_instr *live_st =
+      agx_stack_store(b, reg(6), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_threadgroup_barrier(b);
+   agx_instr *live_ld =
+      agx_stack_load_to(b, reg(8), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_iadd_to(b, reg(10), reg(8), reg(6), 0);
+   agx_stop(b);
+
+   agx_opt_register_cache(b->shader);
+   EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 1u);
+   EXPECT_EQ(b->shader->scratch_size_B, 4u);
+
+   unsigned stores = 0, loads = 0;
+   bool saw_live_st = false, saw_live_ld = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_STACK_STORE) {
+         stores++;
+         if (I == live_st)
+            saw_live_st = true;
+      } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+         loads++;
+         if (I == live_ld)
+            saw_live_ld = true;
+      }
+   }
+   EXPECT_EQ(stores, 1u);
+   EXPECT_EQ(loads, 1u);
+   EXPECT_TRUE(saw_live_st);
+   EXPECT_TRUE(saw_live_ld);
+}
+
+TEST(RegisterCache, DeadRaStackStoreSkipsAgx2AndRespectsFusedBreakTarget)
+{
+   /* AGX2 runs agx_insert_waits() before agx_opt_register_cache(), so
+    * agx_opt_dead_ra_stack_stores() must not delete STACK_STORE on AGX2. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G13G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 0;
+      b->shader->scratch_size_B = 4;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      b->cursor = agx_after_block(b0);
+      agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+      EXPECT_EQ(b->shader->scratch_size_B, 4u);
+   }
+
+   /* On AGX3, a fused BREAK_IF_ICMP transfers control to I->target even without
+    * a direct CFG edge from the current block; a STACK_STORE preceding it must
+    * stay live when the break target loads that slot. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 0;
+      b->shader->scratch_size_B = 4;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b_fall = agx_test_block(b->shader);
+      agx_block *b_break = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b_fall);
+
+      b->cursor = agx_after_block(b0);
+      agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_break_if_icmp(b, reg(4), reg(6), 1, false, AGX_ICOND_UEQ, b_break);
+
+      b->cursor = agx_after_block(b_fall);
+      agx_stop(b);
+
+      b->cursor = agx_after_block(b_break);
+      agx_stack_load_to(b, reg(8), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+      EXPECT_EQ(b->shader->scratch_size_B, 4u);
+   }
+}
