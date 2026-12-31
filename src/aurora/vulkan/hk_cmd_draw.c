@@ -57,6 +57,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_instance.h"
@@ -35957,6 +35958,34 @@ hk_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
    hk_cmd_bind_index_buffer_fast(cmd, buffer, offset, VK_WHOLE_SIZE, indexType);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                              VkDeviceSize offset, VkIndexType indexType)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindIndexBuffer(commandBuffer, buffer,
+                                                       offset, indexType);
+      return;
+   }
+   hk_CmdBindIndexBuffer(commandBuffer, buffer, offset, indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer,
+                                  VkBuffer buffer, VkDeviceSize offset,
+                                  VkDeviceSize size, VkIndexType indexType)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindIndexBuffer2(commandBuffer, buffer,
+                                                        offset, size,
+                                                        indexType);
+      return;
+   }
+   hk_CmdBindIndexBuffer2KHR(commandBuffer, buffer, offset, size, indexType);
+}
+
 static ATTRIBUTE_NOINLINE void
 hk_cmd_bind_vertex_buffers_slow(struct hk_cmd_buffer *cmd,
                                 uint32_t firstBinding, uint32_t bindingCount,
@@ -36014,6 +36043,22 @@ hk_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
+                                uint32_t firstBinding, uint32_t bindingCount,
+                                const VkBuffer *pBuffers,
+                                const VkDeviceSize *pOffsets)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindVertexBuffers(
+         commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
+      return;
+   }
+   hk_CmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers,
+                           pOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                          uint32_t bindingCount, const VkBuffer *pBuffers,
                          const VkDeviceSize *pOffsets,
@@ -36041,6 +36086,25 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
 
       hk_cmd_bind_vertex_buffer_inline(cmd, idx, addr_range);
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+                                 uint32_t firstBinding, uint32_t bindingCount,
+                                 const VkBuffer *pBuffers,
+                                 const VkDeviceSize *pOffsets,
+                                 const VkDeviceSize *pSizes,
+                                 const VkDeviceSize *pStrides)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindVertexBuffers2(
+         commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes,
+         pStrides);
+      return;
+   }
+   hk_CmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount, pBuffers,
+                            pOffsets, pSizes, pStrides);
 }
 
 static bool
@@ -44616,6 +44680,22 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+                   uint32_t instanceCount, uint32_t firstVertex,
+                   uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdDraw(commandBuffer, vertexCount,
+                                            instanceCount, firstVertex,
+                                            firstInstance);
+      return;
+   }
+   hk_CmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex,
+              firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                    const VkMultiDrawInfoEXT *pVertexInfo,
                    uint32_t instanceCount, uint32_t firstInstance,
@@ -45114,6 +45194,22 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
    hk_cmd_draw_indexed_fast_emit_finish_leaf(cmd, cs, fast, out, indexCount,
                                              instanceCount, firstIndex,
                                              vertexOffset);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
+                          uint32_t instanceCount, uint32_t firstIndex,
+                          int32_t vertexOffset, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdDrawIndexed(
+         commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset,
+         firstInstance);
+      return;
+   }
+   hk_CmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex,
+                     vertexOffset, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -45,6 +45,7 @@
 #include "hk_device_memory.h"
 #include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_nir_lower_mesh.h"
@@ -7383,6 +7384,28 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                                 VkPipelineBindPoint pipelineBindPoint,
+                                 VkPipelineLayout layout, uint32_t firstSet,
+                                 uint32_t descriptorSetCount,
+                                 const VkDescriptorSet *pDescriptorSets,
+                                 uint32_t dynamicOffsetCount,
+                                 const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindDescriptorSets(
+         commandBuffer, pipelineBindPoint, layout, firstSet,
+         descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
+         pDynamicOffsets);
+      return;
+   }
+   hk_CmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet,
+                            descriptorSetCount, pDescriptorSets,
+                            dynamicOffsetCount, pDynamicOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindDescriptorSets2KHR(
    VkCommandBuffer commandBuffer,
    const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
@@ -7422,6 +7445,20 @@ hk_CmdBindDescriptorSets2KHR(
       hk_bind_descriptor_sets(cmd, &cmd->rt.descriptors, layout, first_set,
                               set_count, sets, dyn_count, dyn_offsets);
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindDescriptorSets2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindDescriptorSets2(
+         commandBuffer, pBindDescriptorSetsInfo);
+      return;
+   }
+   hk_CmdBindDescriptorSets2KHR(commandBuffer, pBindDescriptorSetsInfo);
 }
 
 /* Read the two lanes in push-data order on either host byte order. */
@@ -7643,6 +7680,21 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdPushConstants(VkCommandBuffer commandBuffer,
+                            VkPipelineLayout layout,
+                            VkShaderStageFlags stageFlags, uint32_t offset,
+                            uint32_t size, const void *pValues)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdPushConstants(
+         commandBuffer, layout, stageFlags, offset, size, pValues);
+      return;
+   }
+   hk_CmdPushConstants(commandBuffer, layout, stageFlags, offset, size, pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
@@ -7651,6 +7703,20 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                               pPushConstantsInfo->offset,
                               pPushConstantsInfo->size,
                               pPushConstantsInfo->pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdPushConstants2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkPushConstantsInfoKHR *pPushConstantsInfo)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdPushConstants2(commandBuffer,
+                                                      pPushConstantsInfo);
+      return;
+   }
+   hk_CmdPushConstants2KHR(commandBuffer, pPushConstantsInfo);
 }
 
 /* VK_EXT_descriptor_buffer */

@@ -14678,3 +14678,63 @@ hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
 }
+
+/* Primary-command-buffer fast dispatch wrappers for hot draw/bind/dispatch
+ * entrypoints. On primary command buffers with no active defer_cmd hook and
+ * an unhooked command_dispatch_table they tail-branch directly to hk_Cmd*()
+ * without the stack frame, callee-saved spills, or indirect branch of
+ * vk_cmd_enqueue_unless_primary_*(). */
+static ALWAYS_INLINE bool
+hk_cmd_is_direct_primary(const struct vk_command_buffer *vk_cmd)
+{
+   const struct hk_device *dev =
+      container_of(vk_cmd->base.device, struct hk_device, vk);
+   return likely(vk_cmd->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                 vk_cmd->defer_cmd == NULL &&
+                 vk_cmd->base.device->command_dispatch_table ==
+                    &dev->cmd_dispatch);
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDraw(VkCommandBuffer commandBuffer,
+                                              uint32_t vertexCount,
+                                              uint32_t instanceCount,
+                                              uint32_t firstVertex,
+                                              uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDrawIndexed(
+   VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
+   uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindDescriptorSets(
+   VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+   VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
+   const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
+   const uint32_t *pDynamicOffsets);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindDescriptorSets2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindVertexBuffers(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindVertexBuffers2(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
+   const VkDeviceSize *pSizes, const VkDeviceSize *pStrides);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindIndexBuffer(
+   VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+   VkIndexType indexType);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindIndexBuffer2KHR(
+   VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+   VkDeviceSize size, VkIndexType indexType);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdPushConstants(
+   VkCommandBuffer commandBuffer, VkPipelineLayout layout,
+   VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
+   const void *pValues);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdPushConstants2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkPushConstantsInfoKHR *pPushConstantsInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDispatch(
+   VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY,
+   uint32_t groupCountZ);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDispatchBase(
+   VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
+   uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
+   uint32_t groupCountZ);

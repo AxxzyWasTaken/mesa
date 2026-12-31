@@ -35,6 +35,7 @@
 #include "hk_image_view.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "hk_entrypoints.h"
+#include "vk_cmd_enqueue_entrypoints.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx3_graphics_program.h"
@@ -13217,6 +13218,37 @@ hk_dispatch_indirect_prepare_ro_shadow(struct hk_cmd_buffer *cmd,
       hk_cdm_ensure_flush_space(cmd, cs);
       hk_cdm_visibility_flush(dev, cs, true);
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX,
+                       uint32_t groupCountY, uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdDispatch(commandBuffer, groupCountX,
+                                                groupCountY, groupCountZ);
+      return;
+   }
+   hk_CmdDispatchBase(commandBuffer, 0, 0, 0, groupCountX, groupCountY,
+                      groupCountZ);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
+                           uint32_t baseGroupY, uint32_t baseGroupZ,
+                           uint32_t groupCountX, uint32_t groupCountY,
+                           uint32_t groupCountZ)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdDispatchBase(
+         commandBuffer, baseGroupX, baseGroupY, baseGroupZ, groupCountX,
+         groupCountY, groupCountZ);
+      return;
+   }
+   hk_CmdDispatchBase(commandBuffer, baseGroupX, baseGroupY, baseGroupZ,
+                      groupCountX, groupCountY, groupCountZ);
 }
 
 VKAPI_ATTR void VKAPI_CALL
