@@ -1158,10 +1158,10 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    /* G17G: a blit that only copies bits (same view format, no scaling,
-    * filtering, masking, scissor or swizzle) goes through the CPU copy that
-    * resource_copy_region uses. This covers glCopyImageSubData between
-    * different formats of one size, which the state tracker turns into a
-    * reinterpreting blit; the draw path refuses most of those formats. */
+    * filtering, masking, scissor or swizzle) goes through a CPU copy with
+    * transfer maps. This covers glCopyImageSubData between different formats
+    * of one size, which the state tracker turns into a reinterpreting blit;
+    * the draw path refuses most of those formats. */
    if (agx_chip_g17_m5(agx_device(pipe->screen)->chip) &&
        (info->src.format != info->src.resource->format ||
         info->dst.format != info->dst.resource->format) &&
@@ -1582,16 +1582,17 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    agx_finish_late_resolve(agx_context(pctx));
 
-   const bool m5_gpu_buf_copy =
-      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
-      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
-      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR);
+   const bool m5_gpu_copy =
+      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER
+         ? agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
+              agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR)
+         : src != dst;
 
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       !m5_gpu_buf_copy && util_res_sample_count(src) <= 1) {
-      /* M5 copies single-sample images through transfer maps, which
-       * synchronize with the GPU. Buffer copies run on the GPU via
-       * libagx_copy_{uint4,uchar} when precompiled kernels are available.
+       !m5_gpu_copy && util_res_sample_count(src) <= 1) {
+      /* M5 uses transfer maps, which wait for the GPU, for buffers without
+       * precompiled copy kernels and for a copy inside one image: the blit
+       * below would sample a compressed image while it stores its tiles.
        * Maps cannot copy a multisampled image: its map is a resolved image
        * with one sample per pixel, so all samples of a pixel would come out
        * equal. The blit below copies each sample. */
