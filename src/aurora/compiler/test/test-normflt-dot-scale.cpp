@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <map>
 #include "agx_test.h"
 
 extern "C" {
@@ -72,6 +73,42 @@ count_fmul_const(agx_context *ctx, float expected, agx_instr **last_out = nullpt
       }
    }
    return count;
+}
+
+/* Evaluate the float ALU of a single-block shader. `vals` starts with the
+ * values of the preloads and normflt lanes, by SSA index. */
+static double
+eval_float(agx_context *ctx, std::map<unsigned, double> vals, agx_index result)
+{
+   auto src = [&](agx_index idx) -> double {
+      double f = 0.0;
+      if (idx.type == AGX_INDEX_IMMEDIATE) {
+         f = agx_minifloat_decode((uint8_t)idx.value);
+      } else {
+         EXPECT_EQ(idx.type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(vals.count(idx.value), 1u) << "undefined %" << idx.value;
+         f = vals[idx.value];
+      }
+      f = idx.abs ? fabs(f) : f;
+      return idx.neg ? -f : f;
+   };
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM) {
+         vals[I->dest[0].value] = I->dest[0].size == AGX_SIZE_16
+                                     ? _mesa_half_to_float((uint16_t)I->imm)
+                                     : uif((uint32_t)I->imm);
+      } else if (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_HMUL) {
+         vals[I->dest[0].value] = src(I->src[0]) * src(I->src[1]);
+      } else if (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_HADD) {
+         vals[I->dest[0].value] = src(I->src[0]) + src(I->src[1]);
+      } else if (I->op == AGX_OPCODE_FFMA) {
+         vals[I->dest[0].value] =
+            src(I->src[0]) * src(I->src[1]) + src(I->src[2]);
+      }
+   }
+
+   return src(result);
 }
 
 static unsigned
@@ -737,6 +774,140 @@ TEST(NormfltDotScale, AffineBiasSharedWithinRegionAndResetAtBarrier)
    EXPECT_EQ(after_bar, 1u);
 
    ralloc_free(mem);
+}
+
+/* sum_i x_i * (y_i + bias), where the x_i are made of scaled bytes themselves */
+static void
+test_affine_scaled_partners(enum agx_chip chip, bool all_scaled,
+                            unsigned leaf_bits)
+{
+   SCOPED_TRACE(testing::Message()
+                << "chip " << chip << ", all_scaled " << all_scaled
+                << ", leaf_bits " << leaf_bits);
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   /* With 16-bit leaves, M5 gets normflt.f16 + hmul for all bytes. G18G gets
+    * normflt.f32 + fmul, with a 16-bit fmul for the biased bytes. */
+   const bool f16_normflt = leaf_bits == 16 && !key.dev.emit_agx3d;
+
+   agx_index h[4], s[4], u[4], y[4];
+   for (unsigned i = 0; i < 4; ++i)
+      h[i] = agx_preload(b, agx_register(i, AGX_SIZE_16));
+   for (unsigned i = 0; i < 4; ++i)
+      s[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+   auto emit_pair = f16_normflt ? emit_u8_pair_f16 : emit_u8_pair;
+   emit_pair(b, h[0], &u[0]);
+   emit_pair(b, h[1], &u[2]);
+   emit_pair(b, h[2], &y[0]);
+   emit_pair(b, h[3], &y[2]);
+
+   agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+   agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+   auto mul255 = [&](agx_index lane, enum agx_size size) {
+      agx_index m = agx_temp(b->shader, size);
+      if (f16_normflt)
+         agx_hmul_to(b, m, lane, k255h);
+      else
+         agx_fmul_to(b, m, lane, size == AGX_SIZE_16 ? k255h : k255);
+      return m;
+   };
+
+   /* all_scaled: x_i = u_i * s_i for all i.
+    * Otherwise:  x_0 = u_0 * s_0 + u_1 * s_1 + u_2 * s_2, only read by the
+    *             opening fmul. The other x_i are plain values. */
+   const enum agx_size u_size = f16_normflt ? AGX_SIZE_16 : AGX_SIZE_32;
+   agx_index x[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = s[i];
+   for (unsigned i = 0; i < (all_scaled ? 4 : 3); ++i) {
+      agx_index w = mul255(u[i], u_size);
+      agx_index d = agx_temp(b->shader, AGX_SIZE_32);
+      if (all_scaled || i == 0)
+         agx_fmul_to(b, d, w, s[i]);
+      else
+         agx_ffma_to(b, d, w, s[i], x[0]);
+      x[all_scaled ? i : 0] = d;
+   }
+
+   const enum agx_size leaf_size = leaf_bits == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+   agx_index bias = leaf_bits == 16
+                       ? agx_mov_imm(b, 16, _mesa_float_to_half(-32.0f))
+                       : agx_mov_imm(b, 32, fui(-32.0f));
+   agx_index leaf[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index m = mul255(y[i], leaf_size);
+      leaf[i] = agx_temp(b->shader, leaf_size);
+      if (leaf_bits == 16)
+         agx_hadd_to(b, leaf[i], m, bias);
+      else
+         agx_fadd_to(b, leaf[i], m, bias);
+   }
+   agx_index sum = agx_null();
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index acc = sum;
+      sum = agx_temp(b->shader, AGX_SIZE_32);
+      if (i)
+         agx_ffma_to(b, sum, leaf[i], x[i], acc);
+      else
+         agx_fmul_to(b, sum, leaf[i], x[i]);
+   }
+   agx_instr *use = agx_unit_test(b, sum);
+
+   /* First all y_i equal -bias, so the sum is 0. Then the y_i differ. Last, the
+    * s_i differ too, also in sign. */
+   const float mixed_s[4] = {1.5f, -2.0f, 0.25f, -3.0f};
+   std::map<unsigned, double> vals[3];
+   double expected[3];
+   for (unsigned v = 0; v < 3; ++v) {
+      for (unsigned i = 0; i < 4; ++i) {
+         vals[v][u[i].value] = 1.0 / 255.0;
+         vals[v][y[i].value] = (32.0 + (v ? i + 1 : 0)) / 255.0;
+         vals[v][s[i].value] = v == 2 ? mixed_s[i] : 1.0;
+      }
+   }
+
+   agx_validate(b->shader, "before affine scaled partners");
+   for (unsigned v = 0; v < 3; ++v)
+      expected[v] = eval_float(b->shader, vals[v], use->src[0]);
+   EXPECT_NEAR(expected[0], 0.0, 1e-3);
+
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after affine scaled partners");
+   for (unsigned v = 0; v < 3; ++v) {
+      EXPECT_NEAR(eval_float(b->shader, vals[v], use->src[0]), expected[v],
+                  1e-3);
+   }
+
+   /* The affine chain is still factored. */
+   EXPECT_EQ(count_fmul_const(b->shader, -32.0f / 255.0f), 1u);
+
+   /* The pairs of the chain are widened. The x_i = u_i * s_i save too little to
+    * be factored on their own, so their two pairs stay as they are. */
+   unsigned f16_pairs = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_NORMFLT_AGX3 && I->dest[0].size == AGX_SIZE_16)
+         f16_pairs++;
+   }
+   EXPECT_EQ(f16_pairs, f16_normflt && all_scaled ? 2u : 0u);
+   EXPECT_EQ(count_hmul_const(b->shader, 255.0f),
+             f16_normflt && all_scaled ? 4u : 0u);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, AffineChainWithScaledPartners)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool all_scaled : {true, false}) {
+         for (unsigned leaf_bits : {16, 32})
+            test_affine_scaled_partners(chip, all_scaled, leaf_bits);
+      }
+   }
 }
 
 TEST(NormfltDotScale, AffineEndToEndG18GCompileAndPack)
