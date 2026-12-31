@@ -64,6 +64,55 @@ TEST(NonnegIdiv, BothOperandsNonnegRewriteToUnsigned)
    ralloc_free(b.shader);
 }
 
+/* A main-shader proof of a nonnegative dividend must not answer the
+ * range query for the independently numbered, possibly negative preamble. */
+TEST(NonnegIdiv, RangesStayInTheirImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "nonneg-two-impls");
+   nir_builder p =
+      nir_builder_at(nir_after_impl(nir_shader_get_preamble(b.shader)));
+
+   struct division {
+      nir_def *dividend;
+      nir_intrinsic_instr *store;
+   };
+   auto build = [](nir_builder *n, uint32_t mask) {
+      nir_def *base = nir_load_preamble(n, 1, 64, .base = 0);
+      nir_def *raw = nir_load_global(n, 1, 32, base, .align_mul = 4);
+      nir_def *a = nir_iand_imm(n, raw, mask);
+      nir_def *q = nir_idiv(n, a, nir_imm_int(n, 3));
+      return division{a, nir_store_global(n, q, base,
+                                         .write_mask = 1, .align_mul = 4)};
+   };
+
+   division main = build(&b, 0x7fffffff);
+   /* A full-width mask would be folded by nir_iand_imm, losing the
+    * SSA index collision. Preserve the sign bit with a nontrivial mask. */
+   division preamble = build(&p, 0x800000ff);
+   ASSERT_EQ(main.dividend->index, preamble.dividend->index);
+
+   /* Independently verify the premise with distinct caches. */
+   struct hash_table *main_ht = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *preamble_ht = _mesa_pointer_hash_table_create(NULL);
+   EXPECT_LE(nir_unsigned_upper_bound(b.shader, main_ht,
+                                      nir_get_scalar(main.dividend, 0)),
+             (uint32_t)INT32_MAX);
+   EXPECT_GT(nir_unsigned_upper_bound(b.shader, preamble_ht,
+                                      nir_get_scalar(preamble.dividend, 0)),
+             (uint32_t)INT32_MAX);
+   _mesa_hash_table_destroy(main_ht, NULL);
+   _mesa_hash_table_destroy(preamble_ht, NULL);
+
+   EXPECT_TRUE(agx_nir_opt_nonneg_idiv(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "nonneg two implementations");
+
+   EXPECT_EQ(nir_def_as_alu(main.store->src[0].ssa)->op, nir_op_udiv);
+   EXPECT_EQ(nir_def_as_alu(preamble.store->src[0].ssa)->op, nir_op_idiv);
+   ralloc_free(b.shader);
+}
+
 TEST(NonnegIdiv, BoundedGlobalIdPlusBase)
 {
    nir_shader_compiler_options opts = agx_nir_options;

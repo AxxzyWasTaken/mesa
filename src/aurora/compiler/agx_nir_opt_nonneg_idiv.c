@@ -1308,14 +1308,28 @@ opt_nonneg_idiv_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 agx_nir_opt_nonneg_idiv(nir_shader *shader)
 {
-   struct nonneg_ctx ctx = {
-      .shader = shader,
-   };
+   bool progress = false;
 
-   bool progress = nir_shader_alu_pass(shader, opt_nonneg_idiv_instr,
-                                       nir_metadata_control_flow, &ctx);
+   /* Range analysis caches SSA indices, which are local to each impl. */
+   nir_foreach_function_impl(impl, shader) {
+      struct nonneg_ctx ctx = {
+         .shader = shader,
+      };
+      bool func_progress = false;
+      nir_builder b = nir_builder_create(impl);
 
-   if (ctx.range_ht)
-      _mesa_hash_table_destroy(ctx.range_ht, NULL);
+      nir_foreach_block_safe(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               func_progress |= opt_nonneg_idiv_instr(
+                  &b, nir_instr_as_alu(instr), &ctx);
+         }
+      }
+
+      if (ctx.range_ht)
+         _mesa_hash_table_destroy(ctx.range_ht, NULL);
+      progress |= nir_progress(func_progress, impl, nir_metadata_control_flow);
+   }
+
    return progress;
 }
