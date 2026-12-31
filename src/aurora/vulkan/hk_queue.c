@@ -9966,6 +9966,7 @@ hk_queue_materialize_ts_aliases(
          if (extra_cdm) {
             mat_cb->sync.req[k][HK_SYNC_CDM].cut = hk_sync_later(
                mat_cb->sync.req[k][HK_SYNC_CDM].cut, extra_cdm);
+            mat_cb->sync.req_mask[HK_SYNC_CDM] |= BITFIELD_BIT(k);
          }
       }
       for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
@@ -10005,6 +10006,7 @@ hk_queue_materialize_ts_aliases(
             const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
             mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut = hk_sync_later(
                mat_cb->sync.req[comp_k][HK_SYNC_CDM].cut, car);
+            mat_cb->sync.req_mask[HK_SYNC_CDM] |= HK_SYNC_COMPUTE;
          }
          mat_cb->sync.req_cdm_vdm_ta.cut = hk_ts_mat_remap_cs(
             mat_cb->sync.req_cdm_vdm_ta.cut, old_map, new_map, cb_streams);
@@ -10012,6 +10014,7 @@ hk_queue_materialize_ts_aliases(
       if (cb_last_carrier) {
          mat_cb->sync.last[stamp_k][HK_SYNC_CDM] = hk_sync_later(
             mat_cb->sync.last[stamp_k][HK_SYNC_CDM], cb_last_carrier);
+         mat_cb->sync.last_mask[HK_SYNC_CDM] |= HK_SYNC_STAMP;
          mat_cb->sync.last_any[HK_SYNC_CDM] = hk_sync_later(
             mat_cb->sync.last_any[HK_SYNC_CDM], cb_last_carrier);
       }
