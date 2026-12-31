@@ -5373,6 +5373,10 @@ static void
 hk_pipeline_barrier_in_pass(struct hk_cmd_buffer *cmd,
                             const VkDependencyInfo *info)
 {
+   /* Batched work would overlap what follows the barrier. */
+   if (unlikely(cmd->gs_batch.xfb))
+      hk_tess_batch_flush(cmd);
+
    bool used_local_read = false;
    const uint32_t reasons =
       hk_classify_pass_barrier(cmd, info, &used_local_read);
