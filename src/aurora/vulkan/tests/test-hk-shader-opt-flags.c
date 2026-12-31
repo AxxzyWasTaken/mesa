@@ -409,10 +409,11 @@ build_fullscreen_tri_vs(bool sample_2d, uint32_t salt)
  * optionally sampling a 2D image to exercise VS Tier-0 fast compile,
  * background Tier-1 re-optimization, and warm binary upgrade. */
 static nir_shader *
-build_big_vs(bool sample_2d, uint32_t salt)
+build_big_vs(const nir_shader_compiler_options *nir_opts, bool sample_2d,
+             uint32_t salt)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "big vs %u", salt);
+      MESA_SHADER_VERTEX, nir_opts, "big vs %u", salt);
    b.shader->info.internal = false;
 
    nir_variable *attr = nir_variable_create(b.shader, nir_var_shader_in,
@@ -565,17 +566,18 @@ build_big_fs(bool read_global, uint32_t salt)
 }
 
 static nir_shader *
-build_big_sampled_fs(uint32_t salt)
+build_big_sampled_fs(const nir_shader_compiler_options *nir_opts, uint32_t salt)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "big sampled fs %u", salt);
+      MESA_SHADER_FRAGMENT, nir_opts, "big sampled fs %u", salt);
    b.shader->info.internal = false;
 
    nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
                                           glsl_vec4_type(), "v_in");
    in->data.location = VARYING_SLOT_VAR0;
    nir_def *v = nir_load_var(&b, in);
-   nir_def *tex = emit_sample_2d(&b, 0, nir_channels(&b, v, 0x3));
+   nir_def *tex = emit_sample_2d_lod(&b, 0, nir_channels(&b, v, 0x3),
+                                     nir_channel(&b, v, 2));
 
    nir_def *acc = nir_fadd(&b, nir_channel(&b, tex, 0), nir_channel(&b, v, 0));
    nir_def *s = nir_imm_float(&b, (float)(salt & 0xff) * 0.001f + 0.001f);
@@ -1258,8 +1260,10 @@ check_chip(enum agx_chip chip)
       struct hk_descriptor_set_layout *tex_layout =
          make_layout(&f, 1, tex_types);
 
+      const nir_shader_compiler_options *fs_opts = hk_get_nir_options(
+         &f.pdev->vk, MESA_SHADER_FRAGMENT, &vk_robustness_disabled);
       struct hk_api_shader *fs = compile_stage_via_ops(
-         &f, MESA_SHADER_FRAGMENT, build_big_sampled_fs(41), 0, NULL,
+         &f, MESA_SHADER_FRAGMENT, build_big_sampled_fs(fs_opts, 41), 0, NULL,
          tex_layout);
       CHECK(fs->is_tier0 && fs->lod_bias_source != NULL);
 
@@ -1302,8 +1306,10 @@ check_chip(enum agx_chip chip)
 
       /* Pause worker queue while snapshotting the Tier-0 binary so we exercise
        * deserialization of a Tier-0 VS carrying has_tier1_cache_key. */
+      const nir_shader_compiler_options *vs_opts = hk_get_nir_options(
+         &f.pdev->vk, MESA_SHADER_VERTEX, &vk_robustness_disabled);
       struct hk_api_shader *vs = compile_stage_via_ops(
-         &f, MESA_SHADER_VERTEX, build_big_vs(true, 51),
+         &f, MESA_SHADER_VERTEX, build_big_vs(vs_opts, true, 51),
          VK_SHADER_STAGE_FRAGMENT_BIT, NULL, tex_layout);
       CHECK(vs->is_tier0);
       CHECK(vs->has_tier1_cache_key);

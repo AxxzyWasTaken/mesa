@@ -1249,11 +1249,12 @@ compile_sampled_graphics(struct hk_device *dev,
    nir_store_var(&b, pos, &tex->def, 0xf);
 
    nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_out,
-                                          glsl_vec2_type(), "uv");
+                                          glsl_vector_type(GLSL_TYPE_FLOAT, 3),
+                                          "uv");
    uv->data.location = VARYING_SLOT_VAR0;
-   nir_store_var(&b, uv, nir_channels(&b, &tex->def, 0x3), 0x3);
+   nir_store_var(&b, uv, nir_channels(&b, &tex->def, 0x7), 0x7);
 
-   nir_shader *fs_nir = build_2d_sampled_fs();
+   nir_shader *fs_nir = build_2d_txl_fs(false, false);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    hk_device_shader_ops.preprocess_nir(&pdev->vk, b.shader,
                                        &dev->vk.robustness_state);
@@ -1484,9 +1485,11 @@ test_twin_prebuild(enum agx_chip chip)
                           &border_sampler) == VK_SUCCESS);
    CHECK(p_atomic_read(&pdev->border_emulation) != 0);
 
+   gate_set(true);
    struct hk_api_shader *border_emu = compile_txl_compute(dev, layouts);
    CHECK(border_emu->lod_bias_emulating && border_emu->border_source &&
          border_emu->twin_prebuild);
+   gate_set(false);
    drain_prebuilds(dev);
    CHECK(!border_emu->twin_prebuild);
    uploads = fake_code_next;

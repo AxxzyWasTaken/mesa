@@ -2660,8 +2660,10 @@ sample_variants_gpl_tier0_reopt(void)
       return;
    }
 
+   const nir_shader_compiler_options *nir_opts = hk_get_nir_options(
+      run.dev->vk.physical, MESA_SHADER_FRAGMENT, &vk_robustness_disabled);
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "gpl_sample_variants_tier0");
+      MESA_SHADER_FRAGMENT, nir_opts, "gpl_sample_variants_tier0");
    b.shader->info.internal = false;
    nir_variable *in =
       nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in0");
@@ -2742,6 +2744,7 @@ sample_variants_gpl_tier0_reopt(void)
    /* Warm deserialize upgrades variants[0] directly from disk cache without
     * compiling, and keeps sample_source intact for lazy 4x MSAA builds. */
    step = "sample_variants GPL Tier-0 warm upgrade";
+   disk_cache_wait_for_idle(run.dev->vk.physical->disk_cache);
    struct blob_reader r2;
    blob_reader_init(&r2, tier0_blob.data, tier0_blob.size);
    struct vk_shader *vk_warm = NULL;

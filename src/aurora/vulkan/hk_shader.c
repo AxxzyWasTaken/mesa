@@ -32999,15 +32999,17 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
    *built = NULL;
    nir_shader *nir = NULL;
    bool fallback_added_loop = false;
+   const nir_shader_compiler_options *nir_options =
+      hk_get_nir_options(dev->vk.physical, obj->vk.stage, &src->robustness);
    if (src->nir) {
-      nir = hk_deserialize_nested_nir(NULL, src->nir, src->nir_size,
-                                      obj->vk.stage);
+      nir = hk_deserialize_nested_nir_with_options(
+         NULL, src->nir, src->nir_size, obj->vk.stage, nir_options);
    } else if (src == obj->viewport_source) {
       /* The same NIR, which that source has already. */
       if (obj->sw_vs_source)
-         nir = hk_deserialize_nested_nir(NULL, obj->sw_vs_source->nir,
-                                         obj->sw_vs_source->nir_size,
-                                         obj->vk.stage);
+         nir = hk_deserialize_nested_nir_with_options(
+            NULL, obj->sw_vs_source->nir, obj->sw_vs_source->nir_size,
+            obj->vk.stage, nir_options);
    } else if (src == obj->border_source &&
               ((obj->min_lod_source && obj->min_lod_source->nir) ||
                (obj->minmax_source && obj->minmax_source->nir) ||
@@ -33025,8 +33027,8 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                       : (obj->long_texel_source && obj->long_texel_source->nir)
                            ? obj->long_texel_source
                            : obj->store_window_source;
-      nir = hk_deserialize_nested_nir(NULL, fallback->nir, fallback->nir_size,
-                                      obj->vk.stage);
+      nir = hk_deserialize_nested_nir_with_options(
+         NULL, fallback->nir, fallback->nir_size, obj->vk.stage, nir_options);
       if (nir) {
          const bool lower_custom_border =
             ((src->features & HK_FEAT_CUSTOM_BORDER) ||
