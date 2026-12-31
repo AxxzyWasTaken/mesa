@@ -6975,7 +6975,7 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
    return !combined_sampler || hk_descriptor_sets_unchanged(desc);
 }
 
-static void
+static ATTRIBUTE_NOINLINE void
 hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                         struct hk_descriptor_state *desc,
                         VkPipelineLayout _layout,
@@ -7212,21 +7212,99 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
    desc->non_dynbuf_generation++;
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
-                         VkPipelineBindPoint pipelineBindPoint,
-                         VkPipelineLayout layout,
-                         uint32_t firstSet,
-                         uint32_t descriptorSetCount,
-                         const VkDescriptorSet *pDescriptorSets,
-                         uint32_t dynamicOffsetCount,
-                         const uint32_t *pDynamicOffsets)
+/* Fast path for steady-state single-set graphics dynamic-offset rebinds
+ * (the common DX11/VK per-draw constant-buffer ring update): avoids the
+ * multi-set loop and callee-saved spills when the bound set, its update_seq,
+ * layout start, and descriptor-root retention proof are all unchanged. */
+static ALWAYS_INLINE bool
+hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
+                             VkPipelineLayout _layout, uint32_t first_set,
+                             VkDescriptorSet _set,
+                             uint32_t dynamic_offset_count,
+                             const uint32_t *dynamic_offsets)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-      hk_fs2cs_before_state_change(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   VK_FROM_HANDLE(hk_descriptor_set, set, _set);
+   VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, _layout);
 
+   const uint32_t bit = BITFIELD_BIT(first_set);
+   if (unlikely(!set || desc->sets[first_set] != set ||
+                ((desc->push_active | desc->buffer_active |
+                  desc->push_dirty) & bit) != 0 ||
+                (desc->dynbuf_valid_mask & bit) == 0 ||
+                desc->push[first_set] != NULL ||
+                __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED) ||
+                desc->set_update_seq[first_set] !=
+                   p_atomic_read_relaxed(&set->update_seq) ||
+                !fast->valid || !fast->can_retain_desc_root ||
+                gfx->shaders_dirty ||
+                cmd->vk.dynamic_graphics_state.generation !=
+                   fast->dyn_generation ||
+                p_atomic_read_relaxed(
+                   &gfx->shaders[MESA_SHADER_VERTEX]
+                       ->any_variant_combined_sampler) ||
+                (fast->fs_api &&
+                 p_atomic_read_relaxed(
+                    &fast->fs_api->any_variant_combined_sampler))))
+      return false;
+
+   const uint8_t dyn_buffer_start =
+      pipeline_layout->dynamic_descriptor_offset[first_set];
+   const struct vk_descriptor_set_layout *vk_sl =
+      pipeline_layout->set_layouts[first_set];
+   if (unlikely(desc->root.set_dynamic_buffer_start[first_set] !=
+                   dyn_buffer_start ||
+                !vk_sl))
+      return false;
+
+   const uint32_t dyn_count = vk_sl->dynamic_descriptor_count;
+   const uint32_t dyn_end = dyn_buffer_start + dyn_count;
+   if (unlikely(!dyn_count || dyn_end > desc->dynamic_buffer_end))
+      return false;
+
+   assert(dyn_end <= HK_MAX_DYNAMIC_BUFFERS);
+   assert(dyn_count <= dynamic_offset_count);
+
+   const struct hk_buffer_address *src_dyn = set->dynamic_buffers;
+   struct hk_buffer_address *dst_dyn =
+      &desc->root.dynamic_buffers[dyn_buffer_start];
+   uint64_t dynbuf_changed_mask = 0;
+   for (uint32_t j = 0; j < dyn_count; ++j) {
+      uint64_t new_addr = src_dyn[j].base_addr;
+      if (likely(src_dyn[j].size))
+         new_addr += dynamic_offsets[j];
+      if (dst_dyn[j].base_addr != new_addr) {
+         dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + j);
+         dst_dyn[j].base_addr = new_addr;
+      }
+   }
+
+   hk_upload_stat(cmd, descriptor_binds, 1);
+   if (unlikely(!dynbuf_changed_mask)) {
+      hk_upload_stat(cmd, descriptor_noops, 1);
+      return true;
+   }
+
+   hk_root_mark_dynbuf_dirty(desc, dynbuf_changed_mask);
+   desc->generation++;
+   desc->root_value_gen++;
+   desc->non_push_generation++;
+   return true;
+}
+
+static ATTRIBUTE_NOINLINE void
+hk_cmd_bind_descriptor_sets_slow(struct hk_cmd_buffer *cmd,
+                                 VkPipelineBindPoint pipelineBindPoint,
+                                 VkPipelineLayout layout, uint32_t firstSet,
+                                 uint32_t descriptorSetCount,
+                                 const VkDescriptorSet *pDescriptorSets,
+                                 uint32_t dynamicOffsetCount,
+                                 const uint32_t *pDynamicOffsets)
+{
    if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+      hk_fs2cs_before_state_change(cmd);
       hk_cmd_mark_gfx_used(cmd);
       hk_m5_pass_merge_note_sets_bind(cmd, descriptorSetCount, pDescriptorSets);
       hk_bind_descriptor_sets(cmd, &cmd->state.gfx.descriptors, layout,
@@ -7245,6 +7323,36 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
    } else {
       UNREACHABLE("Unsupported pipeline bind point");
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                         VkPipelineBindPoint pipelineBindPoint,
+                         VkPipelineLayout layout,
+                         uint32_t firstSet,
+                         uint32_t descriptorSetCount,
+                         const VkDescriptorSet *pDescriptorSets,
+                         uint32_t dynamicOffsetCount,
+                         const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+              descriptorSetCount == 1 && dynamicOffsetCount > 0 &&
+              cmd->used_gfx &&
+              !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear)) {
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      if (likely(!(cs && unlikely(cs->m5_ordered_needs_att_split &&
+                                  !cs->m5_layout_proof))) &&
+          likely(hk_bind_gfx_dynbuf_only_fast(cmd, layout, firstSet,
+                                              pDescriptorSets[0],
+                                              dynamicOffsetCount,
+                                              pDynamicOffsets)))
+         return;
+   }
+
+   hk_cmd_bind_descriptor_sets_slow(cmd, pipelineBindPoint, layout, firstSet,
+                                    descriptorSetCount, pDescriptorSets,
+                                    dynamicOffsetCount, pDynamicOffsets);
 }
 
 VKAPI_ATTR void VKAPI_CALL
