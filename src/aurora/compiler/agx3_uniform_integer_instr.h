@@ -94,6 +94,17 @@ agx3_uniform_integer_for_encoding_ext(enum agx_isa_encoding enc,
       I->src[1].type == reg_type && I->src[1].size == AGX_SIZE_16 &&
       I->src[2].type == AGX_INDEX_UNIFORM && I->src[2].size == AGX_SIZE_32;
 
+   /* On AGX3D, `iadd32 d32, u16.abs, #0` zero-extends a 16-bit uniform
+    * directly into a 32-bit GPR in one instruction (f23=3, f24=1, f38=1). */
+   const bool zext_u16_iadd =
+      enc == AGX_ISA_ENCODING_AGX3C && emit_agx3d &&
+      I->op == AGX_OPCODE_IADD && !I->saturate && I->shift == 0 &&
+      I->dest[0].size == AGX_SIZE_32 &&
+      I->src[0].type == AGX_INDEX_UNIFORM && I->src[0].size == AGX_SIZE_16 &&
+      I->src[0].abs && !I->src[0].neg &&
+      I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0 &&
+      !I->src[1].abs && !I->src[1].neg;
+
    bool sat_unsigned = false;
    if (sat_iadd) {
       const bool i0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
@@ -109,25 +120,28 @@ agx3_uniform_integer_for_encoding_ext(enum agx_isa_encoding enc,
       const unsigned s = order[i];
       const agx_index src = I->src[s];
       const bool narrow_mul = narrow_imad_u32 && i < 2;
+      const bool narrow_uni = zext_u16_iadd && i == 0;
       const bool imm =
          src.type == AGX_INDEX_IMMEDIATE &&
          src.value <= (sat_iadd && !sat_unsigned ? 127u : 255u);
-      if (src.memory || (src.abs && !narrow_mul && !sat_iadd) ||
+      if (src.memory || (src.abs && !narrow_mul && !narrow_uni && !sat_iadd) ||
           (src.neg && !(I->op == AGX_OPCODE_IADD && s == 1)) ||
           (post_ra && src.kill) || (src.cache && src.discard) ||
           agx_channels(src) != 1 ||
-          (!imm && !narrow_mul && src.size != I->dest[0].size))
+          (!imm && !narrow_mul && !narrow_uni && src.size != I->dest[0].size))
          return false;
       if (imm) {
          d->src[i].kind = AGX3_UI_IMMEDIATE;
          d->src[i].value = src.value;
          d->src[i].sign_extend = sat_iadd && !sat_unsigned;
       } else if (src.type == AGX_INDEX_UNIFORM) {
-         if (src.value >= 512 || (!d->half && (src.value & 1)) || src.cache ||
+         const bool src_half = d->half || narrow_uni;
+         if (src.value >= 512 || (!src_half && (src.value & 1)) || src.cache ||
              src.discard)
             return false;
          d->src[i].kind = AGX3_UI_UNIFORM;
          d->src[i].value = src.value;
+         d->src[i].half = narrow_uni;
          d->src[i].sign_extend = sat_iadd && !sat_unsigned;
       } else if (src.type == reg_type) {
          const bool src_half = d->half || narrow_mul;

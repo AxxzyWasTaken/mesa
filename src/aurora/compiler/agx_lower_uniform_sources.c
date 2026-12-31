@@ -2428,6 +2428,27 @@ agx_lower_uniform_sources(agx_context *ctx)
             agx3c_uni_diff_uses_replace(&uni_diff_uses, orig_I, I);
       }
 
+      /* On G18G (AGX3D), zero-extending a 16-bit uniform into a 32-bit GPR
+       * encodes directly as `iadd32 d32, u16.abs, #0` (1 instruction, 0 temp
+       * GPRs) instead of materializing the uniform and zero-extending it. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+          I->op == AGX_OPCODE_MOV && I->nr_dests == 1 && I->nr_srcs == 1 &&
+          !I->saturate && I->dest[0].type == AGX_INDEX_NORMAL &&
+          !I->dest[0].memory && I->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[0]) == 1 &&
+          I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+          !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_16 &&
+          agx_channels(I->src[0]) == 1 && I->src[0].value < 512) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *add =
+            agx_iadd_to(&b, I->dest[0], agx_abs(I->src[0]), agx_zero(), 0);
+         agx_remove_instruction(I);
+         if (defs && add->dest[0].value < nr_widened)
+            defs[add->dest[0].value] = add;
+         continue;
+      }
+
       agx_instr *at = I;
       struct agx3_uniform_integer_desc integer_desc;
       const bool native_integer =

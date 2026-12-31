@@ -7086,3 +7086,101 @@ TEST(AGX3UniformALU, Agx3bHighUniformScsIndexedAndConstantLodFold)
       }
    }
 }
+
+/* On G18G (AGX3D), zero-extending a 16-bit uniform into a 32-bit GPR lowers
+ * directly to a single `iadd d32, u16.abs, #0` instruction and packs cleanly
+ * across even, odd, and high uniforms (u0..u511), while preamble, non-G18G,
+ * narrow destinations, and modified sources keep the conservative path. */
+TEST(AGX3UniformALU, G18gWideningHalfUniformMove)
+{
+   for (unsigned u : {0u, 11u, 17u, 255u, 256u, 511u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, dst, agx_uniform(u, AGX_SIZE_16));
+      agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                       AGX_FORMAT_I32, 0x1, 0, false);
+      agx_stop(b);
+
+      agx_lower_uniform_sources(b->shader);
+
+      unsigned zext_iadds = 0, uni_movs = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_IADD && I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].type == AGX_INDEX_UNIFORM &&
+             I->src[0].size == AGX_SIZE_16 && I->src[0].abs &&
+             I->src[0].value == u &&
+             I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value == 0)
+            ++zext_iadds;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
+            ++uni_movs;
+      }
+      EXPECT_EQ(zext_iadds, 1u) << "u=" << u;
+      EXPECT_EQ(uni_movs, 0u) << "u=" << u;
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed) << "u=" << u;
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << "u=" << u << ": " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+
+   /* Negative cases for 16->32 uniform zext: preamble, non-G18G AGX3C,
+    * non-widening 16-bit dest, or modified uniform source. */
+   struct ZextNeg {
+      const char *name;
+      enum agx_chip chip;
+      bool preamble;
+      enum agx_size dst_size;
+      bool src_neg;
+   };
+   const ZextNeg negs[] = {
+      {"preamble", AGX_CHIP_G18G, true, AGX_SIZE_32, false},
+      {"g17g_non_agx3d", AGX_CHIP_G17G, false, AGX_SIZE_32, false},
+      {"narrow_dst16", AGX_CHIP_G18G, false, AGX_SIZE_16, false},
+      {"neg_src", AGX_CHIP_G18G, false, AGX_SIZE_32, true},
+   };
+   for (const auto &c : negs) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, c.chip);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = c.preamble;
+
+      agx_index dst = agx_temp(b->shader, c.dst_size);
+      agx_index src = agx_uniform(11u, AGX_SIZE_16);
+      src.neg = c.src_neg;
+      agx_mov_to(b, dst, src);
+      agx_unit_test(b, dst);
+
+      agx_lower_uniform_sources(b->shader);
+
+      unsigned zext_iadds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_IADD && I->src[0].type == AGX_INDEX_UNIFORM &&
+             I->src[0].size == AGX_SIZE_16 && I->src[0].abs)
+            ++zext_iadds;
+      }
+      EXPECT_EQ(zext_iadds, 0u) << c.name;
+      ralloc_free(mem);
+   }
+}
+
