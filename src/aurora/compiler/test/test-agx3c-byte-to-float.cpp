@@ -1820,8 +1820,11 @@ TEST(M5ByteToFloat, NormfltFoldSad255AndSafetyGates)
       CASE_NO_CONTRACT,
       CASE_ROOT_RTE,
       CASE_ROOT_SAT,
+      CASE_DEAD_ROOT_EXT_SUM,
+      CASE_LIVE_DEAD_ROOT_EXT_SUM,
+      CASE_LIVE_DEAD_ROOT_CLOSED,
    };
-   for (unsigned tc = CASE_FOLD; tc <= CASE_ROOT_SAT; ++tc) {
+   for (unsigned tc = CASE_FOLD; tc <= CASE_LIVE_DEAD_ROOT_CLOSED; ++tc) {
       SCOPED_TRACE(tc);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
@@ -1874,7 +1877,16 @@ TEST(M5ByteToFloat, NormfltFoldSad255AndSafetyGates)
          tc == CASE_ROOT_RTE ? AGX_ROUND_RTE : AGX_ROUND_RTZ);
       if (tc == CASE_ROOT_SAT)
          root->saturate = true;
-      agx_unit_test(b, res);
+      if (tc != CASE_DEAD_ROOT_EXT_SUM)
+         agx_unit_test(b, res);
+      if (tc == CASE_LIVE_DEAD_ROOT_EXT_SUM ||
+          tc == CASE_LIVE_DEAD_ROOT_CLOSED) {
+         agx_index dead = agx_temp(b->shader, AGX_SIZE_32);
+         agx_convert_to(b, dead, agx_immediate(AGX_CONVERT_F_TO_U32), sum,
+                        AGX_ROUND_RTZ);
+      }
+      if (tc == CASE_DEAD_ROOT_EXT_SUM || tc == CASE_LIVE_DEAD_ROOT_EXT_SUM)
+         agx_unit_test(b, sum);
       if (tc == CASE_EXT_USE)
          agx_unit_test(b, a0);
 
@@ -1895,7 +1907,7 @@ TEST(M5ByteToFloat, NormfltFoldSad255AndSafetyGates)
             u8_convs++;
       }
 
-      if (tc == CASE_FOLD) {
+      if (tc == CASE_FOLD || tc == CASE_LIVE_DEAD_ROOT_CLOSED) {
          EXPECT_EQ(fmuls, 0u);
          EXPECT_EQ(ffmas, 1u);
          EXPECT_EQ(normflts, 3u);
