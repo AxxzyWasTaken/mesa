@@ -27619,9 +27619,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
       IS_DIRTY(DS_DEPTH_COMPARE_OP) || IS_DIRTY(DS_STENCIL_REFERENCE) ||
       IS_DIRTY(RS_LINE_WIDTH) || IS_DIRTY(RS_POLYGON_MODE) ||
-      (dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT &&
-       (IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_EVAL) ||
-        IS_SHADER_DIRTY(GEOMETRY))) ||
+      (dyn->rs.polygon_mode == VK_POLYGON_MODE_POINT && object_dirty) ||
       fs_dirty;
 
    bool stencil_face_dirty =

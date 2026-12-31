@@ -8,8 +8,10 @@
  * A draw leaves out the records that stay the same. Three of them depend on
  * whether points, lines or triangles are rasterized: the fragment control, which
  * turns off the merging of triangles and the depth bias for the others, and the
- * type itself for both faces. Geometry and tessellation shaders can change that
- * while the topology stays the same.
+ * type itself for both faces. In VK_POLYGON_MODE_POINT the line width depends on
+ * it too: the corners of triangles are 1 pixel wide whatever lineWidth says.
+ * Geometry and tessellation shaders can change the kind while the topology stays
+ * the same.
  */
 #include "agx_helpers.h"
 #include "compiler/spirv/spirv.h"
@@ -60,8 +62,9 @@ proc(const char *name)
 #define IPROC(name)                                                            \
    ((PFN_vk##name)vk_icdGetInstanceProcAddr(instance, "vk" #name))
 
-#define SIZE   128
-#define FORMAT VK_FORMAT_R8G8B8A8_UNORM
+#define SIZE       128
+#define FORMAT     VK_FORMAT_R8G8B8A8_UNORM
+#define LINE_WIDTH 5
 
 #define TRIANGLES AGX_OBJECT_TYPE_TRIANGLE
 #define LINES     AGX_OBJECT_TYPE_LINE
@@ -116,8 +119,27 @@ static const struct draw tessellation[] = {
 };
 
 static void
-check_draw(const struct ppp_records *r, const char *list, const struct draw *d)
+check_width(const struct AGX_FRAGMENT_FACE *face, const char *side,
+            const char *list, VkPolygonMode mode, const struct draw *d)
 {
+   const bool corners = d->type == TRIANGLES && mode == VK_POLYGON_MODE_POINT;
+   const unsigned expected = agx_pack_line_width(corners ? 1 : LINE_WIDTH);
+
+   /* Nothing reads the width of points and filled triangles. */
+   if ((!corners && d->type != LINES) || face->line_width == expected)
+      return;
+   printf("FAIL %s, %s, %s: width %g, expected %g\n", list, d->name, side,
+          (face->line_width + 1) / 16.0, (expected + 1) / 16.0);
+   failed = true;
+}
+
+static void
+check_draw(const struct ppp_records *r, const char *list, VkPolygonMode mode,
+           const struct draw *d)
+{
+   check_width(&r->front_face, "front", list, mode, d);
+   check_width(&r->back_face, "back", list, mode, d);
+
    /* The driver turns the depth bias off for what is not a triangle. */
    const bool no_merge = d->type != TRIANGLES;
    const bool bias = d->type == TRIANGLES;
@@ -136,7 +158,7 @@ check_draw(const struct ppp_records *r, const char *list, const struct draw *d)
 }
 
 static void
-set_state(VkCommandBuffer cb, VkPrimitiveTopology topology)
+set_state(VkCommandBuffer cb, VkPrimitiveTopology topology, VkPolygonMode mode)
 {
    const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
    const VkRect2D scissor = {.extent = {SIZE, SIZE}};
@@ -152,10 +174,10 @@ set_state(VkCommandBuffer cb, VkPrimitiveTopology topology)
       cb, VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT);
    PROC(CmdSetPrimitiveRestartEnable)(cb, VK_FALSE);
    PROC(CmdSetRasterizerDiscardEnable)(cb, VK_FALSE);
-   PROC(CmdSetPolygonModeEXT)(cb, VK_POLYGON_MODE_FILL);
+   PROC(CmdSetPolygonModeEXT)(cb, mode);
    PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
    PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-   PROC(CmdSetLineWidth)(cb, 1);
+   PROC(CmdSetLineWidth)(cb, LINE_WIDTH);
    PROC(CmdSetDepthBiasEnable)(cb, VK_TRUE);
    PROC(CmdSetDepthBias)(cb, 1, 0, 0);
    PROC(CmdSetRasterizationSamplesEXT)(cb, VK_SAMPLE_COUNT_1_BIT);
@@ -172,8 +194,8 @@ set_state(VkCommandBuffer cb, VkPrimitiveTopology topology)
 /* All draws of a list in one render */
 static void
 check(VkCommandPool pool, VkImageView view, const VkShaderEXT *shaders,
-      const char *list, VkPrimitiveTopology topology, const struct draw *draws,
-      unsigned count)
+      const char *list, VkPrimitiveTopology topology, VkPolygonMode mode,
+      const struct draw *draws, unsigned count)
 {
    VkCommandBuffer cb;
    const VkCommandBufferAllocateInfo cai = {
@@ -204,7 +226,7 @@ check(VkCommandPool pool, VkImageView view, const VkShaderEXT *shaders,
       .pColorAttachments = &att,
    };
    PROC(CmdBeginRendering)(cb, &rendering);
-   set_state(cb, topology);
+   set_state(cb, topology, mode);
 
    /* Only the stages in between change. With another fragment shader, most
     * records go out anyway. */
@@ -232,7 +254,7 @@ check(VkCommandPool pool, VkImageView view, const VkShaderEXT *shaders,
       CHECK(cmd->current_cs.gfx && (!cs || cmd->current_cs.gfx == cs));
       cs = cmd->current_cs.gfx;
       ppp_records_read(cmd, begin ? begin : cs->start, cs->current, &records);
-      check_draw(&records, list, &draws[i]);
+      check_draw(&records, list, mode, &draws[i]);
    }
    PROC(CmdEndRendering)(cb);
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
@@ -323,6 +345,8 @@ main(void)
          {
             .geometryShader = VK_TRUE,
             .tessellationShader = VK_TRUE,
+            .fillModeNonSolid = VK_TRUE,
+            .wideLines = VK_TRUE,
             .shaderTessellationAndGeometryPointSize = VK_TRUE,
          },
    };
@@ -402,9 +426,16 @@ main(void)
 
    printf("%s\n", agx_chip_name(hk_device_from_handle(device)->dev.chip));
    check(pool, view, shaders, "geometry shader",
-         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, geometry, ARRAY_SIZE(geometry));
+         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, geometry,
+         ARRAY_SIZE(geometry));
+   check(pool, view, shaders, "geometry shader, corners",
+         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_POINT, geometry,
+         ARRAY_SIZE(geometry));
    check(pool, view, shaders, "tessellation", VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
-         tessellation, ARRAY_SIZE(tessellation));
+         VK_POLYGON_MODE_FILL, tessellation, ARRAY_SIZE(tessellation));
+   check(pool, view, shaders, "tessellation, corners",
+         VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, VK_POLYGON_MODE_POINT, tessellation,
+         ARRAY_SIZE(tessellation));
 
    for (unsigned i = 0; i < SHADERS; ++i)
       PROC(DestroyShaderEXT)(device, shaders[i], NULL);
