@@ -8848,7 +8848,8 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
 #define HK_G17P_FRAGMENT_RANGES                                                \
    (1 /* blend constants */ + 1 /* combined sampler heap */ +                  \
     1 /* indexed sampler heap */ + 1 /* root */ + 1 /* promoted constants */ + \
-    1 /* native spill table */ + 1 /* Gen1 ray query block */)
+    1 /* native spill table */ + 1 /* ray query block */ +                     \
+    1 /* root of the shader parts beside an M5 ray query block */)
 
 #define HK_G17P_MESH_RANGES                                                    \
    (1 /* indexed sampler heap */ + 1 /* mesh launch index */ + 1 /* root */ +  \
@@ -9262,16 +9263,32 @@ hk_g17p_graphics_uniform_ranges(
    const unsigned root_uniform = s->info.agx3_root_uniform;
    const unsigned texture_uniform_base =
       s->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0;
+   const bool m5_fragment_rq = s->info.agx3_gen1_fragment_rq &&
+                               s->info.stage == MESA_SHADER_FRAGMENT &&
+                               hk_m5_fragment_rq(dev);
    if (s->info.agx3_gen1_fragment_rq) {
-      if (linked->g17p_prolog_uses_root ||
-          agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) ||
-          hk_cmd_uses_blend_constant(cmd) ||
-          agx_chip_g17_m5(dev->dev.chip) ||
+      /* The Gen1 block owns the halves that shader parts read the root, the
+       * spill table and the blend constants from. */
+      if ((!m5_fragment_rq &&
+           (linked->g17p_prolog_uses_root ||
+            agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) ||
+            hk_cmd_uses_blend_constant(cmd))) ||
           !hk_gen1_upload_fragment_query_state(cmd, s->info.stage != MESA_SHADER_FRAGMENT, &ranges[count]))
          return hk_g17p_graphics_ranges_refused(range_count,count);
       cmd->state.gfx.gen1_rq_range[s->info.stage == MESA_SHADER_FRAGMENT] =
          ranges[count];
       count++;
+
+      /* The main shader has its root pointer above the reserved halves. Its
+       * prolog and epilog read theirs where the fragment ABI has it. */
+      if (m5_fragment_rq && linked->g17p_prolog_uses_root) {
+         if (!root_ptr ||
+             !hk_agx3_g17p_root_range(AGX_ABI_FUNI_ROOT, 0, root_ptr,
+                                      hk_shader_root_size(s), &ranges[count]))
+            return hk_g17p_graphics_ranges_refused(range_count, count);
+         sources[count] = HK_IOTO_RANGE_SOURCE_ROOT;
+         count++;
+      }
    }
 
    const bool native_spills = s->info.stage == MESA_SHADER_FRAGMENT &&
@@ -9593,8 +9610,8 @@ hk_g17p_graphics_uniform_ranges(
    }
 
    if (hk_agx3_g17p_graphics_needs_root(
-          effective_uses_root, linked->g17p_prolog_uses_root,
-          live_set_count)) {
+          effective_uses_root,
+          linked->g17p_prolog_uses_root && !m5_fragment_rq, live_set_count)) {
       if (!root_ptr)
          return hk_g17p_graphics_ranges_refused(range_count, count);
 
@@ -18029,6 +18046,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
    /* The uniform layout of hk_g17p_graphics_uniform_ranges(). */
    const unsigned texture_uniform_base =
       s->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0;
+   const bool m5_fragment_rq =
+      fragment && s->info.agx3_gen1_fragment_rq && hk_m5_fragment_rq(dev);
 
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;
@@ -18040,6 +18059,15 @@ hk_lazy_twin_upload_agx3_graphics_program(
       if (!site->rq_range.size_halfs)
          return 0;
       ranges[count++] = site->rq_range;
+
+      /* The second root pointer of the early prolog, as recorded. */
+      if (m5_fragment_rq && linked->g17p_prolog_uses_root) {
+         if (!root_ptr ||
+             !hk_agx3_g17p_root_range(AGX_ABI_FUNI_ROOT, 0, root_ptr,
+                                      hk_shader_root_size(s), &ranges[count]))
+            return 0;
+         count++;
+      }
    }
 
    if (!fragment && !native_mesh) {
@@ -18167,7 +18195,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
          s->b.info.agx3_uniform_halfs_valid, root_uniform, s->info.set_count);
    }
    if (hk_agx3_g17p_graphics_needs_root(
-          effective_uses_root, linked->g17p_prolog_uses_root, live_set_count)) {
+          effective_uses_root,
+          linked->g17p_prolog_uses_root && !m5_fragment_rq, live_set_count)) {
       if (!root_ptr || count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES ||
           !hk_agx3_g17p_root_range(root_uniform, live_set_count, root_ptr,
                                    hk_shader_root_size(s), &ranges[count]))

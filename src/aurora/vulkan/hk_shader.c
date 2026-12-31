@@ -16380,7 +16380,9 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
          NIR_PASS(_, nir, nir_opt_ray_queries);
          struct hk_m5_rt_hw_config m5_hw = {0};
          const struct hk_m5_rt_hw_config *m5_hw_ptr = NULL;
-         if (nir->info.stage == MESA_SHADER_COMPUTE &&
+         if ((nir->info.stage == MESA_SHADER_COMPUTE ||
+              (nir->info.stage == MESA_SHADER_FRAGMENT &&
+               hk_m5_fragment_rq(dev))) &&
              dev->m5_rt.enabled && dev->m5_as_table_va &&
              dev->m5_rt.as_table_uniform) {
             const struct hk_m5_rt *rt = &dev->m5_rt;
@@ -21146,6 +21148,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             }
          }
       }
+   } else if (sw_stage == MESA_SHADER_FRAGMENT && hk_m5_fragment_rq(dev)) {
+      shader->info.agx3_gen1_fragment_rq = hk_nir_has_m5_ray_traversal(nir);
    } else if (sw_stage == MESA_SHADER_COMPUTE && dev->gen1_native_rq) {
       bool saw_compact = false, saw_candidates = false;
       nir_foreach_function_impl(impl, nir) {
@@ -24154,7 +24158,8 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
       ((dev->vk.enabled_features.rayTracingPositionFetch ||
         dev->vk.enabled_features.rayTracingInvocationReorder)
           ? (1u << 6)
-          : 0u);
+          : 0u) |
+      (hk_m5_fragment_rq(dev) ? (1u << 7) : 0u);
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
@@ -25213,7 +25218,10 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
       (api_reads_ubo ? (1u << 11) : 0u) |
       ((uint32_t)ia_mask << 12) |
       (api_reads_global_memory ? (1u << 20) : 0u) |
-      (((uint32_t)vs_nr_vbos & 0x3fu) << 21);
+      (((uint32_t)vs_nr_vbos & 0x3fu) << 21) |
+      (rt && sw_stage == MESA_SHADER_FRAGMENT && hk_m5_fragment_rq(dev)
+          ? (1u << 27)
+          : 0u);
 
    struct mesa_blake3 ctx;
    blake3_hash hash;
@@ -27342,6 +27350,7 @@ hk_first_fan_variant_cache_key(struct hk_device *dev,
           : 0u) |
       (main->info.fs.has_input_attachments ? (1u << 9) : 0u) |
       (main->info.fs.uses_sample_shading ? (1u << 10) : 0u) |
+      (hk_m5_fragment_rq(dev) ? (1u << 11) : 0u) |
       ((uint32_t)main->info.fs.input_attachment_mask << 16);
 
    /* Pack explicit normalized hk_fs_key fields so bitfield/tail padding never
@@ -33561,7 +33570,10 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
    const uint8_t flags5 =
       (dev->m5_rt.enabled ? (1u << 0) : 0u) |
       (dev->m5_native_as ? (1u << 1) : 0u) |
-      (dev->vk.enabled_features.rayTracingInvocationReorder ? (1u << 2) : 0u);
+      (dev->vk.enabled_features.rayTracingInvocationReorder ? (1u << 2) : 0u) |
+      (obj->vk.stage == MESA_SHADER_FRAGMENT && hk_m5_fragment_rq(dev)
+          ? (1u << 3)
+          : 0u);
    const uint8_t per_vertex_twin = obj->per_vertex_twin;
    const uint8_t has_sw_vs_source = obj->sw_vs_source != NULL;
    const uint64_t per_vertex_slots =
@@ -36930,9 +36942,10 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
     * one of its allocations failed. That device has the cache keys of one
     * that traverses in hardware: miss here, so the pipeline is compiled for
     * the software traversal. */
-   if (b_info.uses_ray_traversal &&
+   if ((info.agx3_gen1_fragment_rq || b_info.uses_ray_traversal) &&
        hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5 &&
-       !dev->m5_rt.enabled)
+       (!dev->m5_rt.enabled ||
+        (info.stage == MESA_SHADER_FRAGMENT && !hk_m5_fragment_rq(dev))))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    /* A variant that was never compiled (for instance the software

@@ -2393,6 +2393,65 @@ check_workgroup_clique_fallback(const struct hk_m5_rt_hw_config *hw)
           check_workgroup_clique_fallback_case(hw, 0, 0, 0, false, false);
 }
 
+/* A fragment shader has no workgroup. The lowering uses the intersector for
+ * it, lets one lane of the subgroup write the context, and may not wait for
+ * lanes of a workgroup or read their index. Without a hardware description
+ * it stays in software. */
+static bool
+check_fragment_query(const struct hk_m5_rt_hw_config *hw)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "m5_rq_fs");
+   nir_def *as = nir_imm_int64(&b, 0x100000);
+   nir_def *rq = new_query(&b, "q");
+   init(&b, rq, as);
+   nir_def *res = use(&b, rq);
+   nir_store_global(&b, res, nir_imm_int64(&b, 0x200000), .write_mask = 1);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "after hk_nir_lower_m5_ray_queries fs check");
+
+   unsigned enter = 0, intersect = 0, leader = 0, publish = 0, workgroup = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_enter_query_agx:
+            ++enter;
+            break;
+         case nir_intrinsic_intersect_ray_agx:
+            ++intersect;
+            break;
+         case nir_intrinsic_load_active_subgroup_invocation_agx:
+            ++leader;
+            break;
+         case nir_intrinsic_rt_scs_barrier_agx:
+            ++publish;
+            break;
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_local_invocation_id:
+            ++workgroup;
+            break;
+         case nir_intrinsic_barrier:
+            workgroup +=
+               nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   CHECK((enter > 0) == (hw != NULL));
+   CHECK((intersect > 0) == (hw != NULL));
+   CHECK(!hw || leader > 0);
+   CHECK((publish > 0) == (hw != NULL));
+   CHECK(workgroup == 0);
+   ralloc_free(b.shader);
+   return true;
+}
+
 /* Re-initializing a ray query inside a bounce loop must overwrite hit-payload
  * fields with undef so previous-iteration payload values do not stay live as
  * loop-carried phis across iterations. */
@@ -6344,6 +6403,7 @@ main(void)
              check(false, &hw_g18) && check(true, &hw_g18) &&
              check_owner_guard(&hw) &&
              check_workgroup_clique_fallback(&hw) &&
+             check_fragment_query(&hw) && check_fragment_query(NULL) &&
              check_hit_payload_no_loop_carry(&hw) &&
              check_disjoint_hw_traversal(&hw) &&
              check_coalesced_opaque(&hw) &&

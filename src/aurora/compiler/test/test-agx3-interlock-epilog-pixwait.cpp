@@ -436,3 +436,184 @@ TEST(Agx3InterlockEpilogPixwait, StandaloneEpilogSkipsHeldPair0AndClass1)
       }
    }
 }
+
+enum ray_place {
+   RAY_NONE,
+   RAY_FIRST,
+   RAY_IN_BRANCH,
+   RAY_LAST,
+};
+
+/* A fragment for the M5 with at most one ray query. A main part exports its
+ * colours and depth; a complete program accesses the tile by itself. */
+static bool
+compile_m5_ray_fragment(enum ray_place place, bool interlock, bool complete,
+                        unsigned samples, unsigned num_rts, bool blend,
+                        bool export_z, struct agx_shader_part *part,
+                        struct agx_device_key *dev_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "ray fragment");
+
+   nir_def *colour = nir_load_preamble(&b, 4, 32, .base = 0);
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *z = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *id = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+   auto trace = [&]() {
+      nir_enter_query_agx(&b);
+      nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                            nir_imm_int64(&b, 0x200),
+                            nir_imm_int(&b, 0x10000000), nir_imm_int(&b, 0),
+                            id);
+      nir_continue_ray_agx(&b, id);
+   };
+
+   if (place == RAY_FIRST) {
+      trace();
+   } else if (place == RAY_IN_BRANCH) {
+      nir_push_if(&b, nir_ult_imm(&b, id, 100));
+      trace();
+      nir_pop_if(&b, NULL);
+   }
+   if (interlock) {
+      nir_begin_invocation_interlock(&b);
+      colour = nir_fadd(&b, colour, nir_load_global(&b, 4, 32, addr));
+      nir_store_global(&b, colour, addr);
+      nir_end_invocation_interlock(&b);
+      b.shader->info.writes_memory = true;
+   }
+   if (place == RAY_LAST)
+      trace();
+
+   if (num_rts == 0) {
+      /* Without a target the fragment is there for its memory writes, and the
+       * driver has its last part close the pixel. */
+      nir_store_global(&b, id, addr);
+      b.shader->info.writes_memory = true;
+      b.shader->info.fs.uses_fbfetch_output = true;
+   }
+
+   for (unsigned rt = 0; rt < num_rts; ++rt)
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+   if (export_z)
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   for (unsigned rt = 0; rt < num_rts && !complete; ++rt)
+      nir_export_agx(&b, colour, .base = (int)AGX_ABI_FOUT_COLOUR(rt));
+   if (export_z && !complete)
+      nir_export_agx(&b, z, .base = AGX_ABI_FOUT_Z);
+   for (unsigned s = 0; s < samples && complete; ++s) {
+      nir_def *mask = nir_imm_intN_t(&b, samples > 1 ? (1u << s) : 0xffu, 16);
+      if (export_z)
+         nir_store_zs_agx(&b, mask, z, nir_undef(&b, 1, 16), .base = 1);
+      for (unsigned rt = 0; rt < num_rts; ++rt) {
+         nir_def *val = colour;
+         if (blend) {
+            val = nir_fadd(&b, val,
+                           nir_load_local_pixel_agx(
+                              &b, 4, 32, mask, .base = (int)(rt * 4),
+                              .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM,
+                              .target = rt));
+         }
+         nir_store_local_pixel_agx(
+            &b, val, mask, nir_undef(&b, 2, 16), .base = (int)(rt * 4),
+            .write_mask = 0xf,
+            .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM, .target = rt);
+      }
+   }
+   b.shader->info.io_lowered = true;
+   agx_preprocess_nir(b.shader);
+   if (complete && samples > 1)
+      agx_nir_lower_g17p_tile_samples(b.shader, samples);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+   key.no_stop = !complete;
+   key.no_preamble = true;
+   key.reserved_preamble = 16;
+   key.fs.nr_samples = samples;
+   *dev_out = key.dev;
+
+   *part = {};
+   const bool ok = agx_compile_shader_nir(b.shader, &key, part);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* The M5 traces rays without a class of the pixel, so a ray query changes no
+ * pixel wait, tile access or release of its program: not before or after an
+ * interlock, not when only some lanes trace, and not with a depth write, whose
+ * class must not follow a colour class. The epilog needs no word of it. */
+TEST(Agx3InterlockEpilogPixwait, M5RayQueryKeepsPixelProtocol)
+{
+   unsigned mains = 0, programs = 0;
+   for (bool complete : {false, true}) {
+      for (bool interlock : {false, true}) {
+         for (bool export_z : {false, true}) {
+            for (bool blend : {false, true}) {
+               for (unsigned samples : {1u, 4u}) {
+                  for (unsigned rts : {0u, 1u, 3u}) {
+                     /* Blending is the epilog's work. Complete programs of
+                      * the other shapes lose their entry and final release
+                      * behind any larger prefix, and the driver keeps those
+                      * in parts (hk_g17p_mono_part_refusal()). */
+                     if (complete ? rts > 1 || (samples > 1 && !export_z)
+                                  : blend)
+                        continue;
+                     SCOPED_TRACE(::testing::Message()
+                                  << (complete ? "program, " : "main, ")
+                                  << samples << " samples, " << rts
+                                  << " targets" << (blend ? ", blend" : "")
+                                  << (interlock ? ", interlock" : "")
+                                  << (export_z ? ", depth" : ""));
+                     struct agx_shader_part plain;
+                     struct agx_device_key dev;
+                     /* What the compiler refuses without rays says nothing
+                      * about them. */
+                     if (!compile_m5_ray_fragment(RAY_NONE, interlock, complete,
+                                                  samples, rts, blend, export_z,
+                                                  &plain, &dev))
+                        continue;
+                     const auto want = decode_binary_ops(
+                        &dev, (const uint8_t *)plain.binary,
+                        plain.info.binary_size);
+                     (complete ? programs : mains)++;
+
+                     for (enum ray_place place :
+                          {RAY_FIRST, RAY_IN_BRANCH, RAY_LAST}) {
+                        SCOPED_TRACE((int)place);
+                        struct agx_shader_part part;
+                        ASSERT_TRUE(compile_m5_ray_fragment(
+                           place, interlock, complete, samples, rts, blend,
+                           export_z, &part, &dev))
+                           << agx_last_compile_refusal();
+                        const auto &link = part.info.agx3_colour_link;
+                        const auto &ref = plain.info.agx3_colour_link;
+                        EXPECT_TRUE(part.info.uses_ray_traversal);
+                        EXPECT_FALSE(link.rt_query_write_acquired);
+                        EXPECT_EQ(link.interlock_wait_emitted,
+                                  ref.interlock_wait_emitted);
+                        EXPECT_EQ(part.info.agx3_pixel_held,
+                                  plain.info.agx3_pixel_held);
+
+                        const auto got = decode_binary_ops(
+                           &dev, (const uint8_t *)part.binary,
+                           part.info.binary_size);
+                        EXPECT_EQ(got.size(), want.size());
+                        for (unsigned i = 0;
+                             i < MIN2(got.size(), want.size()); ++i) {
+                           EXPECT_EQ(got[i].mn, want[i].mn) << i;
+                           EXPECT_EQ(got[i].f14, want[i].f14) << i;
+                        }
+                        free(part.binary);
+                     }
+                     free(plain.binary);
+                  }
+               }
+            }
+         }
+      }
+   }
+   EXPECT_GE(mains, 12u);
+   EXPECT_GE(programs, 4u);
+}

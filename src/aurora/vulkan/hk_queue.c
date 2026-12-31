@@ -1545,7 +1545,23 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
       return 0;
 
    struct drm_asahi_render_ray_query_stage stages[2] = {0};
-   hk_gen1_render_ray_query_stages(dev, cs, stages);
+   uint32_t auxiliary = 0;
+   if (cs->gen1_native_fragment_rq && hk_m5_fragment_rq(dev)) {
+      struct drm_asahi_cmd_compute_with_prior m5 = {0};
+      hk_m5_rt_fill_compute(dev, &m5);
+      stages[1] = (struct drm_asahi_render_ray_query_stage){
+         .scs_layout = m5.scs_layout,
+         .intersection_pool = m5.intersection_pool,
+         .intersection_pool_bytes = m5.intersection_pool_bytes,
+         .intersection_first = m5.intersection_first,
+         .intersection_count = m5.intersection_count,
+         .intersection_default = m5.intersection_default_program,
+         .intersection_default_control = m5.intersection_default_control,
+      };
+      auxiliary = m5.cdm_auxiliary_allocation;
+   } else {
+      hk_gen1_render_ray_query_stages(dev, cs, stages);
+   }
    unsigned n = 0;
    for (unsigned i = 0; i < 2; ++i) {
       const struct drm_asahi_render_ray_query_stage *rt = &stages[i];
@@ -1556,6 +1572,7 @@ hk_gen1_scs_programs(struct hk_device *dev, const struct hk_cs *cs,
          .legacy.stage = i,
          .usage_flags = DRM_ASAHI_RENDER_PROGRAM_SCS,
          .scs_layout = rt->scs_layout,
+         .auxiliary_allocation = auxiliary,
          .intersection_pool = rt->intersection_pool,
          .intersection_pool_bytes = rt->intersection_pool_bytes,
          .intersection_first = rt->intersection_first,

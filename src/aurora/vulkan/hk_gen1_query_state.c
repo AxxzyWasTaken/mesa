@@ -167,6 +167,21 @@ hk_gen1_upload_fragment_query_state(struct hk_cmd_buffer *cmd, bool vertex_stage
    if (!dev)
       return false;
 
+   /* The M5 intersector takes three device pointers from fixed uniforms. */
+   if (!vertex_stage && hk_m5_fragment_rq(dev)) {
+      if (!cmd->current_cs.gfx || !dev->m5_rt.as_table_uniform->va)
+         return false;
+
+      *range = (struct agx3_ioto_uniform_range){
+         .start_halfs = HK_M5_RT_UNIFORM_BASE,
+         .size_halfs = HK_M5_RT_UNIFORM_HALFS,
+         .address = dev->m5_rt.as_table_uniform->va->addr,
+      };
+      hk_cmd_buffer_retain_bo(cmd, dev->m5_rt.as_table_uniform);
+      cmd->current_cs.gfx->gen1_native_fragment_rq = true;
+      return true;
+   }
+
    if (!dev->gen1_native_rq ||
        cmd->state.gfx.render.tilebuffer.nr_samples > 1) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);

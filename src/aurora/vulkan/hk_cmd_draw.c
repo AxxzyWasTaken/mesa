@@ -27914,7 +27914,12 @@ hk_g17p_relocated_blend_constant_base(const struct hk_shader *fs,
    if (!fs || !base_out)
       return false;
 
-   unsigned base = MAX2(AGX_G17P_TXF_ROOT_HALFS, fs->b.info.push_count);
+   /* A fragment shader with native ray queries has the heap pointers above
+    * its query state. */
+   const unsigned heaps_end =
+      (fs->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0) +
+      AGX_G17P_TXF_ROOT_HALFS;
+   unsigned base = MAX2(heaps_end, fs->b.info.push_count);
    if (fs->b.info.rodata.size_16) {
       const unsigned rodata_end = fs->b.info.rodata.base_uniform +
                                   fs->b.info.rodata.size_16;
@@ -28738,11 +28743,12 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
 
    /* Kill the samples outside of the viewports. There is no part to do it, or
-    * none that can read the root, for ray queries on native AGX3 chips and for
+    * none that can read the root, for ray queries on Gen1 chips and for
     * shaders that run per sample on M5: they draw these samples. */
    const unsigned viewport_cuts =
       fs && (fs->info.fs.m5_inline_sample_shading ||
-             fs->info.agx3_gen1_fragment_rq) ? 0 : in->viewport_cuts;
+             (fs->info.agx3_gen1_fragment_rq && !hk_m5_fragment_rq(dev)))
+         ? 0 : in->viewport_cuts;
    const bool epilog_cuts =
       viewport_cuts &&
       agx_viewport_cuts_in_epilog(dev->dev.chip, nontrivial_force_early);

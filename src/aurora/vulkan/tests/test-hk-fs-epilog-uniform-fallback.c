@@ -27,6 +27,10 @@
  *     blend_const_from_root succeeds for both monolithic and split linking.
  *  6. Classic AGX2 chips (G13G, G14G) remain on the standard ABI with
  *     blend_const_from_root == false.
+ *  7. A fragment shader with ray queries on the M5's intersector has the heap
+ *     pointers in halves 40..47, above the query state. The spill table and
+ *     the blend constants stay clear of both, however few uniforms the main
+ *     shader has.
  */
 
 #include <stdbool.h>
@@ -44,6 +48,7 @@
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
+#include "aurora/vulkan/hk_nir_vertex_preamble.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
@@ -1045,6 +1050,205 @@ test_classic_agx2_unaffected(enum agx_chip chip)
    free(f);
 }
 
+/* The smallest fragment shader with a ray query: constant ray, constant
+ * acceleration structure, no descriptor and no push constant. */
+static nir_shader *
+build_ray_fs(unsigned rt_count)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "minimal_ray_query");
+   b.shader->info.internal = false;
+   nir_variable *var =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "q");
+   var->data.ray_query = true;
+   b.shader->info.ray_queries = 1;
+
+   nir_def *rq = &nir_build_deref_var(&b, var)->def;
+   nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x100000), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, -1),
+                     nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 10));
+   nir_rq_proceed(&b, 1, rq);
+   nir_def *t = nir_rq_load(&b, 1, 32, rq,
+                            .ray_query_value =
+                               nir_ray_query_value_intersection_t,
+                            .committed = true);
+   for (unsigned rt = 0; rt < rt_count; ++rt) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "rt");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, nir_replicate(&b, t, 4), 0xf);
+   }
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+enum ray_epilog {
+   RAY_SPILLS,
+   RAY_SPILLS_BLEND_CONST,
+   RAY_COMBINED_SAMPLER_BLEND_CONST,
+   RAY_INDEXED_SAMPLER_BLEND_CONST,
+   RAY_EPILOG_COUNT,
+};
+
+/* Case 7: M5 ray queries. The query state is at 0..39 and the heap pointers at
+ * 40..47, so nothing that only the epilog reads may start below 48. */
+static void
+test_m5_ray_query_uniforms(enum agx_chip chip, enum ray_epilog mode)
+{
+   const bool spills = mode <= RAY_SPILLS_BLEND_CONST;
+   const bool blend_const = mode != RAY_SPILLS;
+   const unsigned rt_count = spills ? 6 : 1;
+   const unsigned heaps_end =
+      HK_NATIVE_QUERY_STATE_HALFS + AGX_G17P_TXF_ROOT_HALFS;
+
+   struct test_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+   f->dev.dev.params.features |= DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES |
+                                 DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   f->dev.m5_native_as = true;
+   f->dev.m5_rt.enabled = true;
+   f->dev.m5_rt.scs_layout = 0x0123456789abcdefull;
+   f->dev.m5_rt.layout.cliques = 64;
+   f->dev.m5_rt.layout.levels = 1;
+   f->dev.m5_rt.layout.user_B = 32;
+   f->dev.m5_rt.layout.driver_B = 256;
+   f->dev.m5_rt.stacks_end = 0x10000;
+   f->dev.m5_rt.driver_end = 0x20000;
+   f->dev.m5_rt.user_start = 0x30000;
+   f->dev.m5_rt.as_table_uniform =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_LOW_VA);
+   f->dev.m5_as_table_va =
+      alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_LOW_VA)->va;
+   CHECK(hk_m5_fragment_rq(&f->dev));
+
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_simple_vs(), 0, NULL);
+   struct hk_api_shader *fs_api = compile_stage(
+      &f->dev, MESA_SHADER_FRAGMENT, build_ray_fs(rt_count), 0, NULL);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, 1) == VK_SUCCESS);
+
+   struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = hk_fs_variant(fs_api, 1);
+   CHECK(fs != NULL);
+
+   /* What the compiler reserves is above the heap pointers already. */
+   CHECK(fs->info.agx3_gen1_fragment_rq);
+   CHECK(fs->info.agx3_root_uniform ==
+         HK_NATIVE_QUERY_STATE_HALFS + AGX_ABI_FUNI_ROOT);
+   CHECK(fs->b.info.push_count >= fs->info.agx3_root_uniform + 4);
+
+   struct hk_descriptor_set_layout *layout = create_sampler_layout(&f->pdev);
+   struct agx_bo *set_bo = alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_LOW_VA);
+   struct hk_descriptor_set set0 = {
+      .layout = layout,
+      .addr = set_bo->va->addr,
+      .mapped_ptr = set_bo->_map,
+      .size = 4096,
+   };
+   f->cmd.state.gfx.descriptors.sets[0] = &set0;
+   f->cmd.state.gfx.descriptors.root.sets[0] = set_bo->va->addr;
+
+   const bool saved_combined = fs->info.agx3_combined_sampler_valid;
+   const bool saved_indexed = fs->info.agx3_indexed_sampler_valid;
+   fs->info.agx3_combined_sampler_valid =
+      mode == RAY_COMBINED_SAMPLER_BLEND_CONST;
+   fs->info.agx3_indexed_sampler_valid =
+      mode == RAY_INDEXED_SAMPLER_BLEND_CONST;
+   fs->info.agx3_combined_sampler.texture_offset_B = 0;
+   fs->info.agx3_combined_sampler.sampler_index_offset_B = 32;
+
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   f->cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   setup_render_state(f, chip, rt, rt_count, 1, false, !spills, blend_const,
+                      0x1);
+   CHECK(agx_tilebuffer_spills(&f->cmd.state.gfx.render.tilebuffer) == spills);
+
+   /* The driver's own limit, for counts below what the compiler reserves. */
+   const unsigned saved_push = fs->b.info.push_count;
+   const unsigned saved_rodata = fs->b.info.rodata.size_16;
+   const uint16_t counts[] = {0, 36, 37, 38, 40, 44, 47, 48, 49};
+   struct hk_fast_link_key_fs key;
+   fs->b.info.rodata.size_16 = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(counts); ++i) {
+      fs->b.info.push_count = counts[i];
+      const unsigned end = MAX2(heaps_end, ALIGN_POT(counts[i], 2));
+
+      CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs, hw_vs, &key, true));
+      CHECK(key.epilog.native_spills == spills);
+      CHECK(!key.epilog.blend_const_from_root);
+      if (spills)
+         CHECK(key.epilog.emrt_heap_base == ALIGN_POT(end, 4));
+      if (blend_const)
+         CHECK(key.epilog.blend_constant_base ==
+               (spills ? key.epilog.emrt_heap_base + 4 : end));
+   }
+   fs->b.info.push_count = saved_push;
+   fs->b.info.rodata.size_16 = saved_rodata;
+
+   /* Every range that the draw publishes, with the shader as compiled. A
+    * discard rectangle gives it a prolog that reads the root pointer where the
+    * fragment ABI has it, next to the one of the main part. */
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   for (unsigned prolog = 0; prolog < 2; ++prolog) {
+      dyn->dr.enable = prolog;
+      dyn->dr.rectangle_count = prolog;
+      clear_linked_cache(fs);
+      CHECK(hk_fill_fast_link_key_fs(&f->cmd, fs, hw_vs, &key, true));
+      CHECK(key.prolog.discard_rects == prolog);
+      struct hk_linked_shader *linked = hk_get_fast_linked(&f->dev, fs, &key);
+      CHECK(linked != NULL);
+      CHECK(linked->g17p_prolog_uses_root == prolog);
+      f->cmd.state.gfx.linked[MESA_SHADER_FRAGMENT] = linked;
+      hk_root_mark_dirty(&f->cmd.state.gfx.descriptors);
+      f->cmd.state.gfx.root =
+         hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(f->cmd.state.gfx.root != 0);
+      hk_root_mark_clean(&f->cmd.state.gfx.descriptors);
+
+      struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      size_t count = 0;
+      CHECK(hk_g17p_graphics_uniform_ranges(
+         &f->cmd, hk_linked_shader_source(fs, linked), linked,
+         f->cmd.state.gfx.root, ranges, &count, sources));
+      check_disjoint_ranges(ranges, count);
+
+      bool query = false, heaps = false, table = false, blend = false;
+      unsigned prolog_root = 0;
+      for (size_t i = 0; i < count; ++i) {
+         query |= ranges[i].address ==
+                  f->dev.m5_rt.as_table_uniform->va->addr;
+         heaps |= ranges[i].start_halfs == HK_NATIVE_QUERY_STATE_HALFS &&
+                  ranges[i].size_halfs == AGX_G17P_TXF_ROOT_HALFS;
+         table |= sources[i] == HK_IOTO_RANGE_SOURCE_SPILLED_RTS;
+         blend |= sources[i] == HK_IOTO_RANGE_SOURCE_BLEND_CONST;
+         prolog_root += sources[i] == HK_IOTO_RANGE_SOURCE_ROOT &&
+                        ranges[i].start_halfs == AGX_ABI_FUNI_ROOT;
+      }
+      CHECK(query);
+      CHECK(heaps);
+      CHECK(table == spills);
+      CHECK(blend == blend_const);
+      CHECK(prolog_root == prolog);
+   }
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   fs->info.agx3_combined_sampler_valid = saved_combined;
+   fs->info.agx3_indexed_sampler_valid = saved_indexed;
+   free(rt);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(layout);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -1064,6 +1268,10 @@ main(void)
       test_sampler_saturated_blend_constants(chip, 1, false, false);
       test_sampler_saturated_blend_constants(chip, 1, false, true);
       test_sampler_saturated_blend_constants(chip, 6, true, false);
+      if (agx_chip_g17_m5(chip) && !agx_chip_is_agx3d(chip)) {
+         for (unsigned mode = 0; mode < RAY_EPILOG_COUNT; ++mode)
+            test_m5_ray_query_uniforms(chip, mode);
+      }
       fprintf(stderr, "chip %u: epilog uniform fallback checks OK\n", chip);
    }
 

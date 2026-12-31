@@ -1245,7 +1245,15 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 {
    nir_enter_query_agx(b, .base = 4);
    nir_def *lane = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
-   nir_def *lid = nir_load_local_invocation_index(b);
+   const bool fragment = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+
+   /* Without a workgroup every subgroup writes the context, before its own
+    * rays: the values are the device's, so subgroups that share a USC write
+    * the same ones. */
+   nir_def *first =
+      fragment
+         ? nir_ieq_imm(b, nir_load_active_subgroup_invocation_agx(b, 16), 0)
+         : nir_ieq_imm(b, nir_load_local_invocation_index(b), 0);
 
    /* Read per-device GPU addresses from fixed reserved uniform slots u24..u35
     * so compiled compute shaders bake no device-specific addresses and remain
@@ -1263,7 +1271,7 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
     * dispatches run side by side (hk_dispatch_m5_native()), and a workgroup
     * of one rewrites this context while the other's rays are in flight. A
     * per-shader layout would need their barrier back. */
-   nir_push_if(b, nir_ieq_imm(b, lid, 0));
+   nir_push_if(b, first);
    {
       nir_def *rec_end =
          nir_load_preamble(b, 1, 64, .base = HK_M5_RT_UNIFORM_RECORD_END);
@@ -1318,7 +1326,11 @@ m5_hw_emit_prologue(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
    }
    nir_pop_if(b, NULL);
 
-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
+   /* The launch waits for its registers, not for these stores. */
+   if (fragment)
+      nir_rt_scs_barrier_agx(b);
+   else
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP);
 }
 
 /* Exact power-of-two rescaling for all-subnormal finite ray directions:
@@ -4408,7 +4420,14 @@ static bool
 m5_hw_workgroup_fits_cliques(const nir_shader *shader,
                              const struct hk_m5_rt_hw_config *hw)
 {
-   if (!hw || hw->cliques == 0 || shader->info.stage != MESA_SHADER_COMPUTE ||
+   if (!hw || hw->cliques == 0)
+      return false;
+
+   /* A fragment shader has no workgroup: each subgroup is one clique. */
+   if (shader->info.stage == MESA_SHADER_FRAGMENT)
+      return true;
+
+   if (shader->info.stage != MESA_SHADER_COMPUTE ||
        shader->info.workgroup_size_variable)
       return false;
 

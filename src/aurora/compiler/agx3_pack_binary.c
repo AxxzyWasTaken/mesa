@@ -18552,8 +18552,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           entry_I->op == AGX_OPCODE_ZS_EMIT_AGX3)
          ctx->agx3_colour_link.straight_line = false;
    }
+   /* AGX3B and AGX3D acquire the pixel before a fragment's first ray, which
+    * takes one sample and one colour class. AGX3C traces first and leaves every
+    * acquire where the program has it without rays: a class taken for the ray
+    * would sit ahead of an interlock's or a depth write's. */
    const bool fragment_ray_query = has_ray_traversal &&
-      (enc == AGX_ISA_ENCODING_AGX3B || enc == AGX_ISA_ENCODING_AGX3C) &&
+      (enc == AGX_ISA_ENCODING_AGX3B || ctx->key->dev.emit_agx3d) &&
       ctx->stage == MESA_SHADER_FRAGMENT;
    if (fragment_ray_query && (ctx->key->fs.nr_samples > 1 ||
        (ctx->agx3_colour_link.colour_classes & ~1u)))

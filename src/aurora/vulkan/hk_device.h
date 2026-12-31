@@ -1681,6 +1681,18 @@ hk_device_bg_compile_note_submit(struct hk_device *dev)
       __atomic_store_n(&dev->bg_compile.last_submit_ns, now, __ATOMIC_RELAXED);
 }
 
+/* Whether fragment shaders drive the M5 intersector: the kernel takes a render
+ * stage's ray-query state on M5 and sizes the render's pool for its scratch.
+ * Without it they traverse in software. */
+static inline bool
+hk_m5_fragment_rq(const struct hk_device *dev)
+{
+   return dev->m5_rt.enabled && dev->m5_as_table_va &&
+          dev->m5_rt.as_table_uniform &&
+          agx_chip_g17_m5(dev->dev.chip) && !agx_chip_is_agx3d(dev->dev.chip) &&
+          hk_gen1_rq_resources(&dev->dev);
+}
+
 static inline bool
 hk_device_bg_compile_is_active(const struct hk_device *dev)
 {
