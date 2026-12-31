@@ -509,6 +509,7 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
    }
 
    struct agx_resource *rsrc = agx_resource(cur);
+   agx_resource_mark_bound(rsrc);
 
    if (rsrc->interchange.enabled) {
       struct agx_bo *src_bo = rsrc->interchange.src_bo;
@@ -622,6 +623,7 @@ agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
 {
    struct agx_resource *rsrc =
       (struct agx_resource *)util_resource_at_index(prsc, plane);
+   agx_resource_mark_bound(rsrc);
 
    switch (param) {
    case PIPE_RESOURCE_PARAM_STRIDE:
@@ -2203,6 +2205,90 @@ agx_upload_needs_server_wait_staging(struct agx_context *ctx,
    return agx_has_pending_server_wait(ctx);
 }
 
+/* Convert a brand-new, never-bound, empty private small 2D colour texture
+ * from GPU_TILED_COMPRESSED to uncompressed GPU_TILED in place inside its
+ * existing BO on its first synchronized full-level CPU upload.
+ *
+ * st/mesa sets PIPE_BIND_RENDER_TARGET on every renderable GL texture, so
+ * fresh small upload-only textures (icons, ninepatches, Qt/KWin textures)
+ * start compressed even though their first upload would otherwise allocate a
+ * staging BO, build a 3D render batch, and submit via drmIoctl. Unlike
+ * agx_maybe_decompress_small_upload(), converting before any valid data or
+ * binding exists needs zero BO swap, zero GPU copy, and zero submits, so it
+ * is safe in multi-context processes (e.g. KWin + QtQuick) and across all
+ * compressed generations (AGX2, Gen9, Gen10).
+ *
+ * Returns true if the resource was converted in place on this upload.
+ */
+static bool
+agx_try_uncompress_empty_small_upload(struct agx_context *ctx,
+                                      struct agx_resource *rsrc, unsigned level,
+                                      unsigned usage,
+                                      const struct pipe_box *box)
+{
+   const struct pipe_resource *prsrc = &rsrc->base.b;
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   if ((usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_READ |
+                 PIPE_MAP_DIRECTLY)) ||
+       !(usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) ||
+       !(prsrc->bind & PIPE_BIND_SAMPLER_VIEW) ||
+       level != 0 || prsrc->target != PIPE_TEXTURE_2D ||
+       prsrc->last_level != 0 || prsrc->depth0 != 1 ||
+       prsrc->array_size != 1 || prsrc->nr_samples > 1 ||
+       util_format_is_depth_or_stencil(prsrc->format) ||
+       util_format_is_compressed(prsrc->format) ||
+       rsrc->modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED ||
+       !rsrc->layout.compressed || rsrc->rendered_to ||
+       agx_resource_is_shared(rsrc) || !rsrc->bo ||
+       p_atomic_read(&rsrc->ever_bound) ||
+       !BITSET_IS_EMPTY(rsrc->data_valid) ||
+       !BITSET_IS_EMPTY(rsrc->invalidated_levels) ||
+       p_atomic_read(&rsrc->bo->writer) ||
+       agx_bo_has_other_user(rsrc->bo, ctx->bo_user) ||
+       agx_any_batch_uses_resource(ctx, rsrc))
+      return false;
+
+   if (!util_texrange_covers_whole_level(prsrc, 0, box->x, box->y, box->z,
+                                         box->width, box->height, box->depth))
+      return false;
+
+   const uint64_t level0_bytes =
+      (uint64_t)prsrc->width0 * prsrc->height0 *
+      util_format_get_blocksize(prsrc->format);
+   if (level0_bytes > AGX_G17P_SMALL_UPLOAD_DECOMPRESS_MAX_BYTES)
+      return false;
+
+   struct ail_layout plain = {
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(dev->chip)),
+      .tiling = AIL_TILING_GPU,
+      .compressed = false,
+      .mipmapped_z = false,
+      .format = prsrc->format,
+      .width_px = prsrc->width0,
+      .height_px = prsrc->height0,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .writeable_image = true,
+      .g18g = agx_chip_is_agx3d(dev->chip),
+      .renderable = true,
+   };
+   ail_make_miptree(&plain);
+
+   if (plain.compressed || plain.size_B > rsrc->bo->size ||
+       !ail_is_level_twiddled_uncompressed(&plain, 0))
+      return false;
+
+   rsrc->base.b.bind |= PIPE_BIND_SHADER_IMAGE;
+   rsrc->layout = plain;
+   p_atomic_set(&rsrc->modifier, DRM_FORMAT_MOD_APPLE_GPU_TILED);
+   rsrc->upload_uncompressed = true;
+   agx_resource_bump_desc_generation(rsrc);
+   return true;
+}
+
 static void
 agx_maybe_decompress_small_upload(struct agx_context *ctx,
                                   struct agx_resource *rsrc, unsigned level,
@@ -2309,9 +2395,14 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    if (level >= rsrc->layout.levels)
       return NULL;
 
+   bool fresh_uncompressed = false;
    if (!off_driver_thread && !ctx->in_texture_subdata &&
-       (usage & PIPE_MAP_WRITE))
-      agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+       (usage & PIPE_MAP_WRITE)) {
+      fresh_uncompressed = agx_try_uncompress_empty_small_upload(
+         ctx, rsrc, level, usage, box);
+      if (!fresh_uncompressed)
+         agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+   }
 
    /* For compression, we use a staging blit as we do not implement AGX
     * compression in software. In some cases, we could use this path for
@@ -2324,8 +2415,9 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
     * (glWaitSync), keep using the staging blit so the GPU write waits on the
     * fence without overwriting texels a foreign context is still sampling.
     */
-   if (!staging_blit && !off_driver_thread && (usage & PIPE_MAP_WRITE) &&
-       !(usage & PIPE_MAP_UNSYNCHRONIZED) && resource->target != PIPE_BUFFER &&
+   if (!staging_blit && !fresh_uncompressed && !off_driver_thread &&
+       (usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       resource->target != PIPE_BUFFER &&
        !util_format_is_depth_or_stencil(resource->format) &&
        agx_upload_needs_server_wait_staging(ctx, rsrc))
       staging_blit = true;
@@ -2514,11 +2606,17 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
    struct agx_context *ctx = agx_context(pctx);
    struct agx_resource *rsrc = agx_resource(prsrc);
 
-   if (prsrc->target != PIPE_BUFFER && level < rsrc->layout.levels)
-      agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+   bool fresh_uncompressed = false;
+   if (prsrc->target != PIPE_BUFFER && level < rsrc->layout.levels) {
+      fresh_uncompressed = agx_try_uncompress_empty_small_upload(
+         ctx, rsrc, level, usage | PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+         box);
+      if (!fresh_uncompressed)
+         agx_maybe_decompress_small_upload(ctx, rsrc, level, usage);
+   }
 
    const bool server_wait_staging =
-      !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+      !fresh_uncompressed && !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
       agx_upload_needs_server_wait_staging(ctx, rsrc);
 
    if (prsrc->target == PIPE_BUFFER || level >= rsrc->layout.levels ||
@@ -2945,6 +3043,7 @@ static void
 agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
 {
    struct agx_resource *rsrc = agx_resource(pres);
+   agx_resource_mark_bound(rsrc);
 
    agx_finish_late_resolve(agx_context(pctx));
 

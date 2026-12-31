@@ -1075,6 +1075,8 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    struct agx_context *ctx = agx_context(pipe);
+   agx_resource_mark_bound(agx_resource(info->src.resource));
+   agx_resource_mark_bound(agx_resource(info->dst.resource));
    agx_finish_late_resolve(ctx);
 
    /* G17P does not have a grounded fragment ABI for exporting stencil. That
@@ -1328,6 +1330,8 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
        !agx_pipe_format_valid(info->dst.format))
       return;
 
+   agx_resource_mark_bound(agx_resource(info->src.resource));
+   agx_resource_mark_bound(agx_resource(info->dst.resource));
    struct agx_context *ctx = agx_context(pipe);
    agx_finish_late_resolve(ctx);
 
@@ -1580,6 +1584,8 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
    if (!pctx || !pctx->screen || !dst || !src || !src_box)
       return;
 
+   agx_resource_mark_bound(agx_resource(dst));
+   agx_resource_mark_bound(agx_resource(src));
    agx_finish_late_resolve(agx_context(pctx));
 
    const bool m5_gpu_buf_copy =
@@ -3000,6 +3006,7 @@ agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
        (prsc->target != PIPE_TEXTURE_3D && last_layer >= prsc->array_size))
       return false;
 
+   agx_resource_mark_bound(agx_resource(prsc));
    agx_finish_late_resolve(agx_context(pctx));
 
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
@@ -3816,6 +3823,7 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
    const bool to_image = dst->target != PIPE_BUFFER;
    struct pipe_resource *img = to_image ? dst : src;
    struct pipe_resource *buf = to_image ? src : dst;
+   agx_resource_mark_bound(agx_resource(img));
    if (level > img->last_level || !agx_pipe_format_valid(img->format))
       return;
 

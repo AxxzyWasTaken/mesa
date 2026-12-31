@@ -285,6 +285,7 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
       if (rsrc && (unsigned)image->format < PIPE_FORMAT_COUNT &&
           !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
+         agx_resource_mark_bound(rsrc);
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
 
@@ -1450,6 +1451,7 @@ agx_create_sampler_view(struct pipe_context *pctx,
       return NULL;
 
    struct agx_resource *rsrc = agx_resource(orig_texture);
+   agx_resource_mark_bound(rsrc);
    struct agx_sampler_view *so = CALLOC_STRUCT(agx_sampler_view);
 
    if (!so)
@@ -1519,6 +1521,7 @@ agx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    for (i = 0; i < count; ++i) {
       if (views[i]) {
          struct agx_sampler_view *view = (struct agx_sampler_view *)views[i];
+         agx_resource_mark_bound(view->rsrc);
          agx_legalize_compression(ctx, view->rsrc, view->format);
 
          /* Native Gen9 (AGX3B) does not use compressed cube descriptors (a 6-layer
@@ -2135,8 +2138,11 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     * without end. */
    for (unsigned i = 0; i < state->nr_cbufs; ++i) {
       struct agx_resource *cb = agx_resource(state->cbufs[i].texture);
-      if (cb && !ctx->blitter->running)
-         cb->rendered_to = true;
+      if (cb) {
+         agx_resource_mark_bound(cb);
+         if (!ctx->blitter->running)
+            cb->rendered_to = true;
+      }
       agx_legalize_render_compression(ctx, cb, state->cbufs[i].format,
                                       state->cbufs[i].level,
                                       state->cbufs[i].first_layer);
@@ -2144,11 +2150,13 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
 
    if (state->resolve) {
       struct agx_resource *res = agx_resource(state->resolve);
+      agx_resource_mark_bound(res);
       if (!ctx->blitter->running)
          res->rendered_to = true;
       agx_legalize_compression(ctx, res, state->resolve->format);
    }
 
+   agx_resource_mark_bound(agx_resource(state->zsbuf.texture));
    agx_legalize_compression(ctx, agx_resource(state->zsbuf.texture),
                             state->zsbuf.format);
 

@@ -2085,7 +2085,16 @@ struct agx_resource {
    uint64_t create_context_seq;
    uint8_t subdata_uploads;
    bool rendered_to;
-   /* True if this private Gen9 texture was kept uncompressed at creation or
+   /* Set atomically once any view, framebuffer, shader image, blit, copy,
+    * export, or layout query has observed this resource. While false and
+    * data_valid/invalidated_levels are empty, no descriptor, batch, or
+    * foreign context can have observed the resource's layout or modifier,
+    * so a first full-level CPU upload to a small private 2D texture may
+    * switch its layout in place from GPU_TILED_COMPRESSED to GPU_TILED
+    * without reallocating rsrc->bo or issuing a staging blit.
+    */
+   bool ever_bound;
+   /* True if this private texture was kept uncompressed at creation or
     * converted from compression at runtime by the small/dynamic upload gate.
     * While another context may have seen the resource and this context has an
     * unsignalled server wait (glWaitSync), synchronized CPU uploads route
@@ -2118,6 +2127,13 @@ static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_mark_bound(struct agx_resource *rsrc)
+{
+   if (rsrc && !p_atomic_read_relaxed(&rsrc->ever_bound))
+      p_atomic_set(&rsrc->ever_bound, true);
 }
 
 static inline void

@@ -1733,6 +1733,287 @@ check_upload_compression_gate(struct pipe_screen *screen,
    }
 }
 
+static void
+check_fresh_small_full_upload_in_place(struct pipe_screen *screen,
+                                       struct agx_device *dev)
+{
+   struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   CHECK(pipe != NULL);
+   struct agx_context *ctx = agx_context(pipe);
+
+   /* Open a second context to mirror multi-context compositors (KWin +
+    * QtQuick) where screen->num_contexts >= 2. */
+   struct pipe_context *pipe_b = screen->context_create(screen, NULL, 0);
+   CHECK(pipe_b != NULL);
+   CHECK(p_atomic_read(&screen->num_contexts) == 2);
+
+   /* 1. Fresh small private 2D colour textures (<= 256 KiB, last_level == 0)
+    *    convert in place inside their existing BO on first full-level
+    *    texture_subdata with 0 BO swaps, 0 staging blits, and exact pixel
+    *    round-trip. */
+   const struct {
+      enum pipe_format fmt;
+      unsigned w, h;
+      bool use_map;
+   } fast_cases[] = {
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, false},
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 144, 144, false},
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 256, 256, false},
+      {PIPE_FORMAT_R8_UNORM, 130, 130, false},
+      {PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64, true},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(fast_cases); ++i) {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = fast_cases[i].fmt,
+         .width0 = fast_cases[i].w,
+         .height0 = fast_cases[i].h,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .usage = PIPE_USAGE_DEFAULT,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      struct pipe_resource *res = screen->resource_create(screen, &templ);
+      CHECK(res != NULL);
+      struct agx_resource *rsrc = agx_resource(res);
+      CHECK(rsrc->layout.compressed);
+      CHECK(rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED);
+      struct agx_bo *orig_bo = rsrc->bo;
+
+      const unsigned cpp = util_format_get_blocksize(fast_cases[i].fmt);
+      const unsigned stride = fast_cases[i].w * cpp;
+      const size_t bytes = (size_t)stride * fast_cases[i].h;
+      uint8_t *src = malloc(bytes);
+      uint8_t *dst = calloc(1, bytes);
+      CHECK(src != NULL && dst != NULL);
+      for (size_t b = 0; b < bytes; ++b)
+         src[b] = (uint8_t)((b * 37u + i * 13u + 7u) & 0xffu);
+
+      struct pipe_box full_box = {
+         .width = (int)fast_cases[i].w,
+         .height = (int)fast_cases[i].h,
+         .depth = 1,
+      };
+
+      pipe->flush(pipe, NULL, 0);
+      if (fast_cases[i].use_map) {
+         struct pipe_transfer *xfer = NULL;
+         uint8_t *ptr = pipe->texture_map(
+            pipe, res, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE, &full_box,
+            &xfer);
+         CHECK(ptr != NULL && xfer != NULL);
+         for (unsigned y = 0; y < fast_cases[i].h; ++y)
+            memcpy(ptr + (size_t)y * xfer->stride, src + (size_t)y * stride,
+                   stride);
+         pipe->texture_unmap(pipe, xfer);
+      } else {
+         pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &full_box, src,
+                               stride, 0);
+      }
+
+      CHECK(!rsrc->layout.compressed);
+      CHECK(rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED);
+      CHECK(rsrc->bo == orig_bo);
+      CHECK(rsrc->upload_uncompressed);
+      CHECK(agx_resource_valid(rsrc, 0));
+      CHECK(agx_writer_get(ctx, rsrc->bo->handle) == NULL);
+      CHECK(ctx->batch == NULL);
+
+      /* Verify twiddled pixels stored directly in orig_bo match src. */
+      uint8_t *bo_map = agx_bo_map(rsrc->bo);
+      CHECK(bo_map != NULL);
+      ail_detile(bo_map, dst, &rsrc->layout, 0, stride, 0, 0, fast_cases[i].w,
+                 fast_cases[i].h);
+      CHECK(memcmp(src, dst, bytes) == 0);
+
+      free(src);
+      free(dst);
+      pipe_resource_reference(&res, NULL);
+   }
+
+   /* 2. Even with an unrelated unsignalled server wait (compositor waiting on
+    *    a client fence), a brand-new never-bound texture takes direct CPU
+    *    twiddle on its first full upload, while a subsequent upload while the
+    *    wait is still unsignalled conservatively routes through staging blit. */
+   {
+      int acq[2];
+      CHECK(pipe2(acq, 0) == 0);
+      CHECK(ctx->in_sync_fd == -1);
+      ctx->in_sync_fd = acq[0];
+
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .usage = PIPE_USAGE_DEFAULT,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      struct pipe_resource *res = screen->resource_create(screen, &templ);
+      CHECK(res != NULL);
+      struct agx_resource *rsrc = agx_resource(res);
+      CHECK(rsrc->layout.compressed);
+      struct agx_bo *orig_bo = rsrc->bo;
+
+      uint8_t *buf = malloc(64u * 64u * 4u);
+      CHECK(buf != NULL);
+      memset(buf, 0x42, 64u * 64u * 4u);
+      struct pipe_box full_box = {.width = 64, .height = 64, .depth = 1};
+      pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &full_box, buf,
+                            64 * 4, 0);
+      CHECK(!rsrc->layout.compressed);
+      CHECK(rsrc->bo == orig_bo);
+      CHECK(rsrc->upload_uncompressed);
+      CHECK(agx_writer_get(ctx, rsrc->bo->handle) == NULL);
+      CHECK(ctx->in_sync_fd == acq[0]);
+
+      /* Second upload while server wait is still pending -> staging blit. */
+      struct pipe_box patch_box = {.width = 16, .height = 16, .depth = 1};
+      pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &patch_box, buf,
+                            16 * 4, 0);
+      CHECK(agx_writer_get(ctx, rsrc->bo->handle) != NULL);
+      pipe->flush(pipe, NULL, 0);
+
+      ctx->in_sync_fd = -1;
+      close(acq[0]);
+      close(acq[1]);
+      free(buf);
+      pipe_resource_reference(&res, NULL);
+   }
+
+   /* 3. Contrasting safety gates: textures that were already observed
+    *    (sampler view created, resource_get_param queried, or FBO-bound),
+    *    exceed 256 KiB (512x256 RGBA8), have mipmaps, or receive a partial or
+    *    unsynchronized upload MUST stay compressed. */
+   {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64,
+         .height0 = 64,
+         .depth0 = 1,
+         .array_size = 1,
+         .nr_samples = 1,
+         .nr_storage_samples = 1,
+         .usage = PIPE_USAGE_DEFAULT,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      uint8_t *buf64 = calloc(64 * 64, 4);
+      CHECK(buf64 != NULL);
+      struct pipe_box full64 = {.width = 64, .height = 64, .depth = 1};
+
+      /* (a) Sampler view created on foreign context before first upload. */
+      struct pipe_resource *sv_res = screen->resource_create(screen, &templ);
+      CHECK(sv_res != NULL);
+      struct pipe_sampler_view sv_tmpl = {
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .target = PIPE_TEXTURE_2D,
+         .swizzle_r = PIPE_SWIZZLE_X,
+         .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z,
+         .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      struct pipe_sampler_view *sv =
+         pipe_b->create_sampler_view(pipe_b, sv_res, &sv_tmpl);
+      CHECK(sv != NULL);
+      pipe->texture_subdata(pipe, sv_res, 0, PIPE_MAP_WRITE, &full64, buf64,
+                            64 * 4, 0);
+      CHECK(agx_resource(sv_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_sampler_view_reference(&sv, NULL);
+      pipe_resource_reference(&sv_res, NULL);
+
+      /* (b) Layout/modifier queried via resource_get_param before upload. */
+      struct pipe_resource *param_res = screen->resource_create(screen, &templ);
+      CHECK(param_res != NULL);
+      uint64_t mod_val = 0;
+      CHECK(screen->resource_get_param(screen, pipe, param_res, 0, 0, 0,
+                                       PIPE_RESOURCE_PARAM_MODIFIER, 0,
+                                       &mod_val));
+      CHECK(mod_val == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED);
+      pipe->texture_subdata(pipe, param_res, 0, PIPE_MAP_WRITE, &full64, buf64,
+                            64 * 4, 0);
+      CHECK(agx_resource(param_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&param_res, NULL);
+
+      /* (c) Partial box upload stays compressed. */
+      struct pipe_resource *part_res = screen->resource_create(screen, &templ);
+      CHECK(part_res != NULL);
+      struct pipe_box box16 = {.width = 16, .height = 16, .depth = 1};
+      pipe->texture_subdata(pipe, part_res, 0, PIPE_MAP_WRITE, &box16, buf64,
+                            16 * 4, 0);
+      CHECK(agx_resource(part_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&part_res, NULL);
+
+      /* (d) Unsynchronized full upload stays compressed. */
+      struct pipe_resource *unsync_res = screen->resource_create(screen, &templ);
+      CHECK(unsync_res != NULL);
+      pipe->texture_subdata(pipe, unsync_res, 0,
+                            PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED, &full64,
+                            buf64, 64 * 4, 0);
+      CHECK(agx_resource(unsync_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&unsync_res, NULL);
+
+      /* (e) Mipmapped small texture stays compressed. */
+      struct pipe_resource mip_templ = templ;
+      mip_templ.last_level = 6;
+      struct pipe_resource *mip_res =
+         screen->resource_create(screen, &mip_templ);
+      CHECK(mip_res != NULL);
+      pipe->texture_subdata(pipe, mip_res, 0, PIPE_MAP_WRITE, &full64, buf64,
+                            64 * 4, 0);
+      CHECK(agx_resource(mip_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&mip_res, NULL);
+
+      /* (f) > 256 KiB texture (512x256 RGBA8 = 512 KiB) stays compressed. */
+      struct pipe_resource big_templ = templ;
+      big_templ.width0 = 512;
+      big_templ.height0 = 256;
+      struct pipe_resource *big_res =
+         screen->resource_create(screen, &big_templ);
+      CHECK(big_res != NULL);
+      uint8_t *big_buf = calloc(512 * 256, 4);
+      CHECK(big_buf != NULL);
+      struct pipe_box full_big = {.width = 512, .height = 256, .depth = 1};
+      pipe->texture_subdata(pipe, big_res, 0, PIPE_MAP_WRITE, &full_big,
+                            big_buf, 512 * 4, 0);
+      CHECK(agx_resource(big_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      free(big_buf);
+      pipe_resource_reference(&big_res, NULL);
+
+      /* (g) Non-discarding texture_map(PIPE_MAP_WRITE) stays compressed. */
+      struct pipe_resource *nodisc_res = screen->resource_create(screen, &templ);
+      CHECK(nodisc_res != NULL);
+      struct pipe_transfer *nd_xfer = NULL;
+      void *nd_ptr = pipe->texture_map(pipe, nodisc_res, 0, PIPE_MAP_WRITE,
+                                       &full64, &nd_xfer);
+      CHECK(nd_ptr != NULL && nd_xfer != NULL);
+      memset(nd_ptr, 0, (size_t)nd_xfer->stride * 64);
+      pipe->texture_unmap(pipe, nd_xfer);
+      CHECK(agx_resource(nodisc_res)->layout.compressed);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&nodisc_res, NULL);
+
+      free(buf64);
+   }
+
+   pipe_b->destroy(pipe_b);
+   pipe->destroy(pipe);
+   agx_bo_cache_evict_all(dev);
+}
+
 int
 main(void)
 {
@@ -1770,6 +2051,8 @@ main(void)
       check_upload_compression_gate(screen, dev, pipe);
       pipe->destroy(pipe);
    }
+
+   check_fresh_small_full_upload_in_place(screen, dev);
 
    screen->destroy(screen);
    driDestroyOptionCache(&options);
