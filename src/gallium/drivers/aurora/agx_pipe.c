@@ -2971,7 +2971,8 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
-          !agx_resource_decompresses_in_place(rsrc) &&
+          (!agx_resource_decompresses_in_place(rsrc) ||
+           (templ->bind & PIPE_BIND_SHARED)) &&
           "cannot swap BOs if shared");
 
    int level;

@@ -794,6 +794,67 @@ check_partial_fbo_and_invalidate(struct pipe_screen *screen,
    CHECK(bytes_all_eq(map + rsrc->layout.metadata_offset_B, meta_size,
                       AIL_COMP_UNCOMPRESSED_4));
 
+   /* A writable array shared between contexts may later be sampled as a
+    * cube. Native AGX3 has no compressed cube descriptor. */
+   if (agx_chip_native_agx3(dev->chip)) {
+      struct pipe_context *other = screen->context_create(screen, NULL, 0);
+      CHECK(other != NULL);
+      struct pipe_resource *array = create_tex(
+         screen, PIPE_TEXTURE_2D_ARRAY, PIPE_FORMAT_R8G8B8A8_UNORM, 64, 64,
+         1, 6, 0, 1, PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET, NULL, 0);
+      CHECK(array != NULL);
+      struct agx_resource *r = agx_resource(array);
+      CHECK(r->layout.compressed);
+      struct agx_bo *bo = r->bo;
+      const struct pipe_image_view image = {
+         .resource = array,
+         .format = array->format,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+         .u.tex.last_layer = 5,
+      };
+      other->set_shader_images(other, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      other->set_shader_images(other, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+      CHECK(agx_resource_decompresses_in_place(r));
+
+      struct pipe_sampler_view templ = {
+         .target = PIPE_TEXTURE_CUBE,
+         .format = array->format,
+         .u.tex.last_layer = 5,
+         .swizzle_g = PIPE_SWIZZLE_Y,
+         .swizzle_b = PIPE_SWIZZLE_Z,
+         .swizzle_a = PIPE_SWIZZLE_W,
+      };
+      struct pipe_sampler_view *view =
+         pipe->create_sampler_view(pipe, array, &templ);
+      CHECK(view != NULL);
+      pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 1, 0, &view);
+      struct pipe_sampler_state sampler = {0};
+      void *state = pipe->create_sampler_state(pipe, &sampler);
+      CHECK(state != NULL);
+      pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, 1, &state);
+      void *cube_fs = util_make_fragment_tex_shader(
+         pipe, TGSI_TEXTURE_CUBE, TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT,
+         false, true);
+      CHECK(cube_fs != NULL);
+      pipe->bind_fs_state(pipe, cube_fs);
+      pipe->draw_vbo(pipe, &info, 0, NULL, &range, 1);
+      batch = agx_writer_get(ctx, rsrc->bo->handle);
+      CHECK(batch != NULL);
+      CHECK(!batch->native_rejected);
+      CHECK(r->bo == bo);
+      pipe->flush(pipe, NULL, 0);
+      pipe->bind_fs_state(pipe, NULL);
+      pipe->delete_fs_state(pipe, cube_fs);
+      pipe->set_sampler_views(pipe, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&view, NULL);
+      void *empty = NULL;
+      pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, 1, &empty);
+      pipe->delete_sampler_state(pipe, state);
+      pipe_resource_reference(&array, NULL);
+      other->destroy(other);
+   }
+
    struct pipe_framebuffer_state none = {0};
    pipe->set_framebuffer_state(pipe, &none);
    pipe->bind_rasterizer_state(pipe, NULL);
@@ -1415,6 +1476,18 @@ check_upload_compression_gate(struct pipe_screen *screen,
       pipe->texture_subdata(pipe, res, 0, PIPE_MAP_WRITE, &box_a, tile, 16, 0);
       CHECK(agx_resource_valid(rsrc, 0));
       CHECK(agx_writer_get(ctx, orig_bo->handle) != NULL);
+
+      /* Binding a writable image in B must not orphan A's pending blit. */
+      const struct pipe_image_view image = {
+         .resource = res,
+         .format = templ.format,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      pipe_b->set_shader_images(pipe_b, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      CHECK(rsrc->bo == orig_bo);
+      CHECK(agx_writer_get(ctx, rsrc->bo->handle) != NULL);
+      pipe_b->set_shader_images(pipe_b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
 
       /* Context B performs 32 uploads -> must NOT swap rsrc->bo! */
       for (unsigned k = 0; k < 32; ++k) {

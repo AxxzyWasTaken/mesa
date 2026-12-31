@@ -289,6 +289,14 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
 
+            /* An unsubmitted blit is tracked by the old BO handle only in
+             * its own context. Keep that handle on chips that can decompress
+             * the image in place, just as for a dma-buf.
+             */
+            if (rsrc->layout.compressed &&
+                p_atomic_read(&pctx->screen->num_contexts) > 1)
+               p_atomic_set(&rsrc->cross_context_image, true);
+
             agx_decompress(ctx, rsrc, "Shader image");
          }
 
@@ -9641,14 +9649,15 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* A shared compressed texture viewed through an incompatible format
-       * class cannot swap its backing BO; decompress the accessed range in
-       * place so an uncompressed descriptor reads exact twiddled pixels while
-       * keeping metadata uncompressed for peers. */
+      /* A shared image cannot swap its BO. Decompress the accessed range
+       * in place for incompatible formats and for Gen9 cube views of
+       * compressed arrays, which have no compressed cube descriptor.
+       */
       const bool tex_no_compress =
          tex->base.target != PIPE_BUFFER &&
          agx_resource_decompresses_in_place(rsrc) &&
-         !ail_is_view_compatible(&rsrc->layout, tex->format);
+         (!ail_is_view_compatible(&rsrc->layout, tex->format) ||
+          (agx_chip_native_agx3(dev->chip) && target_is_cube(tex->base.target)));
       if (tex_no_compress) {
          agx_decompress_shared_view(
             batch, rsrc, tex->base.u.tex.first_level,
@@ -16678,7 +16687,8 @@ agx_batch_init_state(struct agx_batch *batch)
 
          if (agx_gallium_shared_compression_supported(
                 agx_chip_descriptor_generation(dev->chip)) ||
-             agx_resource_is_shared(rsrc)) {
+             agx_resource_is_shared(rsrc) ||
+             agx_resource_decompresses_in_place(rsrc)) {
             agx_decompress_inplace(batch, surf, "Render target spilled");
          } else {
             /* agx_set_framebuffer_state() pre-decompresses spilling private
@@ -20873,7 +20883,7 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
       return;
 
    /* Decompress if we can and shadow if we can't. */
-   if (agx_resource_is_shared(rsrc)) {
+   if (agx_resource_is_shared(rsrc) || agx_resource_decompresses_in_place(rsrc)) {
       struct agx_batch *batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;

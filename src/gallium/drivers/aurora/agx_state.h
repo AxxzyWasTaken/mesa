@@ -2074,6 +2074,11 @@ struct agx_resource {
     */
    uint64_t last_shared_decompress_seq;
 
+   /* A writable image bind may race a pending upload in another context.
+    * Keep using in-place decompression even after that context exits.
+    */
+   bool cross_context_image;
+
    /* Behavior tracking for small private Gen9 compressed textures: st/mesa
     * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
     * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
@@ -2289,8 +2294,8 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
 static inline bool
 agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
-       rsrc->layout.tiling != AIL_TILING_GPU)
+   if (!rsrc->layout.compressed || rsrc->layout.tiling != AIL_TILING_GPU ||
+       (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image)))
       return false;
 
    const enum agx_descriptor_generation generation =
