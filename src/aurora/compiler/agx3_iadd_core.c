@@ -466,9 +466,12 @@ agx3_iadd_encode_g18g(enum agx_isa_encoding encoding,
    const bool g17g_imm_minus_reg = !agx3b && d->subtract &&
                                    !d->src_a_is_register && !d->saturate &&
                                    d->shift == 0;
-   if (d->src_a_cache && !agx3b)
+   const bool g17g_reg_sub = !agx3b && d->subtract && !d->saturate &&
+                             d->src_a_is_register &&
+                             (d->shift == 0 || (!d->src_a_16 && !d->src_16));
+   if (d->src_a_cache && !agx3b && !g17g_reg_sub)
       return false;
-   if (d->src_cache && !agx3b && !g17g_imm_minus_reg)
+   if (d->src_cache && !agx3b && !g17g_imm_minus_reg && !g17g_reg_sub)
       return false;
    if ((d->saturate || d->src_a_cache) && !d->src_a_is_register)
       return false;
@@ -492,19 +495,15 @@ agx3_iadd_encode_g18g(enum agx_isa_encoding encoding,
       return false;
    }
 
-   /* The G17G subtract and saturate forms are witnessed only with two
-    * 32-bit register operands and no shift; the 32-bit signedness bits only
-    * alongside saturation. */
+   /* Saturation is witnessed only with two 32-bit register operands and no
+    * shift; the 32-bit signedness bits only alongside saturation. Unshifted
+    * register subtract admits 16-bit and 32-bit operands (zero- or
+    * sign-extended), matching agx3_iadd_encode(); shifted subtract (a - (b << n))
+    * remains 32-bit only. */
    const bool g17g_wide_pair = !agx3b && d->src_a_is_register &&
                                !d->src_a_16 && !d->src_16 && d->shift == 0;
-   /* a - (b << n) is isub32 with the shift in f55, n = 1..4, exactly as
-    * iadd32 carries a shifted addend: metal-nt applegpu_g17g/g18g
-    * (g18ref-out/probe/m6-isub-shift, is_sub_shl1..4). */
-   const bool g17g_shifted_sub = !agx3b && d->subtract && !d->saturate &&
-                                 d->src_a_is_register && !d->src_a_16 &&
-                                 !d->src_16 && d->shift >= 1;
    if (!agx3b && (d->subtract || d->saturate) && !g17g_wide_pair &&
-       !g17g_imm_minus_reg && !g17g_shifted_sub)
+       !g17g_imm_minus_reg && !g17g_reg_sub)
       return false;
    if ((d->src_a_sign_extend_32 || d->sign_extend_32) && !d->saturate)
       return false;

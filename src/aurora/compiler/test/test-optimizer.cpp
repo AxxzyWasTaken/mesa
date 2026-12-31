@@ -3207,8 +3207,14 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
        false, false, 4, true, false},
       {"g18g_u16_plus_u16_shl2", AGX_ISA_ENCODING_AGX3C, true, true, false,
        false, false, 2, true, true},
-      {"g18g_neg_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, true,
+      {"g18g_u16_minus_u16", AGX_ISA_ENCODING_AGX3C, true, true, false, true,
+       false, 0, true, true},
+      {"g18g_u32_minus_u16", AGX_ISA_ENCODING_AGX3C, true, false, true, false,
+       false, 0, true, false},
+      {"g18g_both_neg_blocked", AGX_ISA_ENCODING_AGX3C, true, true, true, true,
        false, 0, false, false},
+      {"g18g_shifted_neg_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false,
+       true, false, 1, false, false},
       {"g18g_saturate_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false,
        false, true, 0, false, false},
       {"g18g_shift5_blocked", AGX_ISA_ENCODING_AGX3C, true, true, false, false,
@@ -3255,6 +3261,64 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
       EXPECT_EQ(I->src[1].abs, c.expect_fold1) << c.name;
       EXPECT_EQ(I->src[1].neg, c.neg1) << c.name;
    }
+
+   /* On G18G, a multi-use widening move kept alive by another consumer (such
+    * as icmpsel) must not fold into isub32, because extending the narrow
+    * source's live range across the move breaks in-place zero-extension. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index h0 = agx_preload(b, hx);
+      agx_index w0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w0, h0);
+      agx_index w1 = agx_preload(b, wy);
+      agx_index sub = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, sub, w1, agx_neg(w0), 0);
+      agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+      agx_icmpsel_to(b, sel, w1, w0, sub, w1, AGX_ICOND_ULT);
+      agx_unit_test(b, sel);
+
+      agx_optimize_and_dce(b->shader);
+
+      EXPECT_EQ(I->src[1].size, AGX_SIZE_32);
+      EXPECT_FALSE(I->src[1].abs);
+      EXPECT_TRUE(I->src[1].neg);
+   }
+
+   /* Exercise the heap-allocated (>1024 SSA values) single-use table on G18G:
+    * single-use widening folds into isub32 while multi-use stays wide. */
+   for (bool multi_use : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      for (unsigned i = 0; i < 1100; ++i)
+         (void)agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index h0 = agx_preload(b, hx);
+      agx_index w0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, w0, h0);
+      agx_index w1 = agx_preload(b, wy);
+      agx_index sub = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *I = agx_iadd_to(b, sub, w1, agx_neg(w0), 0);
+      if (multi_use) {
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, sel, w1, w0, sub, w1, AGX_ICOND_ULT);
+         agx_unit_test(b, sel);
+      } else {
+         agx_unit_test(b, sub);
+      }
+
+      agx_optimize_and_dce(b->shader);
+
+      EXPECT_EQ(I->src[1].size, multi_use ? AGX_SIZE_32 : AGX_SIZE_16);
+      EXPECT_EQ(I->src[1].abs, !multi_use);
+      EXPECT_TRUE(I->src[1].neg);
+   }
 }
 
 TEST_F(Optimizer, G18gWideningIntIaddPreservesAndLegalizes)
@@ -3272,7 +3336,9 @@ TEST_F(Optimizer, G18gWideningIntIaddPreservesAndLegalizes)
       {"s16_plus_s32_shl0", false, false, false, 0, false},
       {"u16_plus_u32_shl4", true, false, false, 4, false},
       {"s16_plus_s32_shl3", false, false, false, 3, false},
-      {"s16_neg_widened", false, true, false, 0, true},
+      {"s16_neg_shl0", false, true, false, 0, false},
+      {"u16_neg_shl0", true, true, false, 0, false},
+      {"s16_neg_shl1_widened", false, true, false, 1, true},
       {"u16_shl5_widened", true, false, false, 5, true},
       {"u16_imm_widened", true, false, true, 0, true},
    };
