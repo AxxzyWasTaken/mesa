@@ -2835,18 +2835,18 @@ hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
             loaded_otw = nir_iadd(b, instance, rel);
          }
          nir_pop_if(b, NULL);
-         if (load_fields & HK_RT_HIT_FIELD_INSTANCE_ID) {
-            nir_store_var(b, state->instance_id,
-                          nir_if_phi(b, loaded_id, zero), 1);
-         }
-         if (load_fields & HK_RT_HIT_FIELD_INSTANCE_CUSTOM_INDEX) {
-            nir_store_var(b, state->instance_custom_index,
-                          nir_if_phi(b, loaded_custom, zero), 1);
-         }
-         if (load_fields & HK_RT_HIT_FIELD_OTW_ADDR) {
-            nir_store_var(b, state->otw_addr,
-                          nir_if_phi(b, loaded_otw, zero64), 1);
-         }
+         nir_def *phi_id =
+            loaded_id ? nir_if_phi(b, loaded_id, zero) : NULL;
+         nir_def *phi_custom =
+            loaded_custom ? nir_if_phi(b, loaded_custom, zero) : NULL;
+         nir_def *phi_otw =
+            loaded_otw ? nir_if_phi(b, loaded_otw, zero64) : NULL;
+         if (phi_id)
+            nir_store_var(b, state->instance_id, phi_id, 1);
+         if (phi_custom)
+            nir_store_var(b, state->instance_custom_index, phi_custom, 1);
+         if (phi_otw)
+            nir_store_var(b, state->otw_addr, phi_otw, 1);
       } else {
          if (load_fields & HK_RT_HIT_FIELD_INSTANCE_ID) {
             nir_store_var(b, state->instance_id,
