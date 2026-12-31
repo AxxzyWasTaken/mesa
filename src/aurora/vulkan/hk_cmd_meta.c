@@ -551,6 +551,7 @@ enum hk_meta_object_key_type {
    HK_META_OBJECT_KEY_1TO1_GEN10_BLIT,
    HK_META_OBJECT_KEY_1TO1_RAW_BLIT,
    HK_META_OBJECT_KEY_AGX3_GEN10_COPY_IMAGE,
+   HK_META_OBJECT_KEY_AGX3_GEN10_BLIT_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_COPY_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_RESOLVE_IMAGE,
    HK_META_OBJECT_KEY_G17P_BLOCK_BLIT_IMAGE,
@@ -7650,7 +7651,7 @@ hk_g17p_block_blit_image_supported(const struct hk_device *dev,
       if (!ail_is_level_logically_compressed(dst_layout, dst_level))
          return false;
 
-      struct hk_g17p_block_blit_region_plan plan;
+      struct hk_blit_region_plan plan;
       if (!hk_g17p_block_blit_plan_region(
              region, u_minify(src_layout->width_px, src_level),
              u_minify(src_layout->height_px, src_level),
@@ -7762,7 +7763,7 @@ hk_g17p_block_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const VkImageBlit2 *region = &info->pRegions[r];
       const uint32_t src_level = region->srcSubresource.mipLevel;
       const uint32_t dst_level = region->dstSubresource.mipLevel;
-      struct hk_g17p_block_blit_region_plan plan;
+      struct hk_blit_region_plan plan;
       ASSERTED const bool plan_ok = hk_g17p_block_blit_plan_region(
          region, u_minify(src_layout->width_px, src_level),
          u_minify(src_layout->height_px, src_level),
@@ -7773,7 +7774,8 @@ hk_g17p_block_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       const struct hk_g17p_block_blit_image_key key = {
          .key_type = HK_META_OBJECT_KEY_G17P_BLOCK_BLIT_IMAGE,
          .fmt = (uint8_t)dst_desc.fmt,
-         .exact_tile = plan.exact_tile ? 1u : 0u,
+         .exact_tile = (plan.width % HK_G17P_BLOCK_MIP_TILE) == 0 &&
+                       (plan.height % HK_G17P_BLOCK_MIP_TILE) == 0,
          .filter_linear = info->filter == VK_FILTER_LINEAR ? 1u : 0u,
          .pad = 0,
       };
@@ -7912,6 +7914,555 @@ hk_g17p_block_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
    }
 }
 
+/*
+ * AGX3 Gen10 compute blit: scaled, flipped, filtered or format-converting
+ * vkCmdBlitImage2 into colour images.
+ *
+ * Gen10 (M5 and G18G) storage PBE stores convert to the destination format,
+ * sRGB encoding included, write losslessly compressed tiles and keep their
+ * metadata coherent, so a blit needs no render pass. A render pass for a small
+ * destination (bloom and exposure chains, HDR mipmaps, thumbnails) costs more
+ * in tiling, end-of-tile and compute/graphics synchronization than the blit
+ * itself. Large destinations stay with the tile renderer, see
+ * hk_gen10_compressed_transfer_use_tile_pass().
+ *
+ * As in hk_agx3_gen10_copy_compressed_image(), each 16x16 workgroup covers one
+ * aligned 16x16 texel block in Morton order, so a 32-lane warp writes one 8x4
+ * subtile and two workgroups never share a compression block.
+ */
+#define HK_AGX3_GEN10_BLIT_WG_SIZE 16
+
+struct hk_agx3_gen10_blit_image_key {
+   enum hk_meta_object_key_type key_type;
+   uint32_t filter;
+};
+static_assert(sizeof(struct hk_agx3_gen10_blit_image_key) == 8,
+              "AGX3 Gen10 blit key must have no implicit padding");
+
+struct hk_agx3_gen10_blit_image_push {
+   float x_off;
+   float y_off;
+   float x_scale;
+   float y_scale;
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+};
+static_assert(sizeof(struct hk_agx3_gen10_blit_image_push) == 40,
+              "AGX3 Gen10 blit push data must be tightly packed");
+
+#define gen10_blit_push(b, field)                                              \
+   nir_load_push_constant(                                                     \
+      b, 1,                                                                    \
+      sizeof(((struct hk_agx3_gen10_blit_image_push *)0)->field) * 8,          \
+      nir_imm_int(b, offsetof(struct hk_agx3_gen10_blit_image_push, field)))
+
+static nir_shader *
+build_agx3_gen10_blit_image_shader(void)
+{
+   nir_builder build = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hk-agx3-gen10-blit-image");
+   nir_builder *b = &build;
+   b->shader->info.workgroup_size[0] = HK_AGX3_GEN10_BLIT_WG_SIZE;
+   b->shader->info.workgroup_size[1] = HK_AGX3_GEN10_BLIT_WG_SIZE;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_variable *src_tex = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "source");
+   src_tex->data.descriptor_set = 0;
+   src_tex->data.binding = 0;
+
+   /* The PBE descriptor holds the format, one shader serves all of them. */
+   nir_variable *dst_img = nir_variable_create(
+      b->shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "dest");
+   dst_img->data.descriptor_set = 0;
+   dst_img->data.binding = 1;
+   dst_img->data.image.format = PIPE_FORMAT_NONE;
+   dst_img->data.access = ACCESS_NON_READABLE;
+
+   nir_def *lid = nir_load_local_invocation_id(b);
+   nir_def *wg = nir_load_workgroup_id(b);
+   nir_def *inv = nir_ior(b, nir_channel(b, lid, 0),
+                          nir_ishl_imm(b, nir_channel(b, lid, 1), 4));
+   nir_def *px =
+      nir_iadd(b,
+               nir_iadd(b, gen10_blit_push(b, tile_x0),
+                        nir_ishl_imm(b, nir_channel(b, wg, 0), 4)),
+               hk_nir_compact_bits_8(b, inv));
+   nir_def *py =
+      nir_iadd(b,
+               nir_iadd(b, gen10_blit_push(b, tile_y0),
+                        nir_ishl_imm(b, nir_channel(b, wg, 1), 4)),
+               hk_nir_compact_bits_8(b, nir_ushr_imm(b, inv, 1)));
+
+   nir_def *dx = nir_isub(b, px, gen10_blit_push(b, dst_x0));
+   nir_def *dy = nir_isub(b, py, gen10_blit_push(b, dst_y0));
+   nir_if *bounds_if = nir_push_if(
+      b, nir_iand(b, nir_ult(b, dx, gen10_blit_push(b, width)),
+                  nir_ult(b, dy, gen10_blit_push(b, height))));
+   bounds_if->control = nir_selection_control_dont_flatten;
+   {
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *u = nir_ffma_weak(b, nir_fadd_imm(b, nir_u2f32(b, px), 0.5),
+                                 gen10_blit_push(b, x_scale),
+                                 gen10_blit_push(b, x_off));
+      nir_def *v = nir_ffma_weak(b, nir_fadd_imm(b, nir_u2f32(b, py), 0.5),
+                                 gen10_blit_push(b, y_scale),
+                                 gen10_blit_push(b, y_off));
+
+      nir_deref_instr *src = nir_build_deref_var(b, src_tex);
+      nir_def *texel =
+         nir_tex(b, nir_vec2(b, u, v), .lod = nir_imm_float(b, 0.0f),
+                 .texture_deref = src, .sampler_deref = src);
+      /* hk_agx3_gen10_blit_image_supported() rejects scaled formats, the
+       * source view has one level and one layer, and binding 0 carries an
+       * immutable CLAMP_TO_EDGE sampler with zero LOD bias. */
+      nir_def_as_tex(texel)->backend_flags =
+         AGX_TEXTURE_FLAG_NO_CLAMP | HK_TEXTURE_FLAG_NO_SCALED;
+
+      nir_image_deref_store(
+         b, &nir_build_deref_var(b, dst_img)->def,
+         nir_vec4(b, px, py, zero, zero), zero, texel, zero,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+         .format = PIPE_FORMAT_NONE, .src_type = nir_type_float32);
+   }
+   nir_pop_if(b, bounds_if);
+
+   return b->shader;
+}
+
+#undef gen10_blit_push
+
+static VkResult
+hk_agx3_gen10_blit_image_pipeline(struct hk_device *dev, VkFilter filter,
+                                  VkPipelineLayout *layout_out,
+                                  VkPipeline *pipeline_out)
+{
+   VkSampler sampler;
+   VkResult result = hk_g17p_block_blit_sampler(dev, filter, &sampler);
+   if (unlikely(result != VK_SUCCESS))
+      return result;
+
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pImmutableSamplers = &sampler,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo set_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = ARRAY_SIZE(bindings),
+      .pBindings = bindings,
+   };
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = sizeof(struct hk_agx3_gen10_blit_image_push),
+   };
+   static const char layout_key_linear[] =
+      "hk-agx3-gen10-blit-image-layout-linear";
+   static const char layout_key_nearest[] =
+      "hk-agx3-gen10-blit-image-layout-nearest";
+   const bool linear = filter == VK_FILTER_LINEAR;
+
+   result = vk_meta_get_pipeline_layout(
+      &dev->vk, &dev->meta, &set_info, &push_range,
+      linear ? layout_key_linear : layout_key_nearest,
+      linear ? sizeof(layout_key_linear) : sizeof(layout_key_nearest),
+      layout_out);
+   if (unlikely(result != VK_SUCCESS))
+      return result;
+
+   /* The immutable sampler is part of the layout, so each filter has its own
+    * pipeline. */
+   const struct hk_agx3_gen10_blit_image_key key = {
+      .key_type = HK_META_OBJECT_KEY_AGX3_GEN10_BLIT_IMAGE,
+      .filter = (uint32_t)filter,
+   };
+   VkPipeline cached = vk_meta_lookup_pipeline(&dev->meta, &key, sizeof(key));
+   if (cached != VK_NULL_HANDLE) {
+      *pipeline_out = cached;
+      return VK_SUCCESS;
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA nir_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_agx3_gen10_blit_image_shader(),
+   };
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &nir_info,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = *layout_out,
+   };
+
+   result = vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &info, &key,
+                                            sizeof(key), pipeline_out);
+   ralloc_free(nir_info.nir);
+   return result;
+}
+
+static bool
+hk_agx3_gen10_blit_image_supported(const struct hk_cmd_buffer *cmd,
+                                   const struct hk_image *src,
+                                   const struct hk_image *dst,
+                                   const VkBlitImageInfo2 *info)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!hk_agx3_compressed_buf2img_chip_supported(dev->dev.chip) ||
+       !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
+       info->regionCount == 0 ||
+       (info->filter != VK_FILTER_NEAREST &&
+        info->filter != VK_FILTER_LINEAR) ||
+       src->vk.image_type != VK_IMAGE_TYPE_2D ||
+       dst->vk.image_type != VK_IMAGE_TYPE_2D ||
+       src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       src->plane_count != 1 || dst->plane_count != 1 ||
+       src->planes[0].sparse_map || dst->planes[0].sparse_map ||
+       (src->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       (dst->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+       !hk_agx3_gen10_blit_dst_format_supported(dst->vk.format) ||
+       vk_format_is_depth_or_stencil(src->vk.format) ||
+       vk_format_is_block_compressed(src->vk.format) ||
+       vk_format_is_int(src->vk.format) ||
+       !hk_g17p_transfer_src_layout_supported(info->srcImageLayout) ||
+       !hk_g17p_transfer_dst_layout_supported(info->dstImageLayout))
+      return false;
+
+   /* The source is sampled through its own format. Formats whose sampling
+    * needs help from the shader keep the graphics path. */
+   const enum pipe_format src_pfmt = hk_format_to_pipe_format(src->vk.format);
+   if (src_pfmt <= PIPE_FORMAT_NONE || src_pfmt >= PIPE_FORMAT_COUNT ||
+       !ail_is_valid_pixel_format(src_pfmt) ||
+       util_format_get_blockwidth(src_pfmt) != 1 ||
+       util_format_get_blockheight(src_pfmt) != 1 ||
+       hk_padded_image_format(src_pfmt) != src_pfmt ||
+       hk_scaled_texture_format(src_pfmt) != PIPE_FORMAT_NONE ||
+       hk_format_needs_opaque_black_emulation(src_pfmt))
+      return false;
+
+   const struct ail_layout *src_layout = &src->planes[0].layout;
+   const struct ail_layout *dst_layout = &dst->planes[0].layout;
+   if (dst_layout->tiling != AIL_TILING_GPU)
+      return false;
+
+   if (src_layout->tiling == AIL_TILING_LINEAR) {
+      if (src_layout->compressed || src->vk.mip_levels != 1 ||
+          src->vk.array_layers != 1)
+         return false;
+      const uint32_t stride_B = ail_get_linear_stride_B(src_layout, 0);
+      if (stride_B < 16 || (stride_B & 0xfu) != 0 ||
+          ((stride_B - 16u) >> 4) > 0xffffu)
+         return false;
+   } else if (src_layout->tiling != AIL_TILING_GPU) {
+      return false;
+   }
+
+   if (!ail_is_view_compatible(src_layout, src_pfmt) ||
+       !ail_is_view_compatible(dst_layout,
+                               hk_format_to_pipe_format(dst->vk.format)))
+      return false;
+
+   const uint64_t src_base = hk_image_base_address(src, 0);
+   const uint64_t dst_base = hk_image_base_address(dst, 0);
+   if (!src_base || !dst_base || (src_base & 0xfu) != 0 ||
+       (src_layout->compressed &&
+        ((src_base + src_layout->metadata_offset_B) & 0xfu) != 0) ||
+       (dst_base & 0x3fu) != 0 ||
+       (dst_layout->compressed &&
+        ((dst_base + dst_layout->metadata_offset_B) & 0xfu) != 0))
+      return false;
+   if (src != dst &&
+       (__atomic_load_n(&src->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+        __atomic_load_n(&dst->has_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B, dst_base,
+                                  dst_layout->size_B)))
+      return false;
+
+   const uint32_t max_gx =
+      dev->vk.physical->properties.maxComputeWorkGroupCount[0];
+   const uint32_t max_gy =
+      dev->vk.physical->properties.maxComputeWorkGroupCount[1];
+   const bool queue_has_graphics = hk_cmd_queue_has_graphics(cmd);
+   const uint64_t max_gen10_pixels = hk_fs2cs_max_pixels(dev->dev.chip);
+
+   for (uint32_t r = 0; r < info->regionCount; ++r) {
+      const VkImageBlit2 *region = &info->pRegions[r];
+      const uint32_t src_level = region->srcSubresource.mipLevel;
+      const uint32_t dst_level = region->dstSubresource.mipLevel;
+      if (region->srcSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          region->dstSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+          src_level >= src->vk.mip_levels || dst_level >= dst->vk.mip_levels)
+         return false;
+
+      struct hk_blit_region_plan plan;
+      struct hk_agx3_gen10_copy_grid grid;
+      if (!hk_blit_plan_region(region,
+                               u_minify(src_layout->width_px, src_level),
+                               u_minify(src_layout->height_px, src_level),
+                               u_minify(dst_layout->width_px, dst_level),
+                               u_minify(dst_layout->height_px, dst_level),
+                               &plan) ||
+          !hk_agx3_gen10_copy_grid_init(plan.dst_x0, plan.dst_y0, plan.width,
+                                        plan.height, max_gx, max_gy, &grid))
+         return false;
+
+      const uint32_t src_first = region->srcSubresource.baseArrayLayer;
+      const uint32_t dst_first = region->dstSubresource.baseArrayLayer;
+      const uint32_t layers =
+         vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+      if (!layers ||
+          layers != vk_image_subresource_layer_count(
+                       &dst->vk, &region->dstSubresource) ||
+          src_first > src->vk.array_layers ||
+          layers > src->vk.array_layers - src_first ||
+          dst_first > dst->vk.array_layers ||
+          layers > dst->vk.array_layers - dst_first)
+         return false;
+
+      if ((src_first > 0 || layers > 1) &&
+          (!src_layout->layer_stride_B ||
+           (src_layout->layer_stride_B & 0xfu) != 0 ||
+           (src_layout->compressed &&
+            (!src_layout->compression_layer_stride_B ||
+             (src_layout->compression_layer_stride_B & 0xfu) != 0))))
+         return false;
+      if ((dst_first > 0 || layers > 1) &&
+          (!dst_layout->layer_stride_B ||
+           (dst_layout->layer_stride_B & 0x3fu) != 0 ||
+           (dst_layout->compressed &&
+            (!dst_layout->compression_layer_stride_B ||
+             (dst_layout->compression_layer_stride_B & 0xfu) != 0))))
+         return false;
+
+      const uint64_t slice_px = (uint64_t)plan.width * plan.height;
+      const uint64_t pass_px =
+         slice_px > UINT64_MAX / layers ? UINT64_MAX : slice_px * layers;
+      if (hk_gen10_compressed_transfer_use_tile_pass(pass_px, max_gen10_pixels,
+                                                     queue_has_graphics))
+         return false;
+
+      /* No region of an in-place blit may read what another one writes. */
+      if (src == dst) {
+         for (uint32_t s = 0; s < info->regionCount; ++s) {
+            const VkImageBlit2 *sr = &info->pRegions[s];
+            const uint32_t sr_first = sr->srcSubresource.baseArrayLayer;
+            const uint32_t sr_layers = vk_image_subresource_layer_count(
+               &src->vk, &sr->srcSubresource);
+            if (sr->srcSubresource.mipLevel == dst_level &&
+                sr_first < dst_first + layers &&
+                dst_first < sr_first + sr_layers)
+               return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+static void
+hk_agx3_gen10_blit_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
+                         struct hk_image *dst, const VkBlitImageInfo2 *info)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   const struct vk_physical_device *pdev = dev->vk.physical;
+   VkCommandBuffer handle = vk_command_buffer_to_handle(&cmd->vk);
+   const struct ail_layout *src_layout = &src->planes[0].layout;
+   const struct ail_layout *dst_layout = &dst->planes[0].layout;
+   const uint64_t src_base = hk_image_base_address(src, 0);
+   const uint64_t dst_base = hk_image_base_address(dst, 0);
+
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result =
+      hk_agx3_gen10_blit_image_pipeline(dev, info->filter, &layout, &pipeline);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+   disp->CmdBindPipeline(handle, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+
+   struct hk_agx3_gen10_copy_rect batch_rects[64];
+   uint32_t batch_count = 0;
+
+   for (uint32_t r = 0; r < info->regionCount; ++r) {
+      const VkImageBlit2 *region = &info->pRegions[r];
+      const uint32_t src_level = region->srcSubresource.mipLevel;
+      const uint32_t dst_level = region->dstSubresource.mipLevel;
+      const uint32_t layers =
+         vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+
+      struct hk_blit_region_plan plan;
+      ASSERTED const bool planned =
+         hk_blit_plan_region(region, u_minify(src_layout->width_px, src_level),
+                             u_minify(src_layout->height_px, src_level),
+                             u_minify(dst_layout->width_px, dst_level),
+                             u_minify(dst_layout->height_px, dst_level), &plan);
+      struct hk_agx3_gen10_copy_grid grid;
+      ASSERTED const bool gridded = hk_agx3_gen10_copy_grid_init(
+         plan.dst_x0, plan.dst_y0, plan.width, plan.height,
+         pdev->properties.maxComputeWorkGroupCount[0],
+         pdev->properties.maxComputeWorkGroupCount[1], &grid);
+      assert(planned && gridded);
+
+      for (uint32_t l = 0; l < layers; ++l) {
+         const uint32_t src_layer = region->srcSubresource.baseArrayLayer + l;
+         const uint32_t dst_layer = region->dstSubresource.baseArrayLayer + l;
+
+         /* Regions that share a 16x16 block of one subresource would merge
+          * into the same compressed block at the same time. */
+         const struct hk_agx3_gen10_copy_rect rect = {
+            .level = dst_level,
+            .layer = dst_layer,
+            .tile_x0 = grid.tile_x0,
+            .tile_y0 = grid.tile_y0,
+            .groups_x = grid.groups_x,
+            .groups_y = grid.groups_y,
+         };
+         if (hk_agx3_gen10_copy_needs_barrier(
+                batch_rects, batch_count, ARRAY_SIZE(batch_rects), &rect)) {
+            const VkMemoryBarrier2 barrier = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            };
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1,
+               .pMemoryBarriers = &barrier,
+            };
+            disp->CmdPipelineBarrier2(handle, &dep);
+            batch_count = 0;
+         }
+         batch_rects[batch_count++] = rect;
+
+         VkImageView src_view, dst_view;
+         const VkImageViewUsageCreateInfo src_view_usage = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+         };
+         const VkImageViewCreateInfo src_view_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .pNext = &src_view_usage,
+            .image = hk_image_to_handle(src),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = src->vk.format,
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .baseMipLevel = src_level,
+               .levelCount = 1,
+               .baseArrayLayer = src_layer,
+               .layerCount = 1,
+            },
+         };
+         const VkImageViewUsageCreateInfo dst_view_usage = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+         };
+         const VkImageViewCreateInfo dst_view_info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .pNext = &dst_view_usage,
+            .image = hk_image_to_handle(dst),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = dst->vk.format,
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .baseMipLevel = dst_level,
+               .levelCount = 1,
+               .baseArrayLayer = dst_layer,
+               .layerCount = 1,
+            },
+         };
+         result = vk_meta_create_image_view(&cmd->vk, &dev->meta,
+                                            &src_view_info, &src_view);
+         if (likely(result == VK_SUCCESS))
+            result = vk_meta_create_image_view(&cmd->vk, &dev->meta,
+                                               &dst_view_info, &dst_view);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+
+         const VkDescriptorImageInfo src_info = {
+            .imageLayout = info->srcImageLayout,
+            .imageView = src_view,
+         };
+         const VkDescriptorImageInfo dst_info = {
+            .imageLayout = info->dstImageLayout,
+            .imageView = dst_view,
+         };
+         const VkWriteDescriptorSet writes[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstBinding = 0,
+               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+               .descriptorCount = 1,
+               .pImageInfo = &src_info,
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstBinding = 1,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+               .descriptorCount = 1,
+               .pImageInfo = &dst_info,
+            },
+         };
+         disp->CmdPushDescriptorSetKHR(handle, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                       layout, 0, ARRAY_SIZE(writes), writes);
+
+         const struct hk_agx3_gen10_blit_image_push push = {
+            .x_off = plan.x_off,
+            .y_off = plan.y_off,
+            .x_scale = plan.x_scale,
+            .y_scale = plan.y_scale,
+            .tile_x0 = grid.tile_x0,
+            .tile_y0 = grid.tile_y0,
+            .dst_x0 = plan.dst_x0,
+            .dst_y0 = plan.dst_y0,
+            .width = plan.width,
+            .height = plan.height,
+         };
+         disp->CmdPushConstants(handle, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                sizeof(push), &push);
+
+         hk_meta_reserve_compute_attachment_pair(cmd, src_base,
+                                                 src_layout->size_B, dst_base,
+                                                 dst_layout->size_B);
+         disp->CmdDispatch(handle, grid.groups_x, grid.groups_y, 1);
+         hk_meta_record_compute_attachment_pair(cmd, src_base,
+                                                src_layout->size_B, dst_base,
+                                                dst_layout->size_B);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return;
+      }
+   }
+}
+
 static void
 hk_xfer_blitimage2(VkCommandBuffer commandBuffer,
                  const VkBlitImageInfo2 *pBlitImageInfo)
@@ -7954,6 +8505,15 @@ hk_xfer_blitimage2(VkCommandBuffer commandBuffer,
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_agx3_gen10_mip_blit(cmd, src_image, dst_image, pBlitImageInfo);
+      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      return;
+   }
+
+   if (hk_agx3_gen10_blit_image_supported(cmd, src_image, dst_image,
+                                          pBlitImageInfo)) {
+      struct hk_meta_save save;
+      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      hk_agx3_gen10_blit_image(cmd, src_image, dst_image, pBlitImageInfo);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
    }
