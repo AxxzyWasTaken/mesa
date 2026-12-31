@@ -211,38 +211,40 @@ bool hk_vs_buffer_coverage_rect(const float pos[6][4],
 bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                            enum hk_vs_cover_winding *winding);
 
+struct hk_shader_vs_info {
+   uint32_t attribs_read;
+   BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
+   bool use_prolog;
+   /* G17P/M5: the shader places the vertices of a direct draw on a
+    * triangle or convex quad covering the whole clip-space square in
+    * front of the viewer (hk_vs_analyze_coverage()). */
+   bool covers_clip_square;
+   /* Per-pipeline vertex input robustness (enum agx_robustness_level).
+    * Valid only when has_vertex_robustness is true; shader objects leave
+    * it false so draw-time prolog/index robustness derives from enabled
+    * device features. */
+   uint8_t vertex_robustness;
+   bool has_vertex_robustness;
+   /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+    * gl_InstanceID separately: any instance read enters solely through
+    * gl_InstanceIndex (base_instance + instance_id). Consecutive
+    * indirect draws with identical vertex/index parameters and
+    * contiguous firstInstance can then coalesce into one instanced draw
+    * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+   bool instance_index_only;
+   /* Detailed clip-space coverage shapes, independence flags and
+    * per-shape clip-space winding (struct hk_vs_cover_info). */
+   uint8_t covers_clip_mask;
+   uint8_t covers_clip_winding;
+   uint8_t covers_clip_z_mask;
+   float covers_clip_z;
+   struct hk_vs_position position;
+   struct hk_vs_position_note note;
+};
+
 struct hk_shader_info {
    union {
-      struct {
-         uint32_t attribs_read;
-         BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
-         bool use_prolog;
-         /* G17P/M5: the shader places the vertices of a direct draw on a
-          * triangle or convex quad covering the whole clip-space square in
-          * front of the viewer (hk_vs_analyze_coverage()). */
-         bool covers_clip_square;
-         /* Per-pipeline vertex input robustness (enum agx_robustness_level).
-          * Valid only when has_vertex_robustness is true; shader objects leave
-          * it false so draw-time prolog/index robustness derives from enabled
-          * device features. */
-         uint8_t vertex_robustness;
-         bool has_vertex_robustness;
-         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
-          * gl_InstanceID separately: any instance read enters solely through
-          * gl_InstanceIndex (base_instance + instance_id). Consecutive
-          * indirect draws with identical vertex/index parameters and
-          * contiguous firstInstance can then coalesce into one instanced draw
-          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
-         bool instance_index_only;
-         /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). */
-         uint8_t covers_clip_mask;
-         uint8_t covers_clip_winding;
-         uint8_t covers_clip_z_mask;
-         float covers_clip_z;
-         struct hk_vs_position position;
-         struct hk_vs_position_note note;
-      } vs;
+      struct hk_shader_vs_info vs;
 
       struct {
          struct agx_interp_info interp;

@@ -1454,6 +1454,49 @@ test_twin_prebuild(enum agx_chip chip)
    destroy_shader(dev, gfx_vs);
    destroy_shader(dev, gfx_fs);
 
+   /* Border twin prebuild is gated on border_emulation != 0 so shaders that
+    * already emulate LOD bias do not queue prebuilds while border_emulation
+    * is 0, and do prebuild their border twin once a custom-border sampler
+    * transitions border_emulation 0 -> 1. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *border_no_emu = compile_txl_compute(dev, layouts);
+   CHECK(border_no_emu->lod_bias_emulating && border_no_emu->border_source &&
+         !border_no_emu->twin_prebuild);
+   destroy_shader(dev, border_no_emu);
+
+   VkSampler border_sampler = VK_NULL_HANDLE;
+   const VkSamplerCustomBorderColorCreateInfoEXT custom_border_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .customBorderColor = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } },
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+   };
+   const VkSamplerCreateInfo border_sampler_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = &custom_border_info,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &border_sampler_info, NULL,
+                          &border_sampler) == VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->border_emulation) != 0);
+
+   struct hk_api_shader *border_emu = compile_txl_compute(dev, layouts);
+   CHECK(border_emu->lod_bias_emulating && border_emu->border_source &&
+         border_emu->twin_prebuild);
+   drain_prebuilds(dev);
+   CHECK(!border_emu->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *border_twin = hk_border_twin(dev, border_emu);
+   CHECK(border_twin && border_twin != border_emu &&
+         border_twin->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, border_emu);
+   hk_DestroySampler(hk_device_to_handle(dev), border_sampler, NULL);
+   p_atomic_set(&pdev->border_emulation, 0);
+
    /* Device teardown drops builds that did not start. Shaders in all states
     * may be destroyed after it. */
    gate_set(true);

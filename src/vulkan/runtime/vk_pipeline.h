@@ -35,6 +35,7 @@ struct nir_shader_compiler_options;
 struct spirv_to_nir_options;
 struct vk_command_buffer;
 struct vk_device;
+struct vk_graphics_pipeline_state;
 
 #ifdef __cplusplus
 extern "C" {
@@ -226,6 +227,9 @@ vk_pipeline_get_shader(struct vk_pipeline *pipeline,
 
    return pipeline->ops->get_shader(pipeline, stage);
 }
+
+const struct vk_graphics_pipeline_state *
+vk_graphics_pipeline_library_get_state(const struct vk_pipeline *pipeline);
 
 void
 vk_cmd_unbind_pipelines_for_stages(struct vk_command_buffer *cmd_buffer,

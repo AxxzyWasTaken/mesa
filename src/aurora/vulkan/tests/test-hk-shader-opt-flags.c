@@ -405,6 +405,50 @@ build_fullscreen_tri_vs(bool sample_2d, uint32_t salt)
    return b.shader;
 }
 
+/* Large vertex shader (> 256 instructions) reading a vertex attribute and
+ * optionally sampling a 2D image to exercise VS Tier-0 fast compile,
+ * background Tier-1 re-optimization, and warm binary upgrade. */
+static nir_shader *
+build_big_vs(bool sample_2d, uint32_t salt)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "big vs %u", salt);
+   b.shader->info.internal = false;
+
+   nir_variable *attr = nir_variable_create(b.shader, nir_var_shader_in,
+                                            glsl_vec4_type(), "in_pos");
+   attr->data.location = VERT_ATTRIB_GENERIC0;
+   nir_def *p = nir_load_var(&b, attr);
+   nir_def *iid = nir_u2f32(&b, nir_load_instance_id(&b));
+   nir_def *acc = nir_fadd(&b, nir_channel(&b, p, 0),
+                           nir_fmul_imm(&b, iid, 0.001f));
+
+   for (unsigned k = 0; k < 320; ++k) {
+      acc = nir_ffma(&b, acc, nir_imm_float(&b, 1.0001f),
+                     nir_imm_float(&b, (float)(k + salt) * 0.0001f + 0.001f));
+      acc = nir_fsin(&b, acc);
+   }
+
+   nir_def *pos = nir_vec4(&b, acc, nir_channel(&b, p, 1),
+                           nir_channel(&b, p, 2), nir_channel(&b, p, 3));
+   nir_variable *pos_var = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "gl_Position");
+   pos_var->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos_var, pos, 0xf);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out0");
+   out->data.location = VARYING_SLOT_VAR0;
+   nir_def *val = pos;
+   if (sample_2d)
+      val = emit_sample_2d_lod(&b, 0, nir_channels(&b, pos, 0x3),
+                               nir_imm_float(&b, 0.0f));
+   nir_store_var(&b, out, val, 0xf);
+
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 /* Affine UBO-driven quad VS (populates pos->program.loads[0]) that also
  * samples a 2D image so hk_border_twin() runs with info.set_layouts == NULL. */
 static nir_shader *
@@ -1243,6 +1287,71 @@ check_chip(enum agx_chip chip)
       p_atomic_set(&f.pdev->lod_bias_emulation, 0);
       hk_api_shader_destroy(&f.dev->vk, &fs_rt->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &fs->vk, &f.dev->vk.alloc);
+      free(tex_layout);
+   }
+
+   /* 9. Large vertex shaders use Tier-0 fast compile + background Tier-1
+    *    re-optimization, preserving info.vs, reads_external_images_only, and
+    *    supporting Tier-0 binary deserialization upgrade via disk cache. */
+   {
+      const VkDescriptorType tex_types[] = {
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      };
+      struct hk_descriptor_set_layout *tex_layout =
+         make_layout(&f, 1, tex_types);
+
+      /* Pause worker queue while snapshotting the Tier-0 binary so we exercise
+       * deserialization of a Tier-0 VS carrying has_tier1_cache_key. */
+      struct hk_api_shader *vs = compile_stage_via_ops(
+         &f, MESA_SHADER_VERTEX, build_big_vs(true, 51),
+         VK_SHADER_STAGE_FRAGMENT_BIT, NULL, tex_layout);
+      CHECK(vs->is_tier0);
+      CHECK(vs->has_tier1_cache_key);
+      CHECK(vs->variant_flags_valid);
+      CHECK(vs->variants[0].info.vs.attribs_read == BITFIELD_BIT(0));
+      CHECK(vs->variants[0].info.reads_external_images_only);
+
+      struct blob tier0_blob;
+      blob_init(&tier0_blob);
+      CHECK(vs->vk.ops->serialize(&f.dev->vk, &vs->vk, &tier0_blob));
+      CHECK(!tier0_blob.out_of_memory);
+
+      util_queue_finish(&f.dev->reopt.queue);
+      disk_cache_wait_for_idle(f.pdev->vk.disk_cache);
+
+      struct hk_api_shader *t1 =
+         __atomic_load_n(&vs->tier1_twin, __ATOMIC_ACQUIRE);
+      CHECK(t1 != NULL && t1->tier0_origin == vs);
+      CHECK(t1->variant_flags_valid);
+      CHECK(t1->variants[0].info.vs.attribs_read ==
+            vs->variants[0].info.vs.attribs_read);
+      CHECK(t1->variants[0].info.vs.use_prolog ==
+            vs->variants[0].info.vs.use_prolog);
+      CHECK(t1->variants[0].info.vs.instance_index_only ==
+            vs->variants[0].info.vs.instance_index_only);
+      CHECK(t1->variants[0].info.reads_external_images_only ==
+            vs->variants[0].info.reads_external_images_only);
+
+      /* Deserializing the Tier-0 binary upgrades synchronously from disk cache
+       * and preserves VS metadata without tripping the FS union check. */
+      struct blob_reader reader;
+      blob_reader_init(&reader, tier0_blob.data, tier0_blob.size);
+      struct vk_shader *vk_deser = NULL;
+      CHECK(hk_device_shader_ops.deserialize(
+               &f.dev->vk, &reader, hk_shader_binary_version(f.pdev->dev.chip),
+               &f.dev->vk.alloc, &vk_deser) == VK_SUCCESS &&
+            vk_deser != NULL);
+      blob_finish(&tier0_blob);
+
+      struct hk_api_shader *vs_rt =
+         container_of(vk_deser, struct hk_api_shader, vk);
+      CHECK(!vs_rt->is_tier0);
+      CHECK(vs_rt->variant_flags_valid);
+      CHECK(vs_rt->variants[0].info.vs.attribs_read == BITFIELD_BIT(0));
+      CHECK(vs_rt->variants[0].info.reads_external_images_only);
+
+      hk_api_shader_destroy(&f.dev->vk, &vs_rt->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
       free(tex_layout);
    }
 
