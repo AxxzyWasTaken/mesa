@@ -6823,3 +6823,119 @@ TEST(M5CopySchedule, MatmadLoopCapsLoadWindowToOperandPair)
       ralloc_free(s.mem);
    }
 }
+
+/* On G18G compute, wide multi-column blocks sitting in the lowest 384-thread
+ * occupancy tier (> 232 halves) invoke column-batched wide device-load slicing
+ * to drop to <= 232 halves, while blocks already in <= 232 halves keep their
+ * multi-column schedule untouched. */
+TEST(M5CopySchedule, G18gCompute384ThreadTierWideDevLoadRescue)
+{
+   struct Case {
+      unsigned live_pad;
+      bool emit_agx3d;
+      bool expect_sliced;
+      bool expect_le_232;
+   };
+   const Case cases[] = {
+      {60u, true, false, true},
+      {86u, false, false, false},
+      {86u, true, true, true},
+   };
+   for (const Case &tc : cases) {
+      SCOPED_TRACE(testing::Message()
+                   << "live_pad=" << tc.live_pad
+                   << " emit_agx3d=" << tc.emit_agx3d);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.emit_agx3d = tc.emit_agx3d;
+      s.key.has_scratch = true;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      agx_block *entry = s.body;
+      agx_block *body = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      /* Carry `live_pad` 32-bit values live across the loop body (2 halves each)
+       * to place the unsliced multi-column block either <= 232 or in
+       * (232, 248]. */
+      std::vector<agx_index> live_vals;
+      live_vals.reserve(tc.live_pad);
+      for (unsigned i = 0; i < tc.live_pad; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i + 1), 0);
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x1, 2, false);
+         live_vals.push_back(v);
+      }
+
+      /* 2 shared vec4 weight loads (A-tile) x 8 independent output columns each
+       * with 2 vec4 (8-half) wide device_loads (B-tile). Interleaving columns
+       * per K-subtile opens all 8 columns simultaneously (> 232 halves when
+       * live_pad == 86), while G18G DEV_LOAD_BATCH rescue finishes columns in
+       * order to drop back to <= 232 halves. */
+      b->cursor = agx_after_block(body);
+      agx_index shared_w[2][4];
+      for (unsigned g = 0; g < 2; ++g) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(200 + g * 4), 0);
+         agx_index w = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, w, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+         agx_instr *sp = agx_split(b, 4, w);
+         for (unsigned k = 0; k < 4; ++k)
+            shared_w[g][k] = sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+      }
+
+      agx_index col_vals[8][2][4];
+      for (unsigned c = 0; c < 8; ++c) {
+         for (unsigned g = 0; g < 2; ++g) {
+            agx_index off = agx_iadd(b, idx, agx_immediate(c * 16 + g * 4), 0);
+            agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+            agx_instr *sp = agx_split(b, 4, v);
+            for (unsigned k = 0; k < 4; ++k)
+               col_vals[c][g][k] = sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+         }
+      }
+
+      agx_index col_accs[8];
+      for (unsigned c = 0; c < 8; ++c)
+         col_accs[c] = live_vals[c];
+      for (unsigned g = 0; g < 2; ++g) {
+         for (unsigned k = 0; k < 4; ++k) {
+            for (unsigned c = 0; c < 8; ++c) {
+               col_accs[c] = agx_ffma(b, col_vals[c][g][k], shared_w[g][k],
+                                      col_accs[c]);
+            }
+         }
+      }
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = col_accs[0];
+      for (unsigned c = 1; c < 8; ++c)
+         out = agx_fadd(b, out, col_accs[c]);
+      for (unsigned i = 0; i < live_vals.size(); ++i)
+         out = agx_fadd(b, out, live_vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "g18g 384-thr rescue pre-pressure");
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "g18g 384-thr rescue post-pressure");
+
+      agx_compute_liveness(ctx);
+      const unsigned peak = agx_calc_register_demand(ctx, false);
+      EXPECT_EQ(body->dev_load_sliced, tc.expect_sliced) << "peak=" << peak;
+      if (tc.expect_le_232)
+         EXPECT_LE(peak, 232u);
+      else
+         EXPECT_GT(peak, 232u);
+      ralloc_free(s.mem);
+   }
+}
