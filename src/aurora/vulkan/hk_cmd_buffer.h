@@ -28,6 +28,7 @@
 #include "shader_enums.h"
 
 #include "aurora/compiler/agx3_ioto_uniform_program.h"
+#include "aurora/compiler/agx3_transcode.h"
 #include "aurora/compiler/agx_mesh_abi.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "aurora/genxml/agx3_cmdstream.h"
@@ -6817,7 +6818,17 @@ struct hk_agx3_direct_dispatch_fast {
    uint8_t ioto_reloc_count;
    uint8_t root0_reloc_count;
    uint8_t set_reloc_count;
+   uint8_t g18_push_site_count;
+   uint8_t g18_range_count;
+   uint8_t g18_slot;
+   bool g18_template_pending;
+   uint32_t g18_push_hi;
+   uint32_t g18_usc_checked_cap;
+   uint64_t g18_usc_checked_base;
+   uint64_t g18_cache_instance_id;
+   uint64_t g18_entry_gen;
    bool valid;
+   bool is_g18;
    bool no_group_count;
    bool has_twin_sources;
    bool wg_coalesce_eligible;
@@ -6839,6 +6850,22 @@ struct hk_agx3_direct_dispatch_fast {
    struct hk_agx3_push_ioto_reloc root0_relocs[8];
    struct hk_agx3_push_ioto_reloc ioto_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_set_ioto_reloc set_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct {
+      struct agx3d_ioto_range_patch patch;
+      uint64_t root_range_mask;
+      uint64_t push_range_mask;
+      uint64_t set_range_mask;
+      uint64_t addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint32_t hi[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint32_t set_offsets[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t size_halfs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t push_rel_B[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint8_t set_ids[AGX3D_IOTO_PATCH_MAX_RANGES];
+      struct {
+         uint32_t delta_B;
+         uint16_t lo_off;
+      } push_sites[AGX3D_IOTO_PATCH_MAX_SITES];
+   } g18;
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 
