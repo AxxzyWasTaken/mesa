@@ -172,6 +172,8 @@ mock_bo_mmap_fail(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 static uint32_t bind_log_flags[8];
 static uint64_t bind_log_addrs[8];
 static unsigned bind_log_count;
+/* agx_bo_bind() fails at this address. 0: at none. */
+static uint64_t bind_fail_addr;
 
 int
 __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
@@ -183,7 +185,7 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
       bind_log_addrs[bind_log_count] = address;
       bind_log_count++;
    }
-   return bind_fails ? -1 : 0;
+   return bind_fails || (bind_fail_addr && address == bind_fail_addr) ? -1 : 0;
 }
 
 void
@@ -969,6 +971,132 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    fake_total = 32 * gib;
    set_fake_available(64 * gib);
    limited = true;
+}
+
+static bool
+bind_logged(uint64_t address)
+{
+   for (unsigned i = 0; i < bind_log_count; ++i) {
+      if (bind_log_addrs[i] == address)
+         return true;
+   }
+   return false;
+}
+
+/* VK_KHR_maintenance6: vkBindBufferMemory2() attempts every bind, also after
+ * one has failed, and reports each one in its VkBindMemoryStatus. The second
+ * of three binds fails here. */
+static void
+test_bind_buffer_memory2_status(struct hk_device *dev)
+{
+   const uint64_t saved_ro_offset = dev->dev.sparse_ro_offset;
+   const uint64_t ro_offset = UINT64_C(0x8000000000);
+   dev->dev.sparse_ro_offset = ro_offset;
+
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   passing = 32;
+   assert(alloc(dev, MIB, &memory) == VK_SUCCESS);
+
+   struct agx_va vas[3];
+   struct hk_buffer buffers[3] = {0};
+   VkResult results[3];
+   VkBindMemoryStatusKHR statuses[3];
+   VkBindBufferMemoryInfo binds[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      vas[i] = (struct agx_va){
+         .addr = UINT64_C(0x1000000000) + i * 2 * AIL_PAGESIZE,
+         .size_B = 2 * AIL_PAGESIZE,
+      };
+      vk_object_base_init(&dev->vk, &buffers[i].vk.base, VK_OBJECT_TYPE_BUFFER);
+      buffers[i].vk.size = AIL_PAGESIZE;
+      statuses[i] = (VkBindMemoryStatusKHR){
+         .sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR,
+         .pResult = &results[i],
+      };
+      binds[i] = (VkBindBufferMemoryInfo){
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .pNext = &statuses[i],
+         .buffer = hk_buffer_to_handle(&buffers[i]),
+         .memory = memory,
+         .memoryOffset = i * AIL_PAGESIZE,
+      };
+   }
+
+   /* Capture/replay buffers have an address of their own. First the
+    * read-write mapping fails, then the read-only one. */
+   for (unsigned i = 0; i < 3; ++i) {
+      buffers[i].va = &vas[i];
+      buffers[i].vk.device_address = vas[i].addr;
+   }
+   const uint64_t fail_addrs[] = {vas[1].addr, vas[1].addr + ro_offset};
+   for (unsigned c = 0; c < ARRAY_SIZE(fail_addrs); ++c) {
+      for (unsigned i = 0; i < 3; ++i)
+         results[i] = VK_RESULT_MAX_ENUM;
+      bind_log_count = 0;
+      bind_fail_addr = fail_addrs[c];
+      const VkResult result =
+         hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds);
+      bind_fail_addr = 0;
+
+      assert(result == VK_ERROR_UNKNOWN);
+      assert(results[0] == VK_SUCCESS);
+      assert(results[1] == VK_ERROR_UNKNOWN);
+      assert(results[2] == VK_SUCCESS);
+      assert(bind_logged(vas[2].addr));
+      assert(bind_logged(vas[2].addr + ro_offset));
+   }
+
+   /* Without a status, a failed bind does not stop the later ones either. */
+   binds[1].pNext = NULL;
+   results[2] = VK_RESULT_MAX_ENUM;
+   bind_log_count = 0;
+   bind_fail_addr = vas[1].addr;
+   assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds) ==
+          VK_ERROR_UNKNOWN);
+   bind_fail_addr = 0;
+   assert(results[2] == VK_SUCCESS);
+   assert(bind_logged(vas[2].addr + ro_offset));
+   binds[1].pNext = &statuses[1];
+
+   /* An acceleration structure that is not 16 KiB-aligned needs a traversal
+    * base, and there is no memory for one. */
+   for (unsigned i = 0; i < 3; ++i) {
+      buffers[i].va = NULL;
+      buffers[i].vk.device_address = 0;
+      results[i] = VK_RESULT_MAX_ENUM;
+   }
+   buffers[1].vk.usage = VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+   struct vk_acceleration_structure as = {
+      .buffer = &buffers[1].vk,
+      .offset = 256,
+      .size = 256,
+   };
+   const struct hk_gen1_as_slot slot = {.as = &as, .window = UINT32_MAX};
+   simple_mtx_init(&dev->gen1_as_lock, mtx_plain);
+   util_dynarray_init(&dev->gen1_ases, NULL);
+   util_dynarray_append(&dev->gen1_ases, slot);
+   dev->g17p_native_as = true;
+   bo_fails = true;
+   const VkResult result =
+      hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds);
+   bo_fails = false;
+   dev->g17p_native_as = false;
+   util_dynarray_fini(&dev->gen1_ases);
+   simple_mtx_destroy(&dev->gen1_as_lock);
+
+   assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(results[0] == VK_SUCCESS);
+   assert(results[1] == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(results[2] == VK_SUCCESS);
+   assert(buffers[2].vk.device_address ==
+          hk_device_memory_addr(hk_device_memory_from_handle(memory)) +
+             2 * AIL_PAGESIZE);
+
+   for (unsigned i = 0; i < 3; ++i)
+      vk_object_base_finish(&buffers[i].vk.base);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.sparse_ro_offset = saved_ro_offset;
 }
 
 int
@@ -2167,6 +2295,7 @@ main(void)
       pdev->mem_type_count = saved_count;
    }
 
+   test_bind_buffer_memory2_status(dev);
    test_budget_admission(dev);
    test_cgroup_memory_budget(dev);
    test_swap_zram_budget_admission(dev);
