@@ -7268,7 +7268,17 @@ struct hk_cmd_buffer {
     * compute-only recordings skip clearing their 8.5 KiB on reset. */
    bool g17p_gfx_caches_used;
 
+#define HK_G17P_CS_CACHE_SLOTS 4u
    struct hk_g17p_compute_launch_cache g17p_cs_cache;
+   /* Lazily heap-allocated (HK_G17P_CS_CACHE_SLOTS - 1) extra slots, allocated
+    * on the first multi-shader compute demotion and retained warm across normal
+    * resets (freed on destroy / RELEASE_RESOURCES reset), so graphics-only and
+    * single-shader command buffers pay zero extra footprint or zeroing. */
+   struct hk_g17p_compute_launch_cache *g17p_cs_cache_extra;
+   /* Permutation of [0..HK_G17P_CS_CACHE_SLOTS-1] in MRU..LRU order so
+    * promoting/demoting never copies 1.5 KiB compute launch cache entries. */
+   uint8_t g17p_cs_order[HK_G17P_CS_CACHE_SLOTS];
+   bool g17p_cs_order_init;
    struct hk_g17p_cs_tex_cache g17p_cs_tex_cache;
    struct hk_agx3_direct_dispatch_fast g17p_cs_fast;
    bool g17p_cs_cache_used;
@@ -7983,7 +7993,7 @@ struct hk_cmd_buffer {
    struct util_dynarray pool_large_bos;
    /* Direct-mapped temporal cache avoids rescanning large_bos for the linked
     * vertex/fragment shader, setup and rodata BOs repeated by every draw. */
-   struct agx_bo *recent_retained_bos[16];
+   struct agx_bo *recent_retained_bos[32];
    /* Open-addressed pointer set of the BOs hk_cmd_buffer_retain_bo() has
     * appended to large_bos (capacity a power of two, or zero). A recording
     * retains one BO per distinct shader/setup/program it publishes, so a
@@ -8117,6 +8127,58 @@ struct hk_cmd_buffer {
    struct util_dynarray video_ops;
    struct hk_video_cmd_state video;
 };
+
+static inline void
+hk_g17p_cs_cache_ensure_order(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(!cmd->g17p_cs_order_init)) {
+      for (unsigned i = 0; i < HK_G17P_CS_CACHE_SLOTS; ++i)
+         cmd->g17p_cs_order[i] = (uint8_t)i;
+      cmd->g17p_cs_order_init = true;
+   }
+}
+
+static inline struct hk_g17p_compute_launch_cache *
+hk_g17p_cs_cache_slot(struct hk_cmd_buffer *cmd, uint8_t slot)
+{
+   if (slot == 0)
+      return &cmd->g17p_cs_cache;
+   assert(cmd->g17p_cs_cache_extra != NULL);
+   assert(slot < HK_G17P_CS_CACHE_SLOTS);
+   return &cmd->g17p_cs_cache_extra[slot - 1u];
+}
+
+static inline struct hk_g17p_compute_launch_cache *
+hk_g17p_cs_cache_mru(struct hk_cmd_buffer *cmd)
+{
+   const uint8_t slot = cmd->g17p_cs_order_init ? cmd->g17p_cs_order[0] : 0u;
+   return hk_g17p_cs_cache_slot(cmd, slot);
+}
+
+static inline void
+hk_g17p_cs_cache_invalidate_all(struct hk_cmd_buffer *cmd)
+{
+   cmd->g17p_cs_cache.valid = false;
+   if (cmd->g17p_cs_cache_extra) {
+      for (unsigned i = 0; i < HK_G17P_CS_CACHE_SLOTS - 1u; ++i)
+         cmd->g17p_cs_cache_extra[i].valid = false;
+   }
+   for (unsigned i = 0; i < HK_G17P_CS_CACHE_SLOTS; ++i)
+      cmd->g17p_cs_order[i] = (uint8_t)i;
+   cmd->g17p_cs_order_init = true;
+   cmd->g17p_cs_fast.valid = false;
+}
+
+static inline void
+hk_g17p_cs_cache_free(struct hk_cmd_buffer *cmd)
+{
+   free(cmd->g17p_cs_cache_extra);
+   cmd->g17p_cs_cache_extra = NULL;
+   cmd->g17p_cs_cache.valid = false;
+   for (unsigned i = 0; i < HK_G17P_CS_CACHE_SLOTS; ++i)
+      cmd->g17p_cs_order[i] = (uint8_t)i;
+   cmd->g17p_cs_order_init = false;
+}
 
 static inline void
 hk_compute_pair_arena_reclaim_last(struct hk_cmd_buffer *cmd,
