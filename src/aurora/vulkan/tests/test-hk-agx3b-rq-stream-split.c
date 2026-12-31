@@ -293,15 +293,109 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    assert(c->stats.cmds == 1 && c->gen1_native_rq && !c->gen1_native_rq_compact);
    fixture_fini(f);
 
-   /* 7. [non-RQ, candidate, compact]: first two merge as candidate, third stays separate. */
+   /* 7. [non-RQ, candidate, compact]: candidate (304 B/thread SCS) stays
+    * isolated from non-RQ as well as compact. */
    fixture_init(f);
    a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, false, false);
-   alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, true, false);
+   b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, true, false);
    c = alloc_cdm_cs(&f->cmd, buf_c, sizeof(buf_c), 64, 1, true, true);
    hk_cmd_buffer_merge_control_streams(&f->cmd);
-   assert(list_length(&f->cmd.control_streams) == 2);
-   assert(a->stats.cmds == 2 && a->gen1_native_rq && !a->gen1_native_rq_compact);
+   assert(list_length(&f->cmd.control_streams) == 3);
+   assert(a->stats.cmds == 1 && !a->gen1_native_rq);
+   assert(b->stats.cmds == 1 && b->gen1_native_rq && !b->gen1_native_rq_compact);
    assert(c->stats.cmds == 1 && c->gen1_native_rq && c->gen1_native_rq_compact);
+   fixture_fini(f);
+
+   /* 8. [candidate, non-RQ] stay separate so non-RQ compute does not inherit
+    * the 304 B/thread candidate SCS reservation. */
+   fixture_init(f);
+   a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, false);
+   b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, false, false);
+   hk_cmd_buffer_merge_control_streams(&f->cmd);
+   assert(list_length(&f->cmd.control_streams) == 2);
+   assert(a->stats.cmds == 1 && a->gen1_native_rq && !a->gen1_native_rq_compact);
+   assert(b->stats.cmds == 1 && !b->gen1_native_rq);
+   fixture_fini(f);
+}
+
+static void
+test_agx3b_rq_candidate_non_rq_serialized_split(void)
+{
+   struct fixture *f = &g_fixture;
+
+   /* 1. Serialized non-RQ -> candidate RQ splits with a sync cut so prior
+    * non-RQ dispatches do not inherit 304 B/thread SCS. */
+   fixture_init(f);
+   struct hk_cs *cs1 = hk_cmd_buffer_get_cs(&f->cmd, true);
+   assert(cs1 != NULL);
+   cs1->stats.cmds = 2;
+   cs1->stats.calls = 2;
+   cs1->current = (uint8_t *)cs1->start + 64;
+   cs1->app_dispatch_end = NULL; /* barrier/flush after non-RQ */
+
+   struct hk_cs *cs2 = hk_cmd_buffer_agx3b_rq_profile_cs(
+      &f->cmd, &f->cmd.current_cs.cs, cs1, true, false);
+   assert(cs2 != NULL && cs2 != cs1);
+   assert(list_length(&f->cmd.control_streams) == 2);
+   assert(cs2->sync.dep[hk_sync_sq(cs1)].cut == cs1);
+
+   /* Unbarriered candidate -> non-RQ (app_dispatch_end == current) stays in
+    * cs2 to preserve hardware overlap. */
+   cs2->gen1_native_rq = true;
+   cs2->gen1_native_rq_compact = false;
+   cs2->stats.cmds = 1;
+   cs2->stats.calls = 1;
+   cs2->current = (uint8_t *)cs2->start + 64;
+   cs2->app_dispatch_end = cs2->current;
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
+                                            false, false) == cs2);
+   assert(list_length(&f->cmd.control_streams) == 2);
+
+   /* Pending indirect candidate -> non-RQ also stays in cs2 for overlap. */
+   cs2->app_dispatch_end = NULL;
+   uint32_t dummy_indirect = 1;
+   util_dynarray_append(&cs2->pending_indirect, dummy_indirect);
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
+                                            false, false) == cs2);
+   util_dynarray_clear(&cs2->pending_indirect);
+
+   /* Single-kick multi-raygen capture (cmd->m5_rt_capture != NULL) must never
+    * split the open candidate stream when capturing a non-traversal kernel. */
+   uint8_t dummy_capture[44] = {0};
+   f->cmd.m5_rt_capture = dummy_capture;
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs2,
+                                            false, false) == cs2);
+   assert(list_length(&f->cmd.control_streams) == 2);
+   assert(cs2->gen1_native_rq && !cs2->gen1_native_rq_compact);
+   f->cmd.m5_rt_capture = NULL;
+
+   /* Once serialized (no pending indirect, app_dispatch_end == NULL),
+    * candidate -> non-RQ splits into a clean non-RQ stream. */
+   struct hk_cs *cs3 = hk_cmd_buffer_agx3b_rq_profile_cs(
+      &f->cmd, &f->cmd.current_cs.cs, cs2, false, false);
+   assert(cs3 != NULL && cs3 != cs2);
+   assert(list_length(&f->cmd.control_streams) == 3);
+   assert(!cs3->gen1_native_rq);
+   assert(cs3->sync.dep[hk_sync_sq(cs2)].cut == cs2);
+
+   /* 2. Unbarriered non-RQ -> candidate RQ stays in the same stream. */
+   cs3->stats.cmds = 1;
+   cs3->stats.calls = 1;
+   cs3->current = (uint8_t *)cs3->start + 64;
+   cs3->app_dispatch_end = cs3->current;
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs3,
+                                            true, false) == cs3);
+   assert(list_length(&f->cmd.control_streams) == 3);
+
+   /* 3. Indirect raygen setup alone in a stream (gen1_rq_setup_only) stays
+    * paired with the following candidate RQ launch and clears the flag. */
+   cs3->app_dispatch_end = NULL;
+   cs3->gen1_rq_setup_only = true;
+   assert(hk_cmd_buffer_agx3b_rq_profile_cs(&f->cmd, &f->cmd.current_cs.cs, cs3,
+                                            true, false) == cs3);
+   assert(!cs3->gen1_rq_setup_only);
+   assert(list_length(&f->cmd.control_streams) == 3);
+
    fixture_fini(f);
 }
 
@@ -628,6 +722,7 @@ main(void)
 {
    test_agx3b_rq_stream_split_and_sync_cut();
    test_agx3b_rq_merge_control_streams_matrix();
+   test_agx3b_rq_candidate_non_rq_serialized_split();
    test_agx3b_rq_indirect_contract();
    test_agx3b_rq_deserialize_requires_compact_state();
    test_agx3b_rq_compact_layout_all_agx3b_chips();
