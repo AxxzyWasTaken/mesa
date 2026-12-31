@@ -21575,6 +21575,58 @@ hk_unkeep_deferred_clear_vdms_masked(struct hk_cmd_buffer *cmd,
       hk_drop_deferred_clear_vdm(cmd, vdm[i]);
 }
 
+#define HK_FAST_CLEAR_MIN_BYTES (100ull << 20)
+
+/* A compute fast clear writes metadata and a color per tile. The
+ * corresponding clear-only render stores every pixel, and compute wins from
+ * 100 MiB, measured on G15C. Turn the large kept clear-only renders among the
+ * flushed entries into fills. Returns true if it did so for any render. */
+static bool
+hk_unkeep_large_clear_vdms(struct hk_cmd_buffer *cmd, const bool *flush)
+{
+   const unsigned count = cmd->state.deferred_clear_count;
+   bool fill[HK_MAX_DEFERRED_CLEARS] = {false};
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+      if (!flush[i] || !vdm)
+         continue;
+
+      /* The first entry of a render decides for all of its entries. */
+      unsigned first = 0;
+      while (cmd->state.deferred_clear[first].vdm_cs != vdm)
+         ++first;
+      if (first < i) {
+         fill[i] = fill[first];
+         continue;
+      }
+
+      uint64_t size_B = 0;
+      bool compressed = true;
+      for (unsigned j = 0; j < count && compressed; ++j) {
+         const struct hk_deferred_clear *e = &cmd->state.deferred_clear[j];
+         if (e->vdm_cs != vdm)
+            continue;
+         const struct ail_layout *layout = &e->image->planes[0].layout;
+         compressed =
+            e->from_gfx && e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+            e->image->plane_count == 1 &&
+            hk_whole_layer_uses_fast_clear(cmd, e->image, 0, e->base_mip_level,
+                                           e->base_array_layer, 1, false);
+         size_B +=
+            (uint64_t)u_minify(e->image->vk.extent.width, e->base_mip_level) *
+            u_minify(e->image->vk.extent.height, e->base_mip_level) *
+            util_format_get_blocksize(layout->format);
+      }
+      fill[i] = compressed && size_B >= HK_FAST_CLEAR_MIN_BYTES;
+   }
+   hk_unkeep_deferred_clear_vdms_masked(cmd, fill);
+
+   bool unkept = false;
+   for (unsigned i = 0; i < count; ++i)
+      unkept |= fill[i] && !cmd->state.deferred_clear[i].vdm_cs;
+   return unkept;
+}
+
 static void
 hk_flush_deferred_clear_gfx_batch_end(
    struct hk_cmd_buffer *cmd, const struct list_head *before_batch,
@@ -23114,7 +23166,8 @@ hk_deferred_clears_can_carry_non_att(struct hk_cmd_buffer *cmd)
 bool
 hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
                                        const VkRenderingInfo *info,
-                                       bool *carried_non_att_out)
+                                       bool *carried_non_att_out,
+                                       bool may_drop_kept)
 {
    if (carried_non_att_out)
       *carried_non_att_out = false;
@@ -23186,6 +23239,9 @@ hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
       }
    }
 
+   const bool made_fill =
+      may_drop_kept && dev != NULL && hk_unkeep_large_clear_vdms(cmd, flush);
+
    struct hk_deferred_clear to_flush[HK_MAX_DEFERRED_CLEARS];
    unsigned flush_count = 0, kept = 0;
    bool any_fill = false;
@@ -23201,6 +23257,13 @@ hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
    }
    cmd->state.deferred_clear_count = kept;
 
+   /* A render became a fill here: as after the other fills, a later flush must
+    * leave the renders that stay where they are. */
+   if (made_fill) {
+      for (unsigned i = 0; i < kept; ++i)
+         cmd->state.deferred_clear[i].carried_across_draw = true;
+   }
+
    if (flush_count)
       hk_flush_deferred_clear_entries(cmd, "render pass", to_flush,
                                       flush_count);
@@ -23213,7 +23276,7 @@ bool
 hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                     const VkRenderingInfo *info)
 {
-   return hk_flush_deferred_clears_for_render_ex(cmd, info, NULL);
+   return hk_flush_deferred_clears_for_render_ex(cmd, info, NULL, true);
 }
 
 void

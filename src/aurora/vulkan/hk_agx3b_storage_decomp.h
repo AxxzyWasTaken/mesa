@@ -226,6 +226,10 @@ void hk_g17p_storage_note_decompress(struct hk_device *dev,
                                      struct hk_image *image,
                                      uint32_t base_mip, uint32_t mip_count,
                                      uint32_t base_layer, uint32_t layer_count);
+bool hk_g17p_storage_will_write_uncompressed(
+   const struct hk_cmd_buffer *cmd, struct hk_image *image,
+   uint32_t base_mip, uint32_t mip_count, uint32_t base_layer,
+   uint32_t layer_count);
 bool hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                                struct hk_image *image,
                                                uint32_t base_mip,

@@ -44,6 +44,22 @@ hk_stride_span_fits_u32(uint64_t elem_count, uint64_t layer_stride,
           (uint64_t)(layer_count - 1) <= max_layer_offset / layer_stride;
 }
 
+bool
+hk_whole_layer_uses_fast_clear(struct hk_cmd_buffer *cmd,
+                               struct hk_image *image, unsigned plane,
+                               uint32_t level, uint32_t base_layer,
+                               uint32_t layer_count, bool record)
+{
+   const bool uncompressed =
+      record ? hk_g17p_storage_should_write_uncompressed(
+                  cmd, image, level, 1, base_layer, layer_count)
+             : hk_g17p_storage_will_write_uncompressed(
+                  cmd, image, level, 1, base_layer, layer_count);
+   return !uncompressed &&
+          ail_is_level_logically_compressed(&image->planes[plane].layout,
+                                            level);
+}
+
 static void
 hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                       enum pipe_format view_format, const uint32_t *clear_value,
@@ -211,13 +227,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          const uint64_t layer_stride_uint4_64 = layout->layer_stride_B / 16;
 
-         const bool skip_fast_clear =
-            !compressed_only && image->g17p_storage_decomp &&
-            hk_g17p_storage_should_write_uncompressed(cmd, image, level, 1,
-                                                      base_array_layer,
-                                                      layer_count);
-         if (ail_is_level_logically_compressed(layout, level) &&
-             !skip_fast_clear) {
+         const bool fast_clear =
+            compressed_only
+               ? ail_is_level_logically_compressed(layout, level)
+               : hk_whole_layer_uses_fast_clear(cmd, image, plane, level,
+                                                base_array_layer, layer_count,
+                                                true);
+         if (fast_clear) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
             const uint64_t meta_layer_stride_tl_64 =
                layout->compression_layer_stride_B / 8;

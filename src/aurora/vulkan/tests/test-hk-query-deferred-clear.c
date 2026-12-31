@@ -4527,6 +4527,149 @@ reset_coalesce_cmd(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool)
    last_fill_cs = NULL;
 }
 
+/* A kept render that clears 100 MiB or more of compressed colour becomes a
+ * fast clear when a render pass flushes it.
+ */
+static void
+test_large_clear_kept_vdm_becomes_fill(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.queue_family_count = 1;
+   pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
+   struct hk_device dev = {0};
+   dev.vk.physical = &pdev.vk;
+   struct agx_precompiled_shader dummy_fill = {0};
+   dev.bg_eot.precomp[LIBAGX_FILL_UINT4] = &dummy_fill;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.queue_family_index = 0;
+   list_inithead(&pool.free_cs);
+
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd.vk.pool = &pool.vk;
+   cmd.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   list_inithead(&cmd.control_streams);
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[1024 * 1024];
+   cmd.uploader.main.map = main_buf;
+   cmd.uploader.main.capacity = sizeof(main_buf);
+   cmd.uploader.streams.map = stream_buf;
+   cmd.uploader.streams.capacity = sizeof(stream_buf);
+   cmd.render_pack_undef_alias_va = UTIL_DYNARRAY_INIT;
+   cmd.render_pack_undef_alias_images = UTIL_DYNARRAY_INIT;
+   hk_render_pack_reset(&cmd.render_pack);
+
+   /* 8 B/px: 4096x3200 is exactly 100 MiB. */
+   struct hk_device_memory mem = {0};
+   struct hk_image large = make_clear_test_image(
+      &mem, 0x10000000ULL, 0x8000000ULL, 4096, 3200,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   compress_clear_test_image(&large);
+   struct hk_image below = make_clear_test_image(
+      &mem, 0x20000000ULL, 0x8000000ULL, 4096, 3199,
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+   compress_clear_test_image(&below);
+   struct hk_image plain = make_clear_test_image(
+      &mem, 0x30000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, 1, 1);
+
+   /* A pass that touches none of the images. It flushes the entries that are
+    * marked non_att_visible.
+    */
+   const VkRenderingInfo other_rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {64, 64}},
+      .layerCount = 1,
+   };
+
+   enum large_case {
+      LARGE_ON_G15,
+      LARGE_ON_G16,
+      /* The fill would leave stale metadata. */
+      LARGE_ON_G17,
+      /* One render, the uncompressed target first. */
+      LARGE_SHARES_RENDER,
+      LARGE_BELOW_MIN,
+      LARGE_SWEPT,
+      LARGE_DROP_REFUSED,
+      /* A second render that the pass does not flush. */
+      LARGE_WITH_KEPT,
+      LARGE_CASES,
+   };
+
+   for (enum large_case c = 0; c < LARGE_CASES; ++c) {
+      dev.dev.chip = c == LARGE_ON_G16   ? AGX_CHIP_G16G
+                     : c == LARGE_ON_G17 ? AGX_CHIP_G17S
+                                         : AGX_CHIP_G15C;
+      reset_coalesce_cmd(&cmd, &pool);
+
+      large.g17p_storage_decomp = c == LARGE_SWEPT;
+      large.g17p_storage_uncomp_mips = c == LARGE_SWEPT ? BITFIELD_BIT(0) : 0;
+      if (c == LARGE_SWEPT) {
+         assert(hk_whole_layer_uses_fast_clear(&cmd, &large, 0, 0, 0, 1,
+                                              false));
+         const struct hk_g17p_storage_use use = {.image = &large, .sweeps = 1};
+         util_dynarray_append_typed(&cmd.g17p_storage.uses,
+                                   struct hk_g17p_storage_use, use);
+         assert(!hk_whole_layer_uses_fast_clear(&cmd, &large, 0, 0, 0, 1,
+                                               false));
+         assert(cmd.g17p_storage.uncomp_writes.size == 0);
+      }
+
+      struct hk_image *first = c == LARGE_SHARES_RENDER ? &plain
+                               : c == LARGE_BELOW_MIN   ? &below
+                                                        : &large;
+      struct hk_cs *cs =
+         push_deferred_clear_vdm(&cmd, first, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_FORMAT_R16G16B16A16_SFLOAT, true);
+      cmd.state.deferred_clear[0].non_att_visible = true;
+      if (c == LARGE_SHARES_RENDER) {
+         cmd.state.deferred_clear[1] = cmd.state.deferred_clear[0];
+         cmd.state.deferred_clear[1].image = &large;
+         cmd.state.deferred_clear_count = 2;
+      }
+
+      struct hk_cs *kept = NULL;
+      if (c == LARGE_WITH_KEPT) {
+         kept = push_deferred_clear_vdm(&cmd, &plain, VK_IMAGE_ASPECT_COLOR_BIT,
+                                        VK_FORMAT_R16G16B16A16_SFLOAT, true);
+      }
+
+      const bool filled = hk_flush_deferred_clears_for_render_ex(
+         &cmd, &other_rp, NULL, c != LARGE_DROP_REFUSED);
+      assert(!vk_command_buffer_has_error(&cmd.vk));
+
+      const bool fills =
+         c == LARGE_ON_G15 || c == LARGE_ON_G16 || c == LARGE_WITH_KEPT;
+      assert(filled == fills);
+      util_dynarray_fini(&cmd.g17p_storage.uses);
+      assert(fast_clear_count == fills);
+      assert(fill_count == 0);
+      assert(count_streams(&cmd, HK_CS_CDM) == fills);
+      if (kept) {
+         assert(count_streams(&cmd, HK_CS_VDM) == 1);
+         assert(cmd.state.deferred_clear_count == 1);
+         assert(cmd.state.deferred_clear[0].vdm_cs == kept);
+         assert(cmd.state.deferred_clear[0].carried_across_draw);
+      } else {
+         assert(count_streams(&cmd, HK_CS_VDM) == !fills);
+         assert(fills || list_first_entry(&cmd.control_streams, struct hk_cs,
+                                          node) == cs);
+         assert(cmd.state.deferred_clear_count == 0);
+      }
+   }
+
+   reset_coalesce_cmd(&cmd, &pool);
+   util_dynarray_fini(&cmd.sync_pass_records);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd.render_pack_undef_alias_images);
+}
+
 static void
 test_coalesce_deferred_clear_vdms(void)
 {
@@ -6532,7 +6675,7 @@ test_carry_non_att_visible_deferred_clears(void)
    cmd.state.deferred_clear[1].non_att_visible = false;
 
    bool carried = false;
-   assert(!hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried));
+   assert(!hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried, true));
    assert(carried);
    assert(cmd.state.deferred_clear_count == 2);
 
@@ -6612,14 +6755,14 @@ test_carry_non_att_visible_deferred_clears(void)
    VkRenderingInfo rp_sec = rp_c;
    rp_sec.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
    carried = false;
-   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_sec, &carried);
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_sec, &carried, true);
    assert(carried);
    assert(cmd.state.deferred_clear_count == 1);
 
    VkRenderingInfo rp_susp = rp_c;
    rp_susp.flags = VK_RENDERING_SUSPENDING_BIT;
    carried = true;
-   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_susp, &carried);
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_susp, &carried, true);
    assert(!carried);
    assert(cmd.state.deferred_clear_count == 0);
 
@@ -6633,7 +6776,7 @@ test_carry_non_att_visible_deferred_clears(void)
       .non_att_visible = true,
    };
    carried = true;
-   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried);
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_c, &carried, true);
    assert(!carried);
    assert(cmd.state.deferred_clear_count == 0);
 
@@ -6898,7 +7041,7 @@ test_in_place_coalesce_vdm_run(void)
       .pColorAttachments = cap_atts,
    };
    bool cap_carried = true;
-   hk_flush_deferred_clears_for_render_ex(&cmd, &cap_rp, &cap_carried);
+   hk_flush_deferred_clears_for_render_ex(&cmd, &cap_rp, &cap_carried, true);
    assert(!cap_carried);
    assert(cmd.state.deferred_clear_count == 0);
 
@@ -9010,6 +9153,7 @@ main(void)
    test_lazy_general_non_vdm_deferred_clear();
    test_barrier_pending_z_store();
    test_coalesce_deferred_clear_vdms();
+   test_large_clear_kept_vdm_becomes_fill();
    test_cross_cb_end_keep_vdm_and_cclear();
    test_empty_pass_unstored_clear_elision();
    test_defer_clear_subresource();
