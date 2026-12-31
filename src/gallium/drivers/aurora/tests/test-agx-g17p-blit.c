@@ -775,6 +775,98 @@ check_m5_shared_image_atomic(struct pipe_context *pctx,
    return true;
 }
 
+/* M5 keeps attachment 0 in the tilebuffer if three do not fit, and the
+ * fragments load and store the others as images. A shared compressed one is
+ * decompressed in place first and stored uncompressed, so no descriptor of the
+ * render may read it as compressed. */
+static bool
+check_m5_shared_spill(struct pipe_context *pctx, struct pipe_resource *sh)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *rsrc = agx_resource(sh);
+   /* Two targets that fill the tilebuffer. Images are not compressed. */
+   struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+      .width0 = sh->width0,
+      .height0 = sh->height0,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SHADER_IMAGE,
+   };
+   struct pipe_framebuffer_state fb = {
+      .width = sh->width0,
+      .height = sh->height0,
+      .layers = 1,
+      .samples = 1,
+      .nr_cbufs = 3,
+      .cbufs[2] = {.texture = sh, .format = PIPE_FORMAT_B8G8R8A8_UNORM},
+   };
+   struct pipe_resource *aux[2];
+   for (unsigned rt = 0; rt < ARRAY_SIZE(aux); ++rt) {
+      aux[rt] = pctx->screen->resource_create(pctx->screen, &templ);
+      if (!aux[rt])
+         return false;
+      fb.cbufs[rt] =
+         (struct pipe_surface){.texture = aux[rt], .format = templ.format};
+   }
+
+   nir_builder fs_b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "shared spilled target");
+   for (unsigned rt = 0; rt < fb.nr_cbufs; ++rt) {
+      nir_store_output(&fs_b, nir_imm_vec4(&fs_b, 0.25f, 0.5f, 0.75f, 1.0f),
+                       nir_imm_int(&fs_b, 0), .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0 + rt);
+   }
+   nir_shader_gather_info(fs_b.shader, nir_shader_get_entrypoint(fs_b.shader));
+   const struct pipe_shader_state fs_templ = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = fs_b.shader,
+   };
+   void *fs = pctx->create_fs_state(pctx, &fs_templ);
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 3};
+
+   pctx->set_framebuffer_state(pctx, &fb);
+   pctx->bind_fs_state(pctx, fs);
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+
+   struct agx_batch *b = ctx->batch;
+   const uint64_t want[4] = {
+      [2] = (agx_map_gpu(rsrc) + rsrc->layout.metadata_offset_B) >> 4,
+   };
+   const uint64_t mask[4] = {[2] = BITFIELD64_MASK(44)};
+   const bool spilled = b && b->tilebuffer_layout.spilled[2];
+   const bool rejected = !b || b->native_rejected || b->draws_refused;
+   const bool feedback = b && (b->feedback & PIPE_CLEAR_COLOR2);
+   const unsigned decompressions = batch_count_agx3_decompress(
+      ctx, b, rsrc, LIBAGX_AGX3_DECOMPRESS_R8G8B8A8);
+   /* Only the decompression itself reads the compressed image. */
+   const unsigned compressed = b ? batch_count_descriptors(b, want, mask) : 0;
+
+   pctx->flush(pctx, NULL, 0);
+   const struct pipe_framebuffer_state empty = {0};
+   pctx->set_framebuffer_state(pctx, &empty);
+   pctx->bind_fs_state(pctx, NULL);
+   pctx->delete_fs_state(pctx, fs);
+   for (unsigned rt = 0; rt < ARRAY_SIZE(aux); ++rt)
+      pipe_resource_reference(&aux[rt], NULL);
+
+   if (!spilled || rejected || !feedback || decompressions != 1 ||
+       compressed != 1) {
+      fprintf(stderr,
+              "shared GPU_TILED_COMPRESSED spilled target: spilled=%d "
+              "rejected=%d feedback=%d decompressions=%u compressed "
+              "descriptors=%u\n",
+              spilled, rejected, feedback, decompressions, compressed);
+      return false;
+   }
+   return true;
+}
+
 /* The no-op shim does not implement PRIME_FD_TO_HANDLE. */
 static int test_prime_fd = -1;
 static uint32_t test_prime_handle;
@@ -2585,7 +2677,8 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             }
 
             if (agx_chip_g17_m5(dev->chip) &&
-                !check_m5_shared_image_atomic(pctx, sh))
+                (!check_m5_shared_image_atomic(pctx, sh) ||
+                 !check_m5_shared_spill(pctx, sh)))
                ok = false;
 
             /* Incompatible R32_UINT sampled texture view of BGRA8 shared

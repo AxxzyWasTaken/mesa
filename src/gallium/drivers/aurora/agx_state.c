@@ -16737,6 +16737,14 @@ agx_batch_init_state(struct agx_batch *batch)
              agx_resource_is_shared(rsrc) ||
              agx_resource_decompresses_in_place(rsrc)) {
             agx_decompress_inplace(batch, surf, "Render target spilled");
+
+            /* Its fragments write it uncompressed, so they and the tile
+             * programs have to read it so, too. AGX2 reads it through the
+             * metadata, which says the same.
+             */
+            if (!agx_gallium_shared_compression_supported(
+                   agx_chip_descriptor_generation(dev->chip)))
+               batch->feedback |= PIPE_CLEAR_COLOR0 << i;
          } else {
             /* agx_set_framebuffer_state() pre-decompresses spilling private
              * compressed targets on AGX3 before copying ctx->framebuffer so
@@ -21296,10 +21304,16 @@ agx_g17g_mrt_spills_encodable(struct agx_context *ctx)
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
+      /* Attachment 0 stays in the tilebuffer. The others are decompressed
+       * before the render (agx_batch_init_state).
+       */
       struct agx_resource *rsrc = agx_resource(surf->texture);
+      const bool spilled =
+         rt > 0 &&
+         ail_is_level_logically_compressed(&rsrc->layout, surf->level);
       const bool no_compress =
          agx_resource_decompresses_in_place(rsrc) &&
-         !ail_is_view_compatible(&rsrc->layout, surf->format);
+         (spilled || !ail_is_view_compatible(&rsrc->layout, surf->format));
       if (!agx_pack_texture_internal(generation, &texture, rsrc, surf->format,
                                      &sampler_view, no_compress) ||
           !agx_batch_upload_pbe_internal(&scratch, &pbe, &view, false, false,
