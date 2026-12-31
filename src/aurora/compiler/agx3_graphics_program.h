@@ -82,6 +82,11 @@ struct agx3_g17p_graphics_program_desc {
     * (agx3_ioto_uniform_program_desc::patchable_mask). */
    uint64_t patchable_mask;
 
+   /* Per-range inline-immediate masks
+    * (agx3_ioto_uniform_program_desc::inline_imm_mask / inline_imm_va_mask). */
+   uint64_t inline_imm_mask;
+   uint64_t inline_imm_va_mask;
+
    /* Force 8-byte LDIMMs on every materialized base
     * (agx3_ioto_uniform_program_desc::long_ldimm). */
    bool long_ldimm;

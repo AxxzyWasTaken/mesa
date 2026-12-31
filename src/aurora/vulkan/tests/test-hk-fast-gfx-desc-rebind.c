@@ -110,7 +110,8 @@ create_ubo_set(struct hk_device *dev, struct hk_descriptor_set_layout *layout,
                uint64_t set_addr, uint8_t *set_mem, uint64_t ubo_addr,
                uint32_t ubo_size)
 {
-   struct hk_descriptor_set *set = calloc(1, sizeof(*set));
+   struct hk_descriptor_set *set =
+      calloc(1, sizeof(*set) + 2 * sizeof(set->dynamic_buffers[0]));
    CHECK(set);
    vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    set->layout = layout;

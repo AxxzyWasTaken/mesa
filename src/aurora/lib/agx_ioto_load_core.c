@@ -851,3 +851,161 @@ rollback:
    core->next_sequence = old_next_sequence;
    return false;
 }
+
+bool
+agx_ioto_load_inline_imm(struct agx_ioto_load_core *core,
+                         const struct agx_ioto_load_inline_imm *load,
+                         const struct agx_ioto_load_emit_ops *ops,
+                         struct agx_ioto_load_workspace workspace,
+                         struct agx_ioto_load_allocation *allocation)
+{
+   if (allocation != NULL)
+      memset(allocation, 0, sizeof(*allocation));
+   if (core == NULL || load == NULL || allocation == NULL ||
+       core->encoding != AGX_IOTO_LOAD_ENCODING_GPU1 ||
+       load->count_dwords == 0 || load->count_dwords > 4 ||
+       (load->is_va_pairs && (load->count_dwords & 1u) != 0) ||
+       load->native_slot > UINT16_MAX / 2 || core->next_sequence == UINT32_MAX)
+      return false;
+
+   /* Reserve temp GPRs above r0..r3 (halfs 0..7) so g17s_minimal_profile_loader
+    * never clobbers inline immediates before the trailing COPY suffix runs. */
+   const uint8_t min_dwords =
+      core->initial_gpr_dwords > 4 ? core->initial_gpr_dwords : 4;
+   struct agx_ioto_load_core predicted_core = *core;
+   if (predicted_core.current_gpr_dwords < min_dwords)
+      predicted_core.current_gpr_dwords = min_dwords;
+
+   struct agx_ioto_load_allocation staged_alloc;
+   enum agx_ioto_load_alloc_result result = allocator_reserve_exact(
+      &predicted_core, load->count_dwords, &staged_alloc);
+   if (result == AGX_IOTO_LOAD_ALLOC_INVALID)
+      return false;
+
+   const bool needs_round = result == AGX_IOTO_LOAD_ALLOC_NEEDS_ROUND;
+   if (needs_round) {
+      predicted_core.current_gpr_dwords = min_dwords;
+      result = allocator_reserve_exact(&predicted_core, load->count_dwords,
+                                       &staged_alloc);
+      if (result != AGX_IOTO_LOAD_ALLOC_OK)
+         return false;
+   }
+
+   const uint16_t data_temp_half = staged_alloc.temp_half;
+   const size_t reloc_needed =
+      load->is_va_pairs ? (size_t)(load->count_dwords / 2u)
+                        : (size_t)((load->count_dwords + 1u) / 2u);
+   if (core->relocations &&
+       reloc_needed > core->relocation_capacity - core->relocation_count)
+      return false;
+
+   size_t finish_size = 0;
+   if (needs_round &&
+       (!agx_ioto_load_finish_worst_case_size(core, true, &finish_size) ||
+        workspace.capacity < core->load_count || ops == NULL))
+      return false;
+   size_t append_size = finish_size;
+   if (!add_size(&append_size,
+                 (size_t)load->count_dwords * AGX_IOTO_LOAD_LDIMM_MAX_SIZE))
+      return false;
+   if (append_size > core->sink.capacity - core->sink.length)
+      return false;
+   if ((needs_round ? 1 : core->load_count + 1) > core->load_capacity)
+      return false;
+
+   const size_t old_length = core->sink.length;
+   const size_t old_load_count = core->load_count;
+   const size_t old_cache_count = core->cache_count;
+   const size_t old_relocation_count = core->relocation_count;
+   const uint8_t old_current = core->current_gpr_dwords;
+   const uint32_t old_next_sequence = core->next_sequence;
+
+   if (needs_round && !agx_ioto_load_finish_round(core, true, ops, workspace))
+      return false;
+
+   core->current_gpr_dwords = predicted_core.current_gpr_dwords;
+
+   if (load->is_va_pairs) {
+      for (uint8_t s = 0; s < load->count_dwords / 2u; ++s) {
+         const uint64_t val = load->base_address + (uint64_t)s * 8u;
+         const uint16_t dest_half = (uint16_t)(data_temp_half + 4u * s);
+         uint8_t low[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
+         uint8_t high[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
+         agx_ioto_load_pack_ldimm_long(dest_half, (uint32_t)val, low);
+         agx_ioto_load_pack_ldimm_long((uint16_t)(dest_half + 2u),
+                                       (uint32_t)(val >> 32), high);
+         const size_t reloc_offset = core->sink.length;
+         if (!append_bytes(core, low, sizeof(low)) ||
+             !append_bytes(core, high, sizeof(high)))
+            goto rollback;
+         if (core->relocations) {
+            core->relocations[core->relocation_count++] =
+               (struct agx_ioto_load_relocation){
+                  .offset = reloc_offset,
+                  .address = val,
+                  .dest_half = dest_half,
+                  .range_index = load->range_index,
+                  .low_length = sizeof(low),
+                  .high_length = sizeof(high),
+               };
+         }
+      }
+   } else {
+      for (uint8_t d = 0; d < load->count_dwords; d += 2u) {
+         const uint64_t val = load->base_address + (uint64_t)d * 4u;
+         const uint16_t dest_half = (uint16_t)(data_temp_half + 2u * d);
+         uint8_t low[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
+         agx_ioto_load_pack_ldimm_long(dest_half, (uint32_t)val, low);
+         const size_t reloc_offset = core->sink.length;
+         if (!append_bytes(core, low, sizeof(low)))
+            goto rollback;
+         uint8_t high_len = 0;
+         if (d + 1u < load->count_dwords) {
+            uint8_t high[AGX_IOTO_LOAD_LDIMM_MAX_SIZE];
+            agx_ioto_load_pack_ldimm_long((uint16_t)(dest_half + 2u),
+                                          (uint32_t)(val >> 32), high);
+            if (!append_bytes(core, high, sizeof(high)))
+               goto rollback;
+            high_len = sizeof(high);
+         }
+         if (core->relocations) {
+            core->relocations[core->relocation_count++] =
+               (struct agx_ioto_load_relocation){
+                  .offset = reloc_offset,
+                  .address = val,
+                  .dest_half = dest_half,
+                  .range_index = load->range_index,
+                  .low_length = sizeof(low),
+                  .high_length = high_len,
+               };
+         }
+      }
+   }
+
+   struct agx_ioto_inflight_load *queued = &core->loads[core->load_count++];
+   memset(queued, 0, sizeof(*queued));
+   queued->data.half = data_temp_half;
+   queued->data.type = 3;
+   queued->data.value = 1;
+   queued->base.half = 0;
+   queued->base.type = 4;
+   queued->base.value = 8;
+   queued->count_dwords = load->count_dwords;
+   queued->native_slot_half = (uint16_t)(2u * load->native_slot);
+   queued->lane_mask = (uint8_t)((1u << (2u * load->count_dwords)) - 1u);
+   queued->sequence = core->next_sequence++;
+   queued->signal_slot = 0;
+   queued->processed = true;
+   queued->inline_imm = true;
+   *allocation = staged_alloc;
+   return true;
+
+rollback:
+   core->sink.length = old_length;
+   core->load_count = old_load_count;
+   core->cache_count = old_cache_count;
+   core->relocation_count = old_relocation_count;
+   core->current_gpr_dwords = old_current;
+   core->next_sequence = old_next_sequence;
+   return false;
+}

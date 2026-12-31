@@ -2029,6 +2029,354 @@ test_cmd_draw_tail_paths_and_template_sync(void)
    printf("PASS test_cmd_draw_tail_paths_and_template_sync\n");
 }
 
+static void
+test_agx3d_mixed_inline_vb_and_push(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   hw_vs->info.vs.attribs_read = BITFIELD_BIT(0);
+   BITSET_ZERO(hw_vs->info.vs.attrib_components_read);
+   BITSET_SET_RANGE(hw_vs->info.vs.attrib_components_read, 0, 3);
+   hw_vs->info.vs.use_prolog = false;
+   hw_vs->b.info.agx3_uniform_halfs_valid = true;
+   memset(hw_vs->b.info.agx3_uniform_halfs, 0,
+          sizeof(hw_vs->b.info.agx3_uniform_halfs));
+   const unsigned base_u = AGX_ABI_VUNI_VBO_BASE(0);
+   for (unsigned u = base_u; u < base_u + 4u; ++u)
+      hw_vs->b.info.agx3_uniform_halfs[u / 64u] |= BITFIELD64_BIT(u % 64u);
+   hw_vs->b.info.agx3_uniform_dma_count = 2;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 40,
+      .halfs = 8, /* 16 B push (4 dwords) -> eligible for mixed inline LDIMM */
+   };
+   hw_vs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers[0]),
+      .offset_B = 0,
+      .dest = 24,
+      .halfs = 16, /* 32 B dynbuf -> LDDEV */
+   };
+
+   desc->root.draw.attrib_base[0] = UINT64_C(0x5000100000);
+   desc->root.draw.attrib_clamps[0] = 31;
+   const uint32_t init_push[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                  0x44444444u};
+   memcpy(desc->root.push, init_push, sizeof(init_push));
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x5000200000),
+      .size = 256,
+   };
+   desc->dynamic_buffer_end = 2;
+
+   CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+   const struct hk_ioto_gfx_loader *mem_loader = gfx->g17p_ioto[0].loader;
+   CHECK(mem_loader != NULL);
+
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &f.linked_vs, fast));
+   CHECK(fast->loader_has_inline_imm);
+   CHECK(fast->vb_base_inline_imm);
+   CHECK(fast->push_mixed_inline_imm);
+   CHECK(fast->push_inline_count == 4);
+   CHECK(fast->vb_base_reloc_count == 1);
+
+   struct hk_addr_range dummy_ib = {.addr = 0, .range = 0};
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, dummy_ib, false);
+   fast->indexed = false;
+   fast->hw_vs = hw_vs;
+   fast->linked_vs = &f.linked_vs;
+   fast->vb_attribs_read = BITFIELD_BIT(0);
+   fast->vb_needs_unaligned_check = false;
+   fast->vb_slot_count = 1;
+   fast->vb_slots[0] = (struct hk_agx3_vb_slot){
+      .offset = 0, .subtracted_B = 16, .stride = 32, .binding = 0,
+      .stride_shift = 5, .valid = true,
+   };
+   fast->fs_root_reads = 0;
+   fast->fs_dynbuf_reads = BITFIELD64_BIT(1);
+   fast->vs_has_general_root = false;
+   f.cs.pass_merge_buf_reads_unsafe = true;
+
+   /* 1. vb_dynbuf draw: 0 bytes allocated in uploader.main, new VB VA patched
+    *    directly into ioto_cpu, cached->loader cleared to NULL. */
+   const uint32_t main_off0 = cmd->uploader.main.offset;
+   hk_cmd_bind_vertex_buffer(
+      cmd, 0,
+      (struct hk_addr_range){.addr = UINT64_C(0x5012345678), .range = 1024});
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x5000210000);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   uint32_t ioto_off = align(cmd->ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+   hk_CmdDraw(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, 0);
+   CHECK(cmd->uploader.main.offset == main_off0);
+   CHECK(gfx->g17p_ioto[0].loader == NULL);
+   CHECK(fast->arm_loader == NULL);
+   CHECK(desc->root.draw.attrib_base[0] == UINT64_C(0x5012345678));
+   uint32_t patched_lo = 0;
+   uint16_t patched_hi = 0;
+   memcpy(&patched_lo, cmd->ioto.map + ioto_off + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   memcpy(&patched_hi,
+          cmd->ioto.map + ioto_off + (uint16_t)fast->vb_base_relocs[0].dest[0],
+          sizeof(patched_hi));
+   CHECK(patched_lo == 0x12345678u && patched_hi == 0x0050u);
+
+   /* 2. push_only draw: 0 bytes allocated in uploader.main, all 4 push dwords
+    *    patched directly into ioto_cpu while retaining VB base from draw 1. */
+   hk_root_mark_clean(desc);
+   const uint32_t next_push[4] = {0xdeadbeefu, 0xcafebabeu, 0x01020304u,
+                                  0x55aa55aau};
+   memcpy(desc->root.push, next_push, sizeof(next_push));
+   hk_root_mark_push_dirty(desc);
+   ioto_off = align(cmd->ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+   hk_CmdDraw(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, 0);
+   CHECK(cmd->uploader.main.offset == main_off0);
+   for (unsigned i = 0; i < 4; ++i) {
+      uint32_t got = 0;
+      memcpy(&got, cmd->ioto.map + ioto_off + fast->push_inline_offset[i],
+             sizeof(got));
+      CHECK(got == next_push[i]);
+   }
+   memcpy(&patched_lo, cmd->ioto.map + ioto_off + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   CHECK(patched_lo == 0x12345678u);
+
+   /* 3. Template re-sync after a simulated desc_rebind (cached->loader reset
+    *    to mem_loader) re-bakes both non-inline dynbuf and inline VB/push. */
+   gfx->g17p_ioto[0].loader = mem_loader;
+   gfx->g17p_ioto[0].loader_ranges[fast->dynbuf_ranges[0].range].address =
+      UINT64_C(0x5000220000);
+   desc->root.draw.attrib_base[0] = UINT64_C(0x5099887766);
+   hk_agx3_fast_sync_vs_template(cmd, fast);
+   CHECK(fast->vb_base_bypass_ready && fast->push_bypass_ready);
+   CHECK(fast->arm_loader == mem_loader);
+   memcpy(&patched_lo, fast->ioto_bytes + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   CHECK(patched_lo == 0x99887766u);
+
+   /* 4. Negative: >= 48-bit VB base VA declines cleanly via indexed fast-draw
+    *    entry without advancing ioto cursor or mutating attrib_base[0]. */
+   fast->indexed = true;
+   fast->index_buffer = (struct hk_addr_range){
+      .addr = UINT64_C(0x20000000), .range = 256};
+   gfx->index.buffer = fast->index_buffer;
+   gfx->index.size = AGX_INDEX_SIZE_U16;
+   fast->desc_rebind_ready = false;
+   hk_root_mark_clean(desc);
+   hk_cmd_bind_vertex_buffer(
+      cmd, 0,
+      (struct hk_addr_range){.addr = UINT64_C(1) << 48, .range = 1024});
+   const uint32_t ioto_before_neg = cmd->ioto.cursor;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(cmd->ioto.cursor == ioto_before_neg);
+   CHECK(desc->root.draw.attrib_base[0] == UINT64_C(0x5099887766));
+
+   fixture_fini(&f);
+   printf("PASS test_agx3d_mixed_inline_vb_and_push\n");
+}
+
+static void
+test_root_reads_classes_mask_and_push_constants_fast(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   /* 1. Positive-proof bits in fs_root_reads (e.g. HK_ROOT_PROVEN_NO_UVS_INDEX)
+    *    must not defeat HK_ROOT_READS_CLASSES_MASK == 0 fast check. */
+   CHECK((HK_ROOT_PROVEN_NO_UVS_INDEX & HK_ROOT_READS_CLASSES_MASK) == 0);
+   CHECK((HK_ROOT_READS_ADDRESS & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_VERTEX_INPUT & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_DYNAMIC_BUFFERS & HK_ROOT_READS_CLASSES_MASK) != 0);
+   CHECK((HK_ROOT_READS_PUSH & HK_ROOT_READS_CLASSES_MASK) != 0);
+
+   /* 2. hk_CmdPushConstants steady-state graphics-only fast path (4/8/16 B),
+    *    unchanged no-op, and slow fallbacks (compute, unaligned, 32 B). */
+   cmd->used_gfx = true;
+   cmd->used_cs = false;
+   cmd->used_rt = false;
+   hk_root_mark_clean(desc);
+   desc->generation = 10;
+   desc->root_value_gen = 10;
+   desc->push_written_dwords = 0;
+
+   const uint32_t v16[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(v16), v16);
+   CHECK(desc->generation == 11 && desc->root_value_gen == 11);
+   CHECK(desc->push_written_dwords == 0xfu);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_PUSH);
+   CHECK(desc->root_change.push_dirty_dwords == 0xfu);
+   CHECK(memcmp(desc->root.push, v16, sizeof(v16)) == 0);
+
+   /* Identical re-push is a no-op (does not bump generations or dirty). */
+   hk_root_mark_clean(desc);
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(v16), v16);
+   CHECK(desc->generation == 11 && desc->root_value_gen == 11);
+   CHECK(desc->root_change.dirty_mask == 0);
+
+   /* 4-byte update at offset 4 marks only dword 1 dirty. */
+   const uint32_t v4 = 0x55555555u;
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 4, sizeof(v4), &v4);
+   CHECK(desc->generation == 12);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(1));
+
+   /* 8-byte update at offset 8 via PushConstants2KHR where only dword 3 changes. */
+   hk_root_mark_clean(desc);
+   const uint32_t v8[2] = {0x33333333u, 0x66666666u};
+   const VkPushConstantsInfoKHR info8 = {
+      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO_KHR,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .offset = 8,
+      .size = sizeof(v8),
+      .pValues = v8,
+   };
+   hk_CmdPushConstants2KHR(hk_cmd_buffer_to_handle(cmd), &info8);
+   CHECK(desc->generation == 13);
+   CHECK(desc->root_change.push_dirty_dwords == BITFIELD64_BIT(3));
+
+   /* Slow fallbacks: compute stage & 32-byte gfx push. */
+   const uint32_t v32[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_VERTEX_BIT, 32, sizeof(v32), v32);
+   CHECK(desc->generation == 14);
+   CHECK(memcmp(desc->root.push + 32, v32, sizeof(v32)) == 0);
+
+   hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(v4), &v4);
+   CHECK(cmd->used_cs);
+   CHECK(memcmp(cmd->state.cs.descriptors.root.push, &v4, sizeof(v4)) == 0);
+
+   /* 3. Armed fast draw with fs_root_reads == HK_ROOT_PROVEN_NO_UVS_INDEX
+    *    stays on fast path when push constants change. */
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, (struct hk_addr_range){0}, false);
+   fast->fs_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   fast->fs_dynbuf_reads = 0;
+   fast->vs_has_general_root = false;
+   CHECK(hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
+                                    fast->fs_push_read_dwords, desc));
+
+   fixture_fini(&f);
+   printf("PASS test_root_reads_classes_mask_and_push_constants_fast\n");
+}
+
+static void
+test_cmd_draw_indexed_tail_paths_and_bind_ib_fast(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   struct hk_buffer ib_buf = {0};
+   ib_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   ib_buf.vk.size = 0x1000;
+   ib_buf.vk.device_address = UINT64_C(0x5010000000);
+
+   /* 1. hk_CmdBindIndexBuffer steady-state fast path: same indexType updates
+    *    address/range without dirtying dynamic graphics state. */
+   cmd->used_gfx = true;
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   const uint32_t dyn_gen0 = cmd->vk.dynamic_graphics_state.generation;
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address);
+   CHECK(gfx->index.buffer.range == 0x1000);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U16);
+
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0x80,
+                         VK_INDEX_TYPE_UINT16);
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address + 0x80);
+   CHECK(gfx->index.buffer.range == 0x1000 - 0x80);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U16);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+
+   /* hk_CmdBindIndexBuffer2KHR fast path with explicit size. */
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&ib_buf), 0x100, 0x200,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address + 0x100);
+   CHECK(gfx->index.buffer.range == 0x200);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+
+   /* Slow fallback: indexType change updates primitive_restart_index. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT32);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U32);
+   CHECK(cmd->vk.dynamic_graphics_state.ia.primitive_restart_index ==
+         UINT32_MAX);
+
+   /* Slow fallback: NULL buffer binds zero-page range 0. */
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE, 0,
+                             VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+   CHECK(gfx->index.buffer.addr == AGX_ZERO_PAGE_ADDRESS);
+   CHECK(gfx->index.buffer.range == 0);
+
+   /* 2. hk_CmdDrawIndexed steady-state + IB rebind + dynbuf_only + push_only
+    *    fast leaf tails. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, gfx->index.buffer, true);
+   fast->is_hal300 = true;
+   fast->is_native_agx3 = false;
+   fast->is_agx3d = true;
+   fast->cached_cmd_mem = true;
+   f.cs.m5_ppp_emitted_valid = true;
+   f.cs.g17p_primitive_bound = HK_G17P_NO_OVERFLOW_PRIMITIVES + 1;
+   f.cs.sync.has_fs = true;
+   f.cs.pass_merge_buf_reads_unsafe = true;
+
+   /* Steady-state indexed draw (no bypass): emits 32 B HAL300 record. */
+   uint8_t *cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 12, 1, 4, 2, 0);
+   CHECK((size_t)((uint8_t *)f.cs.current - cur0) == 32);
+   CHECK(f.cs.stats.cmds == 1);
+   uint32_t w[8];
+   memcpy(w, cur0, sizeof(w));
+   CHECK(w[1] == (uint32_t)(ib_buf.vk.device_address + 8));
+   CHECK(w[2] == 12 && w[3] == 1 && w[4] == 2 && w[5] == 7u);
+
+   /* Steady-state indexed draw after IB offset rebind updates fast->index_buffer
+    * inline without falling back to slow path. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0x40,
+                         VK_INDEX_TYPE_UINT16);
+   cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, -1, 0);
+   CHECK((size_t)((uint8_t *)f.cs.current - cur0) == 32);
+   CHECK(fast->index_buffer.addr == ib_buf.vk.device_address + 0x40);
+   memcpy(w, cur0, sizeof(w));
+   CHECK(w[1] == (uint32_t)(ib_buf.vk.device_address + 0x40));
+   CHECK(w[2] == 6 && w[4] == (uint32_t)-1);
+
+   /* Zero-count draw is a no-op. */
+   cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 0, 1, 0, 0, 0);
+   CHECK(f.cs.current == cur0);
+
+   fixture_fini(&f);
+   printf("PASS test_cmd_draw_indexed_tail_paths_and_bind_ib_fast\n");
+}
+
 int
 main(void)
 {
@@ -2040,6 +2388,9 @@ main(void)
    test_single_kind_bypass_paths();
    test_vb_dynbuf_bypass_and_bind_entrypoints();
    test_cmd_draw_tail_paths_and_template_sync();
+   test_agx3d_mixed_inline_vb_and_push();
+   test_root_reads_classes_mask_and_push_constants_fast();
+   test_cmd_draw_indexed_tail_paths_and_bind_ib_fast();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S,

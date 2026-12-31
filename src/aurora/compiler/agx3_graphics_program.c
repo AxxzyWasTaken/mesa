@@ -930,6 +930,8 @@ g18g_graphics_program_generate(
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
       .patchable_mask = desc->patchable_mask,
+      .inline_imm_mask = desc->inline_imm_mask,
+      .inline_imm_va_mask = desc->inline_imm_va_mask,
       .long_ldimm = desc->long_ldimm,
       .base_groups = desc->base_groups,
    };

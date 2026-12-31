@@ -1067,6 +1067,95 @@ test_patchable_short_hi_and_va_boundary(void)
    return true;
 }
 
+static bool
+test_mixed_inline_imm_ranges(void)
+{
+   struct {
+      uint8_t body[4096];
+      struct agx_ioto_inflight_load loads[64];
+      struct agx_ioto_inflight_load sort[64];
+      struct agx_ioto_load_cache_entry cache[64];
+      struct agx_ioto_load_relocation relocs[32];
+   } f_mem, f_inl;
+
+   /* Range 0: 1-slot VB base (4 halfs = 2 dwords, VA pair)
+    * Range 1: 3-dword push (6 halfs = 3 dwords, odd trailing u32)
+    * Range 2: 8-dword dynbuf (16 halfs = 8 dwords, LDDEV) */
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x1000100000)},
+      {.start_halfs = 40, .size_halfs = 6,
+       .address = (UINT64_C(0x00100000) << 32) | UINT64_C(0x00200000)},
+      {.start_halfs = 24, .size_halfs = 16, .address = UINT64_C(0x1000300000)},
+   };
+
+   size_t rel_mem = 0, wr_mem = 0, cp_mem = 0;
+   struct agx3_ioto_uniform_program_workspace ws_mem = {
+      .body = f_mem.body, .body_capacity = sizeof(f_mem.body),
+      .loads = f_mem.loads, .load_capacity = ARRAY_SIZE(f_mem.loads),
+      .sort = f_mem.sort, .sort_capacity = ARRAY_SIZE(f_mem.sort),
+      .cache = f_mem.cache, .cache_capacity = ARRAY_SIZE(f_mem.cache),
+      .relocations = f_mem.relocs, .relocation_capacity = ARRAY_SIZE(f_mem.relocs),
+      .relocation_count = &rel_mem,
+   };
+   struct agx3_ioto_uniform_program_desc d_mem = {
+      .ranges = ranges,
+      .range_count = ARRAY_SIZE(ranges),
+      .patchable = true,
+   };
+   CHECK(agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17G, &d_mem, ws_mem,
+                                                 &wr_mem, &cp_mem));
+   CHECK(rel_mem == 3);
+
+   size_t rel_inl = 0, wr_inl = 0, cp_inl = 0;
+   struct agx3_ioto_uniform_program_workspace ws_inl = {
+      .body = f_inl.body, .body_capacity = sizeof(f_inl.body),
+      .loads = f_inl.loads, .load_capacity = ARRAY_SIZE(f_inl.loads),
+      .sort = f_inl.sort, .sort_capacity = ARRAY_SIZE(f_inl.sort),
+      .cache = f_inl.cache, .cache_capacity = ARRAY_SIZE(f_inl.cache),
+      .relocations = f_inl.relocs, .relocation_capacity = ARRAY_SIZE(f_inl.relocs),
+      .relocation_count = &rel_inl,
+   };
+   struct agx3_ioto_uniform_program_desc d_inl = {
+      .ranges = ranges,
+      .range_count = ARRAY_SIZE(ranges),
+      .patchable = true,
+      .inline_imm_mask = (UINT64_C(1) << 0) | (UINT64_C(1) << 1),
+      .inline_imm_va_mask = UINT64_C(1) << 0,
+   };
+   CHECK(agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17G, &d_inl, ws_inl,
+                                                 &wr_inl, &cp_inl));
+   /* 1 LDDEV reloc (range 2) + 1 VA pair reloc (range 0) + 2 u32 relocs (range 1: pair + odd). */
+   CHECK(rel_inl == 4);
+   CHECK(f_inl.relocs[0].range_index == 2);
+   CHECK(f_inl.relocs[1].range_index == 0 && f_inl.relocs[1].dest_half >= 8 &&
+         f_inl.relocs[1].low_length == 8 && f_inl.relocs[1].high_length == 8);
+   CHECK(f_inl.relocs[2].range_index == 1 && f_inl.relocs[2].dest_half >= 8 &&
+         f_inl.relocs[2].low_length == 8 && f_inl.relocs[2].high_length == 8);
+   CHECK(f_inl.relocs[3].range_index == 1 && f_inl.relocs[3].dest_half >= 8 &&
+         f_inl.relocs[3].low_length == 8 && f_inl.relocs[3].high_length == 0);
+   CHECK(wr_inl < wr_mem);
+
+   /* Fail-closed checks: GPU0 unsupported, va_mask outside imm_mask, > 4 dwords,
+    * odd dword count for VA pairs. */
+   CHECK(!agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17P, &d_inl, ws_inl,
+                                                  &wr_inl, &cp_inl));
+   struct agx3_ioto_uniform_program_desc d_bad = d_inl;
+   d_bad.inline_imm_va_mask = UINT64_C(1) << 2;
+   CHECK(!agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17G, &d_bad, ws_inl,
+                                                  &wr_inl, &cp_inl));
+   d_bad = d_inl;
+   d_bad.inline_imm_mask = UINT64_C(1) << 2; /* 16 halfs > 8 */
+   d_bad.inline_imm_va_mask = 0;
+   CHECK(!agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17G, &d_bad, ws_inl,
+                                                  &wr_inl, &cp_inl));
+   d_bad = d_inl;
+   d_bad.inline_imm_mask = UINT64_C(1) << 1; /* 6 halfs = 3 dwords */
+   d_bad.inline_imm_va_mask = UINT64_C(1) << 1;
+   CHECK(!agx3_ioto_uniform_program_body_generate(AGX_CHIP_G17G, &d_bad, ws_inl,
+                                                  &wr_inl, &cp_inl));
+   return true;
+}
+
 int
 main(void)
 {
@@ -1078,7 +1167,8 @@ main(void)
        !test_relocation_aliasing_and_overflow() ||
        !test_patchable_mask_isolation() ||
        !test_base_groups_and_long_ldimm() ||
-       !test_patchable_short_hi_and_va_boundary())
+       !test_patchable_short_hi_and_va_boundary() ||
+       !test_mixed_inline_imm_ranges())
       return 1;
 
    printf("agx3_ioto_uniform_program: %u checks passed\n", checks);
