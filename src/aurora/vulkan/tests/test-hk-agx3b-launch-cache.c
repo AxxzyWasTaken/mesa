@@ -1397,6 +1397,234 @@ test_ioto_same_primary_delta_emit(void)
    printf("PASS test_ioto_same_primary_delta_emit\n");
 }
 
+static void
+test_ioto_l1_history_skips_redundant_l2_insert(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   const uint64_t base = UINT64_C(0x1000000000);
+   f.dev.dev.shader_base = base;
+   f.dev.dev.params.num_clusters_total = 1;
+
+   struct agx_va code = {.addr = base + 0x40000, .size_B = 4096};
+   struct agx_va arena = {.addr = base + 0x20000, .size_B = 65536};
+   struct agx_bo shader_bo = {
+      .dev = &f.dev.dev, .va = &code, .size = code.size_B, .refcnt = 1,
+   };
+   struct agx_bo arena_bo = {
+      .dev = &f.dev.dev, .va = &arena, .size = arena.size_B, .refcnt = 1,
+   };
+   util_dynarray_init(&cmd->large_bos, NULL);
+   cmd->ioto = (struct hk_ioto_arena){
+      .bo = &arena_bo,
+      .map = calloc(1, arena.size_B),
+      .base = arena.addr,
+      .capacity = arena.size_B,
+   };
+   cmd->uploader.main.map = calloc(1, 16384);
+   cmd->uploader.main.base = 0x100000;
+   cmd->uploader.main.capacity = 16384;
+   assert(cmd->ioto.map && cmd->uploader.main.map);
+
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &shader_bo;
+   linked.b.entry_offset = 0x280;
+   linked.b.size = 256;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+
+   struct hk_shader vs = {0};
+   vs.compiled = true;
+   vs.info.stage = vs.b.info.stage = MESA_SHADER_VERTEX;
+   vs.agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+   vs.info.agx3_uses_root = true;
+   vs.info.agx3_root_uniform = 12;
+   vs.b.info.agx3_root_uniform_usage_valid = true;
+   vs.b.info.agx3_main_uses_root_uniform = true;
+   vs.b.info.agx3_uniform_dma_count = 1;
+   vs.b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = vs.info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 0,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+   };
+   const uint64_t r0 = UINT64_C(0x110000000);
+   const uint64_t r1 = UINT64_C(0x110000200);
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x130000000),
+      .size = 256,
+   };
+
+   gfx->root = r0;
+   const uint64_t p0 = hk_upload_usc_words(cmd, &vs, &linked);
+   assert(p0 != 0 && gfx->g17p_ioto_prog_cache != NULL);
+   const uint32_t gen0 = gfx->g17p_ioto_prog_cache_gen[0];
+   assert(gen0 != 0 && cached->mru_prog_cache_gen == gen0);
+   assert(cached->mru_prog_cache_program == p0);
+   const struct hk_ioto_gfx_loader *loader = cached->loader;
+   struct agx3_ioto_uniform_range r0_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const size_t range_count = cached->loader_range_count;
+   memcpy(r0_ranges, cached->loader_ranges, range_count * sizeof(r0_ranges[0]));
+
+   /* Emit r1 so p0 moves into L1 history with prog_cache_gen == gen0. */
+   gfx->root = r1;
+   const uint64_t p1 = hk_upload_usc_words(cmd, &vs, &linked);
+   assert(p1 != 0 && p1 != p0 && cached->history_count == 1);
+   assert(cached->mru_prog_cache_gen == gen0);
+   assert(cached->mru_prog_cache_program == p1);
+
+   /* 1. Clear all L2 ways WITHOUT bumping g17p_ioto_prog_cache_gen[0]: a
+    *    steady-state L1 history hit for r0 must return p0 with 0 arena bytes
+    *    and skip the redundant L2 insert (L2 lookup remains a miss). */
+   memset(gfx->g17p_ioto_prog_cache[0], 0, sizeof(gfx->g17p_ioto_prog_cache[0]));
+   const uint32_t cursor_steady = cmd->ioto.cursor;
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cmd->ioto.cursor == cursor_steady);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == 0);
+
+   /* 1b. Pipeline switch while MRU came from an L1 hit that skipped refreshing
+    *     L2 (e.g. after L2 set-collision eviction): switching to a second
+    *     pipeline must re-save p0 into L2 before overwriting MRU without
+    *     demotion, so returning to p0 hits L2 with zero new arena bytes. */
+   struct hk_linked_shader linked2 = {0};
+   linked2.b.bo = &shader_bo;
+   linked2.b.entry_offset = 0x380;
+   linked2.b.size = 256;
+   linked2.b.nr_gprs = 16;
+   linked2.b.g17p_compiler_d_valid = true;
+   linked2.b.g17p_compiler_d = 16;
+   const uint64_t p_other = hk_upload_usc_words(cmd, &vs, &linked2);
+   assert(p_other != 0 && p_other != p0 && p_other != p1);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == p0);
+   const uint32_t cursor_after_switch = cmd->ioto.cursor;
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cmd->ioto.cursor == cursor_after_switch);
+
+   /* 2. Bumping g17p_ioto_prog_cache_gen[0] invalidates L2: the next L1 hit
+    *    for r1 and r0 must repopulate L2 and update mru_prog_cache_gen. */
+   hk_gfx_invalidate_ioto_prog_cache_stage(gfx, 0);
+   const uint32_t gen1 = gfx->g17p_ioto_prog_cache_gen[0];
+   assert(gen1 != gen0);
+   gfx->root = r1;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p1);
+   assert(cmd->ioto.cursor == cursor_after_switch);
+   assert(cached->mru_prog_cache_gen == gen1);
+   assert(cached->mru_prog_cache_program == p1);
+
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cmd->ioto.cursor == cursor_after_switch);
+   assert(cached->mru_prog_cache_gen == gen1);
+   assert(cached->mru_prog_cache_program == p0);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == p0);
+
+   /* 3. Self-invalidation when a bypass emitter overwrites loader_program
+    *    directly: demoting into history records prog_cache_gen == 0 so a
+    *    subsequent L1 hit repopulates L2. */
+   memset(gfx->g17p_ioto_prog_cache[0], 0, sizeof(gfx->g17p_ioto_prog_cache[0]));
+   cached->mru_prog_cache_program = 0; /* simulates direct loader_program write */
+   gfx->root = r1;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p1);
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cmd->ioto.cursor == cursor_after_switch);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == p0);
+
+   /* 4. Ring-eviction protection after L2 collision eviction: p0 hits in L1
+    *    (skipping L2 refresh -> mru_l2_unverified), colliding pipelines evict
+    *    p0 from L2, p0 is demoted into the 7-slot ring (preserving its
+    *    unverified bit in history_l2_unverified_mask), and 7 further same-
+    *    pipeline misses evict p0 from the ring. Ring eviction must re-insert
+    *    p0 into L2 so a later draw with r0 hits L2 with zero new arena bytes. */
+   gfx->root = r1;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p1);
+   memset(gfx->g17p_ioto_prog_cache[0], 0, sizeof(gfx->g17p_ioto_prog_cache[0]));
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cached->mru_l2_unverified);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == 0);
+   for (unsigned k = 0; k < HK_IOTO_HISTORY_SLOTS + 1u; ++k) {
+      gfx->root = r0 + (uint64_t)(k + 2u) * 0x1000;
+      const uint64_t pk = hk_upload_usc_words(cmd, &vs, &linked);
+      assert(pk != 0 && pk != p0);
+   }
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == p0);
+   const uint32_t cursor_after_evict = cmd->ioto.cursor;
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cmd->ioto.cursor == cursor_after_evict);
+
+   /* 5. Multi-draw MRU overwrite while mru_l2_unverified is set:
+    *    hk_agx3_multi_draw_ioto_finish() mutates loader_ranges[] and
+    *    overwrites loader_program without demoting MRU. It must flush p0
+    *    into L2 under its ORIGINAL ranges BEFORE mutating loader_ranges[],
+    *    clear mru_l2_unverified, and let returning to r0 hit L2 with zero
+    *    new arena bytes. */
+   gfx->root = r0 + UINT64_C(0x20000);
+   const uint64_t p_fresh = hk_upload_usc_words(cmd, &vs, &linked);
+   assert(p_fresh != 0 && p_fresh != p0);
+   memset(gfx->g17p_ioto_prog_cache[0], 0, sizeof(gfx->g17p_ioto_prog_cache[0]));
+   gfx->root = r0;
+   assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+   assert(cached->mru_l2_unverified);
+   assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                    range_count, NULL) == 0);
+   {
+      const struct hk_agx3_multi_draw_ioto_tpl md_tpl = {
+         .draw_params_mask = BITFIELD64_BIT(0),
+      };
+      const uint64_t fake_md_prog = arena.addr + arena.size_B - 64;
+      const uint64_t new_dp_va = UINT64_C(0x140000000);
+      hk_agx3_multi_draw_ioto_finish(cmd, &md_tpl, fake_md_prog, new_dp_va, 0);
+      assert(!cached->mru_l2_unverified);
+      assert(cached->loader_program == fake_md_prog);
+      assert(cached->loader_ranges[0].address == new_dp_va);
+      assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader, r0_ranges,
+                                       range_count, NULL) == p0);
+      assert(hk_ioto_prog_cache_lookup(gfx, 0, &linked, loader,
+                                       cached->loader_ranges, range_count,
+                                       NULL) == 0);
+      const uint32_t cursor_after_md = cmd->ioto.cursor;
+      gfx->root = r0;
+      assert(hk_upload_usc_words(cmd, &vs, &linked) == p0);
+      assert(cmd->ioto.cursor == cursor_after_md);
+   }
+
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked2);
+   hk_g17p_linked_graphics_cache_finish(&f.dev, &linked);
+   util_dynarray_fini(&cmd->large_bos);
+   free(cmd->retained_set);
+   free(gfx->g17p_ioto_prog_cache);
+   free(cmd->ioto.map);
+   free(cmd->uploader.main.map);
+   fixture_fini(&f);
+   printf("PASS test_ioto_l1_history_skips_redundant_l2_insert\n");
+}
+
 int
 main(void)
 {
@@ -1408,5 +1636,6 @@ main(void)
    test_agx3_fs_speclm_and_att_desc_filter();
    test_launch_cache_2way_collision_avoidance();
    test_ioto_same_primary_delta_emit();
+   test_ioto_l1_history_skips_redundant_l2_insert();
    return 0;
 }

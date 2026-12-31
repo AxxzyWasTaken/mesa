@@ -448,8 +448,12 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
          gfx->g17p_ioto[stage].loader_range_count = 0;
          gfx->g17p_ioto[stage].inline_push_count = 0;
          gfx->g17p_ioto[stage].inline_has_draw_params = false;
+         gfx->g17p_ioto[stage].mru_l2_unverified = false;
          gfx->g17p_ioto[stage].history_count = 0;
+         gfx->g17p_ioto[stage].history_l2_unverified_mask = 0;
          gfx->g17p_ioto[stage].history_miss_streak = 0;
+         gfx->g17p_ioto[stage].mru_prog_cache_gen = 0;
+         gfx->g17p_ioto[stage].mru_prog_cache_program = 0;
       }
       hk_gfx_invalidate_ioto_prog_cache(gfx);
       gfx->g17p_combined_sampler_valid_mask = 0;
@@ -37937,6 +37941,7 @@ hk_agx3_fast_direct_draw_bypass_fs(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   uint8_t *const fs_patch_dst =
                      fs_sync_template ? fast->fs_ioto_bytes : fs_ioto_cpu;
 
+                  hk_ioto_ensure_mru_in_prog_cache(cmd, 1, fs_cached);
                   if (fs_dynbuf_changed) {
                      for (unsigned r = 0; r < fast->fs_dynbuf_reloc_count; ++r) {
                         const struct hk_agx3_dynbuf_ioto_reloc *rel =
@@ -38230,6 +38235,7 @@ hk_agx3_fast_direct_draw_push_inline_imm_core(
       agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
    hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+   hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
    const unsigned push_count = fast->push_inline_count;
    for (unsigned i = 0; i < push_count; ++i) {
       uint32_t imm;
@@ -38372,6 +38378,7 @@ hk_agx3_fast_direct_draw_dynbuf_only_core(
        * fast->ioto_bytes when syncing) so the SIMD copy never stalls on
        * narrow stores into fast->ioto_bytes. */
       hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       if (likely(range_count == 1 && reloc_count == 1)) {
          const struct hk_agx3_dynbuf_ioto_reloc *rel = &fast->dynbuf_relocs[0];
@@ -38460,6 +38467,7 @@ hk_agx3_fast_direct_draw_push_only_core(
       hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       hk_agx3_fast_patch_mixed_push(ioto_cpu, tpl, fast, desc);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       hk_agx3_fast_commit_vs_cache(cached, fast, ioto_va);
       hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
       hk_root_mark_bypass_launched(desc);
@@ -38539,6 +38547,7 @@ hk_agx3_fast_direct_draw_push_only_core(
                                       rel->short_mask, rel->dest[0],
                                       rel->dest[1], addr);
    }
+   hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
    for (unsigned i = 0; i < fast->push_range_count; ++i)
       cached->loader_ranges[fast->push_ranges[i].range].address =
          push_va + fast->push_ranges[i].rel_offset;
@@ -38828,6 +38837,7 @@ hk_agx3_fast_direct_draw_vb_multi_dynbuf(struct hk_cmd_buffer *cmd,
          agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
       hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       if (patch_vb_base) {
          if (vb_base_inline) {
@@ -39062,6 +39072,7 @@ hk_agx3_fast_direct_draw_vb_dynbuf_core(
          agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
       hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       if (patch_vb_base) {
          const struct hk_agx3_push_ioto_reloc *rel = &fast->vb_base_relocs[0];
@@ -39325,6 +39336,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             agx_bo_assert_range(arena->bo, ioto_off, ioto_len);
 
          hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
+         hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
          if (patch_push) {
             for (unsigned i = 0; i < fast->push_inline_count; ++i) {
                uint32_t imm;
@@ -39591,6 +39603,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             hk_copy_small_inline(ioto_cpu, fast->ioto_bytes, ioto_len);
          uint8_t *const patch_dst = sync_template ? fast->ioto_bytes : ioto_cpu;
 
+         hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
          if (patch_vb_base) {
             if (vb_base_inline) {
                for (unsigned r = 0; r < fast->vb_base_reloc_count; ++r) {
@@ -43981,6 +43994,7 @@ hk_agx3_fast_leaf_push_inline_imm(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    arena->program_bytes += ioto_len;
 
    hk_copy_ioto_aligned64(ioto_cpu, fast->ioto_bytes, copy_len);
+   hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
    const unsigned push_count = fast->push_inline_count;
    for (unsigned i = 0; i < push_count; ++i) {
       uint32_t imm;
@@ -44041,6 +44055,7 @@ hk_agx3_fast_leaf_push_mixed_inline_imm(struct hk_cmd_buffer *cmd,
    hk_copy_ioto_aligned64(ioto_cpu, fast->ioto_bytes, copy_len);
    uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
    hk_agx3_fast_patch_mixed_push(ioto_cpu, tpl, fast, desc);
+   hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
    hk_agx3_fast_commit_vs_cache(cached, fast, ioto_va);
    hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
    hk_root_mark_bypass_launched(desc);
@@ -44114,6 +44129,7 @@ hk_agx3_fast_leaf_push_lddev(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                       rel->short_mask, rel->dest[0],
                                       rel->dest[1], push_va + rel->delta);
    }
+   hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
    for (unsigned i = 0; i < fast->push_range_count; ++i)
       cached->loader_ranges[fast->push_ranges[i].range].address =
          push_va + fast->push_ranges[i].rel_offset;
@@ -44178,6 +44194,7 @@ hk_agx3_fast_leaf_dynbuf_only_agx3d(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          memcpy(fast->ioto_bytes + off_lo, &lo32, sizeof(lo32));
          memcpy(fast->ioto_bytes + off_hi, &hi16, sizeof(hi16));
       }
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       cached->loader_ranges[fast->dynbuf_ranges[0].range].address = addr;
       hk_agx3_fast_commit_vs_cache(cached, fast, ioto_va);
       hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
@@ -44238,6 +44255,7 @@ hk_agx3_fast_leaf_dynbuf_only(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_ioto_patch_reloc_apply_leaf2(ioto_cpu, tpl, rel->offset,
                                       rel->short_mask, rel->dest[0],
                                       rel->dest[1], patch_addr);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       cached->loader_ranges[fast->dynbuf_ranges[0].range].address = addr;
       hk_agx3_fast_commit_vs_cache(cached, fast, ioto_va);
       hk_agx3_fast_emit_vdm_update(cs, fast, ioto_va, out_p);
@@ -44389,6 +44407,7 @@ hk_agx3_fast_leaf_vb_dynbuf_general(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       arena->program_bytes += ioto_len;
 
       hk_copy_ioto_aligned64(ioto_cpu, fast->ioto_bytes, copy_len);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       if (patch_vb_base) {
          const struct hk_agx3_push_ioto_reloc *rel = &fast->vb_base_relocs[0];
@@ -44508,6 +44527,7 @@ hk_agx3_fast_leaf_vb_dynbuf_agx3d(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       arena->program_bytes += ioto_len;
 
       hk_copy_ioto_aligned64(ioto_cpu, fast->ioto_bytes, copy_len);
+      hk_ioto_ensure_mru_in_prog_cache(cmd, 0, cached);
       uint8_t *const tpl = fast->vs_sync_template ? fast->ioto_bytes : NULL;
       if (likely(patch_vb_base)) {
          const uint32_t lo32 = util_cpu_to_le32((uint32_t)new_vb_base0);
