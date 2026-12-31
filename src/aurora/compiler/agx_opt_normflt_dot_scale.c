@@ -357,6 +357,7 @@ factor_normflt_dot_scale(agx_context *ctx)
    agx_index *chain_lane = NULL;
    unsigned *chain_leaf = NULL;
    bool *is_affine_root = rzalloc_array(memctx, bool, nalloc);
+   bool *is_affine_inner = rzalloc_array(memctx, bool, nalloc);
 
    if (any_affine_leaf) {
       chain_len = rzalloc_array(memctx, uint8_t, nalloc);
@@ -450,8 +451,14 @@ factor_normflt_dot_scale(agx_context *ctx)
             }
             cur = chain_prev[cur];
          }
-         if (dom_ok)
+         if (dom_ok) {
             is_affine_root[r] = true;
+            cur = r;
+            for (unsigned step = 1; step < chain_len[r]; ++step) {
+               cur = chain_prev[cur];
+               is_affine_inner[cur] = true;
+            }
+         }
       }
    }
 
@@ -480,6 +487,12 @@ factor_normflt_dot_scale(agx_context *ctx)
             any_candidate = true;
             continue;
          }
+
+         /* The bias sum adds up all x_i, so every x_i must have the same scale.
+          * Keep the chain out of the components of its x_i: its reads are then
+          * external uses and see the rescaled values. */
+         if (is_affine_inner[dst])
+            continue;
 
          if (is_mul255[dst] && !mul255_used_by_affine[dst]) {
             scale_exp[dst] = 1;
@@ -666,6 +679,13 @@ factor_normflt_dot_scale(agx_context *ctx)
                for (unsigned i = 0; i < n; ++i)
                   xs[i] = sorted_xs[i] = chain_x[nodes[i]];
                sort_agx_operands(sorted_xs, n);
+
+               /* The bias sum reads each x_i as well, and the opening `fmul` is
+                * replaced below, so no rescale may be folded into a sole use. */
+               for (unsigned i = 0; i < n; ++i) {
+                  if (xs[i].type == AGX_INDEX_NORMAL)
+                     sole_ext_use[xs[i].value] = NULL;
+               }
 
                const float bias = chain_bias[r];
                const uint32_t bias_bits = fui(bias);
