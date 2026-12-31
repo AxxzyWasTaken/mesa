@@ -2298,3 +2298,146 @@ TEST(DivergentLastUse, KeepsNestingCounterOnAgx2)
       EXPECT_EQ(sel->src[3].discard, !any_cf);
    }
 }
+
+TEST(RegisterCache, PostRaDeadCopiesForwardDestOverlappingAndZext16)
+{
+   /* 1. In-place ALU update consuming a dead copy (`r4 = mov1 r2; r4 = iadd
+    * r4.discard, r6` -> `r4 = iadd r2, r6`) forwards across all AGX3 targets. */
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_bitop_to(b, reg(4), reg(2), agx_zero(), UTIL_LUT2(a));
+      agx_instr *add = agx_iadd_to(b, reg(4), reg(4), reg(6), 0);
+      agx_unit_test(b, reg(4));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 1u);
+      agx_compute_register_cache(b->shader);
+      EXPECT_EQ(add->src[0].value, 2u);
+      EXPECT_EQ(add->dest[0].value, 4u);
+   }
+
+   /* 2. Divergent inactive protection: when r4 is in the inactive set, an
+    * in-place update `r4 = mov1 r2; r4 = iadd r4, r6` must not mark r4.discard
+    * and must keep the copy intact. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *else_blk = agx_test_block(b->shader);
+      agx_block *join_blk = agx_test_block(b->shader);
+      then_blk->cf_divergent = true;
+      else_blk->cf_divergent = true;
+      agx_block_add_successor(entry, then_blk);
+      agx_block_add_successor(entry, else_blk);
+      agx_block_add_successor(then_blk, join_blk);
+      agx_block_add_successor(else_blk, join_blk);
+
+      b->cursor = agx_after_block(entry);
+      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+
+      b->cursor = agx_after_block(then_blk);
+      agx_bitop_to(b, reg(4), reg(2), agx_zero(), UTIL_LUT2(a));
+      agx_instr *then_add = agx_iadd_to(b, reg(4), reg(4), reg(6), 0);
+
+      b->cursor = agx_after_block(else_blk);
+      agx_iadd_to(b, reg(8), reg(4), reg(2), 0);
+
+      b->cursor = agx_after_block(join_blk);
+      agx_unit_test(b, reg(8));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 0u);
+      EXPECT_EQ(then_add->src[0].value, 4u);
+   }
+
+   /* 3. G18G (AGX3D) chained 16-bit copy -> 16->32 zero-extending mov1 ->
+    * 16-bit BITOP collapses both moves and packs cleanly; non-AGX3D keeps
+    * the zext16 mov1 while still collapsing the 16-bit copy into it. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_index r1h = agx_register(3, AGX_SIZE_16);
+      agx_index r4l = agx_register(8, AGX_SIZE_16);
+      agx_index r4 = agx_register(8, AGX_SIZE_32);
+      agx_index r6l = agx_register(12, AGX_SIZE_16);
+      agx_index r7l = agx_register(14, AGX_SIZE_16);
+      agx_index r8l = agx_register(16, AGX_SIZE_16);
+      agx_index r9 = agx_register(18, AGX_SIZE_32);
+
+      /* Chain 1: r4l = mov1 r1h; r4 = mov1 r4l.discard; r7l = and r4.discard, r6l */
+      agx_bitop_to(b, r4l, r1h, agx_zero(), UTIL_LUT2(a));
+      agx_instr *zext1 = agx_bitop_to(b, r4, r4l, agx_zero(), UTIL_LUT2(a));
+      agx_instr *and1 = agx_bitop_to(b, r7l, r4, r6l, UTIL_LUT2(a & b));
+
+      /* Chain 2: r9 = mov1 r7l; r8l = and r9.discard, #0xff */
+      agx_bitop_to(b, r9, r7l, agx_zero(), UTIL_LUT2(a));
+      agx_instr *and2 =
+         agx_bitop_to(b, r8l, r9, agx_immediate(0xff), UTIL_LUT2(a & b));
+
+      /* Guard: 32-bit BITOP consumer must keep its 16->32 zext16 mov1. */
+      agx_index r10 = agx_register(20, AGX_SIZE_32);
+      agx_index r11 = agx_register(22, AGX_SIZE_32);
+      agx_bitop_to(b, r10, r8l, agx_zero(), UTIL_LUT2(a));
+      agx_instr *and32 = agx_bitop_to(b, r11, r10, reg(2), UTIL_LUT2(a & b));
+
+      b->shader->scratch_size_B = 4;
+      agx_stack_store(b, r11, agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      const unsigned removed = agx_opt_postra_dead_copies(b->shader);
+      agx_compute_register_cache(b->shader);
+
+      if (chip == AGX_CHIP_G18G) {
+         EXPECT_EQ(removed, 3u);
+         EXPECT_EQ(and1->src[0].value, 3u);
+         EXPECT_EQ(and1->src[0].size, AGX_SIZE_16);
+         EXPECT_EQ(and2->src[0].value, 14u);
+         EXPECT_EQ(and2->src[0].size, AGX_SIZE_16);
+         EXPECT_EQ(and32->src[0].value, 20u);
+         EXPECT_EQ(and32->src[0].size, AGX_SIZE_32);
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << "AGX3 pack failed: " << agx3_last_pack_refusal();
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "AGX3D transcode failed at " << fail_off << ": "
+            << (why ? why : "unknown");
+         util_dynarray_fini(&bin);
+      } else {
+         /* Non-AGX3D collapses r4l->r4 (1 copy) but keeps both zext16 mov1s. */
+         EXPECT_EQ(removed, 1u);
+         EXPECT_EQ(zext1->src[0].value, 3u);
+         EXPECT_EQ(and1->src[0].value, 8u);
+         EXPECT_EQ(and1->src[0].size, AGX_SIZE_32);
+         EXPECT_EQ(and2->src[0].value, 18u);
+         EXPECT_EQ(and2->src[0].size, AGX_SIZE_32);
+         EXPECT_EQ(and32->src[0].value, 20u);
+      }
+   }
+}
