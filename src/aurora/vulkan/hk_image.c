@@ -3196,16 +3196,20 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          if (image->vk.create_flags & promote_flags)
             hk_device_memory_promote_alias_fd(dev, mem);
       }
+      uint8_t bound_plane = 0;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
-         uint8_t plane =
+         bound_plane =
             hk_image_aspects_to_plane(image, plane_info->planeAspect);
-         if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
+         if (!hk_image_plane_bind(dev, &image->planes[bound_plane], mem,
+                                  offset_B))
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                             "image plane %u exceeds bound memory", plane);
+                             "image plane %u exceeds bound memory",
+                             bound_plane);
          if (image->is_linear_shader_image)
-            hk_device_memory_note_linear_image_bind(dev, mem, image, plane);
+            hk_device_memory_note_linear_image_bind(dev, mem, image,
+                                                    bound_plane);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
@@ -3242,7 +3246,10 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
       }
 
       if (dev->g17p_storage_decomp.enabled) {
-         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+         const unsigned first_plane = image->disjoint ? bound_plane : 0;
+         const unsigned end_plane =
+            image->disjoint ? bound_plane + 1 : image->plane_count;
+         for (unsigned plane = first_plane; plane < end_plane; plane++) {
             const struct hk_image_plane *p = &image->planes[plane];
             if (p->mem == mem && p->layout.size_B) {
                hk_g17p_storage_note_image_bind(
