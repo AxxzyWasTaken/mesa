@@ -541,11 +541,17 @@ opt_narrow_subword_load(nir_builder *b, nir_intrinsic_instr *load, void *data)
 bool
 agx_nir_opt_narrow_subword_loads(nir_shader *shader)
 {
-   struct hash_table *range_ht = NULL;
-   bool progress = nir_shader_intrinsics_pass(
-      shader, opt_narrow_subword_load, nir_metadata_control_flow, &range_ht);
-   if (range_ht)
-      _mesa_hash_table_destroy(range_ht, NULL);
+   /* nir_unsigned_upper_bound() caches by SSA index, which every
+    * implementation numbers from zero, so each gets a table of its own.
+    */
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      struct hash_table *range_ht = NULL;
+      progress |= nir_function_intrinsics_pass(
+         impl, opt_narrow_subword_load, nir_metadata_control_flow, &range_ht);
+      if (range_ht)
+         _mesa_hash_table_destroy(range_ht, NULL);
+   }
    if (progress)
       nir_opt_dce(shader);
    return progress;

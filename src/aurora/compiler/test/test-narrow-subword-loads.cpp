@@ -294,6 +294,52 @@ TEST_F(NarrowSubwordLoads, ByteAddressedHalfwordLoads)
    }
 }
 
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index. An element index is used as is only if it fits in 31 bits,
+ * and a bound proven in the main shader must not show that for the preamble. */
+TEST_F(NarrowSubwordLoads, RangesStayInTheirImpl)
+{
+   for (unsigned variant = 0; variant < 2; ++variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow two impls");
+      nir_builder p =
+         nir_builder_at(nir_after_impl(nir_shader_get_preamble(b.shader)));
+
+      auto build = [variant](nir_builder *n, uint32_t mask) {
+         nir_def *base = agx_test_load_preamble(n, 1, 64, 0);
+         nir_def *off =
+            nir_iand_imm(n, agx_test_load_preamble(n, 1, 32, 4), mask);
+         nir_def *idx =
+            variant == 0 ? nir_iand_imm(n, nir_ishl_imm(n, off, 1), 0xfffffffcu)
+                         : nir_ishl_imm(n, nir_ushr_imm(n, off, 1), 2);
+         nir_def *word =
+            nir_load_agx(n, 1, 32, base, idx, .access = ACCESS_NON_WRITEABLE,
+                         .base = AGX_NIR_MEMORY_INDEX_BYTES,
+                         .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+         nir_def *shift = nir_ishl_imm(n, nir_iand_imm(n, off, 1), 4);
+         nir_def *val =
+            nir_ubitfield_extract(n, word, shift, nir_imm_int(n, 16));
+         return nir_store_global(n, val, base, .align_mul = 4);
+      };
+      nir_intrinsic_instr *main = build(&b, 0xff);
+      nir_intrinsic_instr *preamble = build(&p, 0xefffffff);
+      ASSERT_EQ(main->src[0].ssa->index, preamble->src[0].ssa->index);
+
+      ASSERT_TRUE(agx_nir_opt_narrow_subword_loads(b.shader)) << variant;
+      nir_validate_shader(b.shader, "after narrow two impls");
+
+      auto narrowed_load = [](nir_intrinsic_instr *store) {
+         nir_alu_instr *u2u32 = nir_def_as_alu(store->src[0].ssa);
+         return nir_def_as_intrinsic(u2u32->src[0].src.ssa);
+      };
+      EXPECT_EQ(nir_intrinsic_base(narrowed_load(main)), 0) << variant;
+      EXPECT_EQ(nir_intrinsic_base(narrowed_load(preamble)),
+                (int)AGX_NIR_MEMORY_INDEX_BYTES)
+         << variant;
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(NarrowSubwordLoads, RefusesMisalignedByteHalfwordShift)
 {
    for (unsigned variant = 0; variant < 2; ++variant) {
