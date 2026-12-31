@@ -972,6 +972,37 @@ test_pass_merge_buf_reads_and_seen_sets(void)
    CHECK(cs.pass_merge_buf_read_count == 1);
    CHECK(cs.pass_merge_buf_reads[0].lo == 0x0400 &&
          cs.pass_merge_buf_reads[0].hi == 0x6800);
+   CHECK(cs.pass_merge_buf_last_idx == 0 && cs.pass_merge_buf_prev_idx == 0);
+
+   /* 2-slot MRU (last + prev): alternating containment and streaming extends
+    * across two disjoint ranges (VB + dynamic UBO pattern) swap last/prev
+    * in O(1) and maintain valid indices across inserts and merges. */
+   memset(&cs, 0, sizeof(cs));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1000, 0x2000));
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x5000, 0x6000));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+   CHECK(cs.pass_merge_buf_last_idx == 1 && cs.pass_merge_buf_prev_idx == 0);
+   /* Containment hit on prev_idx (0) swaps last/prev. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x1200, 0x1800));
+   CHECK(cs.pass_merge_buf_last_idx == 0 && cs.pass_merge_buf_prev_idx == 1);
+   /* Forward extend on prev_idx (1) extends [0x5000, 0x6400) and swaps. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x6000, 0x6400));
+   CHECK(cs.pass_merge_buf_last_idx == 1 && cs.pass_merge_buf_prev_idx == 0);
+   CHECK(cs.pass_merge_buf_reads[1].hi == 0x6400);
+   /* Backward extend on prev_idx (0) extends [0x0c00, 0x2000) and swaps. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0c00, 0x1000));
+   CHECK(cs.pass_merge_buf_last_idx == 0 && cs.pass_merge_buf_prev_idx == 1);
+   CHECK(cs.pass_merge_buf_reads[0].lo == 0x0c00);
+   /* Inserting a lower range shifts prev_idx up cleanly. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0100, 0x0200));
+   CHECK(cs.pass_merge_buf_read_count == 3);
+   CHECK(cs.pass_merge_buf_last_idx == 0 && cs.pass_merge_buf_prev_idx == 1);
+   /* Merging indices 0..1 keeps prev_idx < count and invariants intact. */
+   CHECK(hk_pass_merge_buf_reads_add(&cs, 0x0200, 0x0c00));
+   CHECK(cs.pass_merge_buf_read_count == 2);
+   CHECK(cs.pass_merge_buf_last_idx < cs.pass_merge_buf_read_count &&
+         cs.pass_merge_buf_prev_idx < cs.pass_merge_buf_read_count);
+   check_pass_merge_buf_reads_invariants(&cs);
 
    /* Overflow past HK_PASS_MERGE_BUF_READS_MAX fails closed. */
    memset(&cs, 0, sizeof(cs));

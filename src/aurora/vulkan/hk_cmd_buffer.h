@@ -2564,13 +2564,13 @@ struct hk_agx3_direct_draw_fast {
    uint32_t border_free_stages;
    uint32_t minmax_free_stages;
    uint32_t min_lod_free_stages;
-   uint32_t min_lod_unemulated_mask;
    uint32_t sparse_bda_free_stages;
    uint32_t lod_bias_free_stages;
-   uint8_t lod_bias_trigger_mask;
    uint32_t long_texel_free_stages;
-   uint8_t long_texel_trigger_mask;
    uint32_t store_window_free_stages;
+   uint32_t min_lod_unemulated_mask;
+   uint8_t lod_bias_trigger_mask;
+   uint8_t long_texel_trigger_mask;
    uint8_t store_window_unemulated_mask;
    uint32_t bind_tail_compact;
    const struct hk_ioto_gfx_loader *loader;
@@ -5257,6 +5257,7 @@ struct hk_cs {
    uint32_t pass_merge_buf_tracked_cmds;
    uint8_t pass_merge_buf_read_count;
    uint8_t pass_merge_buf_last_idx;
+   uint8_t pass_merge_buf_prev_idx;
    bool pass_merge_buf_reads_unsafe;
    bool pass_merge_buf_memo_valid;
    bool pass_merge_buf_memo_indexed;
