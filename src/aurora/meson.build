@@ -315,6 +315,22 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Geometry and tessellation shaders that make points, lines or triangles. Only
+  # M1 and M2 have to be told when this changes; the packers of the other chips
+  # compare the type itself.
+  foreach chip : ['g13g', 'g14g']
+    test(
+      'hk-' + chip + '-object-type',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_object_type_device_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # Full-screen passes recorded in a secondary command buffer, as DXVK does.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
                   'g18g']

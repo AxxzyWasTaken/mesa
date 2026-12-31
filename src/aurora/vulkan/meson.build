@@ -1585,6 +1585,37 @@ if with_tests
       idep_vulkan_wsi_headers, idep_agx_pack],
     link_whole : [libhk],
     link_args : [hk_test_ld_args])
+  hk_object_type_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'tesc' : ['-S', 'tesc', '-DTESC=1'],
+    'triangles_tese' : ['-S', 'tese', '-DTESE=triangles'],
+    'isolines_tese' : ['-S', 'tese', '-DTESE=isolines'],
+    'points_tese' : ['-S', 'tese', '-DTESE=triangles,point_mode'],
+    'lines_geom' : ['-S', 'geom', '-DGEOM=line_strip'],
+    'points_geom' : ['-S', 'geom', '-DGEOM=points'],
+    'frag' : ['-S', 'frag', '-DFRAG=1'],
+  }
+    hk_object_type_spv += custom_target(
+      'hk_object_type_' + name + '.spv.h',
+      input : 'tests/hk_object_type.glsl',
+      output : 'hk_object_type_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.2', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
+  hk_object_type_device_test = executable('hk_object_type_device_test',
+    [files('tests/test-hk-object-type-device.c'), hk_object_type_spv, libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_fs2cs_secondary_device_test = executable('hk_fs2cs_secondary_device_test',
     [files('tests/test-hk-fs2cs-secondary-device.c'), libagx[1],

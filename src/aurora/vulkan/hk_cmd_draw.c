@@ -27587,6 +27587,12 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    bool varyings_dirty = gfx->dirty & HK_DIRTY_VARYINGS;
 
+   /* Whether points, lines or triangles are rasterized can have changed. */
+   bool object_dirty =
+      IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_SHADER_DIRTY(TESS_CTRL) ||
+      IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
+      IS_SHADER_DIRTY(MESH);
+
    bool face_dirty =
       IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_WRITE_ENABLE) ||
       IS_DIRTY(DS_DEPTH_COMPARE_OP) || IS_DIRTY(DS_STENCIL_REFERENCE) ||
@@ -27602,7 +27608,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    struct AGX_PPP_HEADER dirty = {
       .fragment_control =
-         IS_DIRTY(DS_STENCIL_TEST_ENABLE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+         IS_DIRTY(DS_STENCIL_TEST_ENABLE) || object_dirty ||
          IS_DIRTY(RS_DEPTH_BIAS_ENABLE) || gfx->dirty & HK_DIRTY_OCCLUSION,
 
       .fragment_control_2 =
@@ -27610,12 +27616,10 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          IS_DIRTY(MS_RASTERIZATION_SAMPLES) || fs_dirty || linked_fs_dirty,
 
       .fragment_front_face = face_dirty,
-      .fragment_front_face_2 =
-         fs_dirty || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
+      .fragment_front_face_2 = fs_dirty || linked_fs_dirty || object_dirty,
       .fragment_front_stencil = stencil_face_dirty,
       .fragment_back_face = face_dirty,
-      .fragment_back_face_2 =
-         fs_dirty || linked_fs_dirty || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY),
+      .fragment_back_face_2 = fs_dirty || linked_fs_dirty || object_dirty,
       .fragment_back_stencil = stencil_face_dirty,
       .output_select = hw_vs_dirty || linked_fs_dirty || varyings_dirty,
       .varying_counts_32 = varyings_dirty,
@@ -27625,10 +27629,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
               IS_DIRTY(RS_FRONT_FACE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
               IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_LINE_MODE) ||
               IS_DIRTY(RS_CONSERVATIVE_MODE) || IS_DIRTY(RS_POLYGON_MODE) ||
-              IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
-              (gfx->dirty & HK_DIRTY_PROVOKING) || IS_SHADER_DIRTY(TESS_CTRL) ||
-              IS_SHADER_DIRTY(TESS_EVAL) || IS_SHADER_DIRTY(GEOMETRY) ||
-              IS_SHADER_DIRTY(MESH),
+              (gfx->dirty & HK_DIRTY_PROVOKING) || object_dirty,
       .cull_2 = varyings_dirty || IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) ||
                 IS_SHADER_DIRTY(GEOMETRY),
 
