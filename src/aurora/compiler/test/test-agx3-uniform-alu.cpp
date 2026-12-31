@@ -7184,3 +7184,80 @@ TEST(AGX3UniformALU, G18gWideningHalfUniformMove)
    }
 }
 
+/* On G18G, uniform BITOP (AND/OR/XOR/ANDC) keeps an 8-bit immediate inline
+ * instead of materializing mov_imm, while >8-bit immediates, XNOR, preamble,
+ * and non-G18G AGX3C do not form a fused uniform+immediate bitop. */
+TEST(AGX3UniformALU, G18gUniformBitopInlineImm)
+{
+   struct BitopCase {
+      const char *name;
+      enum agx_chip chip;
+      enum agx_size size;
+      unsigned u;
+      uint32_t imm;
+      unsigned truth_table;
+      bool preamble;
+      bool expect_inline;
+   };
+   const BitopCase bitops[] = {
+      {"g18g_and_u32_imm8", AGX_CHIP_G18G, AGX_SIZE_32, 10u, 15u, 0x8, false, true},
+      {"g18g_or_u32_imm8", AGX_CHIP_G18G, AGX_SIZE_32, 12u, 255u, 0xe, false, true},
+      {"g18g_xor_u16_imm8", AGX_CHIP_G18G, AGX_SIZE_16, 11u, 1u, 0x6, false, true},
+      {"g18g_andc_u32_imm8", AGX_CHIP_G18G, AGX_SIZE_32, 260u, 7u, 0x2, false, true},
+      {"g18g_and_u32_imm9_blocked", AGX_CHIP_G18G, AGX_SIZE_32, 10u, 256u, 0x8, false, false},
+      {"g18g_xnor_blocked", AGX_CHIP_G18G, AGX_SIZE_32, 10u, 15u, 0x9, false, false},
+      {"g18g_preamble_blocked", AGX_CHIP_G18G, AGX_SIZE_32, 10u, 15u, 0x8, true, false},
+      {"g17g_non_agx3d_blocked", AGX_CHIP_G17G, AGX_SIZE_32, 10u, 15u, 0x8, false, false},
+   };
+   for (const auto &c : bitops) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, c.chip);
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->is_preamble = c.preamble;
+
+      agx_index dst = agx_temp(b->shader, c.size);
+      agx_index imm_ssa =
+         agx_mov_imm(b, c.size == AGX_SIZE_16 ? 16 : 32, c.imm);
+      agx_instr *bitop = agx_bitop_to(b, dst, agx_uniform(c.u, c.size),
+                                      imm_ssa, c.truth_table);
+      agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                       c.size == AGX_SIZE_16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                       0x1, 0, false);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, true);
+      agx_lower_uniform_sources(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+
+      if (c.expect_inline) {
+         EXPECT_EQ(bitop->src[0].type, AGX_INDEX_UNIFORM) << c.name;
+         EXPECT_EQ(bitop->src[1].type, AGX_INDEX_IMMEDIATE) << c.name;
+         EXPECT_EQ(bitop->src[1].value, c.imm) << c.name;
+
+         agx_dce(b->shader, true);
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed) << c.name;
+         agx_lower_pseudo(b->shader);
+         agx_opt_register_cache(b->shader);
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem);
+         ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+            << c.name << ": " << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 0u) << c.name;
+         util_dynarray_fini(&bin);
+      } else {
+         EXPECT_FALSE(bitop->src[0].type == AGX_INDEX_UNIFORM &&
+                      bitop->src[1].type == AGX_INDEX_IMMEDIATE)
+            << c.name;
+      }
+      ralloc_free(mem);
+   }
+}
