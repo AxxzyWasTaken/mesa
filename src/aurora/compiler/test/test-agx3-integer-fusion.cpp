@@ -4,6 +4,7 @@
 #include "agx_compiler.h"
 #include "agx_test.h"
 extern "C" {
+#include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 }
 
@@ -146,6 +147,81 @@ TEST(AGX3IntegerFusion, HighContiguousBitmaskToUbfeAndUshr)
    EXPECT_EQ(ubfe_0_12, 1u);
    EXPECT_EQ(ushr_16, 1u);
    EXPECT_EQ(iands, 5u);
+
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, DistributeSharedBaseShiftInLateAlgebraic)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "shared shift base");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *base = nir_channel(&b, gid, 0);
+   nir_def *off0 = nir_channel(&b, gid, 1);
+   nir_def *off1 = nir_channel(&b, gid, 2);
+   nir_def *off2 = nir_channel(&b, lid, 0);
+   nir_def *dst = agx_test_load_preamble(&b, 1, 64, 0);
+
+   /* Positive: 3 shifted adds sharing `base` distribute into one shared
+    * (base << 2) plus three iaddshl taps after CSE. */
+   nir_def *t0 = nir_ishl_imm(&b, nir_iadd(&b, base, off0), 2);
+   nir_def *t1 = nir_ishl_imm(&b, nir_iadd(&b, base, off1), 2);
+   nir_def *t2 = nir_ishl_imm(&b, nir_iadd(&b, off2, base), 2);
+
+   /* Negative: unshared pair (u + v) << 2 stays as iadd + shift. */
+   nir_def *u = nir_channel(&b, lid, 1);
+   nir_def *v = nir_channel(&b, lid, 2);
+   nir_def *unshared = nir_ishl_imm(&b, nir_iadd(&b, u, v), 2);
+
+   nir_def *res = nir_ixor(&b, nir_ixor(&b, t0, t1), nir_ixor(&b, t2, unshared));
+   nir_store_global(&b, res, dst);
+
+   bool progress = false;
+   while (agx_nir_fuse_algebraic_late(b.shader))
+      progress = true;
+   ASSERT_TRUE(progress);
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after shared shift base");
+
+   unsigned iadd_cnt = 0;
+   unsigned ishl_cnt = 0;
+   unsigned pure_shl_cnt = 0;
+   unsigned fused_addshl_cnt = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_iadd) {
+            iadd_cnt++;
+         } else if (alu->op == nir_op_ishl) {
+            ishl_cnt++;
+         } else if (alu->op == nir_op_imadshl_agx &&
+                    nir_src_is_const(alu->src[1].src) &&
+                    nir_alu_src_as_uint(alu->src[1]) == 1 &&
+                    nir_src_is_const(alu->src[3].src) &&
+                    nir_alu_src_as_uint(alu->src[3]) == 2) {
+            if (nir_src_is_const(alu->src[0].src) &&
+                nir_alu_src_as_uint(alu->src[0]) == 0)
+               pure_shl_cnt++;
+            else
+               fused_addshl_cnt++;
+         }
+      }
+   }
+
+   /* Only the unshared (u + v) iadd survives; 3 shared taps become
+    * imadshl_agx(base<<2, 1, off_i, 2) sharing 1 pure shift (plus 1 for
+    * unshared). */
+   EXPECT_EQ(iadd_cnt, 1u);
+   EXPECT_EQ(ishl_cnt, 0u);
+   EXPECT_EQ(pure_shl_cnt, 2u);
+   EXPECT_EQ(fused_addshl_cnt, 3u);
 
    ralloc_free(b.shader);
    glsl_type_singleton_decref();

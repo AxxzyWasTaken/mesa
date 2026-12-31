@@ -865,6 +865,9 @@ typedef struct agx_block {
     * without load hoisting so agx_hoist_loads() preserves sample order while still
     * hoisting device loads. */
    bool no_hoist_tex;
+   /* Set by agx_pressure_schedule() when batched wide device-load slicing won
+    * for this block so agx_ilp_schedule() preserves its device-load overlap. */
+   bool dev_load_sliced;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
     * names the first CNDEND after a loop backedge, before any enclosing-scope

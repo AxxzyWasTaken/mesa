@@ -86,6 +86,8 @@ enum pressure_slice_mode {
    PRESSURE_SLICE_NONE = 0,
    PRESSURE_SLICE_TEX,
    PRESSURE_SLICE_DEV_LOAD_BATCH,
+   PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+   PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
    PRESSURE_SLICE_DEV_LOAD,
 };
 
@@ -110,6 +112,46 @@ struct tex_slice_key {
    uint32_t dist;
    uint32_t node_index;
 };
+
+static void
+dev_load_k_order_key(const agx_instr *I, uint64_t *base_out, int64_t *off_out,
+                     uint32_t *ssa_out)
+{
+   uint64_t base = 0;
+   int64_t off = I->memory_byte_offset;
+   if (I->src[1].type == AGX_INDEX_IMMEDIATE) {
+      unsigned elem_shift = 0;
+      if (!I->memory_index_is_bytes) {
+         if (I->format == AGX_FORMAT_I16)
+            elem_shift = 1;
+         else if (I->format == AGX_FORMAT_I32)
+            elem_shift = 2;
+      }
+      unsigned shift = (unsigned)I->shift + elem_shift;
+      if (shift < 32)
+         off += (int64_t)((uint64_t)I->src[1].value << shift);
+   } else {
+      base = ((uint64_t)I->src[1].type << 32) | I->src[1].value;
+   }
+   *base_out = base;
+   *off_out = off;
+   *ssa_out = I->nr_dests > 0 ? I->dest[0].value : 0;
+}
+
+static bool
+dev_load_k_order_less(const agx_instr *a, const agx_instr *b)
+{
+   uint64_t ba, bb;
+   int64_t oa, ob;
+   uint32_t sa, sb;
+   dev_load_k_order_key(a, &ba, &oa, &sa);
+   dev_load_k_order_key(b, &bb, &ob, &sb);
+   if (ba != bb)
+      return ba < bb;
+   if (oa != ob)
+      return oa < ob;
+   return sa < sb;
+}
 
 static int
 cmp_tex_slice_key(const void *pa, const void *pb)
@@ -1226,10 +1268,15 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    bool tex_slice = slice_mode != PRESSURE_SLICE_NONE;
-   bool slice_batch_loads = slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH;
+   bool slice_batch_loads = slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR;
+   const bool k_slice_mode =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
    const bool dev_load_slice =
       slice_mode == PRESSURE_SLICE_DEV_LOAD ||
-      slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH;
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+      k_slice_mode;
    if (tex_slice) {
       /* Topological texture/wide-load slice assignment (zero reassociation):
        * 1. Walk SSA edges in reverse to compute each anchor read's deepest
@@ -1371,7 +1418,54 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             }
             if (k >= 4) {
                qsort(keys, k, sizeof(*keys), cmp_tex_slice_key);
-               if (slice_batch_loads) {
+               if (k_slice_mode) {
+                  /* Group anchors by column (max_sink, sink_bits), order each
+                   * column's loads by (index base, byte offset, SSA id) to
+                   * recover K-subtile order independent of prior greedy
+                   * passes, and transpose (col, pos) into (pos / pair_div,
+                   * col). Each K-subtile then drains across all columns
+                   * (killing both its B loads and its decoded A weights)
+                   * before opening the next K-subtile. */
+                  const unsigned pair_div =
+                     slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ? 2u : 1u;
+                  unsigned nr_cols = 0;
+                  for (unsigned r = 0; r < k; ++r) {
+                     if (r == 0 ||
+                         keys[r].max_sink != keys[r - 1].max_sink ||
+                         sink_bits[keys[r].node_index] !=
+                            sink_bits[keys[r - 1].node_index])
+                        nr_cols++;
+                  }
+                  unsigned col_id = 0;
+                  unsigned r = 0;
+                  while (r < k) {
+                     unsigned end = r + 1;
+                     while (end < k &&
+                            keys[end].max_sink == keys[r].max_sink &&
+                            sink_bits[keys[end].node_index] ==
+                               sink_bits[keys[r].node_index])
+                        end++;
+                     for (unsigned i = r + 1; i < end; ++i) {
+                        struct tex_slice_key tmp = keys[i];
+                        const agx_instr *ti = nodes[tmp.node_index]->instr;
+                        unsigned j = i;
+                        while (j > r &&
+                               dev_load_k_order_less(
+                                  ti, nodes[keys[j - 1].node_index]->instr)) {
+                           keys[j] = keys[j - 1];
+                           j--;
+                        }
+                        keys[j] = tmp;
+                     }
+                     for (unsigned i = r; i < end; ++i) {
+                        const unsigned k_group = (i - r) / pair_div;
+                        nodes[keys[i].node_index]->tex_slice =
+                           (int32_t)(k_group * nr_cols + col_id);
+                     }
+                     col_id++;
+                     r = end;
+                  }
+               } else if (slice_batch_loads) {
                   int32_t group_rank = 0;
                   for (unsigned r = 0; r < k; ++r) {
                      if (r > 0 &&
@@ -1950,6 +2044,7 @@ agx_pressure_schedule(agx_context *ctx)
    signed program_peak = 0;
 
    agx_foreach_block(ctx, block) {
+      block->dev_load_sliced = false;
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
          continue;
@@ -2245,18 +2340,35 @@ agx_pressure_schedule(agx_context *ctx)
                 * window that agx_remat_high_pressure_chains() and RA can
                 * absorb without spilling. First try column-batched slicing so
                 * all loads feeding one reduction group issue back-to-back
-                * (preserving memory-level parallelism), falling back to
-                * per-load slicing only if column batching still exceeds
+                * (preserving memory-level parallelism). If column batching
+                * still exceeds the 24-half remat window (e.g. 4-row quantized
+                * GEMM where decoded A weights across all K-subtiles overflow
+                * registers), try K-subtile-major slicing (paired loads first,
+                * then single-load when > 32 halves over budget), falling back
+                * to per-load column slicing only if demand still exceeds
                 * budget. */
                if (best_remat > pressure_budget + 24 &&
                    ctx->stage == MESA_SHADER_COMPUTE && nr_wide_dev >= 4) {
-                  const enum pressure_slice_mode dev_modes[2] = {
+                  const enum pressure_slice_mode dev_modes[4] = {
                      PRESSURE_SLICE_DEV_LOAD_BATCH,
+                     PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+                     PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
                      PRESSURE_SLICE_DEV_LOAD,
                   };
                   for (unsigned dm = 0;
                        dm < ARRAY_SIZE(dev_modes) && best_remat > pressure_budget;
                        ++dm) {
+                     const bool is_k_slice =
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
+                     if (is_k_slice && ctx->key && ctx->key->fast_compile)
+                        continue;
+                     if (dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR &&
+                         best_remat <= pressure_budget + 24)
+                        continue;
+                     if (dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE &&
+                         best_remat <= pressure_budget + 32)
+                        continue;
                      restore_block_order(block, orig_order, nr_orig);
                      sctx.dag = create_dag_ex(ctx, block, memctx,
                                               native_uniforms, &all_nodes,
@@ -2273,16 +2385,29 @@ agx_pressure_schedule(agx_context *ctx)
                         ctx, block, remat_size16, pressure_budget, live);
                      const signed cand_ra =
                         ilp_block_ra_demand_live(ctx, block, ra_size16, live);
-                     if (cand_remat < best_remat ||
-                         (cand_remat == best_remat &&
-                          (cand_excess < best_excess ||
-                           (cand_excess == best_excess && cand_ra < best_ra)))) {
+                     /* K-subtile transposition scatters column accesses across
+                      * cache lines, so only adopt it when it brings demand
+                      * into the 24-half remat window or cuts demand by at
+                      * least 16 halves (two vec4 loads). */
+                     const bool k_slice_worthwhile =
+                        !is_k_slice ||
+                        cand_remat <= pressure_budget + 24 ||
+                        cand_remat + 16 <= best_remat;
+                     if (k_slice_worthwhile &&
+                         (cand_remat < best_remat ||
+                          (cand_remat == best_remat &&
+                           (cand_excess < best_excess ||
+                            (cand_excess == best_excess &&
+                             cand_ra < best_ra))))) {
                         free(best_order);
                         best_order = save_block_order(block, &best_nr);
                         best_remat = cand_remat;
                         best_excess = cand_excess;
                         best_ra = cand_ra;
                         best_peak = tmp_peak;
+                        block->dev_load_sliced =
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_BATCH ||
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR;
                      }
                   }
                }
@@ -4472,6 +4597,103 @@ agx_count_pure_load_stream_overlaps(const agx_context *ctx)
    return overlapping_blocks;
 }
 
+/* Count simultaneous in-flight DEVICE_LOAD overlaps across an instruction order
+ * (ignoring SPLIT/COLLECT plumbing), mirroring agx_measure_sample_overlaps().
+ * Used to ensure ILP rescheduling does not break batched wide device-load
+ * groups produced by spill rescue. */
+static unsigned
+ilp_order_dev_load_overlaps(const agx_context *ctx,
+                            struct sched_node *const *arr, unsigned n)
+{
+   if (!ctx->alloc || n < 2)
+      return 0;
+
+   unsigned nmem = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (arr[i]->instr->op == AGX_OPCODE_DEVICE_LOAD)
+         nmem++;
+   }
+   if (nmem < 2)
+      return 0;
+
+   int *mem_id = malloc(ctx->alloc * sizeof(*mem_id));
+   const agx_instr **mem_collect = calloc(ctx->alloc, sizeof(*mem_collect));
+   bool *consumed = calloc(nmem, sizeof(*consumed));
+   if (!mem_id || !mem_collect || !consumed) {
+      free(mem_id);
+      free(mem_collect);
+      free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      mem_id[v] = -1;
+
+   unsigned mid = 0, in_flight = 0, overlaps = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      const agx_instr *I = arr[i]->instr;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (mem_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_id[I->dest[d].value] = mem_id[sv];
+            } else if (mem_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_collect[I->dest[d].value] = mem_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_m = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (mem_id[sv] >= 0 || mem_collect[sv])) {
+               from_m = true;
+               break;
+            }
+         }
+         if (from_m) {
+            agx_foreach_ssa_dest(I, d)
+               mem_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv >= ctx->alloc)
+            continue;
+         if (mem_id[sv] >= 0 && !consumed[mem_id[sv]]) {
+            consumed[mem_id[sv]] = true;
+            in_flight--;
+         } else if (mem_collect[sv]) {
+            const agx_instr *col = mem_collect[sv];
+            agx_foreach_ssa_src(col, ci) {
+               const unsigned cv = col->src[ci].value;
+               if (cv < ctx->alloc && mem_id[cv] >= 0 && !consumed[mem_id[cv]]) {
+                  consumed[mem_id[cv]] = true;
+                  in_flight--;
+               }
+            }
+         }
+      }
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         overlaps += in_flight;
+         agx_foreach_ssa_dest(I, d)
+            mem_id[I->dest[d].value] = (int)mid;
+         mid++;
+         in_flight++;
+      }
+   }
+
+   free(mem_id);
+   free(mem_collect);
+   free(consumed);
+   return overlaps;
+}
+
 static bool
 ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               bool native_uniforms, unsigned alu_latency,
@@ -5770,6 +5992,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
 
    if (ilp_tile_store_bank_overflows(ctx, nodes, order, n, live_end, scratch,
                                      memctx, dag_state))
+      return false;
+
+   if (block->dev_load_sliced &&
+       ilp_order_dev_load_overlaps(ctx, order, n) <
+          ilp_order_dev_load_overlaps(ctx, nodes, n))
       return false;
 
    for (unsigned i = 0; i < n; ++i)
