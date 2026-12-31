@@ -87,6 +87,7 @@ bool agx_nir_opt_high_half_extract_to_ushr(struct nir_shader *shader,
                                            bool agx3b, bool m5, bool g18g);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
+bool agx_nir_opt_narrow_u8_cmp(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_cleanup_pack(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);

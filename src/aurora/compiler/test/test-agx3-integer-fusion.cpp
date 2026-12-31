@@ -678,3 +678,272 @@ TEST(AGX3IntegerFusion, Narrow16BitByteExtractAndTruncatedOr)
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
 }
+
+TEST(AGX3IntegerFusion, NarrowG18gU8ComparesAndMinMax)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Positive case: 4 shared ilt(x, u2u32(u8)) + 4 ilt(u2u32(u8), x) feeding
+    * 16-bit bcsels plus an imin/imax tree over the same 4 bytes. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_u8_cmp");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *thresh = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *u32s[4];
+   nir_def *mask_hi = nir_imm_intN_t(&b, 0, 16);
+   nir_def *mask_lo = nir_imm_intN_t(&b, 0, 16);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *byte = nir_load_global(&b, 1, 8, nir_iadd_imm(&b, addr, 8 + i),
+                                      .align_mul = 1);
+      u32s[i] = nir_u2u32(&b, byte);
+      nir_def *c_hi = nir_ilt(&b, thresh, u32s[i]);
+      nir_def *c_lo = nir_ilt(&b, u32s[i], thresh);
+      mask_hi = nir_ior(&b, mask_hi,
+                        nir_bcsel(&b, c_hi, nir_imm_intN_t(&b, 1u << i, 16),
+                                  nir_imm_intN_t(&b, 0, 16)));
+      mask_lo = nir_ior(&b, mask_lo,
+                        nir_bcsel(&b, c_lo, nir_imm_intN_t(&b, 1u << i, 16),
+                                  nir_imm_intN_t(&b, 0, 16)));
+   }
+   nir_def *mn = nir_imin(&b, nir_imin(&b, u32s[0], u32s[1]),
+                          nir_imin(&b, u32s[2], u32s[3]));
+   nir_def *mx = nir_imax(&b, nir_imax(&b, u32s[0], u32s[1]),
+                          nir_imax(&b, u32s[2], u32s[3]));
+   nir_def *out = nir_iadd(&b, nir_iadd(&b, mn, mx),
+                           nir_u2u32(&b, nir_ior(&b, mask_hi, mask_lo)));
+   nir_store_global(&b, out, nir_iadd_imm(&b, addr, 16), .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_opt_narrow_u8_cmp(b.shader));
+   nir_opt_dce(b.shader);
+
+   unsigned ult16_cnt = 0, umin16_cnt = 0, umax16_cnt = 0, ilt_cnt = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ult && alu->src[0].src.ssa->bit_size == 16)
+               ult16_cnt++;
+            else if (alu->op == nir_op_umin && alu->def.bit_size == 16)
+               umin16_cnt++;
+            else if (alu->op == nir_op_umax && alu->def.bit_size == 16)
+               umax16_cnt++;
+            else if (alu->op == nir_op_ilt)
+               ilt_cnt++;
+         }
+      }
+   }
+   EXPECT_EQ(ult16_cnt, 8u);
+   EXPECT_EQ(umin16_cnt, 3u);
+   EXPECT_EQ(umax16_cnt, 3u);
+   EXPECT_EQ(ilt_cnt, 0u);
+
+   /* End-to-end compile on G18G (exercises native 16-bit ULT & UGT->ULT). */
+   struct agx_shader_part part = {};
+   compile_compute_for_chip(b.shader, AGX_CHIP_G18G, &part);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+
+   /* Negative case: fewer than 4 compares and 32-bit bcsel must not rewrite. */
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_u8_cmp_neg");
+   nir_def *naddr = agx_test_load_preamble(&nb, 1, 64, 0);
+   nir_def *nthresh = nir_load_global(&nb, 1, 32, naddr, .align_mul = 4);
+   nir_def *nacc = nir_imm_int(&nb, 0);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *byte = nir_load_global(&nb, 1, 8, nir_iadd_imm(&nb, naddr, 8 + i),
+                                      .align_mul = 1);
+      nir_def *c = nir_ilt(&nb, nthresh, nir_u2u32(&nb, byte));
+      nacc = nir_iadd(&nb, nacc,
+                      nir_bcsel(&nb, c, nir_imm_int(&nb, 1), nir_imm_int(&nb, 0)));
+   }
+   nir_store_global(&nb, nacc, nir_iadd_imm(&nb, naddr, 16), .align_mul = 4);
+   EXPECT_FALSE(agx_nir_opt_narrow_u8_cmp(nb.shader));
+   ralloc_free(nb.shader);
+
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, NarrowG18gU8CmpHiAdjacentBcselInPlaceSwap)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Regression test for forward-iterator UAF in Pass 1 (u1 && bound_hi):
+    * every bcsel immediately follows its ilt in the same block so &sel->instr
+    * is the cached `next` of nir_foreach_instr_safe. Also exercises raw
+    * vector-component swizzles on both bcsel arms and multi-use ilt. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_u8_cmp_hi_adjacent");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *thresh = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *t_vec = nir_load_global(&b, 4, 16, nir_iadd_imm(&b, addr, 16),
+                                    .align_mul = 8);
+   nir_def *f_vec = nir_load_global(&b, 4, 16, nir_iadd_imm(&b, addr, 24),
+                                    .align_mul = 8);
+   nir_def *u32s[5];
+   for (unsigned i = 0; i < 5; ++i) {
+      nir_def *byte = nir_load_global(&b, 1, 8, nir_iadd_imm(&b, addr, 8 + i),
+                                      .align_mul = 1);
+      u32s[i] = nir_u2u32(&b, byte);
+   }
+
+   auto emit_swizzled_bcsel = [&](nir_def *cond, nir_def *t_src, uint8_t t_swiz,
+                                  nir_def *f_src, uint8_t f_swiz) {
+      nir_alu_instr *sel = nir_alu_instr_create(b.shader, nir_op_bcsel);
+      nir_def_init(&sel->instr, &sel->def, 1, 16);
+      sel->src[0].src = nir_src_for_ssa(cond);
+      sel->src[0].swizzle[0] = 0;
+      sel->src[1].src = nir_src_for_ssa(t_src);
+      sel->src[1].swizzle[0] = t_swiz;
+      sel->src[2].src = nir_src_for_ssa(f_src);
+      sel->src[2].swizzle[0] = f_swiz;
+      nir_builder_instr_insert(&b, &sel->instr);
+      return sel;
+   };
+
+   nir_alu_instr *sels[6];
+   nir_def *c4 = NULL;
+   for (unsigned i = 0; i < 5; ++i) {
+      /* Emit bcsel immediately after ilt with zero intervening instructions. */
+      nir_def *c = nir_ilt(&b, thresh, u32s[i]);
+      if (i == 4)
+         c4 = c;
+      sels[i] = emit_swizzled_bcsel(c, t_vec, i & 3, f_vec, (i + 1) & 3);
+   }
+   /* Second bcsel use of c4 (non-adjacent) exercises nir_foreach_use_safe. */
+   sels[5] = emit_swizzled_bcsel(c4, f_vec, 2, t_vec, 3);
+
+   nir_def *acc = &sels[0]->def;
+   for (unsigned i = 1; i < 6; ++i)
+      acc = nir_ixor(&b, acc, &sels[i]->def);
+   nir_store_global(&b, acc, nir_iadd_imm(&b, addr, 32), .align_mul = 2);
+
+   ASSERT_TRUE(agx_nir_opt_narrow_u8_cmp(b.shader));
+   nir_validate_shader(b.shader, "after narrow_u8_cmp adjacent hi bcsels");
+
+   for (unsigned i = 0; i < 5; ++i) {
+      ASSERT_EQ(nir_def_instr(sels[i]->src[0].src.ssa)->type,
+                nir_instr_type_alu);
+      nir_alu_instr *cmp = nir_def_as_alu(sels[i]->src[0].src.ssa);
+      EXPECT_EQ(cmp->op, nir_op_ult);
+      EXPECT_EQ(cmp->src[0].src.ssa->bit_size, 16u);
+      EXPECT_EQ(sels[i]->src[0].swizzle[0], 0u);
+      /* True/false arms (and their swizzles) must be swapped in place. */
+      EXPECT_EQ(sels[i]->src[1].src.ssa, f_vec);
+      EXPECT_EQ(sels[i]->src[1].swizzle[0], (i + 1) & 3);
+      EXPECT_EQ(sels[i]->src[2].src.ssa, t_vec);
+      EXPECT_EQ(sels[i]->src[2].swizzle[0], i & 3);
+   }
+   EXPECT_EQ(sels[5]->src[0].src.ssa, sels[4]->src[0].src.ssa);
+   EXPECT_EQ(sels[5]->src[1].src.ssa, t_vec);
+   EXPECT_EQ(sels[5]->src[1].swizzle[0], 3u);
+   EXPECT_EQ(sels[5]->src[2].src.ssa, f_vec);
+   EXPECT_EQ(sels[5]->src[2].swizzle[0], 2u);
+
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after dce narrow_u8_cmp adjacent hi bcsels");
+
+   unsigned ilt_cnt = 0, ult16_cnt = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_ilt)
+               ilt_cnt++;
+            else if (alu->op == nir_op_ult && alu->src[0].src.ssa->bit_size == 16)
+               ult16_cnt++;
+         }
+      }
+   }
+   EXPECT_EQ(ilt_cnt, 0u);
+   EXPECT_EQ(ult16_cnt, 5u);
+
+   ralloc_free(b.shader);
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, NarrowG18gMinMaxTreeVectorU2u32)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Pass 2 minmax tree over scalar u2u32s reading vector u8/u16 components. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_minmax_vec_u2u32");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *v16 = nir_load_global(&b, 4, 16, addr, .align_mul = 8);
+   nir_def *v8 = nir_load_global(&b, 4, 8, nir_iadd_imm(&b, addr, 8),
+                                 .align_mul = 4);
+
+   auto emit_vec_u2u32 = [&](nir_def *vec, uint8_t comp) {
+      nir_alu_instr *alu = nir_alu_instr_create(b.shader, nir_op_u2u32);
+      nir_def_init(&alu->instr, &alu->def, 1, 32);
+      alu->src[0].src = nir_src_for_ssa(vec);
+      alu->src[0].swizzle[0] = comp;
+      nir_builder_instr_insert(&b, &alu->instr);
+      return &alu->def;
+   };
+
+   nir_def *a0 = emit_vec_u2u32(v16, 0);
+   nir_def *a1 = emit_vec_u2u32(v16, 1);
+   nir_def *a2 = emit_vec_u2u32(v8, 2);
+   nir_def *a3 = emit_vec_u2u32(v8, 3);
+
+   nir_def *mn = nir_umin(&b, nir_imin(&b, a0, a1), nir_imin(&b, a2, a3));
+   nir_def *mx = nir_umax(&b, nir_imax(&b, a0, a1), nir_imax(&b, a2, a3));
+   nir_store_global(&b, nir_iadd(&b, mn, mx), nir_iadd_imm(&b, addr, 16),
+                    .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_opt_narrow_u8_cmp(b.shader));
+   nir_validate_shader(b.shader, "after narrow minmax vec u2u32");
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after dce narrow minmax vec u2u32");
+
+   unsigned umin16_cnt = 0, umax16_cnt = 0, minmax32_cnt = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.bit_size == 16 && alu->op == nir_op_umin)
+               umin16_cnt++;
+            else if (alu->def.bit_size == 16 && alu->op == nir_op_umax)
+               umax16_cnt++;
+            else if (alu->def.bit_size == 32 &&
+                     (alu->op == nir_op_imin || alu->op == nir_op_imax ||
+                      alu->op == nir_op_umin || alu->op == nir_op_umax))
+               minmax32_cnt++;
+         }
+      }
+   }
+   EXPECT_EQ(umin16_cnt, 3u);
+   EXPECT_EQ(umax16_cnt, 3u);
+   EXPECT_EQ(minmax32_cnt, 0u);
+
+   struct agx_shader_part part = {};
+   compile_compute_for_chip(b.shader, AGX_CHIP_G18G, &part);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+
+   /* Negative profitability case: both u2u32 inputs have outside uses
+    * (dead_u2u32 == 0 <= root_u2u32 == 1), so Pass 2 must not rewrite. */
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_minmax_unprofitable");
+   nir_def *naddr = agx_test_load_preamble(&nb, 1, 64, 0);
+   nir_def *n0 = nir_u2u32(&nb, nir_load_global(&nb, 1, 16, naddr, .align_mul = 2));
+   nir_def *n1 = nir_u2u32(&nb, nir_load_global(&nb, 1, 16,
+                                                nir_iadd_imm(&nb, naddr, 2),
+                                                .align_mul = 2));
+   nir_def *nmin = nir_imin(&nb, n0, n1);
+   nir_store_global(&nb, nir_iadd(&nb, nmin, nir_iadd(&nb, n0, n1)),
+                    nir_iadd_imm(&nb, naddr, 16), .align_mul = 4);
+   EXPECT_FALSE(agx_nir_opt_narrow_u8_cmp(nb.shader));
+   ralloc_free(nb.shader);
+
+   glsl_type_singleton_decref();
+}
