@@ -9510,6 +9510,8 @@ struct hk_ioto_gfx_loader {
    uint64_t independent_mask;
    uint64_t reloc_range_mask;
    uint64_t short_range_mask;
+   uint64_t inline_imm_mask;
+   uint64_t inline_imm_va_mask;
    uint16_t length;
    uint16_t bytes_offset;
    uint16_t cold_offset;
@@ -9729,14 +9731,18 @@ hk_ioto_gfx_loader_apply_delta(
 }
 
 static inline bool
-hk_ioto_gfx_loader_matches(const struct hk_ioto_gfx_loader *l,
-                           const struct hk_shader *s,
-                           const struct agx_ioto_g17p_imageblock *imageblock,
-                           const struct agx3_ioto_uniform_range *ranges,
-                           size_t range_count, bool has_constant_program,
-                           uint32_t threadgroup_memory_size_B)
+hk_ioto_gfx_loader_matches_ex(const struct hk_ioto_gfx_loader *l,
+                              const struct hk_shader *s,
+                              const struct agx_ioto_g17p_imageblock *imageblock,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              size_t range_count, bool has_constant_program,
+                              uint32_t threadgroup_memory_size_B,
+                              uint64_t inline_imm_mask,
+                              uint64_t inline_imm_va_mask)
 {
    if (l->s != s || l->range_count != range_count ||
+       l->inline_imm_mask != inline_imm_mask ||
+       l->inline_imm_va_mask != inline_imm_va_mask ||
        l->has_constant_program != has_constant_program ||
        l->threadgroup_memory_size_B != threadgroup_memory_size_B ||
        l->imageblock.tile_size_px != imageblock->tile_size_px ||
@@ -9752,6 +9758,19 @@ hk_ioto_gfx_loader_matches(const struct hk_ioto_gfx_loader *l,
          return false;
    }
    return true;
+}
+
+static inline bool
+hk_ioto_gfx_loader_matches(const struct hk_ioto_gfx_loader *l,
+                           const struct hk_shader *s,
+                           const struct agx_ioto_g17p_imageblock *imageblock,
+                           const struct agx3_ioto_uniform_range *ranges,
+                           size_t range_count, bool has_constant_program,
+                           uint32_t threadgroup_memory_size_B)
+{
+   return hk_ioto_gfx_loader_matches_ex(l, s, imageblock, ranges, range_count,
+                                        has_constant_program,
+                                        threadgroup_memory_size_B, 0, 0);
 }
 
 bool
@@ -10028,10 +10047,12 @@ hk_ioto_compute_compute_base_groups(
 }
 
 static struct hk_ioto_gfx_loader *
-hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
-                          const struct hk_agx3_g17p_graphics_program_desc *desc,
-                          uint64_t independent_mask,
-                          const uint8_t *base_groups, bool force_long_ldimm)
+hk_ioto_gfx_loader_create_ex(struct hk_device *dev, const struct hk_shader *s,
+                             const struct hk_agx3_g17p_graphics_program_desc *desc,
+                             uint64_t independent_mask,
+                             const uint8_t *base_groups, bool force_long_ldimm,
+                             uint64_t inline_imm_mask,
+                             uint64_t inline_imm_va_mask)
 {
    const bool is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    if (desc->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES)
@@ -10042,7 +10063,12 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       return NULL;
 
    const uint64_t valid_mask = BITFIELD64_MASK(desc->uniform_range_count);
-   uint64_t ind_mask = independent_mask & valid_mask;
+   inline_imm_mask &= valid_mask;
+   inline_imm_va_mask &= valid_mask;
+   if (inline_imm_mask &&
+       (!is_agx3d || (inline_imm_va_mask & ~inline_imm_mask) != 0))
+      return NULL;
+   uint64_t ind_mask = (independent_mask & valid_mask) | inline_imm_mask;
    bool all_independent =
       desc->uniform_range_count > 0 && ind_mask == valid_mask;
    const uint8_t *eff_groups = all_independent ? NULL : base_groups;
@@ -10053,6 +10079,8 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
    composed.program_va = dev->dev.shader_base + 0x10000;
    composed.long_ldimm = force_long_ldimm;
    composed.base_groups = eff_groups;
+   composed.inline_imm_mask = inline_imm_mask;
+   composed.inline_imm_va_mask = inline_imm_va_mask;
 
    struct agx3_ioto_uniform_range synth_ranges[HK_IOTO_PATCH_MAX_RANGES];
    const struct agx3_ioto_uniform_range *gen_ranges = desc->uniform_ranges;
@@ -10093,7 +10121,14 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       }
       for (unsigned i = 0; i < desc->uniform_range_count; ++i) {
          synth_ranges[i] = desc->uniform_ranges[i];
-         if (ind_mask & BITFIELD64_BIT(i)) {
+         if ((inline_imm_mask & BITFIELD64_BIT(i)) &&
+             !(inline_imm_va_mask & BITFIELD64_BIT(i))) {
+            /* Arbitrary 32-bit immediate dwords: synthesize both halves > 0xffff
+             * so AGX3D emits full 4-byte verbatim immediates for every dword. */
+            synth_ranges[i].address =
+               (UINT64_C(0x00100000) << 32) | (UINT64_C(0x00100000) * (i + 1u));
+            agx3d_synth_mask |= BITFIELD64_BIT(i);
+         } else if (ind_mask & BITFIELD64_BIT(i)) {
             synth_ranges[i].address =
                (UINT64_C(0x10) << 32) | (UINT64_C(0x00100000) * (i + 1u));
             agx3d_synth_mask |= BITFIELD64_BIT(i);
@@ -10163,10 +10198,19 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       memcpy(util_dynarray_grow_bytes(&agx3d_code, 1, t->program.length),
              t->program.bytes, t->program.length);
       unsigned tr_offsets[2u * HK_IOTO_PATCH_MAX_RELOCS];
+      uint16_t tr_lo_idx[HK_IOTO_PATCH_MAX_RELOCS];
+      uint16_t tr_hi_idx[HK_IOTO_PATCH_MAX_RELOCS];
+      unsigned tr_count = 0;
       for (unsigned r = 0; r < t->relocation_count; ++r) {
-         tr_offsets[2u * r] = t->relocations[r].offset;
-         tr_offsets[2u * r + 1u] =
-            t->relocations[r].offset + t->relocations[r].low_length;
+         tr_lo_idx[r] = (uint16_t)tr_count;
+         tr_offsets[tr_count++] = t->relocations[r].offset;
+         if (t->relocations[r].high_length) {
+            tr_hi_idx[r] = (uint16_t)tr_count;
+            tr_offsets[tr_count++] =
+               t->relocations[r].offset + t->relocations[r].low_length;
+         } else {
+            tr_hi_idx[r] = UINT16_MAX;
+         }
       }
       const struct agx3_transcode_ioto ioto = {
          .api_program = true,
@@ -10175,8 +10219,7 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
       const char *why = NULL;
       unsigned at = 0;
       if (!agx3_transcode_agx3d_ioto_with_offsets(
-             &agx3d_code, 0, &ioto, tr_offsets, 2u * t->relocation_count, &why,
-             &at) ||
+             &agx3d_code, 0, &ioto, tr_offsets, tr_count, &why, &at) ||
           agx3d_code.size > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
           agx3d_code.size > UINT16_MAX)
          goto out;
@@ -10187,13 +10230,16 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
          uint16_t lo_off = 0, hi_off = 0;
          uint8_t lo_bytes = 0, hi_bytes = 0;
          if (!agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
-                                        tr_offsets[2u * r], (uint32_t)addr,
-                                        &lo_off, &lo_bytes) ||
-             !agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
-                                        tr_offsets[2u * r + 1u],
-                                        (uint32_t)(addr >> 32), &hi_off,
-                                        &hi_bytes))
+                                        tr_offsets[tr_lo_idx[r]],
+                                        (uint32_t)addr, &lo_off, &lo_bytes))
             goto out;
+         if (tr_hi_idx[r] != UINT16_MAX) {
+            if (!agx3d_ioto_classify_ldimm(agx3d_code.data, agx3d_code.size,
+                                           tr_offsets[tr_hi_idx[r]],
+                                           (uint32_t)(addr >> 32), &hi_off,
+                                           &hi_bytes))
+               goto out;
+         }
 
          uint8_t sm = HK_IOTO_RELOC_AGX3D;
          if (lo_bytes == 0)
@@ -10206,7 +10252,8 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
             sm |= HK_IOTO_RELOC_AGX3D_HI_16;
 
          plan.relocs[r].offset = lo_off;
-         plan.relocs[r].dest[0] = hi_off;
+         plan.relocs[r].dest[0] =
+            tr_hi_idx[r] != UINT16_MAX ? hi_off : UINT32_MAX;
          plan.relocs[r].dest[1] = 0;
          plan.relocs[r].short_mask = sm;
          if (sm & HK_IOTO_RELOC_AGX3D_CONSTRAINED)
@@ -10344,6 +10391,8 @@ hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
 
    l->s = s;
    l->independent_mask = ind_mask;
+   l->inline_imm_mask = inline_imm_mask;
+   l->inline_imm_va_mask = inline_imm_va_mask;
    uint64_t reloc_range_mask = 0;
    uint64_t short_range_mask = 0;
    for (unsigned r = 0; r < plan.reloc_count; ++r) {
@@ -10393,6 +10442,16 @@ out:
    util_dynarray_fini(&agx3d_code);
    free(t);
    return l;
+}
+
+static struct hk_ioto_gfx_loader *
+hk_ioto_gfx_loader_create(struct hk_device *dev, const struct hk_shader *s,
+                          const struct hk_agx3_g17p_graphics_program_desc *desc,
+                          uint64_t independent_mask,
+                          const uint8_t *base_groups, bool force_long_ldimm)
+{
+   return hk_ioto_gfx_loader_create_ex(dev, s, desc, independent_mask,
+                                       base_groups, force_long_ldimm, 0, 0);
 }
 
 static uint64_t
@@ -13752,6 +13811,110 @@ hk_ioto_gfx_loader_get_independent(struct hk_cmd_buffer *cmd,
    return created;
 }
 
+static const struct hk_ioto_gfx_loader *
+hk_ioto_gfx_loader_get_inline_imm(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct agx3_ioto_uniform_range *ranges, size_t count,
+   uint64_t required_mask, uint64_t inline_imm_mask,
+   uint64_t inline_imm_va_mask, const uint8_t *base_groups)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!agx_chip_is_agx3d(dev->dev.chip) || !inline_imm_mask || !count ||
+       count > HK_IOTO_PATCH_MAX_RANGES)
+      return NULL;
+
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
+   const struct agx_ioto_g17p_imageblock imageblock = {
+      .sample_size_B = tib->sample_size_B,
+      .nr_samples = tib->nr_samples,
+      .tile_size_px = tib->tile_size,
+   };
+   const uint64_t valid_mask = BITFIELD64_MASK(count);
+   inline_imm_mask &= valid_mask;
+   inline_imm_va_mask &= valid_mask;
+   if (!inline_imm_mask || (inline_imm_va_mask & ~inline_imm_mask) != 0)
+      return NULL;
+
+   const uint64_t want_mask = (required_mask & valid_mask) | inline_imm_mask;
+   const uint64_t non_inline_mask = valid_mask & ~inline_imm_mask;
+
+   for (struct hk_ioto_gfx_loader *it =
+           p_atomic_read(&linked->g17p_gfx_loaders);
+        it; it = it->next) {
+      if (it->inline_imm_mask != inline_imm_mask ||
+          it->inline_imm_va_mask != inline_imm_va_mask ||
+          (it->independent_mask & want_mask) != want_mask ||
+          !hk_ioto_gfx_loader_agx3d_unconstrained(
+             it, want_mask & ~inline_imm_mask) ||
+          !hk_ioto_gfx_loader_matches_ex(it, s, &imageblock, ranges, count,
+                                         false, 0, inline_imm_mask,
+                                         inline_imm_va_mask) ||
+          !it->length ||
+          it->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+         continue;
+      if (hk_ioto_gfx_loader_fits_delta(it, ranges, non_inline_mask))
+         return it;
+   }
+
+   struct hk_agx3_g17p_graphics_program_desc desc;
+   if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, ranges, count,
+                                           &desc))
+      return NULL;
+
+   struct hk_ioto_gfx_loader *created = hk_ioto_gfx_loader_create_ex(
+      dev, s, &desc, want_mask, base_groups, false, inline_imm_mask,
+      inline_imm_va_mask);
+   if (!created)
+      return NULL;
+
+   while (true) {
+      struct hk_ioto_gfx_loader *head =
+         p_atomic_read(&linked->g17p_gfx_loaders);
+      created->next = head;
+      if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+          head)
+         break;
+   }
+
+   if ((created->independent_mask & want_mask) != want_mask ||
+       !created->length ||
+       created->length > HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE ||
+       !hk_ioto_gfx_loader_fits_delta(created, ranges, non_inline_mask))
+      return NULL;
+
+   return created;
+}
+
+static bool
+hk_agx3_fast_bake_mixed_inline(const struct hk_descriptor_state *desc,
+                               struct hk_agx3_direct_draw_fast *fast)
+{
+   if (fast->vb_base_inline_imm) {
+      for (unsigned r = 0; r < fast->vb_base_reloc_count; ++r) {
+         const struct hk_agx3_push_ioto_reloc *rel = &fast->vb_base_relocs[r];
+         const uint64_t val = desc->root.draw.attrib_base[r];
+         if (!hk_ioto_patch_reloc_fits(rel->short_mask, val))
+            return false;
+         hk_ioto_patch_reloc_apply(fast->ioto_bytes, rel->offset,
+                                   rel->short_mask, rel->dest[0], rel->dest[1],
+                                   val);
+      }
+   }
+   if (fast->push_mixed_inline_imm) {
+      for (unsigned i = 0; i < fast->push_inline_count; ++i) {
+         uint32_t imm;
+         memcpy(&imm, desc->root.push + fast->push_inline_byte_off[i],
+                sizeof(imm));
+         const uint32_t le = util_cpu_to_le32(imm);
+         memcpy(fast->ioto_bytes + fast->push_inline_offset[i], &le,
+                sizeof(le));
+      }
+   }
+   return true;
+}
+
 bool
 hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                                  struct hk_linked_shader *linked,
@@ -13768,6 +13931,9 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->vb_base_bypass_ready = false;
    fast->vb_clamp_bypass_ready = false;
    fast->push_inline_imm = false;
+   fast->loader_has_inline_imm = false;
+   fast->vb_base_inline_imm = false;
+   fast->push_mixed_inline_imm = false;
    fast->draw_params_inline_imm = false;
    fast->draw_params_ready = false;
    fast->arm_loader = NULL;
@@ -14127,16 +14293,126 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!hk_ioto_gfx_loader_fits(l, cached->loader_ranges))
       return false;
 
+   /* On AGX3D, try promoting 1-2 VB base pointers (8/16 B) and/or a small
+    * contiguous push-constant slice (4..16 B) to inline LDIMMs inside the
+    * mixed bypass loader, eliminating per-draw uploader.main allocations and
+    * LDDEV reads while refusing any promotion that adds a 64 B Ioto cache
+    * line over the memory-loaded bypass loader. */
+   bool vb_base_inline_imm = false;
+   bool push_mixed_inline_imm = false;
+   const struct hk_ioto_gfx_loader *const mem_loader = l;
+   if (agx_chip_is_agx3d(dev->dev.chip) && !s->b.info.has_preamble &&
+       MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size) == 0 &&
+       (can_vb_base || can_push)) {
+      const bool try_vb =
+         can_vb_base && (vb_base_size_B == 8u || vb_base_size_B == 16u);
+      const bool try_push =
+         can_push && push_range_count == 1 && launch->push_size_B >= 4u &&
+         launch->push_size_B <= 16u && (launch->push_size_B & 3u) == 0 &&
+         (launch->push_min_B & 3u) == 0 &&
+         !hk_cmd_generated_push(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) &&
+         !(gfx->shaders[MESA_SHADER_VERTEX] &&
+           gfx->shaders[MESA_SHADER_VERTEX]->late_desc_lazy_twin);
+      if (try_vb || try_push) {
+         const uint32_t base_aligned =
+            ALIGN_POT(mem_loader->length, HK_IOTO_PROGRAM_ALIGNMENT);
+         uint8_t launch_groups[HK_IOTO_PATCH_MAX_RANGES];
+         const uint8_t *groups =
+            hk_ioto_compute_launch_base_groups(launch, cached->loader_ranges,
+                                               launch_groups)
+               ? launch_groups
+               : NULL;
+         const struct hk_ioto_gfx_loader *inl = NULL;
+         if (try_vb && try_push) {
+            const struct hk_ioto_gfx_loader *cand =
+               hk_ioto_gfx_loader_get_inline_imm(
+                  cmd, s, linked, cached->loader_ranges, launch->count,
+                  bypass_ind_mask, vb_base_mask | push_mask, vb_base_mask,
+                  groups);
+            if (cand &&
+                ALIGN_POT(cand->length, HK_IOTO_PROGRAM_ALIGNMENT) <=
+                   base_aligned) {
+               inl = cand;
+               vb_base_inline_imm = true;
+               push_mixed_inline_imm = true;
+            }
+         }
+         if (!inl && try_vb) {
+            const struct hk_ioto_gfx_loader *cand =
+               hk_ioto_gfx_loader_get_inline_imm(
+                  cmd, s, linked, cached->loader_ranges, launch->count,
+                  bypass_ind_mask, vb_base_mask, vb_base_mask, groups);
+            if (cand &&
+                ALIGN_POT(cand->length, HK_IOTO_PROGRAM_ALIGNMENT) <=
+                   base_aligned) {
+               inl = cand;
+               vb_base_inline_imm = true;
+            }
+         }
+         if (!inl && try_push) {
+            const struct hk_ioto_gfx_loader *cand =
+               hk_ioto_gfx_loader_get_inline_imm(
+                  cmd, s, linked, cached->loader_ranges, launch->count,
+                  bypass_ind_mask, push_mask, 0, groups);
+            if (cand &&
+                ALIGN_POT(cand->length, HK_IOTO_PROGRAM_ALIGNMENT) <=
+                   base_aligned) {
+               inl = cand;
+               push_mixed_inline_imm = true;
+            }
+         }
+         if (inl)
+            l = inl;
+      }
+   }
+
    const struct hk_ioto_patch_reloc *relocs = hk_ioto_gfx_loader_relocs(l);
    uint8_t push_reloc_count = 0;
+   uint8_t push_inline_count = 0;
    uint8_t dynbuf_reloc_count = 0;
    uint8_t indexed_reloc_count = 0;
    uint8_t draw_params_reloc_count = 0;
    uint8_t vb_base_reloc_count = 0;
    uint8_t vb_clamp_reloc_count = 0;
+   bool inline_extract_ok = true;
    for (unsigned r = 0; r < l->reloc_count; ++r) {
       const struct hk_ioto_patch_reloc *rel = &relocs[r];
       if (can_push && (push_mask & BITFIELD64_BIT(rel->range))) {
+         if (push_mixed_inline_imm) {
+            const uint32_t d0 = rel->delta / 4u;
+            const bool lo_u32 =
+               (rel->short_mask & (HK_IOTO_RELOC_AGX3D |
+                                   HK_IOTO_RELOC_AGX3D_LO_16 |
+                                   HK_IOTO_RELOC_AGX3D_LO_ZERO)) ==
+               HK_IOTO_RELOC_AGX3D;
+            if (!lo_u32 || (rel->delta & 3u) != 0 ||
+                d0 >= AGX3_INLINE_IMM_MAX_PUSH_DWORDS ||
+                rel->offset + sizeof(uint32_t) > l->length) {
+               inline_extract_ok = false;
+               continue;
+            }
+            fast->push_inline_offset[d0] = rel->offset;
+            fast->push_inline_byte_off[d0] =
+               (uint16_t)(launch->push_min_B + rel->delta);
+            push_inline_count++;
+            if (rel->dest[0] != UINT32_MAX) {
+               const bool hi_u32 =
+                  (rel->short_mask & (HK_IOTO_RELOC_AGX3D |
+                                      HK_IOTO_RELOC_AGX3D_HI_16 |
+                                      HK_IOTO_RELOC_AGX3D_HI_ZERO)) ==
+                  HK_IOTO_RELOC_AGX3D;
+               if (!hi_u32 || d0 + 1u >= AGX3_INLINE_IMM_MAX_PUSH_DWORDS ||
+                   rel->dest[0] + sizeof(uint32_t) > l->length) {
+                  inline_extract_ok = false;
+                  continue;
+               }
+               fast->push_inline_offset[d0 + 1u] = (uint16_t)rel->dest[0];
+               fast->push_inline_byte_off[d0 + 1u] =
+                  (uint16_t)(launch->push_min_B + rel->delta + 4u);
+               push_inline_count++;
+            }
+            continue;
+         }
          const uint64_t rel_off =
             (launch->offset[rel->range] - slice_origin) + rel->delta;
          if (rel_off > UINT32_MAX) {
@@ -14204,7 +14480,13 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
             };
       }
    }
-   if (can_push && !push_reloc_count)
+   if ((push_mixed_inline_imm &&
+        (!inline_extract_ok ||
+         push_inline_count != launch->push_size_B / 4u)) ||
+       (vb_base_inline_imm &&
+        vb_base_reloc_count != vb_base_size_B / sizeof(uint64_t)))
+      return false;
+   if (can_push && !push_reloc_count && !push_mixed_inline_imm)
       can_push = false;
    if (can_dynbuf && !dynbuf_reloc_count)
       can_dynbuf = false;
@@ -14223,13 +14505,23 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    /* Bake all static relocations once into the template bytes. */
    memcpy(fast->ioto_bytes, hk_ioto_gfx_loader_bytes(l), l->length);
-   hk_ioto_gfx_loader_apply(l, cached->loader_ranges, fast->ioto_bytes);
+   if (l->inline_imm_mask) {
+      const uint64_t non_inline_mask =
+         BITFIELD64_MASK(l->range_count) & ~l->inline_imm_mask;
+      hk_ioto_gfx_loader_apply_delta(l, cached->loader_ranges, non_inline_mask,
+                                     fast->ioto_bytes);
+   } else {
+      hk_ioto_gfx_loader_apply(l, cached->loader_ranges, fast->ioto_bytes);
+   }
 
    fast->loader = l;
    fast->arm_loader = arm_loader;
    fast->loader_range_count = l->range_count;
    fast->linked_vs = linked;
    fast->ioto_length = l->length;
+   fast->loader_has_inline_imm = l->inline_imm_mask != 0;
+   fast->vb_base_inline_imm = vb_base_inline_imm;
+   fast->push_mixed_inline_imm = push_mixed_inline_imm;
    fast->vs_has_general_root = launch->has_general_root;
    fast->vs_root_reads = s->info.agx3_root_reads;
    fast->vs_dynbuf_reads = s->info.agx3_dynbuf_reads;
@@ -14239,6 +14531,8 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       fast->push_size_B = launch->push_size_B;
       fast->push_reloc_count = push_reloc_count;
       fast->push_range_count = push_range_count;
+      if (push_mixed_inline_imm)
+         fast->push_inline_count = push_inline_count;
    }
    if (can_dynbuf) {
       fast->dynbuf_reloc_count = dynbuf_reloc_count;
@@ -14263,6 +14557,9 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       fast->vb_clamp_range = vb_clamp_range;
       fast->vb_clamp_size_B = vb_clamp_size_B;
    }
+   if (fast->loader_has_inline_imm &&
+       !hk_agx3_fast_bake_mixed_inline(&gfx->descriptors, fast))
+      return false;
    fast->vb_has_base_source = has_vb_base_source;
    fast->vb_has_clamp_source = has_vb_clamp_source;
    fast->push_bypass_ready =
@@ -14277,7 +14574,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->vs_sync_template =
       ((unsigned)fast->vb_has_base_source +
        (unsigned)fast->vb_has_clamp_source +
-       (unsigned)(fast->push_reloc_count != 0) +
+       (unsigned)(fast->push_reloc_count != 0 || fast->push_mixed_inline_imm) +
        (unsigned)(fast->dynbuf_reloc_count != 0) +
        (unsigned)(fast->indexed_reloc_count != 0) +
        (unsigned)(fast->draw_params_reloc_count != 0)) > 1u;
@@ -14314,11 +14611,48 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
    const struct hk_ioto_gfx_loader *current = cached->loader;
    if (!l || cached->loader_linked != fast->linked_vs || !current ||
        (current != l &&
-        !hk_ioto_gfx_loader_matches(l, current->s, &current->imageblock,
-                                    cached->loader_ranges, current->range_count,
-                                    current->has_constant_program,
-                                    current->threadgroup_memory_size_B)) ||
-       !hk_ioto_gfx_loader_fits(l, cached->loader_ranges)) {
+        !hk_ioto_gfx_loader_matches_ex(
+           l, current->s, &current->imageblock, cached->loader_ranges,
+           current->range_count, current->has_constant_program,
+           current->threadgroup_memory_size_B, l->inline_imm_mask,
+           l->inline_imm_va_mask))) {
+      fast->push_bypass_ready = false;
+      fast->dynbuf_bypass_ready = false;
+      fast->vb_base_bypass_ready = false;
+      fast->vb_clamp_bypass_ready = false;
+      fast->draw_params_ready = false;
+      fast->arm_loader = cached->loader;
+      return;
+   }
+
+   if (fast->loader_has_inline_imm) {
+      const uint64_t non_inline_mask =
+         BITFIELD64_MASK(l->range_count) & ~l->inline_imm_mask;
+      if (!hk_ioto_gfx_loader_fits_delta(l, cached->loader_ranges,
+                                         non_inline_mask)) {
+         fast->push_bypass_ready = false;
+         fast->dynbuf_bypass_ready = false;
+         fast->vb_base_bypass_ready = false;
+         fast->vb_clamp_bypass_ready = false;
+         fast->draw_params_ready = false;
+         fast->arm_loader = cached->loader;
+         return;
+      }
+      memcpy(fast->ioto_bytes, hk_ioto_gfx_loader_bytes(l), fast->ioto_length);
+      hk_ioto_gfx_loader_apply_delta(l, cached->loader_ranges, non_inline_mask,
+                                     fast->ioto_bytes);
+      if (!hk_agx3_fast_bake_mixed_inline(&cmd->state.gfx.descriptors, fast)) {
+         fast->push_bypass_ready = false;
+         fast->dynbuf_bypass_ready = false;
+         fast->vb_base_bypass_ready = false;
+         fast->vb_clamp_bypass_ready = false;
+         fast->draw_params_ready = false;
+      }
+      fast->arm_loader = cached->loader;
+      return;
+   }
+
+   if (!hk_ioto_gfx_loader_fits(l, cached->loader_ranges)) {
       fast->push_bypass_ready = false;
       fast->dynbuf_bypass_ready = false;
       fast->vb_base_bypass_ready = false;

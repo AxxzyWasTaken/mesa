@@ -381,7 +381,7 @@ pack_absolute_copy(void *context, enum agx_chip chip,
       enc = AGX_ISA_ENCODING_AGX3B;
    } else if (packer->encoding == AGX_IOTO_LOAD_ENCODING_GPU1) {
       enc = AGX_ISA_ENCODING_AGX3C;
-      if (!packer->copy_wait_emitted) {
+      if (!load->inline_imm && !packer->copy_wait_emitted) {
          if (load->signal_slot == 0 || load->signal_slot > 8)
             return false;
          /* LDDEV slots are one-based; COPY wait fields are zero-based. */
@@ -398,7 +398,7 @@ pack_absolute_copy(void *context, enum agx_chip chip,
       return false;
 
    *record = staged;
-   if (packer->encoding == AGX_IOTO_LOAD_ENCODING_GPU1)
+   if (packer->encoding == AGX_IOTO_LOAD_ENCODING_GPU1 && !load->inline_imm)
       packer->copy_wait_emitted = true;
    return true;
 }

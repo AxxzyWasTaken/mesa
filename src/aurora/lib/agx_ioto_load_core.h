@@ -69,6 +69,7 @@ struct agx_ioto_inflight_load {
    uint32_t sequence;
    uint8_t signal_slot;
    bool processed;
+   bool inline_imm;
 };
 
 struct agx_ioto_load_cache_entry {
@@ -206,6 +207,14 @@ struct agx_ioto_load_absolute {
    uint8_t base_group;
 };
 
+struct agx_ioto_load_inline_imm {
+   uint32_t native_slot;
+   uint8_t count_dwords;
+   bool is_va_pairs;
+   uint16_t range_index;
+   uint64_t base_address;
+};
+
 struct agx_ioto_load_allocation {
    uint16_t temp_half;
    uint8_t reserved_dwords;
@@ -310,6 +319,15 @@ bool agx_ioto_load_absolute(struct agx_ioto_load_core *core,
                             const struct agx_ioto_load_emit_ops *ops,
                             struct agx_ioto_load_workspace workspace,
                             struct agx_ioto_load_allocation *allocation);
+
+/* Materialize 1..4 immediate dwords directly into temp GPRs (at half >= 8,
+ * above the profile loader's r0..r3 scratch window) via LDIMM and queue their
+ * uniform COPY records without emitting LDDEV. */
+bool agx_ioto_load_inline_imm(struct agx_ioto_load_core *core,
+                              const struct agx_ioto_load_inline_imm *load,
+                              const struct agx_ioto_load_emit_ops *ops,
+                              struct agx_ioto_load_workspace workspace,
+                              struct agx_ioto_load_allocation *allocation);
 
 #ifdef __cplusplus
 }

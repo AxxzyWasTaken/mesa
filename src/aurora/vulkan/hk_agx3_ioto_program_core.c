@@ -286,6 +286,8 @@ hk_agx3_g17p_shared_graphics_desc(
       .preloaded_root = desc->preloaded_root,
       .patchable = desc->patchable,
       .patchable_mask = desc->patchable_mask,
+      .inline_imm_mask = desc->inline_imm_mask,
+      .inline_imm_va_mask = desc->inline_imm_va_mask,
       .long_ldimm = desc->long_ldimm,
       .base_groups = desc->base_groups,
       .constant_program = desc->constant_program,

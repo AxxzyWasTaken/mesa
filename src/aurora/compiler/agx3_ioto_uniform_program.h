@@ -45,6 +45,14 @@ struct agx3_ioto_uniform_program_desc {
     * unselected ranges continue sharing cached bases and compact LDIMMs. */
    uint64_t patchable_mask;
 
+   /* Per-range inline-immediate mask (bit i covers ranges[i], for i < 64,
+    * GPU1 only). Selected ranges materialize 1..4 dwords directly via LDIMM
+    * instead of LDDEV. Bits also set in inline_imm_va_mask encode 1..2 48-bit
+    * GPU VA pairs (2 or 4 dwords); remaining bits encode 1..4 arbitrary u32
+    * immediate dwords. */
+   uint64_t inline_imm_mask;
+   uint64_t inline_imm_va_mask;
+
    /* Force 8-byte fixed-size LDIMMs for every materialized base so recorded
     * relocations accept arbitrary 64-bit addresses while keeping base sharing. */
    bool long_ldimm;

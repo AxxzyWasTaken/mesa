@@ -2673,6 +2673,9 @@ struct hk_agx3_direct_draw_fast {
    bool vs_has_general_root;
    bool push_bypass_ready;
    bool push_inline_imm;
+   bool loader_has_inline_imm;
+   bool vb_base_inline_imm;
+   bool push_mixed_inline_imm;
    bool draw_params_inline_imm;
    bool draw_params_ready;
    bool uses_base_param;

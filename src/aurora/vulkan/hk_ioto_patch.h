@@ -169,13 +169,16 @@ hk_ioto_patch_plan_init_groups(struct hk_ioto_patch_plan *plan,
       }
       if (i == range_count ||
           (rel->low_length != 2 && rel->low_length != 8) ||
-          (rel->high_length != 2 && rel->high_length != 8) ||
+          (rel->high_length != 0 && rel->high_length != 2 &&
+           rel->high_length != 8) ||
           rel->offset + rel->low_length + rel->high_length > length)
          return false;
 
       plan->relocs[r] = (struct hk_ioto_patch_reloc){
          .dest = {agx_ioto_load_ldimm_long_dest(rel->dest_half),
-                  agx_ioto_load_ldimm_long_dest(rel->dest_half + 2)},
+                  rel->high_length
+                     ? agx_ioto_load_ldimm_long_dest(rel->dest_half + 2)
+                     : 0u},
          .delta = rel->address - ranges[i].address,
          .offset = rel->offset,
          .range = i,

@@ -2029,6 +2029,162 @@ test_cmd_draw_tail_paths_and_template_sync(void)
    printf("PASS test_cmd_draw_tail_paths_and_template_sync\n");
 }
 
+static void
+test_agx3d_mixed_inline_vb_and_push(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   hw_vs->info.vs.attribs_read = BITFIELD_BIT(0);
+   BITSET_ZERO(hw_vs->info.vs.attrib_components_read);
+   BITSET_SET_RANGE(hw_vs->info.vs.attrib_components_read, 0, 3);
+   hw_vs->info.vs.use_prolog = false;
+   hw_vs->b.info.agx3_uniform_halfs_valid = true;
+   memset(hw_vs->b.info.agx3_uniform_halfs, 0,
+          sizeof(hw_vs->b.info.agx3_uniform_halfs));
+   const unsigned base_u = AGX_ABI_VUNI_VBO_BASE(0);
+   for (unsigned u = base_u; u < base_u + 4u; ++u)
+      hw_vs->b.info.agx3_uniform_halfs[u / 64u] |= BITFIELD64_BIT(u % 64u);
+   hw_vs->b.info.agx3_uniform_dma_count = 2;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 40,
+      .halfs = 8, /* 16 B push (4 dwords) -> eligible for mixed inline LDIMM */
+   };
+   hw_vs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers[0]),
+      .offset_B = 0,
+      .dest = 24,
+      .halfs = 16, /* 32 B dynbuf -> LDDEV */
+   };
+
+   desc->root.draw.attrib_base[0] = UINT64_C(0x5000100000);
+   desc->root.draw.attrib_clamps[0] = 31;
+   const uint32_t init_push[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                  0x44444444u};
+   memcpy(desc->root.push, init_push, sizeof(init_push));
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x5000200000),
+      .size = 256,
+   };
+   desc->dynamic_buffer_end = 2;
+
+   CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+   const struct hk_ioto_gfx_loader *mem_loader = gfx->g17p_ioto[0].loader;
+   CHECK(mem_loader != NULL);
+
+   memset(fast, 0, sizeof(*fast));
+   CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &f.linked_vs, fast));
+   CHECK(fast->loader_has_inline_imm);
+   CHECK(fast->vb_base_inline_imm);
+   CHECK(fast->push_mixed_inline_imm);
+   CHECK(fast->push_inline_count == 4);
+   CHECK(fast->vb_base_reloc_count == 1);
+
+   struct hk_addr_range dummy_ib = {.addr = 0, .range = 0};
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, dummy_ib, false);
+   fast->indexed = false;
+   fast->hw_vs = hw_vs;
+   fast->linked_vs = &f.linked_vs;
+   fast->vb_attribs_read = BITFIELD_BIT(0);
+   fast->vb_needs_unaligned_check = false;
+   fast->vb_slot_count = 1;
+   fast->vb_slots[0] = (struct hk_agx3_vb_slot){
+      .offset = 0, .subtracted_B = 16, .stride = 32, .binding = 0,
+      .stride_shift = 5, .valid = true,
+   };
+   fast->fs_root_reads = 0;
+   fast->fs_dynbuf_reads = BITFIELD64_BIT(1);
+   fast->vs_has_general_root = false;
+   f.cs.pass_merge_buf_reads_unsafe = true;
+
+   /* 1. vb_dynbuf draw: 0 bytes allocated in uploader.main, new VB VA patched
+    *    directly into ioto_cpu, cached->loader cleared to NULL. */
+   const uint32_t main_off0 = cmd->uploader.main.offset;
+   hk_cmd_bind_vertex_buffer(
+      cmd, 0,
+      (struct hk_addr_range){.addr = UINT64_C(0x5012345678), .range = 1024});
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x5000210000);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   uint32_t ioto_off = align(cmd->ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+   hk_CmdDraw(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, 0);
+   CHECK(cmd->uploader.main.offset == main_off0);
+   CHECK(gfx->g17p_ioto[0].loader == NULL);
+   CHECK(fast->arm_loader == NULL);
+   CHECK(desc->root.draw.attrib_base[0] == UINT64_C(0x5012345678));
+   uint32_t patched_lo = 0;
+   uint16_t patched_hi = 0;
+   memcpy(&patched_lo, cmd->ioto.map + ioto_off + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   memcpy(&patched_hi,
+          cmd->ioto.map + ioto_off + (uint16_t)fast->vb_base_relocs[0].dest[0],
+          sizeof(patched_hi));
+   CHECK(patched_lo == 0x12345678u && patched_hi == 0x0050u);
+
+   /* 2. push_only draw: 0 bytes allocated in uploader.main, all 4 push dwords
+    *    patched directly into ioto_cpu while retaining VB base from draw 1. */
+   hk_root_mark_clean(desc);
+   const uint32_t next_push[4] = {0xdeadbeefu, 0xcafebabeu, 0x01020304u,
+                                  0x55aa55aau};
+   memcpy(desc->root.push, next_push, sizeof(next_push));
+   hk_root_mark_push_dirty(desc);
+   ioto_off = align(cmd->ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+   hk_CmdDraw(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, 0);
+   CHECK(cmd->uploader.main.offset == main_off0);
+   for (unsigned i = 0; i < 4; ++i) {
+      uint32_t got = 0;
+      memcpy(&got, cmd->ioto.map + ioto_off + fast->push_inline_offset[i],
+             sizeof(got));
+      CHECK(got == next_push[i]);
+   }
+   memcpy(&patched_lo, cmd->ioto.map + ioto_off + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   CHECK(patched_lo == 0x12345678u);
+
+   /* 3. Template re-sync after a simulated desc_rebind (cached->loader reset
+    *    to mem_loader) re-bakes both non-inline dynbuf and inline VB/push. */
+   gfx->g17p_ioto[0].loader = mem_loader;
+   gfx->g17p_ioto[0].loader_ranges[fast->dynbuf_ranges[0].range].address =
+      UINT64_C(0x5000220000);
+   desc->root.draw.attrib_base[0] = UINT64_C(0x5099887766);
+   hk_agx3_fast_sync_vs_template(cmd, fast);
+   CHECK(fast->vb_base_bypass_ready && fast->push_bypass_ready);
+   CHECK(fast->arm_loader == mem_loader);
+   memcpy(&patched_lo, fast->ioto_bytes + fast->vb_base_relocs[0].offset,
+          sizeof(patched_lo));
+   CHECK(patched_lo == 0x99887766u);
+
+   /* 4. Negative: >= 48-bit VB base VA declines cleanly via indexed fast-draw
+    *    entry without advancing ioto cursor or mutating attrib_base[0]. */
+   fast->indexed = true;
+   fast->index_buffer = (struct hk_addr_range){
+      .addr = UINT64_C(0x20000000), .range = 256};
+   gfx->index.buffer = fast->index_buffer;
+   gfx->index.size = AGX_INDEX_SIZE_U16;
+   fast->desc_rebind_ready = false;
+   hk_root_mark_clean(desc);
+   hk_cmd_bind_vertex_buffer(
+      cmd, 0,
+      (struct hk_addr_range){.addr = UINT64_C(1) << 48, .range = 1024});
+   const uint32_t ioto_before_neg = cmd->ioto.cursor;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(cmd->ioto.cursor == ioto_before_neg);
+   CHECK(desc->root.draw.attrib_base[0] == UINT64_C(0x5099887766));
+
+   fixture_fini(&f);
+   printf("PASS test_agx3d_mixed_inline_vb_and_push\n");
+}
+
 int
 main(void)
 {
@@ -2040,6 +2196,7 @@ main(void)
    test_single_kind_bypass_paths();
    test_vb_dynbuf_bypass_and_bind_entrypoints();
    test_cmd_draw_tail_paths_and_template_sync();
+   test_agx3d_mixed_inline_vb_and_push();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S,
