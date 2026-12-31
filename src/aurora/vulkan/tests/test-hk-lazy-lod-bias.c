@@ -1297,7 +1297,12 @@ drain_prebuilds(struct hk_device *dev)
 static void
 check_prebuilt(struct hk_device *dev, struct hk_api_shader *shader)
 {
-   CHECK(!shader->twin_prebuild);
+   const struct hk_physical_device *pdev =
+      (const struct hk_physical_device *)dev->vk.physical;
+   if (!shader->border_source || p_atomic_read(&pdev->border_emulation) != 0)
+      CHECK(!shader->twin_prebuild);
+   else if (dev->twin_prebuild.ok)
+      CHECK(shader->twin_prebuild);
    const unsigned uploads = fake_code_next;
    struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
    CHECK(twin && twin != shader && twin->lod_bias_emulating);
@@ -1388,9 +1393,14 @@ test_twin_prebuild(enum agx_chip chip)
    check_prebuilt(dev, s[0]);
    check_prebuilt(dev, s[2]);
 
-   /* From now on shaders compile biased. */
+   /* From now on shaders compile biased, and wait silently for a future
+    * border_emulation 0 -> 1 transition without queuing work while it is 0. */
    struct hk_api_shader *biased = compile_txl_compute(dev, layouts);
-   CHECK(biased->lod_bias_emulating && !biased->twin_prebuild);
+   CHECK(biased->lod_bias_emulating && biased->border_source &&
+         biased->twin_prebuild);
+   uploads = fake_code_next;
+   drain_prebuilds(dev);
+   CHECK(fake_code_next == uploads && biased->twin_prebuild);
    destroy_shader(dev, biased);
 
    /* Loading an unbiased binary leaves the compile to the workers, or to the
@@ -1432,7 +1442,8 @@ test_twin_prebuild(enum agx_chip chip)
       check_prebuilt(dev, miss);
       disk_cache_wait_for_idle(pdev->vk.disk_cache);
       CHECK(roundtrip_shader(dev, s[0], &hit) == VK_SUCCESS);
-      CHECK(hit->lod_bias_emulating && !hit->twin_prebuild);
+      CHECK(hit->lod_bias_emulating && hit->border_source &&
+            hit->twin_prebuild);
       destroy_shader(dev, miss);
       destroy_shader(dev, hit);
       disk_cache_destroy(pdev->vk.disk_cache);
@@ -1455,15 +1466,17 @@ test_twin_prebuild(enum agx_chip chip)
    destroy_shader(dev, gfx_vs);
    destroy_shader(dev, gfx_fs);
 
-   /* Border twin prebuild is gated on border_emulation != 0 so shaders that
-    * already emulate LOD bias do not queue prebuilds while border_emulation
-    * is 0, and do prebuild their border twin once a custom-border sampler
-    * transitions border_emulation 0 -> 1. */
+   /* Shaders with border_source created while border_emulation == 0 register
+    * on the waiting list without queuing work, then wake and prebuild when
+    * hk_CreateSampler() transitions border_emulation 0 -> 1. */
    p_atomic_set(&pdev->border_emulation, 0);
-   struct hk_api_shader *border_no_emu = compile_txl_compute(dev, layouts);
-   CHECK(border_no_emu->lod_bias_emulating && border_no_emu->border_source &&
-         !border_no_emu->twin_prebuild);
-   destroy_shader(dev, border_no_emu);
+   struct hk_api_shader *border_waiting = compile_txl_compute(dev, layouts);
+   CHECK(border_waiting->lod_bias_emulating &&
+         !border_waiting->lod_bias_source && border_waiting->border_source &&
+         border_waiting->twin_prebuild);
+   uploads = fake_code_next;
+   drain_prebuilds(dev);
+   CHECK(fake_code_next == uploads && border_waiting->twin_prebuild);
 
    VkSampler border_sampler = VK_NULL_HANDLE;
    const VkSamplerCustomBorderColorCreateInfoEXT custom_border_info = {
@@ -1484,6 +1497,14 @@ test_twin_prebuild(enum agx_chip chip)
    CHECK(hk_CreateSampler(hk_device_to_handle(dev), &border_sampler_info, NULL,
                           &border_sampler) == VK_SUCCESS);
    CHECK(p_atomic_read(&pdev->border_emulation) != 0);
+   drain_prebuilds(dev);
+   CHECK(!border_waiting->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *border_waiting_twin =
+      hk_border_twin(dev, border_waiting);
+   CHECK(border_waiting_twin && border_waiting_twin != border_waiting &&
+         border_waiting_twin->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, border_waiting);
 
    gate_set(true);
    struct hk_api_shader *border_emu = compile_txl_compute(dev, layouts);
@@ -1497,6 +1518,35 @@ test_twin_prebuild(enum agx_chip chip)
    CHECK(border_twin && border_twin != border_emu &&
          border_twin->border_emulating && fake_code_next == uploads);
    destroy_shader(dev, border_emu);
+
+   /* A shader with both border_source and lod_bias_source whose border
+    * emulation triggers first keeps its waiting node alive until a later
+    * lod_bias_emulation transition fires and prebuilds the combined twin. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *dual = compile_txl_compute(dev, layouts);
+   CHECK(dual->lod_bias_source && dual->border_source && dual->twin_prebuild);
+   p_atomic_set(&pdev->border_emulation, 1);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   CHECK(dual->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *dual_border = hk_border_twin(dev, dual);
+   CHECK(dual_border && dual_border != dual && dual_border->border_emulating &&
+         fake_code_next == uploads);
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   CHECK(!dual->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *dual_lod = hk_lod_bias_twin(dev, dual);
+   CHECK(dual_lod && dual_lod != dual && dual_lod->lod_bias_emulating &&
+         fake_code_next == uploads);
+   struct hk_api_shader *dual_both = hk_border_twin(dev, dual_lod);
+   CHECK(dual_both && dual_both != dual_lod && dual_both->lod_bias_emulating &&
+         dual_both->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, dual);
+
    hk_DestroySampler(hk_device_to_handle(dev), border_sampler, NULL);
    p_atomic_set(&pdev->border_emulation, 0);
 

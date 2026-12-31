@@ -199,9 +199,23 @@ TEST(Tier1TrialBudget, BudgetLimitPolicy)
       agx_trial_budget_limits(AGX_TRIAL_BUDGET_LARGE_INSTRS, &total, &inner,
                               &outer));
 
-   /* Large shaders get bounded shared inner/outer/total budgets. */
+   /* Medium-large shaders (1537..3072 instrs) keep deeper inner retries while
+    * outer retry layers stay strictly bounded. */
    EXPECT_TRUE(agx_trial_budget_limits(AGX_TRIAL_BUDGET_LARGE_INSTRS + 1u,
                                        &total, &inner, &outer));
+   EXPECT_EQ(total, AGX_MEDIUM_LARGE_SHADER_TOTAL_TRIALS);
+   EXPECT_EQ(inner, AGX_MEDIUM_LARGE_SHADER_INNER_TRIALS);
+   EXPECT_EQ(outer, AGX_LARGE_SHADER_OUTER_RETRIES);
+
+   EXPECT_TRUE(agx_trial_budget_limits(AGX_TRIAL_BUDGET_MEDIUM_LARGE_INSTRS,
+                                       &total, &inner, &outer));
+   EXPECT_EQ(total, AGX_MEDIUM_LARGE_SHADER_TOTAL_TRIALS);
+   EXPECT_EQ(inner, AGX_MEDIUM_LARGE_SHADER_INNER_TRIALS);
+   EXPECT_EQ(outer, AGX_LARGE_SHADER_OUTER_RETRIES);
+
+   /* Large shaders (> 3072..8192 instrs) get tighter shared budgets. */
+   EXPECT_TRUE(agx_trial_budget_limits(
+      AGX_TRIAL_BUDGET_MEDIUM_LARGE_INSTRS + 1u, &total, &inner, &outer));
    EXPECT_EQ(total, AGX_LARGE_SHADER_TOTAL_TRIALS);
    EXPECT_EQ(inner, AGX_LARGE_SHADER_INNER_TRIALS);
    EXPECT_EQ(outer, AGX_LARGE_SHADER_OUTER_RETRIES);
@@ -209,6 +223,8 @@ TEST(Tier1TrialBudget, BudgetLimitPolicy)
    EXPECT_TRUE(agx_trial_budget_limits(AGX_TRIAL_BUDGET_HUGE_INSTRS, &total,
                                        &inner, &outer));
    EXPECT_EQ(total, AGX_LARGE_SHADER_TOTAL_TRIALS);
+   EXPECT_EQ(inner, AGX_LARGE_SHADER_INNER_TRIALS);
+   EXPECT_EQ(outer, AGX_LARGE_SHADER_OUTER_RETRIES);
 
    /* Huge shaders get tighter bounds. */
    EXPECT_TRUE(agx_trial_budget_limits(AGX_TRIAL_BUDGET_HUGE_INSTRS + 1u,
@@ -278,10 +294,12 @@ TEST(Tier1TrialBudget, LargeAndHugeLoopedSpillingShadersBounded)
       EXPECT_GT(out.info.binary_size, 0u);
       EXPECT_GT(out.info.stats.instrs, (unsigned)AGX_TRIAL_BUDGET_LARGE_INSTRS);
       EXPECT_LE(out.info.stats.instrs, (unsigned)AGX_TRIAL_BUDGET_HUGE_INSTRS);
-      EXPECT_LE(scoped.counts.speculative_trials,
-                (unsigned)AGX_LARGE_SHADER_TOTAL_TRIALS);
-      EXPECT_LE(scoped.counts.outer_retries,
-                (unsigned)AGX_LARGE_SHADER_OUTER_RETRIES);
+      unsigned expected_total = 0u, expected_outer = 0u;
+      ASSERT_TRUE(agx_trial_budget_limits(out.info.stats.instrs,
+                                          &expected_total, NULL,
+                                          &expected_outer));
+      EXPECT_LE(scoped.counts.speculative_trials, expected_total);
+      EXPECT_LE(scoped.counts.outer_retries, expected_outer);
 
       free(out.binary);
       ralloc_free(s);

@@ -25218,7 +25218,7 @@ hk_tier1_variant_cache_key_bytes(struct hk_device *dev, const void *nir_bytes,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk tier1 variant v5";
+   static const char tag[] = "hk tier1 variant v6";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &dev->dev.chip, sizeof(dev->dev.chip));
@@ -25390,6 +25390,16 @@ hk_tier1_variant_deserialize(struct hk_device *dev, struct hk_shader *shader,
          shader->g17p_mono_preoptimized = mono_preopt != 0;
       }
    }
+   const uint32_t preamble_size = ok ? blob_read_uint32(&blob) : 0;
+   if (ok && preamble_size) {
+      const void *preamble_nir = blob_read_bytes(&blob, preamble_size);
+      shader->preamble_nir = blob.overrun ? NULL : malloc(preamble_size);
+      ok = shader->preamble_nir != NULL;
+      if (ok) {
+         memcpy(shader->preamble_nir, preamble_nir, preamble_size);
+         shader->preamble_nir_size = preamble_size;
+      }
+   }
    const uint8_t has_st = ok ? blob_read_uint8(&blob) : 0;
    if (ok && has_st) {
       struct hk_shader *st = calloc(1, sizeof(*st));
@@ -25480,6 +25490,11 @@ hk_tier1_variant_serialize(struct hk_device *dev,
                        sizeof(shader->g17p_mono_key));
       blob_write_uint8(blob, shader->g17p_mono_preoptimized ? 1 : 0);
    }
+   const uint32_t preamble_size =
+      shader->preamble_nir ? shader->preamble_nir_size : 0;
+   blob_write_uint32(blob, preamble_size);
+   if (preamble_size)
+      blob_write_bytes(blob, shader->preamble_nir, preamble_size);
    const uint8_t has_st = shader->static_tests_variant != NULL ? 1 : 0;
    blob_write_uint8(blob, has_st);
    if (has_st)
@@ -27214,7 +27229,8 @@ hk_tier1_source_deserialize(struct hk_device *dev, struct blob_reader *blob,
        (obj->vk.stage == MESA_SHADER_VERTEX && src->has_key &&
         (!hk_is_bool(&src->key.vs.skip_prolog) ||
          !hk_is_bool(&src->key.vs.static_strides) ||
-         !hk_is_bool(&src->key.vs.no_default_layer))))
+         !hk_is_bool(&src->key.vs.no_default_layer) ||
+         src->key.vs.points > HK_VS_POINTS_EXPECTED)))
       return;
 
    src->nir = (void *)nir;
@@ -34001,13 +34017,16 @@ hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj)
           hk_lod_bias_twin(dev, obj) != NULL;
 }
 
-/* Freed by its shader while waiting for a bias, by its job from then on. */
+/* Freed by its shader while waiting for a bias/border trigger, by its job
+ * once queued (unless re-armed for a remaining source). */
 struct hk_twin_prebuild {
    struct list_head link;
    /* NULL once the shader is destroyed. */
    struct hk_api_shader *obj;
    bool queued;
    bool running;
+   bool tried_lod_bias;
+   bool tried_border;
 };
 
 static inline bool
@@ -34019,6 +34038,32 @@ hk_api_shader_needs_border_twin_prebuild(const struct hk_device *dev,
    return obj && obj->border_source != NULL && !HK_PERF(dev, NOBORDER) &&
           p_atomic_read(&pdev->border_emulation) != 0;
 }
+
+static uint32_t
+hk_twin_prebuild_code_size(const struct hk_api_shader *obj)
+{
+   const struct hk_shader *base = hk_api_shader_first_variant(obj);
+   return base ? base->b.info.binary_size : 0;
+}
+
+static void
+hk_twin_prebuild_insert_waiting_locked(struct hk_device *dev,
+                                       struct hk_twin_prebuild *node)
+{
+   const uint32_t code_size = hk_twin_prebuild_code_size(node->obj);
+   struct list_head *before = &dev->twin_prebuild.waiting;
+   list_for_each_entry(struct hk_twin_prebuild, iter,
+                       &dev->twin_prebuild.waiting, link) {
+      if (hk_twin_prebuild_code_size(iter->obj) < code_size) {
+         before = &iter->link;
+         break;
+      }
+   }
+   list_addtail(&node->link, before);
+}
+
+static void hk_twin_prebuild_queue_locked(struct hk_device *dev,
+                                          struct hk_twin_prebuild *node);
 
 static void
 hk_twin_prebuild_execute(void *job, void *gdata, int thread_index)
@@ -34037,6 +34082,9 @@ hk_twin_prebuild_execute(void *job, void *gdata, int thread_index)
 
    if (obj) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
+      const bool do_lod_bias = hk_api_shader_needs_lod_bias_twin(pdev, obj);
+      const bool do_border =
+         hk_api_shader_needs_border_twin_prebuild(dev, obj);
       struct hk_api_shader *cur = obj;
       if (cur->sparse_bda_source &&
           p_atomic_read(&pdev->sparse_bda_residency))
@@ -34054,7 +34102,31 @@ hk_twin_prebuild_execute(void *job, void *gdata, int thread_index)
          hk_border_twin(dev, cur);
 
       simple_mtx_lock(&dev->twin_prebuild.lock);
+      if (do_lod_bias)
+         node->tried_lod_bias = true;
+      if (do_border)
+         node->tried_border = true;
       const bool destroyed = node->obj == NULL;
+      const bool want_lod_bias = !destroyed && !dev->twin_prebuild.stopping &&
+                                 obj->lod_bias_source != NULL &&
+                                 !node->tried_lod_bias;
+      const bool want_border = !destroyed && !dev->twin_prebuild.stopping &&
+                               obj->border_source != NULL &&
+                               !HK_PERF(dev, NOBORDER) && !node->tried_border;
+      if (want_lod_bias || want_border) {
+         node->running = false;
+         node->queued = false;
+         if ((want_lod_bias &&
+              hk_api_shader_needs_lod_bias_twin(pdev, obj)) ||
+             (want_border &&
+              hk_api_shader_needs_border_twin_prebuild(dev, obj))) {
+            hk_twin_prebuild_queue_locked(dev, node);
+         } else {
+            hk_twin_prebuild_insert_waiting_locked(dev, node);
+         }
+         simple_mtx_unlock(&dev->twin_prebuild.lock);
+         return;
+      }
       p_atomic_set(&obj->twin_prebuild, NULL);
       simple_mtx_unlock(&dev->twin_prebuild.lock);
       if (destroyed)
@@ -34080,13 +34152,6 @@ hk_twin_prebuild_queue_locked(struct hk_device *dev,
                       hk_twin_prebuild_feed, NULL, 0);
 }
 
-static uint32_t
-hk_twin_prebuild_code_size(const struct hk_api_shader *obj)
-{
-   const struct hk_shader *base = hk_api_shader_first_variant(obj);
-   return base ? base->b.info.binary_size : 0;
-}
-
 static bool
 hk_twin_can_defer(const struct hk_device *dev, const struct hk_api_shader *obj,
                   const VkAllocationCallbacks *pAllocator)
@@ -34096,7 +34161,7 @@ hk_twin_can_defer(const struct hk_device *dev, const struct hk_api_shader *obj,
    return (dev->twin_prebuild.ok ||
            (dev->reopt.replay && dev->rt_compile_queue_ok)) &&
           (obj->lod_bias_source ||
-           hk_api_shader_needs_border_twin_prebuild(dev, obj)) &&
+           (obj->border_source && !HK_PERF(dev, NOBORDER))) &&
           (obj->vk.stage == MESA_SHADER_COMPUTE ||
            obj->vk.stage == MESA_SHADER_FRAGMENT ||
            obj->vk.stage == MESA_SHADER_VERTEX) &&
@@ -34120,21 +34185,17 @@ hk_twin_prebuild_add(struct hk_device *dev, struct hk_api_shader *obj,
    /* hk_twin_prebuild_start() takes the lock after setting the bias/border bit,
     * so either the bit is seen here or the waiting node is seen there. */
    simple_mtx_lock(&dev->twin_prebuild.lock);
+   if (dev->twin_prebuild.stopping) {
+      simple_mtx_unlock(&dev->twin_prebuild.lock);
+      free(node);
+      return;
+   }
    obj->twin_prebuild = node;
    if (hk_api_shader_needs_lod_bias_twin(hk_device_physical(dev), obj) ||
        hk_api_shader_needs_border_twin_prebuild(dev, obj)) {
       hk_twin_prebuild_queue_locked(dev, node);
    } else {
-      const uint32_t code_size = hk_twin_prebuild_code_size(obj);
-      struct list_head *before = &dev->twin_prebuild.waiting;
-      list_for_each_entry(struct hk_twin_prebuild, iter,
-                          &dev->twin_prebuild.waiting, link) {
-         if (hk_twin_prebuild_code_size(iter->obj) < code_size) {
-            before = &iter->link;
-            break;
-         }
-      }
-      list_addtail(&node->link, before);
+      hk_twin_prebuild_insert_waiting_locked(dev, node);
    }
    simple_mtx_unlock(&dev->twin_prebuild.lock);
 }
@@ -34168,12 +34229,16 @@ hk_twin_prebuild_start(struct hk_device *dev)
       return;
    struct hk_physical_device *pdev = hk_device_physical(dev);
    simple_mtx_lock(&dev->twin_prebuild.lock);
-   list_for_each_entry_safe(struct hk_twin_prebuild, node,
-                            &dev->twin_prebuild.waiting, link) {
-      if (hk_api_shader_needs_lod_bias_twin(pdev, node->obj) ||
-          hk_api_shader_needs_border_twin_prebuild(dev, node->obj)) {
-         list_del(&node->link);
-         hk_twin_prebuild_queue_locked(dev, node);
+   if (!dev->twin_prebuild.stopping) {
+      list_for_each_entry_safe(struct hk_twin_prebuild, node,
+                               &dev->twin_prebuild.waiting, link) {
+         if ((!node->tried_lod_bias &&
+              hk_api_shader_needs_lod_bias_twin(pdev, node->obj)) ||
+             (!node->tried_border &&
+              hk_api_shader_needs_border_twin_prebuild(dev, node->obj))) {
+            list_del(&node->link);
+            hk_twin_prebuild_queue_locked(dev, node);
+         }
       }
    }
    simple_mtx_unlock(&dev->twin_prebuild.lock);
@@ -34183,6 +34248,7 @@ void
 hk_twin_prebuild_init(struct hk_device *dev)
 {
    dev->twin_prebuild.min_code_B = HK_TWIN_PREBUILD_MIN_CODE_B;
+   dev->twin_prebuild.stopping = false;
    /* A pipeline cache replay makes no draws or dispatches. Keep the RT
     * workers for requested kernels, but don't feed them speculative twins. */
    if (dev->reopt.replay)
@@ -34195,7 +34261,8 @@ hk_twin_prebuild_init(struct hk_device *dev)
                       UTIL_QUEUE_INIT_RESIZE_IF_FULL, dev);
 }
 
-/* Shaders that outlive this, in the device's caches, may still be waiting. */
+/* Drop any queued or waiting prebuilds on teardown; shaders that outlive this
+ * in the device's caches have their twin_prebuild pointer cleared. */
 void
 hk_twin_prebuild_finish(struct hk_device *dev)
 {
@@ -34207,6 +34274,15 @@ hk_twin_prebuild_finish(struct hk_device *dev)
    util_queue_finish(&dev->twin_prebuild.feeder);
    util_queue_destroy(&dev->twin_prebuild.feeder);
    util_queue_finish(&dev->rt_compile_queue);
+   simple_mtx_lock(&dev->twin_prebuild.lock);
+   list_for_each_entry_safe(struct hk_twin_prebuild, node,
+                            &dev->twin_prebuild.waiting, link) {
+      list_del(&node->link);
+      if (node->obj)
+         p_atomic_set(&node->obj->twin_prebuild, NULL);
+      free(node);
+   }
+   simple_mtx_unlock(&dev->twin_prebuild.lock);
    dev->twin_prebuild.ok = false;
 }
 

@@ -1960,8 +1960,14 @@ hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd, bool force_full)
 
          struct hk_api_shader *opt =
             __atomic_load_n(&twin->tier1_twin, __ATOMIC_ACQUIRE);
-         if (opt)
+         if (opt) {
             twin = opt;
+         } else if (unlikely(__atomic_load_n(&twin->tier1_reopt,
+                                             __ATOMIC_ACQUIRE) ||
+                             twin->tier1_recover_deferred)) {
+            hk_tier1_reopt_note_shader_use(dev, twin,
+                                           HK_REOPT_USE_WEIGHT_DIRECT);
+         }
 
          if (site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT ||
              site->kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT ||

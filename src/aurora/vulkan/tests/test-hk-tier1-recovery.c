@@ -17,6 +17,9 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
+#include "vulkan/runtime/vk_graphics_state.h"
+#include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/runtime/vk_shader.h"
 #include "compiler/agx_compile.h"
 #include "hk_agx3_vdm_decode.h"
@@ -256,15 +259,22 @@ begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
       .pNext = &identifier, .pipelineRobustness = VK_TRUE,
    };
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .pNext = &robustness, .graphicsPipelineLibrary = VK_TRUE,
+   };
    const char *extensions[] = {
       VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
       VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
       VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
       VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME,
       VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
    };
    const VkDeviceCreateInfo device_info = {
-      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &robustness,
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &gpl,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
       .enabledExtensionCount = ARRAY_SIZE(extensions),
       .ppEnabledExtensionNames = extensions,
@@ -2902,6 +2912,209 @@ agx3c_compute_texture_loop_tier0_reopt(void)
    end_run();
 }
 
+/* Verify vk_graphics_pipeline_library_get_state() and the GPL is_gpl_link path
+ * in hk_prelink_promoted_graphics_pipeline(): linking 4 GPL libraries merges
+ * library states, resolves already-published tier1_twin shaders, and prelinks
+ * the Tier-1 fragment epilog on the pipeline-creation thread. */
+static void
+gpl_link_prelinks_promoted_shaders(void)
+{
+   step = "gpl link prelinks promoted shaders";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   CHECK(vk_graphics_pipeline_library_get_state(NULL) == NULL);
+
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .scissorCount = 1,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cb_att = {
+      .colorWriteMask = 0xf,
+   };
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &cb_att,
+   };
+   const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+   const VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2, .pDynamicStates = dynamic,
+   };
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_vi = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
+   };
+   VkPipeline lib_vi = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_vi,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .pVertexInputState = &vi,
+               .pInputAssemblyState = &ia,
+               .layout = run.layout,
+            },
+            NULL, &lib_vi) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_pre = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+   };
+   const VkPipelineShaderStageCreateInfo vs_stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_VERTEX_BIT,
+      .module = run.vs,
+      .pName = "main",
+   };
+   VkPipeline lib_pre = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_pre,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .stageCount = 1,
+               .pStages = &vs_stage,
+               .pViewportState = &vp,
+               .pRasterizationState = &rs,
+               .pDynamicState = &dyn,
+               .layout = run.layout,
+            },
+            NULL, &lib_pre) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_fs = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+   };
+   const VkPipelineShaderStageCreateInfo fs_stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .module = run.fs,
+      .pName = "main",
+      .pSpecializationInfo = SPEC(FS_SEED),
+   };
+   VkPipeline lib_fs = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_fs,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .stageCount = 1,
+               .pStages = &fs_stage,
+               .pMultisampleState = &ms,
+               .layout = run.layout,
+            },
+            NULL, &lib_fs) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_out = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
+   };
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .pNext = &gpl_out,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   VkPipeline lib_out = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &rendering,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .pMultisampleState = &ms,
+               .pColorBlendState = &cb,
+               .layout = run.layout,
+            },
+            NULL, &lib_out) == VK_SUCCESS);
+
+   const struct vk_graphics_pipeline_state *st_vi =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_vi));
+   const struct vk_graphics_pipeline_state *st_pre =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_pre));
+   const struct vk_graphics_pipeline_state *st_fs =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_fs));
+   const struct vk_graphics_pipeline_state *st_out =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_out));
+   CHECK(st_vi && st_vi->vi && st_vi->ia);
+   CHECK(st_pre && st_pre->rs);
+   CHECK(st_fs && st_fs->ms);
+   CHECK(st_out && st_out->rp && st_out->cb && st_out->ms);
+
+   struct vk_shader *vk_vs =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(lib_pre),
+                             MESA_SHADER_VERTEX);
+   struct vk_shader *vk_fs =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(lib_fs),
+                             MESA_SHADER_FRAGMENT);
+   CHECK(vk_vs && vk_fs);
+   struct hk_api_shader *vs_t0 = container_of(vk_vs, struct hk_api_shader, vk);
+   struct hk_api_shader *fs_t0 = container_of(vk_fs, struct hk_api_shader, vk);
+   CHECK(is_fast(fs_t0, true));
+
+   finish_background();
+   CHECK(is_recovered(fs_t0));
+   struct hk_api_shader *fs_t1 = p_atomic_read(&fs_t0->tier1_twin);
+   CHECK(fs_t1 != NULL);
+   CHECK(fs_t1->variants[0].linked.ht == NULL);
+
+   /* Clear prelink_pending so only is_gpl_link drives prelinking below. */
+   p_atomic_set(&vs_t0->prelink_pending, 0);
+   p_atomic_set(&fs_t0->prelink_pending, 0);
+
+   const VkPipeline libs[] = {lib_vi, lib_pre, lib_fs, lib_out};
+   const VkPipelineLibraryCreateInfoKHR link_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .libraryCount = ARRAY_SIZE(libs),
+      .pLibraries = libs,
+   };
+   VkPipeline linked = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &link_info,
+               .layout = run.layout,
+            },
+            NULL, &linked) == VK_SUCCESS);
+
+   CHECK(vk_graphics_pipeline_library_get_state(
+            vk_pipeline_from_handle(linked)) == NULL);
+   if (agx_chip_agx3_path(run.dev->dev.chip)) {
+      CHECK(fs_t1->variants[0].linked.ht != NULL);
+      CHECK(_mesa_hash_table_num_entries(fs_t1->variants[0].linked.ht) > 0);
+   }
+
+   destroy(linked);
+   destroy(lib_out);
+   destroy(lib_fs);
+   destroy(lib_pre);
+   destroy(lib_vi);
+   end_run();
+}
+
 int
 main(void)
 {
@@ -2939,6 +3152,7 @@ main(void)
    bg_compile_cancelled_high_wakes_low();
    sample_variants_gpl_tier0_reopt();
    agx3c_compute_texture_loop_tier0_reopt();
+   gpl_link_prelinks_promoted_shaders();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);

@@ -105,14 +105,17 @@ extern "C" {
  * coarse_ubo / preamble_480, frag_sink, diamond_share, try_hoist_loops) and
  * inner function trials share one budget so a single 2k-10k-instruction looped
  * shader cannot multiply into 100+ backend RA/spill/pack compiles. */
-#define AGX_TRIAL_BUDGET_LARGE_INSTRS  1536u
-#define AGX_TRIAL_BUDGET_HUGE_INSTRS   8192u
-#define AGX_LARGE_SHADER_TOTAL_TRIALS  18u
-#define AGX_LARGE_SHADER_INNER_TRIALS  6u
-#define AGX_LARGE_SHADER_OUTER_RETRIES 3u
-#define AGX_HUGE_SHADER_TOTAL_TRIALS   12u
-#define AGX_HUGE_SHADER_INNER_TRIALS   6u
-#define AGX_HUGE_SHADER_OUTER_RETRIES  2u
+#define AGX_TRIAL_BUDGET_LARGE_INSTRS        1536u
+#define AGX_TRIAL_BUDGET_MEDIUM_LARGE_INSTRS 3072u
+#define AGX_TRIAL_BUDGET_HUGE_INSTRS         8192u
+#define AGX_MEDIUM_LARGE_SHADER_TOTAL_TRIALS 24u
+#define AGX_MEDIUM_LARGE_SHADER_INNER_TRIALS 12u
+#define AGX_LARGE_SHADER_TOTAL_TRIALS        18u
+#define AGX_LARGE_SHADER_INNER_TRIALS        6u
+#define AGX_LARGE_SHADER_OUTER_RETRIES       3u
+#define AGX_HUGE_SHADER_TOTAL_TRIALS         12u
+#define AGX_HUGE_SHADER_INNER_TRIALS         6u
+#define AGX_HUGE_SHADER_OUTER_RETRIES        2u
 
 static inline bool
 agx_trial_budget_limits(unsigned instrs, unsigned *total_cap,
@@ -128,6 +131,16 @@ agx_trial_budget_limits(unsigned instrs, unsigned *total_cap,
          *inner_cap = AGX_HUGE_SHADER_INNER_TRIALS;
       if (outer_cap)
          *outer_cap = AGX_HUGE_SHADER_OUTER_RETRIES;
+   } else if (instrs <= AGX_TRIAL_BUDGET_MEDIUM_LARGE_INSTRS) {
+      /* Medium-large shaders (1537..3072 instrs, e.g. looped vertex shaders)
+       * keep deeper inner occupancy-tier retries while outer retry layers stay
+       * strictly bounded. */
+      if (total_cap)
+         *total_cap = AGX_MEDIUM_LARGE_SHADER_TOTAL_TRIALS;
+      if (inner_cap)
+         *inner_cap = AGX_MEDIUM_LARGE_SHADER_INNER_TRIALS;
+      if (outer_cap)
+         *outer_cap = AGX_LARGE_SHADER_OUTER_RETRIES;
    } else {
       if (total_cap)
          *total_cap = AGX_LARGE_SHADER_TOTAL_TRIALS;

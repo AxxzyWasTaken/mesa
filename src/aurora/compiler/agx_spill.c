@@ -7082,16 +7082,18 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    if (hdr_keep && ctx->num_blocks > 0) {
       blk_instrs_prefix =
          rzalloc_array(memctx, uint32_t, ctx->num_blocks + 1);
-      agx_foreach_block(ctx, blk) {
-         uint32_t cnt = 0;
-         agx_foreach_instr_in_block(blk, I) {
-            (void)I;
-            cnt++;
+      if (blk_instrs_prefix) {
+         agx_foreach_block(ctx, blk) {
+            uint32_t cnt = 0;
+            agx_foreach_instr_in_block(blk, I) {
+               (void)I;
+               cnt++;
+            }
+            blk_instrs_prefix[blk->index + 1] = cnt;
          }
-         blk_instrs_prefix[blk->index + 1] = cnt;
+         for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
+            blk_instrs_prefix[bi] += blk_instrs_prefix[bi - 1];
       }
-      for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
-         blk_instrs_prefix[bi] += blk_instrs_prefix[bi - 1];
    }
 
    unsigned hdr_dry_blocks_used = 0;
