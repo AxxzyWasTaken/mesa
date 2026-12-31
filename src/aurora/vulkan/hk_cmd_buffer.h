@@ -1337,7 +1337,7 @@ hk_descriptor_state_invalidate_uploaded_root(struct hk_descriptor_state *desc)
    desc->root_history_miss_streak = 0;
 }
 
-static inline void
+static ALWAYS_INLINE void
 hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
 {
    uint8_t *dst = dst_v;
@@ -1673,7 +1673,7 @@ hk_root_span_overlaps_bypassable(uint64_t start, uint64_t end)
 
 /* Whether a shader reading root_reads / dynbuf_reads / push_reads cannot
  * observe any of the root bytes currently dirty in desc. */
-static inline bool
+static ALWAYS_INLINE bool
 hk_root_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
                            uint64_t push_reads,
                            const struct hk_descriptor_state *desc)
@@ -2578,6 +2578,7 @@ struct hk_agx3_direct_draw_fast {
    const struct hk_ioto_inline_push_loader *inline_push_loader;
    struct hk_shader *hw_vs;
    struct hk_shader *fs;
+   struct hk_api_shader *fs_api;
    struct hk_linked_shader *linked_vs;
    struct hk_linked_shader *linked_fs;
    uint64_t last_vs_program;
@@ -2649,9 +2650,13 @@ struct hk_agx3_direct_draw_fast {
    bool restart_enable;
    bool emit_restart_record;
    bool is_native_agx3;
+   bool is_hal300;
    bool is_agx3d;
    bool m5_ordered;
    bool desc_rebind_ready;
+   bool can_retain_desc_root;
+   bool vdm_emitted_synced;
+   bool vs_sync_template;
    /* The vertex program template and everything that
     * hk_agx3_push_bypass_ioto_prepare() writes are still to be made, by the
     * first draw that patches the template. */
@@ -2721,6 +2726,7 @@ struct hk_agx3_direct_draw_fast {
    bool fs_template_pending;
    bool fs_template_stale;
    bool fs_template_ready;
+   bool fs_sync_template;
    bool fs_has_header_range;
    bool fs_buf_root_static_check;
    struct hk_agx3_dynbuf_ioto_reloc fs_dynbuf_relocs[HK_IOTO_PATCH_MAX_RELOCS];
@@ -13233,7 +13239,7 @@ hk_note_gfx_read_images(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
-static inline bool
+static ALWAYS_INLINE bool
 hk_sync_vtx_vb_ranges_need_check(const struct hk_cmd_buffer *cmd,
                                  const struct hk_cs *cs, bool indexed)
 {

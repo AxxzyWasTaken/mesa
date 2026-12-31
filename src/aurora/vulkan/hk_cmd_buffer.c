@@ -6915,6 +6915,19 @@ hk_can_retain_descriptor_root(struct hk_cmd_buffer *cmd,
                               const struct hk_descriptor_state *desc)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   if (likely(desc == &gfx->descriptors && fast->valid &&
+              fast->can_retain_desc_root && !gfx->shaders_dirty &&
+              cmd->vk.dynamic_graphics_state.generation ==
+                 fast->dyn_generation &&
+              !p_atomic_read_relaxed(
+                 &gfx->shaders[MESA_SHADER_VERTEX]
+                     ->any_variant_combined_sampler) &&
+              (!fast->fs_api ||
+               !p_atomic_read_relaxed(
+                  &fast->fs_api->any_variant_combined_sampler))))
+      return true;
+
    if (desc != &gfx->descriptors ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
@@ -7005,7 +7018,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
       const unsigned s = i + first_set;
       const uint32_t bit = BITFIELD_BIT(s);
       VK_FROM_HANDLE(hk_descriptor_set, set, descriptor_sets[i]);
-      if (unlikely(set && __atomic_load_n(&set->has_alias_fd, __ATOMIC_ACQUIRE)))
+      if (unlikely(set && __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED)))
          hk_cmd_note_alias_fd(cmd);
       const bool same_set =
          desc->sets[s] == set && !(push_or_buf_active & bit);
@@ -10731,10 +10744,9 @@ hk_ioto_cache_promote_history(
       hk_copy_small_inline(hit_ranges, src->loader_ranges,
                            hit_range_count * sizeof(hit_ranges[0]));
    } else if (hit_inline_loader) {
-      if (hit_push_count) {
-         hk_copy_small_inline(hit_push_values, src->inline_push_values,
-                              hit_push_count * sizeof(hit_push_values[0]));
-      }
+      if (hit_push_count)
+         memcpy(hit_push_values, src->inline_push_values,
+                sizeof(hit_push_values));
       if (hit_has_draw_params) {
          hit_draw_params[0] = src->inline_draw_params[0];
          hit_draw_params[1] = src->inline_draw_params[1];
@@ -10765,11 +10777,9 @@ hk_ioto_cache_promote_history(
       hk_copy_small_inline(cached->loader_ranges, hit_ranges,
                            hit_range_count * sizeof(cached->loader_ranges[0]));
    } else if (hit_inline_loader) {
-      if (hit_push_count) {
-         hk_copy_small_inline(cached->inline_push_values, hit_push_values,
-                              hit_push_count *
-                                 sizeof(cached->inline_push_values[0]));
-      }
+      if (hit_push_count)
+         memcpy(cached->inline_push_values, hit_push_values,
+                sizeof(cached->inline_push_values));
       if (hit_has_draw_params) {
          cached->inline_draw_params[0] = hit_draw_params[0];
          cached->inline_draw_params[1] = hit_draw_params[1];
@@ -13241,6 +13251,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->push_min_B = 0;
    fast->push_size_B = 0;
    fast->vs_has_general_root = false;
+   fast->vs_sync_template = false;
    fast->vs_root_reads = 0;
    fast->vs_dynbuf_reads = 0;
    fast->vs_push_read_dwords = 0;
@@ -13723,6 +13734,13 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       vs_general_allows_vb && (has_vb_base_source ? can_vb_base : true);
    fast->vb_clamp_bypass_ready =
       vs_general_allows_vb && (has_vb_clamp_source ? can_vb_clamp : true);
+   fast->vs_sync_template =
+      ((unsigned)fast->vb_has_base_source +
+       (unsigned)fast->vb_has_clamp_source +
+       (unsigned)(fast->push_reloc_count != 0) +
+       (unsigned)(fast->dynbuf_reloc_count != 0) +
+       (unsigned)(fast->indexed_reloc_count != 0) +
+       (unsigned)(fast->draw_params_reloc_count != 0)) > 1u;
    fast->is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
    return true;
@@ -13836,6 +13854,7 @@ hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
    struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[1];
 
    fast->fs_template_ready = false;
+   fast->fs_sync_template = false;
    fast->fs_loader = NULL;
    fast->fs_arm_loader = NULL;
    fast->fs_loader_range_count = 0;
@@ -14087,6 +14106,10 @@ hk_agx3_fs_bypass_ioto_prepare(struct hk_cmd_buffer *cmd,
    fast->fs_header_range = header_range;
    fast->fs_header_root_offset = header_root_offset;
    fast->fs_has_header_range = has_header_range;
+   fast->fs_sync_template =
+      ((unsigned)(dynbuf_reloc_count != 0) +
+       (unsigned)(push_reloc_count != 0) +
+       (unsigned)(header_reloc_count != 0)) > 1u;
    fast->is_agx3d = agx_chip_is_agx3d(dev->dev.chip);
    fast->cached_cmd_mem = hk_g17p_cached_cmd_memory(&dev->dev);
    fast->fs_template_ready = true;

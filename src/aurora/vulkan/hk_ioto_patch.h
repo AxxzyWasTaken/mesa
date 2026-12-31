@@ -213,24 +213,29 @@ hk_ioto_patch_plan_init(struct hk_ioto_patch_plan *plan,
                                        independent ? ~UINT64_C(0) : 0);
 }
 
-static inline bool
+static ALWAYS_INLINE bool
 hk_ioto_patch_reloc_fits(uint8_t short_mask, uint64_t base)
 {
-   if (likely(!(short_mask & HK_IOTO_RELOC_AGX3D))) {
-      return !(((short_mask & 1) && (uint32_t)base >= 128) ||
-               ((short_mask & 2) && (base >> 32) >= 128));
+   if (short_mask & HK_IOTO_RELOC_AGX3D) {
+      if (likely(short_mask ==
+                 (HK_IOTO_RELOC_AGX3D | HK_IOTO_RELOC_AGX3D_HI_16)))
+         return (base >> 48) == 0;
+      if (likely(short_mask == HK_IOTO_RELOC_AGX3D))
+         return true;
+      const uint32_t lo = (uint32_t)base;
+      const uint32_t hi = (uint32_t)(base >> 32);
+      if ((short_mask & HK_IOTO_RELOC_AGX3D_LO_ZERO) && lo != 0)
+         return false;
+      if ((short_mask & HK_IOTO_RELOC_AGX3D_LO_16) && lo > 0xffffu)
+         return false;
+      if ((short_mask & HK_IOTO_RELOC_AGX3D_HI_ZERO) && hi != 0)
+         return false;
+      if ((short_mask & HK_IOTO_RELOC_AGX3D_HI_16) && hi > 0xffffu)
+         return false;
+      return true;
    }
-   const uint32_t lo = (uint32_t)base;
-   const uint32_t hi = (uint32_t)(base >> 32);
-   if ((short_mask & HK_IOTO_RELOC_AGX3D_LO_ZERO) && lo != 0)
-      return false;
-   if ((short_mask & HK_IOTO_RELOC_AGX3D_LO_16) && lo > 0xffffu)
-      return false;
-   if ((short_mask & HK_IOTO_RELOC_AGX3D_HI_ZERO) && hi != 0)
-      return false;
-   if ((short_mask & HK_IOTO_RELOC_AGX3D_HI_16) && hi > 0xffffu)
-      return false;
-   return true;
+   return !(((short_mask & 1) && (uint32_t)base >= 128) ||
+            ((short_mask & 2) && (base >> 32) >= 128));
 }
 
 static inline bool
@@ -365,11 +370,11 @@ hk_ioto_patch_ldimm(uint8_t *restrict out, bool is_short, uint32_t dest,
    }
 }
 
-static inline void
+static ALWAYS_INLINE void
 hk_ioto_patch_inline_u32(uint8_t *restrict dst, bool is_agx3d, uint16_t offset,
                          uint32_t dest, uint32_t immediate)
 {
-   if (unlikely(is_agx3d)) {
+   if (is_agx3d) {
       const uint32_t le = util_cpu_to_le32(immediate);
       memcpy(dst + offset, &le, sizeof(le));
    } else {
@@ -377,7 +382,7 @@ hk_ioto_patch_inline_u32(uint8_t *restrict dst, bool is_agx3d, uint16_t offset,
    }
 }
 
-static inline void
+static ALWAYS_INLINE void
 hk_ioto_patch_reloc_apply(uint8_t *restrict bytes, uint16_t offset,
                           uint8_t short_mask, uint32_t dest0, uint32_t dest1,
                           uint64_t base)
@@ -385,7 +390,15 @@ hk_ioto_patch_reloc_apply(uint8_t *restrict bytes, uint16_t offset,
    const uint32_t lo = (uint32_t)base;
    const uint32_t hi = (uint32_t)(base >> 32);
 
-   if (unlikely(short_mask & HK_IOTO_RELOC_AGX3D)) {
+   if (short_mask & HK_IOTO_RELOC_AGX3D) {
+      if (likely(short_mask ==
+                 (HK_IOTO_RELOC_AGX3D | HK_IOTO_RELOC_AGX3D_HI_16))) {
+         const uint32_t lo32 = util_cpu_to_le32(lo);
+         const uint16_t hi16 = util_cpu_to_le16((uint16_t)hi);
+         memcpy(bytes + offset, &lo32, sizeof(lo32));
+         memcpy(bytes + (uint16_t)dest0, &hi16, sizeof(hi16));
+         return;
+      }
       if (!(short_mask & HK_IOTO_RELOC_AGX3D_LO_ZERO)) {
          if (unlikely(short_mask & HK_IOTO_RELOC_AGX3D_LO_16)) {
             const uint16_t lo16 = util_cpu_to_le16((uint16_t)lo);
