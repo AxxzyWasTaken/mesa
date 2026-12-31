@@ -1781,6 +1781,10 @@ bool agx_cpu_bind_constant_buffer(struct agx_context *ctx,
                                   mesa_shader_stage s, unsigned i,
                                   struct pipe_transfer **transfer);
 
+bool agx_level_sampleable(struct agx_context *ctx,
+                          struct pipe_resource *prsc,
+                          enum pipe_format format, unsigned level);
+
 bool agx_swtnl_lower_for_draw(nir_shader *nir);
 bool agx_swtnl_can_interpret(nir_shader *nir);
 bool agx_m5_gpu_tess(struct agx_context *ctx);

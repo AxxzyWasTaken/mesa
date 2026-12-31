@@ -1452,6 +1452,29 @@ agx_pack_texture(enum agx_descriptor_generation descriptor_generation,
                                     state, false);
 }
 
+/* Whether @level of @prsc has a texture descriptor for the view that u_blitter
+ * samples it through. A draw that samples one without is dropped.
+ */
+bool
+agx_level_sampleable(struct agx_context *ctx, struct pipe_resource *prsc,
+                     enum pipe_format format, unsigned level)
+{
+   struct agx_resource *rsrc = agx_resource(prsc);
+   struct agx_gallium_texture_descriptor texture;
+   struct pipe_sampler_view view;
+
+   util_blitter_default_src_texture(ctx->blitter, &view, prsc, level);
+   view.format = util_format_linear(format);
+
+   const bool no_compress =
+      agx_resource_decompresses_in_place(rsrc) &&
+      !ail_is_view_compatible(&rsrc->layout, view.format);
+
+   return agx_pack_texture_internal(
+      agx_chip_descriptor_generation(agx_device(ctx->base.screen)->chip),
+      &texture, rsrc, view.format, &view, no_compress);
+}
+
 static struct pipe_sampler_view *
 agx_create_sampler_view(struct pipe_context *pctx,
                         struct pipe_resource *orig_texture,

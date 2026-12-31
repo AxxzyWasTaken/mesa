@@ -1160,10 +1160,10 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    /* G17G: a blit that only copies bits (same view format, no scaling,
-    * filtering, masking, scissor or swizzle) goes through the CPU copy that
-    * resource_copy_region uses. This covers glCopyImageSubData between
-    * different formats of one size, which the state tracker turns into a
-    * reinterpreting blit; the draw path refuses most of those formats. */
+    * filtering, masking, scissor or swizzle) goes through a CPU copy with
+    * transfer maps. This covers glCopyImageSubData between different formats
+    * of one size, which the state tracker turns into a reinterpreting blit;
+    * the draw path refuses most of those formats. */
    if (agx_chip_g17_m5(agx_device(pipe->screen)->chip) &&
        (info->src.format != info->src.resource->format ||
         info->dst.format != info->dst.resource->format) &&
@@ -1199,10 +1199,10 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 }
 
 static bool
-agx_blit_aliases_bo(const struct pipe_blit_info *info)
+agx_resources_alias_bo(struct pipe_resource *psrc, struct pipe_resource *pdst)
 {
-   struct agx_resource *src = agx_resource(info->src.resource);
-   struct agx_resource *dst = agx_resource(info->dst.resource);
+   struct agx_resource *src = agx_resource(psrc);
+   struct agx_resource *dst = agx_resource(pdst);
    if (!src->bo || !dst->bo)
       return false;
 
@@ -1220,6 +1220,12 @@ agx_blit_aliases_bo(const struct pipe_blit_info *info)
       return true;
 
    return false;
+}
+
+static bool
+agx_blit_aliases_bo(const struct pipe_blit_info *info)
+{
+   return agx_resources_alias_bo(info->src.resource, info->dst.resource);
 }
 
 /* u_blitter writes depth with ALWAYS and no discard, or replaces the
@@ -1459,6 +1465,71 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 }
 
+/* Whether M5 can store every layer that a copy draws. A render whose colour
+ * target has no end-of-tile store is dropped while the blit reports success.
+ * Depth is stored without one, and agx_blit() draws the stencil as R8_UINT.
+ */
+static bool
+agx_m5_copy_storable(struct agx_context *ctx, const struct pipe_blit_info *info)
+{
+   struct pipe_resource *dst = info->dst.resource;
+   enum pipe_format format = info->dst.format;
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (util_format_has_stencil(desc)) {
+      struct agx_resource *stencil = agx_resource(dst)->separate_stencil;
+
+      if (stencil)
+         dst = &stencil->base.b;
+      format = PIPE_FORMAT_R8_UINT;
+   } else if (util_format_has_depth(desc)) {
+      return true;
+   }
+
+   for (int i = 0; i < info->dst.box.depth; ++i) {
+      if (!agx_level_renderable(ctx, dst, format, info->dst.level,
+                                info->dst.box.z + i))
+         return false;
+   }
+
+   return true;
+}
+
+/* Whether M5 can sample every plane that agx_blit() reads for a copy. A linear
+ * image that another device allocated may start between two multiples of 16
+ * bytes, which a texture descriptor cannot hold.
+ */
+static bool
+agx_m5_copy_sampleable(struct agx_context *ctx,
+                       const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource;
+   struct agx_resource *rsrc = agx_resource(src);
+   enum pipe_format format = info->src.format;
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (util_format_has_stencil(desc)) {
+      if (util_format_has_depth(desc) &&
+          !agx_level_sampleable(ctx, src, rsrc->layout.format,
+                                info->src.level))
+         return false;
+
+      if (rsrc->separate_stencil)
+         src = &rsrc->separate_stencil->base.b;
+      format = PIPE_FORMAT_R8_UINT;
+   }
+
+   return agx_level_sampleable(ctx, src, format, info->src.level);
+}
+
+static bool
+agx_copy_layers_exist(const struct pipe_resource *rsrc, unsigned level,
+                      const struct pipe_box *box)
+{
+   return level <= rsrc->last_level && box->z >= 0 && box->depth > 0 &&
+          (uint64_t)box->z + box->depth <= util_num_layers(rsrc, level);
+}
+
 static bool
 try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
                   unsigned dst_level, unsigned dstx, unsigned dsty,
@@ -1504,14 +1575,25 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    info.dst.format = agx_snorm_copy_format(info.dst.format);
    info.src.format = agx_snorm_copy_format(info.src.format);
 
-   if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
-       info.dst.format == info.src.format) {
-
-      agx_blit(pctx, &info);
-      return true;
-   } else {
+   if (!util_blitter_is_blit_supported(ctx->blitter, &info) ||
+       info.dst.format != info.src.format)
       return false;
+
+   /* The CPU fallback of the caller cannot copy a multisampled image. */
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       util_res_sample_count(src) <= 1) {
+      /* Nothing to copy. The fallback would write outside the image. */
+      if (!agx_copy_layers_exist(src, src_level, &info.src.box) ||
+          !agx_copy_layers_exist(dst, dst_level, &info.dst.box))
+         return true;
+
+      if (!agx_m5_copy_sampleable(ctx, &info) ||
+          !agx_m5_copy_storable(ctx, &info))
+         return false;
    }
+
+   agx_blit(pctx, &info);
+   return true;
 }
 
 /* Copy between buffers on the GPU, in the context's submission order. */
@@ -1588,16 +1670,18 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
    agx_resource_mark_bound(agx_resource(src));
    agx_finish_late_resolve(agx_context(pctx));
 
-   const bool m5_gpu_buf_copy =
-      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
-      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
-      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR);
+   const bool m5_gpu_copy =
+      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER
+         ? agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
+              agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR)
+         : !agx_resources_alias_bo(src, dst);
 
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       !m5_gpu_buf_copy && util_res_sample_count(src) <= 1) {
-      /* M5 copies single-sample images through transfer maps, which
-       * synchronize with the GPU. Buffer copies run on the GPU via
-       * libagx_copy_{uint4,uchar} when precompiled kernels are available.
+       !m5_gpu_copy && util_res_sample_count(src) <= 1) {
+      /* M5 uses transfer maps, which wait for the GPU, for buffers without
+       * precompiled copy kernels and for a copy inside one image or between two
+       * that share a BO: the blit below would sample a compressed image while
+       * it stores its tiles.
        * Maps cannot copy a multisampled image: its map is a resolved image
        * with one sample per pixel, so all samples of a pixel would come out
        * equal. The blit below copies each sample. */
