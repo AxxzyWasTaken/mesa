@@ -3303,6 +3303,98 @@ test_fs_bypass_ioto_template_and_fresh_ppp(void)
    printf("PASS test_fs_bypass_ioto_template_and_fresh_ppp\n");
 }
 
+static void
+test_can_retain_desc_root_fastpath(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   VkDescriptorSet s0a = hk_descriptor_set_to_handle(f.set0_a);
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+
+   hk_root_mark_clean(desc);
+   gfx->shaders_dirty = 0;
+   fast->valid = true;
+   fast->can_retain_desc_root = true;
+   fast->fs_api = f.fs_api;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+
+   /* 1. Positive: rebinding the same set with armed fast->can_retain_desc_root
+    *    retains the root (no-op) even when set 1's update_seq was bumped. */
+   f.set1_a->update_seq++;
+   uint64_t prev_gen = desc->non_dynbuf_generation;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   CHECK(!(desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER));
+   CHECK(desc->non_dynbuf_generation == prev_gen);
+
+   /* 2. Negative: VS any_variant_combined_sampler flipping true bypasses the
+    *    fast shortcut and marks HK_ROOT_DIRTY_OTHER when set 1 was modified. */
+   p_atomic_set(&f.vs_api->any_variant_combined_sampler, true);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   CHECK((desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
+   CHECK(desc->non_dynbuf_generation == prev_gen + 1);
+   p_atomic_set(&f.vs_api->any_variant_combined_sampler, false);
+
+   /* 3. Negative: FS any_variant_combined_sampler flipping true also bypasses
+    *    the fast shortcut and marks HK_ROOT_DIRTY_OTHER on a modified set. */
+   hk_root_mark_clean(desc);
+   prev_gen = desc->non_dynbuf_generation;
+   p_atomic_set(&f.fs_api->any_variant_combined_sampler, true);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   CHECK((desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
+   CHECK(desc->non_dynbuf_generation == prev_gen + 1);
+   p_atomic_set(&f.fs_api->any_variant_combined_sampler, false);
+
+   /* 4. Negative: dyn_generation mismatch or shaders_dirty falls back to full
+    *    check (and sees hw_fs combined_sampler_valid). */
+   hk_root_mark_clean(desc);
+   prev_gen = desc->non_dynbuf_generation;
+   f.fs_api->variants[0].info.agx3_combined_sampler_valid = true;
+   cmd->vk.dynamic_graphics_state.generation++;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   CHECK((desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
+   CHECK(desc->non_dynbuf_generation == prev_gen + 1);
+
+   hk_root_mark_clean(desc);
+   prev_gen = desc->non_dynbuf_generation;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+   gfx->shaders_dirty = BITFIELD_BIT(MESA_SHADER_FRAGMENT);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   CHECK((desc->root_change.dirty_mask & HK_ROOT_DIRTY_OTHER) != 0);
+   CHECK(desc->non_dynbuf_generation == prev_gen + 1);
+   (void)desc;
+
+   fixture_fini(&f);
+   printf("PASS test_can_retain_desc_root_fastpath\n");
+}
+
 int
 main(void)
 {
@@ -3326,5 +3418,6 @@ main(void)
    test_ioto_base_groups_prevent_shape_blowout();
    test_bypass_dynbuf_sync_and_2slot_fail_mask();
    test_fs_bypass_ioto_template_and_fresh_ppp();
+   test_can_retain_desc_root_fastpath();
    return 0;
 }
