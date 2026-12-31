@@ -40940,10 +40940,42 @@ hk_pass_merge_shader_buf_reads_unsafe(struct hk_api_shader *api,
    return false;
 }
 
+static inline uint64_t
+hk_cs_pass_merge_copy_hoist_cs_disqualified_bits(const struct hk_cs *cs)
+{
+   /* Strictly monotonic disqualifiers also rejected unconditionally by
+    * hk_copy_hoist_candidate_ok(). Intentionally exclude timestamp.start and
+    * timestamp.vtx_end, which can detach or migrate to an earlier stream.
+    * Fold into a single bitwise OR so eligible passes pay one branch. */
+   return (uint64_t)cs->sync.pre_count |
+          cs->timestamp.end.handle |
+          (uint64_t)cs->timestamp.end_alias_inline_count |
+          (uint64_t)cs->timestamp_end_aliases.size |
+          (uint64_t)cs->oq_stamps.size |
+          (uint64_t)cs->query_access |
+          (uint64_t)cs->query_access_untracked |
+          (uint64_t)cs->query_access_ranges.size |
+          (uint64_t)cs->m5_shader_writes_memory |
+          (uint64_t)(cs->sync.kind & HK_SYNC_GFX_MEM);
+}
+
 static void
 hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                   bool indexed)
 {
+   const bool memo = cs->pass_merge_buf_memo_valid;
+   if (unlikely(!memo)) {
+      uint64_t disq = hk_cs_pass_merge_copy_hoist_cs_disqualified_bits(cs);
+      if (likely(cmd->current_cs.gfx == cs)) {
+         disq |= (uint64_t)(cmd->state.gfx.render.m5_attachments_reach_memory |
+                            cmd->state.gfx.render.m5_attachments_alias_image);
+      }
+      if (unlikely(disq != 0)) {
+         cs->pass_merge_buf_reads_unsafe = true;
+         return;
+      }
+   }
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_descriptor_state *desc = &gfx->descriptors;
 
@@ -40952,7 +40984,6 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->fbl_fs ? gfx->fbl_fs
       : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
 
-   const bool memo = cs->pass_merge_buf_memo_valid;
    const bool need_vs = !memo || cs->pass_merge_buf_memo_vs != vs_api;
    const bool need_fs = !memo || cs->pass_merge_buf_memo_fs != fs_api;
    const bool need_vb =

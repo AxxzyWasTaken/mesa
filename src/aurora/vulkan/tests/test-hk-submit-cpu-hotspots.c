@@ -1185,6 +1185,137 @@ test_pass_merge_buf_reads_and_seen_sets(void)
 }
 
 static void
+test_pass_merge_copy_hoist_disqualifier_gating(void)
+{
+   struct submit_cpu_fixture f;
+   fixture_init(&f);
+
+   struct hk_api_shader *vs_api =
+      calloc(1, sizeof(*vs_api) + sizeof(vs_api->variants[0]));
+   struct hk_api_shader *fs_api =
+      calloc(1, sizeof(*fs_api) + sizeof(fs_api->variants[0]));
+   CHECK(vs_api && fs_api);
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   vs_api->variants[0].info.stage = MESA_SHADER_VERTEX;
+   vs_api->variants[0].info.reads_ubo = true;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   fs_api->variants[0].info.stage = MESA_SHADER_FRAGMENT;
+
+   f.cmd.state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   f.cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   f.cmd.state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+   f.cmd.state.gfx.vb[0] = (struct hk_addr_range){
+      .addr = UINT64_C(0x100000),
+      .range = 0x400,
+   };
+   f.cmd.state.gfx.vertex_buffer_generation = 1;
+   f.cmd.state.gfx.descriptors.non_push_generation = 1;
+   f.cmd.state.gfx.descriptors.non_dynbuf_generation = 1;
+
+   /* 1. Eligible pass (and passes with detachable/migrating start or vtx_end
+    *    timestamps) MUST still track buffer reads for copy hoisting. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      struct hk_cs cs = {0};
+      f.cmd.current_cs.gfx = &cs;
+      f.cmd.state.gfx.render.m5_attachments_reach_memory = false;
+      f.cmd.state.gfx.render.m5_attachments_alias_image = false;
+      if (mode == 1)
+         cs.timestamp.start.handle = 1;
+      else if (mode == 2)
+         cs.timestamp.vtx_end.handle = 1;
+
+      CHECK(hk_note_pass_merge_buf_reads_needs_slow(&f.cmd, &cs, false));
+      hk_note_pass_merge_buf_reads_fast(&f.cmd, &cs, false, 1);
+      CHECK(!cs.pass_merge_buf_reads_unsafe);
+      CHECK(cs.pass_merge_buf_tracked_cmds == 1);
+      CHECK(cs.pass_merge_buf_read_count == 1);
+      CHECK(cs.pass_merge_buf_reads[0].lo == UINT64_C(0x100000));
+      CHECK(cs.pass_merge_buf_reads[0].hi == UINT64_C(0x100400));
+      CHECK(!hk_note_pass_merge_buf_reads_needs_slow(&f.cmd, &cs, false));
+   }
+
+   /* 2. Render-state attachment flags must not disqualify a non-current cs. */
+   {
+      struct hk_cs other_cs = {0};
+      struct hk_cs cs = {0};
+      f.cmd.current_cs.gfx = &other_cs;
+      f.cmd.state.gfx.render.m5_attachments_reach_memory = true;
+      f.cmd.state.gfx.render.m5_attachments_alias_image = true;
+      hk_note_pass_merge_buf_reads_fast(&f.cmd, &cs, false, 1);
+      CHECK(!cs.pass_merge_buf_reads_unsafe);
+      CHECK(cs.pass_merge_buf_read_count == 1);
+      f.cmd.state.gfx.render.m5_attachments_reach_memory = false;
+      f.cmd.state.gfx.render.m5_attachments_alias_image = false;
+   }
+
+   /* 3. Every permanent monotonic disqualifier latches pass_merge_buf_reads_unsafe
+    *    on the first slow call, skips buffer crawling, and short-circuits
+    *    subsequent fast/needs_slow checks while keeping tracked_cmds exact. */
+   for (unsigned d = 0; d < 12; ++d) {
+      struct hk_cs cs = {0};
+      f.cmd.current_cs.gfx = &cs;
+      f.cmd.state.gfx.render.m5_attachments_reach_memory = false;
+      f.cmd.state.gfx.render.m5_attachments_alias_image = false;
+      switch (d) {
+      case 0:
+         cs.sync.pre_count = 1;
+         break;
+      case 1:
+         cs.timestamp.end.handle = 1;
+         break;
+      case 2:
+         cs.timestamp.end_alias_inline_count = 1;
+         break;
+      case 3:
+         cs.timestamp_end_aliases.size = sizeof(struct agx_timestamp_req);
+         break;
+      case 4:
+         cs.oq_stamps.size = 8;
+         break;
+      case 5:
+         cs.query_access = true;
+         break;
+      case 6:
+         cs.query_access_untracked = true;
+         break;
+      case 7:
+         cs.query_access_ranges.size = 16;
+         break;
+      case 8:
+         cs.m5_shader_writes_memory = true;
+         break;
+      case 9:
+         cs.sync.kind = HK_SYNC_GFX_MEM;
+         break;
+      case 10:
+         f.cmd.state.gfx.render.m5_attachments_reach_memory = true;
+         break;
+      case 11:
+         f.cmd.state.gfx.render.m5_attachments_alias_image = true;
+         break;
+      }
+
+      hk_note_pass_merge_buf_reads_fast(&f.cmd, &cs, false, 1);
+      CHECK(cs.pass_merge_buf_reads_unsafe);
+      CHECK(cs.pass_merge_buf_read_count == 0);
+      CHECK(cs.pass_merge_buf_tracked_cmds == 1);
+
+      /* Next draw with new VB generation exits without calling slow path. */
+      f.cmd.state.gfx.vertex_buffer_generation++;
+      CHECK(!hk_note_pass_merge_buf_reads_needs_slow(&f.cmd, &cs, false));
+      hk_note_pass_merge_buf_reads_fast(&f.cmd, &cs, false, 2);
+      CHECK(cs.pass_merge_buf_reads_unsafe);
+      CHECK(cs.pass_merge_buf_read_count == 0);
+      CHECK(cs.pass_merge_buf_tracked_cmds == 3);
+   }
+
+   f.cmd.current_cs.gfx = NULL;
+   free(vs_api);
+   free(fs_api);
+   printf("PASS test_pass_merge_copy_hoist_disqualifier_gating\n");
+}
+
+static void
 test_copy_small_inline_simd(void)
 {
    uint8_t src_buf[256];
@@ -1222,6 +1353,7 @@ main(void)
    test_uvs_stale();
    test_fast_link_l2_and_ordered_hazard_and_pass_merge();
    test_pass_merge_buf_reads_and_seen_sets();
+   test_pass_merge_copy_hoist_disqualifier_gating();
    test_copy_small_inline_simd();
    return 0;
 }
