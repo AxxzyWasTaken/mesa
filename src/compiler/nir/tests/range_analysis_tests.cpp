@@ -837,3 +837,85 @@ TEST_F(unsigned_upper_bound_test, opt_uub_cmp_signed_range_bounds)
       }
    }
 }
+
+TEST_F(unsigned_upper_bound_test, opt_uub_ubfe_disjoint_low_addend)
+{
+   b->shader->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+   b->shader->info.min_subgroup_size = 32;
+   b->shader->info.max_subgroup_size = 32;
+   b->shader->info.shared_size = 4;
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *lid = nir_load_local_invocation_index(b);
+   nir_def *dynamic = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *base = nir_ishl_imm(b, dynamic, 5);
+   nir_def *sum = nir_iadd(b, base, lane);
+   nir_def *reverse = nir_iadd(b, lane, base);
+   nir_def *unaligned = nir_iadd(b, nir_iadd_imm(b, base, 1), lane);
+   nir_def *wide = nir_iadd(b, base, lid);
+
+   /* A subgroup broadcast is uniform, not necessarily aligned. Initialize
+    * once with a dynamic value; even add-32 atomics cannot prove its low bits
+    * are zero. All accesses to the counter after the barrier are atomic.
+    */
+   nir_push_if(b, nir_ieq_imm(b, lid, 0));
+   nir_store_shared(b, dynamic, nir_imm_int(b, 0), .align_mul = 4);
+   nir_pop_if(b, NULL);
+   nir_intrinsic_instr *barrier = nir_barrier(b);
+   nir_intrinsic_set_execution_scope(barrier, SCOPE_WORKGROUP);
+   nir_intrinsic_set_memory_scope(barrier, SCOPE_WORKGROUP);
+   nir_intrinsic_set_memory_semantics(barrier, NIR_MEMORY_ACQ_REL);
+   nir_intrinsic_set_memory_modes(barrier, nir_var_mem_shared);
+   nir_def *ticket = nir_read_first_invocation(b,
+      nir_shared_atomic(b, 32, nir_imm_int(b, 0), nir_imm_int(b, 32),
+                        .atomic_op = nir_atomic_op_iadd));
+   nir_def *unknown_sum = nir_iadd(b, ticket, lane);
+   nir_def *masked_ticket = nir_iand_imm(b, ticket, ~31u);
+   nir_def *known_sum = nir_iadd(b, masked_ticket, lane);
+
+   struct {
+      nir_def *arg;
+      nir_def *offset;
+      nir_def *width;
+      nir_def *expected;
+   } cases[] = {
+      {sum, nir_imm_int(b, 5), nir_imm_int(b, 1), base},
+      {reverse, nir_imm_int(b, 5), nir_imm_int(b, 1), base},
+      {sum, nir_imm_int(b, 37), nir_imm_int(b, 31), base},
+      {sum, nir_imm_int(b, 5), lane, base}, /* dynamic field width */
+      {sum, nir_imm_int(b, 4), nir_imm_int(b, 1), sum},
+      {sum, lane, nir_imm_int(b, 1), sum}, /* dynamic field offset */
+      {unaligned, nir_imm_int(b, 5), nir_imm_int(b, 1), unaligned},
+      {wide, nir_imm_int(b, 5), nir_imm_int(b, 1), wide},
+      {unknown_sum, nir_imm_int(b, 5), nir_imm_int(b, 1), unknown_sum},
+      {known_sum, nir_imm_int(b, 5), nir_imm_int(b, 1), masked_ticket},
+   };
+
+   nir_intrinsic_instr *stores[ARRAY_SIZE(cases)];
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i)
+      stores[i] = nir_store_global(b,
+         nir_ubfe(b, cases[i].arg, cases[i].offset, cases[i].width),
+         nir_imm_int64(b, i * 4u));
+
+   /* Preserve the existing shift optimisation as a separate control. */
+   nir_intrinsic_instr *shr_store = nir_store_global(
+      b, nir_ushr_imm(b, sum, 5), nir_imm_int64(b, ARRAY_SIZE(cases) * 4u));
+
+   const nir_opt_uub_options opts = {};
+   EXPECT_TRUE(nir_opt_uub(b->shader, &opts));
+   nir_validate_shader(b->shader, "opt_uub_ubfe_disjoint_low_addend");
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_alu_instr *alu = nir_def_as_alu(stores[i]->src[0].ssa);
+      ASSERT_NE(alu, nullptr) << i;
+      EXPECT_EQ(alu->op, nir_op_ubfe) << i;
+      EXPECT_EQ(alu->src[0].src.ssa, cases[i].expected) << i;
+      EXPECT_EQ(alu->src[1].src.ssa, cases[i].offset) << i;
+      EXPECT_EQ(alu->src[2].src.ssa, cases[i].width) << i;
+   }
+   nir_alu_instr *shr = nir_def_as_alu(shr_store->src[0].ssa);
+   ASSERT_NE(shr, nullptr);
+   EXPECT_EQ(shr->src[0].src.ssa, base);
+}
