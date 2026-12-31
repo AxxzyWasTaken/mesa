@@ -913,6 +913,146 @@ test_guarded_and_peeled_switches(bool zero_based_guard)
    ralloc_free(b->shader);
 }
 
+/* --------------------------------------------------------------------------
+ * Test 7: Pure SCS loads & SCS sysvals before guarded atomic diamonds in RT
+ * switch arms (positive), plus fail-closed negative checks for SCS writes,
+ * barriers, non-zero SCS flags, lane-dependent uniform SCS loads, and
+ * non-speculative missing SCS loads.
+ * -------------------------------------------------------------------------- */
+static void
+test_scs_leading_loads_and_guard(bool depend_on_scs)
+{
+   nir_builder builder = begin(depend_on_scs ? "scs_dependent_diamond"
+                                             : "scs_leading_before_atomic");
+   nir_builder *b = &builder;
+   nir_def *key = nir_iand_imm(b, lane, 3);
+   nir_def *vis = nir_ult_imm(b, lane, 256);
+
+   nir_def *vals[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      if (i < 3)
+         nir_push_if(b, nir_ieq_imm(b, key, i));
+
+      nir_def *tid = nir_load_scs_thread_index_agx(b);
+      nir_def *scs = nir_load_scs_indexed_agx(
+         b, 1, 32, tid, nir_imm_int(b, 0), .base = 64, .component = 4,
+         .flags = 0);
+
+      nir_def *guard = depend_on_scs ? nir_ine_imm(b, scs, 0) : vis;
+      nir_push_if(b, guard);
+      nir_global_atomic_agx(b, 32, addr1, nir_imm_int(b, 0), nir_imm_int(b, 1),
+                            .atomic_op = nir_atomic_op_iadd,
+                            .access = ACCESS_COHERENT);
+      nir_pop_if(b, NULL);
+      vals[i] = nir_iadd_imm(b, scs, i + 1);
+
+      if (i < 3)
+         nir_push_else(b, NULL);
+   }
+
+   nir_def *acc = vals[3];
+   for (unsigned i = 3; i-- > 0;) {
+      nir_pop_if(b, NULL);
+      acc = nir_if_phi(b, vals[i], acc);
+   }
+   store_out(b, acc, 0);
+
+   CHECK(count_intr(b, nir_intrinsic_global_atomic_agx, -1) == 4);
+   CHECK(run_pass(b));
+   CHECK(count_intr(b, nir_intrinsic_global_atomic_agx, -1) == 1);
+   CHECK(count_intr(b, nir_intrinsic_global_atomic_agx, 1) == 1);
+   if (depend_on_scs)
+      CHECK(count_intr(b, nir_intrinsic_load_scs_indexed_agx, 0) == 1);
+   CHECK(!run_pass(b));
+   ralloc_free(b->shader);
+}
+
+enum scs_neg_mode {
+   SCS_NEG_STORE = 0,
+   SCS_NEG_BARRIER,
+   SCS_NEG_NONZERO_FLAGS,
+   SCS_NEG_UNIFORM_LOAD,
+   SCS_NEG_MISSING_IN_ONE_ARM,
+};
+
+static void
+test_scs_negative_safety(enum scs_neg_mode mode)
+{
+   static const char *names[] = {
+      "scs_neg_store",
+      "scs_neg_barrier",
+      "scs_neg_nonzero_flags",
+      "scs_neg_uniform_load",
+      "scs_neg_missing_in_one_arm",
+   };
+   nir_builder builder = begin(names[mode]);
+   nir_builder *b = &builder;
+   nir_def *key = nir_iand_imm(b, lane, 3);
+   nir_def *vis = nir_ult_imm(b, lane, 256);
+
+   nir_def *vals[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      if (i < 3)
+         nir_push_if(b, nir_ieq_imm(b, key, i));
+
+      nir_def *tid = nir_load_scs_thread_index_agx(b);
+      nir_def *scs = NULL;
+      if (mode == SCS_NEG_STORE) {
+         if (i == 2)
+            nir_store_scs_indexed_agx(b, lane, tid, nir_imm_int(b, 0),
+                                      .base = 64, .component = 4);
+         scs = nir_load_scs_indexed_agx(b, 1, 32, tid, nir_imm_int(b, 0),
+                                        .base = 64, .component = 4, .flags = 0);
+      } else if (mode == SCS_NEG_BARRIER) {
+         if (i == 2)
+            nir_rt_scs_barrier_agx(b);
+         scs = nir_load_scs_indexed_agx(b, 1, 32, tid, nir_imm_int(b, 0),
+                                        .base = 64, .component = 4, .flags = 0);
+      } else if (mode == SCS_NEG_NONZERO_FLAGS) {
+         scs = nir_load_scs_indexed_agx(
+            b, 1, 32, tid, nir_imm_int(b, 0), .base = 64, .component = 4,
+            .flags = (i == 2) ? AGX_NIR_SCS_TOUCH : 0);
+      } else if (mode == SCS_NEG_UNIFORM_LOAD) {
+         scs = nir_load_scs_uniform_agx(
+            b, 1, 32, tid, nir_imm_int(b, 0), .base = 24,
+            .format = PIPE_FORMAT_R32_UINT, .component = 0, .flags = 0);
+      } else {
+         if (i < 3)
+            scs = nir_load_scs_indexed_agx(b, 1, 32, tid, nir_imm_int(b, 0),
+                                           .base = 64, .component = 4,
+                                           .flags = 0);
+         else
+            scs = lane;
+      }
+
+      nir_def *guard = (mode == SCS_NEG_MISSING_IN_ONE_ARM ||
+                        mode == SCS_NEG_UNIFORM_LOAD)
+                          ? nir_ine_imm(b, scs, 0)
+                          : vis;
+      nir_push_if(b, guard);
+      nir_global_atomic_agx(b, 32, addr1, nir_imm_int(b, 0), nir_imm_int(b, 1),
+                            .atomic_op = nir_atomic_op_iadd,
+                            .access = ACCESS_COHERENT);
+      nir_pop_if(b, NULL);
+      vals[i] = nir_iadd_imm(b, scs, i + 1);
+
+      if (i < 3)
+         nir_push_else(b, NULL);
+   }
+
+   nir_def *acc = vals[3];
+   for (unsigned i = 3; i-- > 0;) {
+      nir_pop_if(b, NULL);
+      acc = nir_if_phi(b, vals[i], acc);
+   }
+   store_out(b, acc, 0);
+
+   CHECK(count_intr(b, nir_intrinsic_global_atomic_agx, -1) == 4);
+   CHECK(!run_pass(b));
+   CHECK(count_intr(b, nir_intrinsic_global_atomic_agx, -1) == 4);
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -927,6 +1067,13 @@ main(void)
    test_negative_safety();
    test_deep_elseif_chain_stack(false);
    test_deep_elseif_chain_stack(true);
+   test_scs_leading_loads_and_guard(false);
+   test_scs_leading_loads_and_guard(true);
+   test_scs_negative_safety(SCS_NEG_STORE);
+   test_scs_negative_safety(SCS_NEG_BARRIER);
+   test_scs_negative_safety(SCS_NEG_NONZERO_FLAGS);
+   test_scs_negative_safety(SCS_NEG_UNIFORM_LOAD);
+   test_scs_negative_safety(SCS_NEG_MISSING_IN_ONE_ARM);
 
    if (failures) {
       fprintf(stderr, "%u test failure(s)\n", failures);

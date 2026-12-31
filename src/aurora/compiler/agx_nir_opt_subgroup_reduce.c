@@ -877,6 +877,71 @@ is_supported_reduce_op(nir_op op, bool *is_int_assoc)
 }
 
 static bool
+prod_then_cf_list_ok(const struct tid_info *t, struct exec_list *list,
+                     nir_block *tail)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         if (nir_block_ends_in_jump(blk))
+            return false;
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_jump ||
+                instr->type == nir_instr_type_call ||
+                instr->type == nir_instr_type_cmat_call)
+               return false;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_barrier:
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               return false;
+            default:
+               break;
+            }
+            if (blk != tail &&
+                (is_any_shared_op(t, intr) || is_tile_or_unknown_shared(intr)))
+               return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *sub = nir_cf_node_as_if(node);
+         if (!prod_then_cf_list_ok(t, &sub->then_list, tail) ||
+             !prod_then_cf_list_ok(t, &sub->else_list, tail))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+match_prod_if_empty_else(const struct tid_info *t, nir_if *nif,
+                         nir_block **then_tail_out)
+{
+   if (!exec_list_is_singular(&nif->else_list))
+      return false;
+   nir_cf_node *en =
+      exec_node_data(nir_cf_node, exec_list_get_head(&nif->else_list), node);
+   if (en->type != nir_cf_node_block)
+      return false;
+   nir_block *eb = nir_cf_node_as_block(en);
+   if (nir_block_ends_in_jump(eb) || !exec_list_is_empty(&eb->instr_list))
+      return false;
+
+   nir_block *tail = nir_if_last_then_block(nif);
+   if (!prod_then_cf_list_ok(t, &nif->then_list, tail))
+      return false;
+
+   *then_tail_out = tail;
+   return true;
+}
+
+static bool
 is_single_block_empty_else(nir_if *nif, nir_block **then_out)
 {
    if (!exec_list_is_singular(&nif->then_list) ||
@@ -2428,7 +2493,7 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
             continue;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (!is_single_block_empty_else(nif, &prod_block))
+         if (!match_prod_if_empty_else(t, nif, &prod_block))
             continue;
          if (!cond_exact_tid_lt(t, nir_get_scalar(nif->condition.ssa, 0), true,
                                 6, &prod_bound))

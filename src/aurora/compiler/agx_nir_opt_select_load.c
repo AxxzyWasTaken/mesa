@@ -78,8 +78,12 @@ reorderable_load(nir_scalar s)
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
 
-   if (intr->intrinsic == nir_intrinsic_load_constant_agx)
+   if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+      if (nir_intrinsic_access(intr) &
+          (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+         return NULL;
       return intr;
+   }
 
    if ((intr->intrinsic == nir_intrinsic_load_agx ||
         intr->intrinsic == nir_intrinsic_load_shared) &&
@@ -89,6 +93,166 @@ reorderable_load(nir_scalar s)
       return intr;
 
    return NULL;
+}
+
+static bool
+select_load_instr_may_interfere(const nir_instr *instr,
+                                const nir_intrinsic_instr *load)
+{
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call)
+      return true;
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return true;
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)
+      return false;
+
+   const bool is_shared = load->intrinsic == nir_intrinsic_load_shared;
+   const enum gl_access_qualifier acc = nir_intrinsic_access(load);
+   const bool non_aliased_ro =
+      !is_shared &&
+      (acc & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) ==
+         (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+   case nir_intrinsic_store_scratch:
+      return false;
+
+   case nir_intrinsic_store_shared:
+      return is_shared;
+
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return !is_shared && !non_aliased_ro;
+
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (!deref)
+         return true;
+      if (nir_deref_mode_must_be(deref,
+                                 nir_var_shader_out | nir_var_function_temp))
+         return false;
+      if (nir_deref_mode_must_be(deref, nir_var_mem_shared))
+         return is_shared;
+      if (nir_deref_mode_must_be(deref, nir_var_mem_ssbo | nir_var_mem_global))
+         return !is_shared && !non_aliased_ro;
+      return true;
+   }
+
+   default:
+      /* Barriers, fences, atomics, interlocks, discards/demotes, and unknown
+       * side-effecting intrinsics conservatively interfere. */
+      return true;
+   }
+}
+
+static bool
+select_load_cf_node_may_interfere(nir_cf_node *node,
+                                  const nir_intrinsic_instr *load)
+{
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (select_load_instr_may_interfere(instr, load))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Verify that sinking `load` down to `alu` crosses no interfering store,
+ * atomic, barrier, call, or loop boundary. */
+static bool
+load_can_sink_to(const nir_intrinsic_instr *load, nir_instr *alu)
+{
+   if (load->intrinsic == nir_intrinsic_load_constant_agx)
+      return true;
+
+   nir_block *load_block = load->instr.block;
+   nir_block *alu_block = alu->block;
+
+   if (load_block == alu_block) {
+      for (nir_instr *i = nir_instr_next((nir_instr *)&load->instr);
+           i && i != alu; i = nir_instr_next(i)) {
+         if (select_load_instr_may_interfere(i, load))
+            return false;
+      }
+      return true;
+   }
+
+   /* Walk up from alu_block to load_block's CF parent without crossing a loop. */
+   nir_cf_node *parent = load_block->cf_node.parent;
+   nir_cf_node *chain[32];
+   unsigned depth = 0;
+
+   for (nir_cf_node *node = &alu_block->cf_node; node != parent;
+        node = node->parent) {
+      if (!node || depth == ARRAY_SIZE(chain))
+         return false;
+      if (depth > 0 && node->type != nir_cf_node_if)
+         return false;
+      chain[depth++] = node;
+   }
+   if (depth == 0)
+      return false;
+
+   /* 1. Remaining instructions in load_block after load. */
+   for (nir_instr *i = nir_instr_next((nir_instr *)&load->instr); i;
+        i = nir_instr_next(i)) {
+      if (select_load_instr_may_interfere(i, load))
+         return false;
+   }
+
+   /* 2. Sibling CF nodes in parent strictly between load_block and chain[top]. */
+   nir_cf_node *top = chain[depth - 1];
+   bool reached = false;
+   for (nir_cf_node *s = nir_cf_node_next(&load_block->cf_node); s != NULL;
+        s = nir_cf_node_next(s)) {
+      if (s == top) {
+         reached = true;
+         break;
+      }
+      if (select_load_cf_node_may_interfere(s, load))
+         return false;
+   }
+   if (!reached)
+      return false;
+
+   /* 3. Preceding sibling CF nodes inside each enclosing if arm. */
+   for (unsigned d = depth - 1; d-- > 0;) {
+      for (nir_cf_node *s = nir_cf_node_prev(chain[d]); s != NULL;
+           s = nir_cf_node_prev(s)) {
+         if (select_load_cf_node_may_interfere(s, load))
+            return false;
+      }
+   }
+
+   /* 4. Instructions in alu_block strictly before alu. */
+   for (nir_instr *i = nir_instr_prev(alu); i; i = nir_instr_prev(i)) {
+      if (select_load_instr_may_interfere(i, load))
+         return false;
+   }
+
+   return true;
 }
 
 static bool
@@ -392,10 +556,16 @@ block_range_has_sync_or_store(nir_instr *start, nir_instr *end)
         i = nir_instr_next(i)) {
       if (i->type == nir_instr_type_call || i->type == nir_instr_type_cmat_call)
          return true;
-      if (i->type == nir_instr_type_intrinsic &&
-          !(nir_intrinsic_infos[nir_instr_as_intrinsic(i)->intrinsic].flags &
-            NIR_INTRINSIC_CAN_ELIMINATE))
-         return true;
+      if (i->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(i);
+         if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE))
+            return true;
+         if (nir_intrinsic_has_access(intr) &&
+             (nir_intrinsic_access(intr) &
+              (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+            return true;
+      }
    }
    return false;
 }
@@ -507,6 +677,10 @@ opt_select_load(nir_builder *b, nir_alu_instr *alu, void *data)
 
    if (!load_t || !load_f || load_t == load_f ||
        !same_load_shape(b->shader, load_t, load_f))
+      return false;
+
+   if (!load_can_sink_to(load_t, &alu->instr) ||
+       !load_can_sink_to(load_f, &alu->instr))
       return false;
 
    const bool t_dies = def_used_only_by_matching_bcsel(

@@ -254,6 +254,38 @@ TEST(D3DFloatToInt, FoldsDynamicClampsToSaturatingOpsAndCompilesOnAgx3)
    }
 }
 
+TEST(D3DFloatToInt, Agx2FragmentPreprocessFoldsDynamicClamps)
+{
+   for (auto enc : {AGX_ISA_ENCODING_UNKNOWN, AGX_ISA_ENCODING_AGX2}) {
+      SCOPED_TRACE(enc);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment d3d f2i/f2u");
+      nir_def *out = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *a = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_store_global(&b, build_d3d_f2i_chain(&b, a), out, .align_mul = 4);
+      nir_store_global(&b, build_d3d_f2u_chain(&b, a, true),
+                       nir_iadd_imm(&b, out, 4), .align_mul = 4);
+
+      agx_preprocess_nir_for_encoding(b.shader, enc);
+      nir_validate_shader(b.shader, "fragment d3d conversions");
+      bool signed_sat = false, unsigned_sat = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            const nir_op op = nir_instr_as_alu(instr)->op;
+            signed_sat |= op == nir_op_f2i32_sat;
+            unsigned_sat |= op == nir_op_f2u32_sat;
+         }
+      }
+
+      EXPECT_EQ(signed_sat, enc == AGX_ISA_ENCODING_AGX2);
+      EXPECT_EQ(unsigned_sat, enc == AGX_ISA_ENCODING_AGX2);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(D3DFloatToInt, ConstantFoldingPreservesSaturationAndNaNToZero)
 {
    struct Case {

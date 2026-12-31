@@ -84,6 +84,8 @@ static const struct {
     hk_lod_bias_emulation_remember},
    {"long_texel", offsetof(struct hk_physical_device, long_texel_buffer),
     hk_long_texel_buffer_remember},
+   {"store_window", offsetof(struct hk_physical_device, store_window),
+    hk_store_window_remember},
 };
 
 static uint32_t *

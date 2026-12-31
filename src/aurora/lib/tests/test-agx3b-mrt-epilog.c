@@ -1845,15 +1845,23 @@ all_kept_fault(nir_shader *s, const struct kept_draw *d,
    return NULL;
 }
 
+/* Pixel-rate depth/stencil writes on M5, and those carrying the shader's
+ * mask on AGX3B, apply alpha through both store masks. A separate coverage
+ * update would test the surviving samples twice. */
+static bool
+alpha_in_store_masks(const struct kept_draw *d)
+{
+   return d->zs && (agx_chip_g17_m5(d->chip) ||
+                    (agx_chip_native_agx3(d->chip) && d->late == LATE_SHADER));
+}
+
 /* Alpha to coverage takes the alpha of the shader's colour 0, also where the
- * draw keeps target 0. Its coverage reaches the depth/stencil write and the
- * colours: through the one coverage update, or on M5 beside a depth/stencil
- * write through the masks of both. A sample that is only put back needs none. */
+ * draw keeps target 0. A sample that is only put back needs none. */
 static const char *
 coverage_fault(nir_shader *s, const struct kept_draw *d, bool keeps_all)
 {
    const unsigned alpha = d->a2c && !(d->no_output & 1);
-   const bool in_masks = alpha && agx_chip_g17_m5(d->chip) && d->zs;
+   const bool in_masks = alpha && alpha_in_store_masks(d);
    unsigned colours = 0;
 
    nir_foreach_function_impl(impl, s) {
@@ -1869,6 +1877,8 @@ coverage_fault(nir_shader *s, const struct kept_draw *d, bool keeps_all)
                   const struct origin o = trace_origin(intr->src[i].ssa);
                   if (o.targets)
                      return "coverage from the tile";
+                  if (in_masks && !update && o.colours != 1)
+                     return "a depth/stencil write without alpha to coverage";
                   colours |= o.colours;
                }
             } else if (in_masks && !keeps_all &&
@@ -1946,8 +1956,9 @@ zs_fault(nir_shader *s, const struct kept_draw *d, unsigned wanted, bool spills)
    /* A second update would run the depth/stencil tests again. */
    if (d->early)
       return updates ? "a coverage update behind early tests" : NULL;
-   return updates == (d->zs ? d->a2c && !m5 : d->a2c || d->late != LATE_NONE)
-             ? NULL : "a wrong number of coverage updates";
+   const bool expect_update = d->zs ? d->a2c && !alpha_in_store_masks(d)
+                                    : d->a2c || d->late != LATE_NONE;
+   return updates == expect_update ? NULL : "a wrong number of coverage updates";
 }
 
 /* Pixel classes keep the tile accesses of overlapping fragments in order. A

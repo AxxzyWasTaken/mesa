@@ -2672,6 +2672,47 @@ test_g18g_rgba16f_nan_preserving_reload_and_zero_mask(void)
    return 0;
 }
 
+/* A single-target background that loads the target, except in a rectangle that
+ * it clears: one program for every colour and rectangle, both in uniforms. */
+static int
+test_m5_clear_rect_background(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C};
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,    PIPE_FORMAT_R8G8B8A8_SRGB,
+      PIPE_FORMAT_B8G8R8A8_UNORM,    PIPE_FORMAT_B8G8R8A8_SRGB,
+      PIPE_FORMAT_R10G10B10A2_UNORM,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct agx_device dev = {.chip = chips[c]};
+      for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+         struct agx_bg_eot_key bg = {
+            .tib = agx_build_tilebuffer_layout(&formats[f], 1, 1, false),
+            .op = {AGX_BG_LOAD},
+            .clear_rect = true,
+            .reserved_preamble = AGX_BG_CLEAR_RECT_PUSH_HALFS,
+         };
+         struct agx_shader_part part = {0};
+         CHECK(agx_compile_background_shader(&dev, &bg, &part));
+         CHECK(part.info.binary_size > 0 && part.info.agx3_staging_known &&
+               !part.info.scratch_size && !part.info.has_preamble &&
+               !part.info.rodata.size_16 && part.info.uses_txf &&
+               part.info.push_count == AGX_BG_CLEAR_RECT_PUSH_HALFS);
+         /* Without the rectangle it is the plain load, another program. */
+         struct agx_bg_eot_key load = bg;
+         load.clear_rect = false;
+         load.reserved_preamble = 0;
+         struct agx_shader_part plain = {0};
+         CHECK(agx_compile_background_shader(&dev, &load, &plain));
+         CHECK(plain.info.uses_txf && plain.info.push_count == 0 &&
+               plain.info.binary_size < part.info.binary_size);
+         free(plain.binary);
+         free(part.binary);
+      }
+   }
+   return 0;
+}
+
 static int
 test_g18g_ms_mrt_rgba8_and_sparse(void)
 {
@@ -3531,6 +3572,7 @@ main(void)
        test_wide_samples() || test_multisample_background_load() ||
        test_g17p_packed_bg_clear_and_reload() ||
        test_g18g_rgba16f_nan_preserving_reload_and_zero_mask() ||
+       test_m5_clear_rect_background() ||
        test_g18g_ms_mrt_rgba8_and_sparse() ||
        test_g18g_ms_mrt_mixed_and_octa() ||
        test_g18g_native_mixed_norm16_eot() ||

@@ -108,7 +108,17 @@ struct agx_bg_eot_key {
    uint8_t packed_clear_mask;
    uint8_t raw32_load_mask;
    uint8_t raw16_load_mask;
+   /* RT0 of a single-sample, non-layered background is loaded, except inside
+    * one rectangle that starts from a clear colour. The uniforms hold the
+    * colour (AGX_BG_CLEAR_RECT_COLOR_HALF) and x, y, width and height of the
+    * rectangle in pixels (AGX_BG_CLEAR_RECT_HALF). */
+   bool clear_rect;
 };
+
+/* Uniforms of agx_bg_eot_key::clear_rect, after the two pointers of a load. */
+#define AGX_BG_CLEAR_RECT_COLOR_HALF 8u
+#define AGX_BG_CLEAR_RECT_HALF       16u
+#define AGX_BG_CLEAR_RECT_PUSH_HALFS 24u
 
 /* Return the integer format with the identical per-channel 16-bit layout as a
  * pure half-float format (excluding RGBX formats whose synthesized 1.0 alpha

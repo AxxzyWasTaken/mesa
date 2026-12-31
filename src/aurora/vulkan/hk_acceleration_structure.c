@@ -49,6 +49,7 @@
 
 #include "bvh/hk_build_interface.h"
 
+#include "util/u_cpu_detect.h"
 #include "util/u_math.h"
 
 static const uint32_t encode_spv[] = {
@@ -93,6 +94,14 @@ static const uint32_t agx3_envelope_batched_spv[] = {
 
 static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+
+static const uint32_t agx3_gen1_range_batch_build_leaf_triangles_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_triangles.spv.h"
+};
+
+static const uint32_t agx3_gen1_range_batch_build_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
 };
 
 static const uint32_t soft_range_batch_build_leaf_spv[] = {
@@ -179,28 +188,19 @@ static const uint32_t agx3_refit_encode_triangles_batched_spv[] = {
 #include "bvh/hk_agx3_refit_encode_triangles_batched.spv.h"
 };
 
-/* Direct single-geometry in-place triangle refit encoder. */
-static const uint32_t agx3_refit_encode_triangles_direct_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct.spv.h"
+/* Direct-to-native in-place GEN1 triangle refit shader (agx3_direct_refit.comp). */
+static const uint32_t agx3_direct_refit_spv[] = {
+#include "bvh/hk_agx3_direct_refit.spv.h"
 };
-static const uint32_t agx3_refit_encode_triangles_direct_f32_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_f32.spv.h"
+static const uint32_t agx3_direct_refit_f32_spv[] = {
+#include "bvh/hk_agx3_direct_refit_f32.spv.h"
 };
-static const uint32_t agx3_refit_encode_triangles_direct_f16_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_f16.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_f32_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched_f32.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_f16_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched_f16.spv.h"
+static const uint32_t agx3_direct_refit_f16_spv[] = {
+#include "bvh/hk_agx3_direct_refit_f16.spv.h"
 };
 
 /* The same leaf and refit encoders for G15 leaves, records before quantized
- * blocks (bvh/agx3_leaf.comp, HK_AGX3_RECORDS_FIRST). */
+ * blocks (HK_AGX3_RECORDS_FIRST). */
 static const uint32_t agx3_node_records_first_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_records_first.spv.h"
 };
@@ -216,23 +216,14 @@ static const uint32_t agx3_refit_encode_triangles_records_first_spv[] = {
 static const uint32_t agx3_refit_encode_triangles_batched_records_first_spv[] = {
 #include "bvh/hk_agx3_refit_encode_triangles_batched_records_first.spv.h"
 };
-static const uint32_t agx3_refit_encode_triangles_direct_records_first_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_records_first.spv.h"
+static const uint32_t agx3_direct_refit_records_first_spv[] = {
+#include "bvh/hk_agx3_direct_refit_records_first.spv.h"
 };
-static const uint32_t agx3_refit_encode_triangles_direct_records_first_f32_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_records_first_f32.spv.h"
+static const uint32_t agx3_direct_refit_records_first_f32_spv[] = {
+#include "bvh/hk_agx3_direct_refit_records_first_f32.spv.h"
 };
-static const uint32_t agx3_refit_encode_triangles_direct_records_first_f16_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_records_first_f16.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_records_first_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched_records_first.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_records_first_f32_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched_records_first_f32.spv.h"
-};
-static const uint32_t agx3_refit_encode_triangles_direct_batched_records_first_f16_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched_records_first_f16.spv.h"
+static const uint32_t agx3_direct_refit_records_first_f16_spv[] = {
+#include "bvh/hk_agx3_direct_refit_records_first_f16.spv.h"
 };
 
 /* The node encoder for instance structures only. */
@@ -326,42 +317,58 @@ hk_gen1_sparse_finish(struct hk_device *dev, struct hk_gen1_sparse_table *t)
    t->va = NULL;
 }
 
-static void *
-hk_gen1_sparse_entry(struct hk_device *dev, struct hk_gen1_sparse_table *t,
-                     uint32_t id)
+static bool
+hk_gen1_sparse_ensure(struct hk_device *dev, struct hk_gen1_sparse_table *t,
+                      uint32_t id)
 {
    if (!t->va || id >= HK_GEN1_AS_ID_LIMIT)
-      return NULL;
+      return false;
    const uint32_t per_page = HK_GEN1_SPARSE_PAGE_BYTES / t->entry_bytes;
    const uint32_t page = id / per_page;
+   const bool gpu_only = (t->bo_flags & AGX_BO_GPU_CACHED) != 0;
    while (util_dynarray_num_elements(&t->pages, struct agx_bo *) <= page) {
       const unsigned next = util_dynarray_num_elements(&t->pages, struct agx_bo *);
       struct agx_bo *bo = agx_bo_create(&dev->dev, HK_GEN1_SPARSE_PAGE_BYTES,
-                                      HK_GEN1_SPARSE_PAGE_BYTES, t->bo_flags,
-                                      t->label);
+                                        HK_GEN1_SPARSE_PAGE_BYTES,
+                                        t->bo_flags | AGX_BO_ZERO_ON_REUSE,
+                                        t->label);
       if (!bo)
-         return NULL;
-      void *map = agx_bo_map(bo);
-      if (!map) {
-         agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
+      if (!gpu_only) {
+         void *map = agx_bo_map(bo);
+         if (!map) {
+            agx_bo_unreference(&dev->dev, bo);
+            return false;
+         }
+         memset(map, 0, HK_GEN1_SPARSE_PAGE_BYTES);
+         util_post_flush_fence();
       }
-      memset(map, 0, HK_GEN1_SPARSE_PAGE_BYTES);
-      util_post_flush_fence();
       struct agx_bo **slot = util_dynarray_grow(&t->pages, struct agx_bo *, 1);
       if (!slot) {
          agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
       }
       if (agx_bo_bind(&dev->dev, bo,
                       t->va->addr + (uint64_t)next * HK_GEN1_SPARSE_PAGE_BYTES,
                       HK_GEN1_SPARSE_PAGE_BYTES, 0, t->bind_flags)) {
          (void)util_dynarray_pop_ptr(&t->pages, struct agx_bo *);
          agx_bo_unreference(&dev->dev, bo);
-         return NULL;
+         return false;
       }
       *slot = bo;
    }
+   return true;
+}
+
+static void *
+hk_gen1_sparse_entry(struct hk_device *dev, struct hk_gen1_sparse_table *t,
+                     uint32_t id)
+{
+   assert(!(t->bo_flags & AGX_BO_GPU_CACHED));
+   if (!hk_gen1_sparse_ensure(dev, t, id))
+      return NULL;
+   const uint32_t per_page = HK_GEN1_SPARSE_PAGE_BYTES / t->entry_bytes;
+   const uint32_t page = id / per_page;
    struct agx_bo *bo = *util_dynarray_element(&t->pages, struct agx_bo *, page);
    uint8_t *map = agx_bo_map(bo);
    return map ? map + (uint64_t)(id % per_page) * t->entry_bytes : NULL;
@@ -385,13 +392,13 @@ static uint64_t
 hk_gen1_as_metadata_addr_for_id(struct hk_cmd_buffer *cmd, uint32_t id)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   void *entry = NULL;
+   bool ready = false;
    if (dev->gen1_as_lock_ready && id) {
       simple_mtx_lock(&dev->gen1_as_lock);
-      entry = hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, id);
+      ready = hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, id);
       simple_mtx_unlock(&dev->gen1_as_lock);
    }
-   if (!entry) {
+   if (!ready) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return 0;
    }
@@ -407,16 +414,32 @@ hk_gen1_as_metadata_addr(struct hk_cmd_buffer *cmd,
       hk_gen1_as_id(hk_cmd_buffer_device(cmd), as));
 }
 
-/* address is the structure's own address (also its Vulkan device address);
- * base is the traversal base the AS table hands to the hardware. */
+/* Caller holds gen1_as_lock. address is the structure's own address (also its
+ * Vulkan device address); base is the traversal base the AS table hands to the
+ * hardware. When gen1_as_table_gpu_patched is enabled, dirty slot indices are
+ * deduplicated via slot->table_dirty and flushed by libagx_gen1_as_patch_table
+ * on a dedicated wait-free internal queue before the next queue submission. */
 static void
-hk_gen1_as_publish_address(struct hk_device *dev, uint32_t id, uint64_t address,
-                           uint64_t base)
+hk_gen1_as_publish_address(struct hk_device *dev, uint32_t index, uint32_t id,
+                           uint64_t address, uint64_t base)
 {
+   struct hk_gen1_as_slot *as_slot =
+      util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index);
+   as_slot->base = base;
    uint64_t *slot = hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, id);
-   uint64_t *table = hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id);
    if (slot)
       __atomic_store_n(slot, address, __ATOMIC_RELEASE);
+   if (dev->gen1_as_table_gpu_patched) {
+      util_post_flush_fence();
+      if (!as_slot->table_dirty && base != as_slot->synced_base) {
+         as_slot->table_dirty = true;
+         util_dynarray_append(&dev->gen1_as_table_dirty_ids, index);
+         __atomic_fetch_add(&dev->gen1_as_table_dirty_count, 1u,
+                            __ATOMIC_RELEASE);
+      }
+      return;
+   }
+   uint64_t *table = hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id);
    if (table)
       __atomic_store_n(table, base, __ATOMIC_RELEASE);
    util_post_flush_fence();
@@ -459,6 +482,17 @@ hk_gen1_as_bound_va(const struct vk_acceleration_structure *as)
 #define HK_GEN1_AS_WINDOW_BYTES ((HK_GEN1_AS_WINDOW_BASES + 1) * HK_GEN1_AS_WINDOW_PAGE)
 #define HK_GEN1_AS_PAGE_SLOTS (HK_GEN1_AS_WINDOW_PAGE / LIBAGX_GEN1_AS_SLOT_BYTES)
 #define HK_GEN1_AS_REACH ((UINT64_C(1) << 32) * LIBAGX_GEN1_AS_SLOT_BYTES)
+
+static_assert(HK_MIN_AS_STORAGE_ALIGNMENT % LIBAGX_GEN1_AS_SLOT_BYTES == 0,
+              "AS storage alignment must be a multiple of the Gen1 AS slot size");
+
+static inline uint32_t
+hk_gen1_as_slot_delta(uint64_t address, uint64_t base)
+{
+   assert(address >= base);
+   assert((address - base) % LIBAGX_GEN1_AS_SLOT_BYTES == 0);
+   return (uint32_t)((address - base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+}
 
 /* A one-child internal node whose box covers [-2^126, 2^126] on each axis:
  * base -2^126 (upper half 0xfe80), exponent 254 (a 2^127 grid), child cells
@@ -575,6 +609,11 @@ hk_gen1_as_window_assign(struct hk_device *dev, struct hk_gen1_as_slot *slot,
 {
    if (!address || !(address % HK_GEN1_AS_WINDOW_PAGE))
       return address;
+   /* Child slot references in trampolines and BVH nodes are 64-byte slot
+    * offsets from a 16 KiB-aligned base; fail closed rather than silently
+    * truncating a misaligned VA back into a corrupt root slot. */
+   if (address % LIBAGX_GEN1_AS_SLOT_BYTES)
+      return 0;
    const uint32_t count = util_dynarray_num_elements(&dev->gen1_as_windows,
                                                      struct hk_gen1_as_window);
    for (uint32_t k = 0; k <= count; ++k) {
@@ -594,7 +633,7 @@ hk_gen1_as_window_assign(struct hk_device *dev, struct hk_gen1_as_slot *slot,
       uint8_t *trampolines = agx_bo_map(window->trampolines);
       hk_gen1_as_forward_node(
          (uint32_t *)(trampolines + j * LIBAGX_GEN1_AS_SLOT_BYTES),
-         (uint32_t)((address - base) / LIBAGX_GEN1_AS_SLOT_BYTES));
+         hk_gen1_as_slot_delta(address, base));
       util_post_flush_fence();
       slot->window = index;
       slot->window_base = j;
@@ -649,7 +688,7 @@ hk_gen1_as_slot_bias(struct hk_device *dev, struct vk_acceleration_structure *as
          hk_gen1_as_id_to_index((uint32_t)(uintptr_t)entry->data));
       const uint64_t address = hk_gen1_as_bound_va(as);
       if (slot->base && address >= slot->base)
-         bias = (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+         bias = hk_gen1_as_slot_delta(address, slot->base);
    }
    simple_mtx_unlock(&dev->gen1_as_lock);
    return bias;
@@ -662,14 +701,395 @@ hk_gen1_as_publish_slot(struct hk_device *dev, uint32_t index,
                         struct hk_gen1_as_slot *slot)
 {
    const uint64_t address = hk_gen1_as_bound_va(slot->as);
-   if (address && !slot->base) {
-      slot->base = hk_gen1_as_window_assign(dev, slot, address);
-      if (!slot->base)
+   uint64_t base = slot->base;
+   if (address && !base) {
+      base = hk_gen1_as_window_assign(dev, slot, address);
+      if (!base)
          return false;
    }
-   hk_gen1_as_publish_address(dev, hk_gen1_as_index_to_id(index), address,
-                              slot->base);
+   hk_gen1_as_publish_address(dev, index, hk_gen1_as_index_to_id(index),
+                              address, base);
    return true;
+}
+
+#define HK_GEN1_AS_PATCH_STACK_BATCH 128u
+#define HK_GEN1_AS_PATCH_MAX_BATCH   4096u
+
+static void
+hk_gen1_as_table_patch_release_resources(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.queue) {
+      hk_queue_finish(dev, dev->gen1_as_patch.queue);
+      dev->gen1_as_patch.queue = NULL;
+   }
+   if (dev->gen1_as_patch.pool) {
+      const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+      VkDevice d = hk_device_to_handle(dev);
+      disp->DestroyCommandPool(d, dev->gen1_as_patch.pool, NULL);
+      dev->gen1_as_patch.pool = VK_NULL_HANDLE;
+   }
+   memset(dev->gen1_as_patch.cmds, 0, sizeof(dev->gen1_as_patch.cmds));
+   memset(dev->gen1_as_patch.slot_gen, 0, sizeof(dev->gen1_as_patch.slot_gen));
+   if (dev->gen1_as_patch.sync) {
+      vk_sync_destroy(&dev->vk, dev->gen1_as_patch.sync);
+      dev->gen1_as_patch.sync = NULL;
+   }
+   dev->gen1_as_patch.ring_cursor = 0;
+}
+
+static VkResult
+hk_gen1_as_table_patch_lazy_init(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.queue)
+      return VK_SUCCESS;
+
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkDevice d = hk_device_to_handle(dev);
+
+   struct hk_queue *patch_queue = NULL;
+   VkResult result = hk_queue_init_kick(dev, DRM_ASAHI_PRIORITY_MEDIUM,
+                                        &patch_queue);
+   if (result != VK_SUCCESS)
+      goto fail;
+   __atomic_store_n(&dev->gen1_as_patch.queue, patch_queue, __ATOMIC_RELEASE);
+
+   result = vk_sync_create(&dev->vk, &pdev->syncobj_sync_type,
+                           VK_SYNC_IS_TIMELINE, 0, &dev->gen1_as_patch.sync);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   result = disp->CreateCommandPool(d, &pool_info, NULL,
+                                    &dev->gen1_as_patch.pool);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   const VkCommandBufferAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = dev->gen1_as_patch.pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = HK_GEN1_AS_PATCH_RING,
+   };
+   result = disp->AllocateCommandBuffers(d, &alloc_info,
+                                         dev->gen1_as_patch.cmds);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   return VK_SUCCESS;
+
+fail:
+   hk_gen1_as_table_patch_release_resources(dev);
+   return result;
+}
+
+/* Re-queues a failed batch under gen1_as_lock while preserving the exact
+ * dirty_count invariant: dirty_count == in_flight_batch + dirty_ids.len. */
+static void
+hk_gen1_as_table_patch_rollback(struct hk_device *dev, const uint32_t *indices,
+                                uint32_t batch_count)
+{
+   uint32_t superseded = 0;
+   simple_mtx_lock(&dev->gen1_as_lock);
+   for (uint32_t i = 0; i < batch_count; ++i) {
+      const uint32_t index = indices[i];
+      struct hk_gen1_as_slot *slot =
+         util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index);
+      /* The GPU never received our patch; force future writes to treat the
+       * table entry as unknown until a patch actually submits. */
+      slot->synced_base = UINT64_MAX;
+      if (slot->table_dirty) {
+         /* Another thread already re-dirtied this slot and incremented
+          * dirty_count for it; drop our superseded count. */
+         ++superseded;
+      } else {
+         slot->table_dirty = true;
+         util_dynarray_append(&dev->gen1_as_table_dirty_ids, index);
+      }
+   }
+   simple_mtx_unlock(&dev->gen1_as_lock);
+   if (superseded)
+      __atomic_fetch_sub(&dev->gen1_as_table_dirty_count, superseded,
+                         __ATOMIC_RELEASE);
+}
+
+static void
+hk_gen1_as_table_patch_finish(struct hk_device *dev)
+{
+   if (dev->gen1_as_patch.sync && dev->gen1_as_patch.gen) {
+      const uint64_t timeout =
+         vk_device_is_lost_no_report(&dev->vk) ? 0 : UINT64_MAX;
+      UNUSED VkResult wait_res = vk_sync_wait(
+         &dev->vk, dev->gen1_as_patch.sync, dev->gen1_as_patch.gen,
+         VK_SYNC_WAIT_COMPLETE, timeout);
+   }
+   hk_gen1_as_table_patch_release_resources(dev);
+   dev->gen1_as_patch.gen = 0;
+   __atomic_store_n(&dev->gen1_as_table_patch_gen, 0, __ATOMIC_RELAXED);
+   __atomic_store_n(&dev->gen1_as_table_dirty_count, 0, __ATOMIC_RELAXED);
+   util_dynarray_fini(&dev->gen1_as_table_dirty_ids);
+   dev->gen1_as_table_gpu_patched = false;
+   if (dev->gen1_as_patch.lock_ready) {
+      simple_mtx_destroy(&dev->gen1_as_patch.lock);
+      dev->gen1_as_patch.lock_ready = false;
+   }
+}
+
+VkResult
+hk_gen1_as_table_submit_prepare(
+   struct hk_device *dev, struct hk_queue *queue,
+   struct vk_queue_submit *submit,
+   struct hk_gen1_as_table_submit_ctx *ctx,
+   struct vk_queue_submit **effective_out)
+{
+   ctx->active = false;
+   ctx->wait_added = false;
+   ctx->target_gen = 0;
+   ctx->heap_waits = NULL;
+   *effective_out = submit;
+
+   if (!dev->gen1_as_table_gpu_patched || !submit ||
+       submit->command_buffer_count == 0 ||
+       queue == __atomic_load_n(&dev->gen1_as_patch.queue, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+
+   const uint32_t dirty =
+      __atomic_load_n(&dev->gen1_as_table_dirty_count, __ATOMIC_ACQUIRE);
+   const uint64_t seen_patch_gen =
+      __atomic_load_n(&dev->gen1_as_table_patch_gen, __ATOMIC_ACQUIRE);
+   if (likely(!dirty && queue->gen1_as_table_seen_gen >= seen_patch_gen))
+      return VK_SUCCESS;
+
+   simple_mtx_lock(&dev->gen1_as_patch.lock);
+   bool flushed_here = false;
+   VkResult res = VK_SUCCESS;
+
+   uint32_t stack_indices[HK_GEN1_AS_PATCH_STACK_BATCH];
+   struct libagx_gen1_as_table_patch stack_patches[HK_GEN1_AS_PATCH_STACK_BATCH];
+   uint32_t *heap_indices = NULL;
+   struct libagx_gen1_as_table_patch *heap_patches = NULL;
+   uint32_t heap_cap = 0;
+
+   while (__atomic_load_n(&dev->gen1_as_table_dirty_count, __ATOMIC_ACQUIRE) != 0) {
+      uint32_t batch_count = 0;
+      uint32_t *indices = stack_indices;
+      struct libagx_gen1_as_table_patch *patches = stack_patches;
+
+      simple_mtx_lock(&dev->gen1_as_lock);
+      const uint32_t avail =
+         util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+      if (!avail) {
+         simple_mtx_unlock(&dev->gen1_as_lock);
+         break;
+      }
+      batch_count = MIN2(avail, HK_GEN1_AS_PATCH_MAX_BATCH);
+      if (batch_count > HK_GEN1_AS_PATCH_STACK_BATCH && batch_count > heap_cap) {
+         simple_mtx_unlock(&dev->gen1_as_lock);
+         uint32_t *new_idx =
+            realloc(heap_indices, batch_count * sizeof(*new_idx));
+         struct libagx_gen1_as_table_patch *new_pat =
+            realloc(heap_patches, batch_count * sizeof(*new_pat));
+         if (!new_idx || !new_pat) {
+            if (new_idx)
+               heap_indices = new_idx;
+            if (new_pat)
+               heap_patches = new_pat;
+            res = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+            break;
+         }
+         heap_indices = new_idx;
+         heap_patches = new_pat;
+         heap_cap = batch_count;
+         simple_mtx_lock(&dev->gen1_as_lock);
+         const uint32_t cur_avail =
+            util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+         if (!cur_avail) {
+            simple_mtx_unlock(&dev->gen1_as_lock);
+            break;
+         }
+         batch_count = MIN2(cur_avail, heap_cap);
+      }
+      if (batch_count > HK_GEN1_AS_PATCH_STACK_BATCH) {
+         indices = heap_indices;
+         patches = heap_patches;
+      }
+      const uint32_t total =
+         util_dynarray_num_elements(&dev->gen1_as_table_dirty_ids, uint32_t);
+      const uint32_t start = total - batch_count;
+      const uint32_t *src_ids =
+         (const uint32_t *)dev->gen1_as_table_dirty_ids.data + start;
+      for (uint32_t i = 0; i < batch_count; ++i) {
+         const uint32_t index = src_ids[i];
+         struct hk_gen1_as_slot *slot = util_dynarray_element(
+            &dev->gen1_ases, struct hk_gen1_as_slot, index);
+         indices[i] = index;
+         patches[i] = (struct libagx_gen1_as_table_patch){
+            .resource_id = hk_gen1_as_index_to_id(index),
+            .base = slot->base,
+         };
+         slot->synced_base = slot->base;
+         slot->table_dirty = false;
+      }
+      dev->gen1_as_table_dirty_ids.size = start * sizeof(uint32_t);
+      simple_mtx_unlock(&dev->gen1_as_lock);
+
+      res = hk_gen1_as_table_patch_lazy_init(dev);
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      const uint32_t slot_idx =
+         dev->gen1_as_patch.ring_cursor % HK_GEN1_AS_PATCH_RING;
+      if (dev->gen1_as_patch.slot_gen[slot_idx]) {
+         res = vk_sync_wait(&dev->vk, dev->gen1_as_patch.sync,
+                            dev->gen1_as_patch.slot_gen[slot_idx],
+                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+         if (res != VK_SUCCESS) {
+            hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+            break;
+         }
+      }
+
+      VkCommandBuffer cmd_handle = dev->gen1_as_patch.cmds[slot_idx];
+      VK_FROM_HANDLE(hk_cmd_buffer, hk_cmd, cmd_handle);
+      /* The slot_gen wait above already guarantees this internal patch command
+       * buffer is idle on the GPU. Reset it directly without going through
+       * hk_reset_cmd_buffer() -> hk_device_quiesce_cmd_buffer_submissions(),
+       * which would self-deadlock when driver_submit runs from
+       * vk_queue_flush_deferred() (submit.flushing == true) or hang on device
+       * loss in vk_queue_wait_lost_submissions(). hk_BeginCommandBuffer() then
+       * sees g17p_pristine == true and skips its implicit reset. */
+      hk_reset_cmd_buffer_quiesced(hk_cmd, 0, false);
+      const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+      const VkCommandBufferBeginInfo begin_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      res = disp->BeginCommandBuffer(cmd_handle, &begin_info);
+      if (res == VK_SUCCESS) {
+         const uint64_t patches_gpu = hk_pool_upload(
+            hk_cmd, patches, batch_count * sizeof(*patches), 16);
+         if (!patches_gpu) {
+            vk_command_buffer_set_error(&hk_cmd->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         } else {
+            const bool was_xfer = hk_cmd->state.xfer_global_store_recording;
+            hk_cmd->state.xfer_global_store_recording = true;
+            libagx_gen1_as_patch_table(
+               hk_cmd, agx_1d(batch_count), AGX_BARRIER_ALL,
+               dev->gen1_as_table_pages.va->addr, patches_gpu, batch_count);
+            hk_cmd->state.xfer_global_store_recording = was_xfer;
+         }
+         res = disp->EndCommandBuffer(cmd_handle);
+      }
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      const uint64_t prev_gen = dev->gen1_as_patch.gen;
+      const uint64_t next_gen = prev_gen + 1;
+      struct vk_command_buffer *cmd_vk = &hk_cmd->vk;
+      /* Chain consecutive patch jobs so back-to-back table updates execute in
+       * submission order even if a slot is freed and reused between submits. */
+      struct vk_sync_wait prev_wait = {
+         .sync = dev->gen1_as_patch.sync,
+         .wait_value = prev_gen,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_sync_signal sig = {
+         .sync = dev->gen1_as_patch.sync,
+         .signal_value = next_gen,
+         .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      };
+      struct vk_queue_submit patch_submit = {
+         .command_buffers = &cmd_vk,
+         .command_buffer_count = 1,
+         .waits = prev_gen ? &prev_wait : NULL,
+         .wait_count = prev_gen ? 1 : 0,
+         .signals = &sig,
+         .signal_count = 1,
+      };
+      res = dev->gen1_as_patch.queue->vk.driver_submit(
+         &dev->gen1_as_patch.queue->vk, &patch_submit);
+      if (res != VK_SUCCESS) {
+         hk_gen1_as_table_patch_rollback(dev, indices, batch_count);
+         break;
+      }
+
+      dev->gen1_as_patch.gen = next_gen;
+      dev->gen1_as_patch.slot_gen[slot_idx] = next_gen;
+      dev->gen1_as_patch.ring_cursor++;
+      __atomic_store_n(&dev->gen1_as_table_patch_gen, next_gen,
+                       __ATOMIC_RELEASE);
+      __atomic_fetch_sub(&dev->gen1_as_table_dirty_count, batch_count,
+                         __ATOMIC_RELEASE);
+      flushed_here = true;
+   }
+
+   free(heap_indices);
+   free(heap_patches);
+
+   const uint64_t target_gen = dev->gen1_as_patch.gen;
+   struct vk_sync *patch_sync = dev->gen1_as_patch.sync;
+   simple_mtx_unlock(&dev->gen1_as_patch.lock);
+
+   if (res != VK_SUCCESS)
+      return res;
+   if (!patch_sync || queue->gen1_as_table_seen_gen >= target_gen)
+      return VK_SUCCESS;
+
+   if (!flushed_here &&
+       vk_sync_wait(&dev->vk, patch_sync, target_gen, VK_SYNC_WAIT_COMPLETE,
+                    0) == VK_SUCCESS) {
+      queue->gen1_as_table_seen_gen = target_gen;
+      return VK_SUCCESS;
+   }
+
+   const uint32_t new_wait_count = submit->wait_count + 1;
+   struct vk_sync_wait *waits = ctx->stack_waits;
+   if (new_wait_count > HK_GEN1_AS_TABLE_STACK_WAITS) {
+      ctx->heap_waits = malloc(new_wait_count * sizeof(*waits));
+      if (!ctx->heap_waits)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      waits = ctx->heap_waits;
+   }
+   if (submit->wait_count)
+      memcpy(waits, submit->waits, submit->wait_count * sizeof(*waits));
+   waits[submit->wait_count] = (struct vk_sync_wait){
+      .sync = patch_sync,
+      .wait_value = target_gen,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   ctx->wrapped_submit = *submit;
+   ctx->wrapped_submit.waits = waits;
+   ctx->wrapped_submit.wait_count = new_wait_count;
+   ctx->active = true;
+   ctx->wait_added = true;
+   ctx->target_gen = target_gen;
+   *effective_out = &ctx->wrapped_submit;
+   return VK_SUCCESS;
+}
+
+void
+hk_gen1_as_table_submit_retire(struct hk_device *dev,
+                               struct hk_queue *queue,
+                               struct hk_gen1_as_table_submit_ctx *ctx,
+                               VkResult submit_result)
+{
+   (void)dev;
+   free(ctx->heap_waits);
+   ctx->heap_waits = NULL;
+   if (ctx->active && submit_result == VK_SUCCESS &&
+       ctx->target_gen > queue->gen1_as_table_seen_gen)
+      queue->gen1_as_table_seen_gen = ctx->target_gen;
+   ctx->active = false;
+   ctx->wait_added = false;
 }
 
 /* Publish the address of every acceleration structure placed in buffer, now
@@ -764,16 +1184,26 @@ hk_gen1_register_as(VkDevice device, const VkAllocationCallbacks *alloc,
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot);
    const uint32_t id = hk_gen1_as_index_to_id(index);
    if (id < HK_GEN1_AS_ID_LIMIT &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, id) &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages, id) &&
-       hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, id)) {
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_address_pages, id) &&
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_table_pages, id) &&
+       hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, id) &&
+       (!dev->gen1_as_table_gpu_patched || reuse ||
+        util_dynarray_ensure_cap(&dev->gen1_as_table_dirty_ids,
+                                 (size_t)(index + 1) * sizeof(uint32_t)))) {
       struct hk_gen1_as_slot *slot = reuse ?
          util_dynarray_element(&dev->gen1_ases, struct hk_gen1_as_slot, index) :
          util_dynarray_grow(&dev->gen1_ases, struct hk_gen1_as_slot, 1);
       if (slot) {
+         const bool was_dirty = reuse ? slot->table_dirty : false;
+         const uint64_t synced_base = reuse ? slot->synced_base : 0;
          if (reuse)
             dev->gen1_as_free_head = slot->next_free;
-         *slot = (struct hk_gen1_as_slot){.as = as, .window = UINT32_MAX};
+         *slot = (struct hk_gen1_as_slot){
+            .as = as,
+            .window = UINT32_MAX,
+            .table_dirty = was_dirty,
+            .synced_base = synced_base,
+         };
          inserted = true;
       }
    }
@@ -821,7 +1251,7 @@ hk_DestroyAccelerationStructureKHR(VkDevice device, VkAccelerationStructureKHR h
          struct hk_gen1_as_slot *slot = util_dynarray_element(&dev->gen1_ases,
                      struct hk_gen1_as_slot, index);
          assert(slot->as == as);
-         hk_gen1_as_publish_address(dev, id, 0, 0);
+         hk_gen1_as_publish_address(dev, index, id, 0, 0);
          hk_gen1_as_window_release(dev, slot);
          hk_gen1_as_free_slot(dev, index);
          _mesa_hash_table_remove(dev->gen1_as_ids, entry);
@@ -878,13 +1308,10 @@ static_assert(sizeof(struct hk_agx3_refit_top_args) == 104 &&
 static_assert(sizeof(struct hk_agx3_refit_leaf_args) == 72 &&
               sizeof(struct hk_agx3_refit_leaf_args) <= HK_MAX_PUSH_SIZE,
               "GEN1 refit leaf push ABI");
-static_assert(sizeof(struct hk_agx3_refit_direct_args) == 88 &&
-              sizeof(struct hk_agx3_refit_direct_args) <= HK_MAX_PUSH_SIZE,
-              "GEN1 refit direct triangle push ABI");
-static_assert(sizeof(struct hk_agx3_refit_direct_task) == 56 &&
+static_assert(sizeof(struct hk_agx3_refit_direct_task) == 96 &&
               sizeof(struct hk_agx3_refit_direct_task) % 8 == 0,
               "GEN1 refit direct task ABI");
-static_assert(sizeof(struct hk_agx3_refit_direct_grid_args) == 32 &&
+static_assert(sizeof(struct hk_agx3_refit_direct_grid_args) == 40 &&
               sizeof(struct hk_agx3_refit_direct_grid_args) <= HK_MAX_PUSH_SIZE,
               "GEN1 refit direct grid push ABI");
 static_assert(sizeof(struct hk_agx3_refit_top_batch_args) == 8 &&
@@ -935,8 +1362,8 @@ hk_gen1_agx3_refit_top_spirv(size_t *size_B)
 const uint32_t *
 hk_gen1_agx3_refit_encode_direct_spirv(size_t *size_B)
 {
-   *size_B = sizeof(agx3_refit_encode_triangles_direct_spv);
-   return agx3_refit_encode_triangles_direct_spv;
+   *size_B = sizeof(agx3_direct_refit_spv);
+   return agx3_direct_refit_spv;
 }
 
 #define HK_GEN1_PROGRAM(name, spv) {name, spv, sizeof(spv)}
@@ -950,23 +1377,12 @@ static const struct hk_gen1_leaf_programs hk_gen1_leaf_program_sets[2] = {
       .refit_encode_triangles_batched = HK_GEN1_PROGRAM(
          "hk-agx3-refit-encode-triangles-batched",
          agx3_refit_encode_triangles_batched_spv),
-      .refit_encode_direct = HK_GEN1_PROGRAM("hk-agx3-refit-encode-triangles-direct",
-                                             agx3_refit_encode_triangles_direct_spv),
-      .refit_encode_direct_f32 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-f32",
-         agx3_refit_encode_triangles_direct_f32_spv),
-      .refit_encode_direct_f16 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-f16",
-         agx3_refit_encode_triangles_direct_f16_spv),
-      .refit_encode_direct_batched = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched",
-         agx3_refit_encode_triangles_direct_batched_spv),
-      .refit_encode_direct_batched_f32 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched-f32",
-         agx3_refit_encode_triangles_direct_batched_f32_spv),
-      .refit_encode_direct_batched_f16 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched-f16",
-         agx3_refit_encode_triangles_direct_batched_f16_spv),
+      .refit_direct = HK_GEN1_PROGRAM("hk-agx3-direct-refit",
+                                      agx3_direct_refit_spv),
+      .refit_direct_f32 = HK_GEN1_PROGRAM("hk-agx3-direct-refit-f32",
+                                          agx3_direct_refit_f32_spv),
+      .refit_direct_f16 = HK_GEN1_PROGRAM("hk-agx3-direct-refit-f16",
+                                          agx3_direct_refit_f16_spv),
    },
    {
       .node = HK_GEN1_PROGRAM("hk-agx3-node-encode-records-first",
@@ -981,24 +1397,14 @@ static const struct hk_gen1_leaf_programs hk_gen1_leaf_program_sets[2] = {
       .refit_encode_triangles_batched = HK_GEN1_PROGRAM(
          "hk-agx3-refit-encode-triangles-batched-records-first",
          agx3_refit_encode_triangles_batched_records_first_spv),
-      .refit_encode_direct = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-records-first",
-         agx3_refit_encode_triangles_direct_records_first_spv),
-      .refit_encode_direct_f32 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-records-first-f32",
-         agx3_refit_encode_triangles_direct_records_first_f32_spv),
-      .refit_encode_direct_f16 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-records-first-f16",
-         agx3_refit_encode_triangles_direct_records_first_f16_spv),
-      .refit_encode_direct_batched = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched-records-first",
-         agx3_refit_encode_triangles_direct_batched_records_first_spv),
-      .refit_encode_direct_batched_f32 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched-records-first-f32",
-         agx3_refit_encode_triangles_direct_batched_records_first_f32_spv),
-      .refit_encode_direct_batched_f16 = HK_GEN1_PROGRAM(
-         "hk-agx3-refit-encode-triangles-direct-batched-records-first-f16",
-         agx3_refit_encode_triangles_direct_batched_records_first_f16_spv),
+      .refit_direct = HK_GEN1_PROGRAM("hk-agx3-direct-refit-records-first",
+                                      agx3_direct_refit_records_first_spv),
+      .refit_direct_f32 = HK_GEN1_PROGRAM(
+         "hk-agx3-direct-refit-records-first-f32",
+         agx3_direct_refit_records_first_f32_spv),
+      .refit_direct_f16 = HK_GEN1_PROGRAM(
+         "hk-agx3-direct-refit-records-first-f16",
+         agx3_direct_refit_records_first_f16_spv),
    },
 };
 #undef HK_GEN1_PROGRAM
@@ -1034,9 +1440,12 @@ static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
               "box nodes are 64-byte cache-line aligned");
 
 static VkResult
-get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
-                 uint32_t spv_size, unsigned push_constant_size,
-                 VkPipeline *pipeline, VkPipelineLayout *layout)
+get_pipeline_spv_specialized_impl(struct hk_device *dev, const char *name,
+                                  const uint32_t *spv, uint32_t spv_size,
+                                  unsigned push_constant_size,
+                                  const VkSpecializationInfo *spec,
+                                  VkPipeline *pipeline,
+                                  VkPipelineLayout *layout, bool wait_prewarm)
 {
    size_t key_size = strlen(name);
 
@@ -1057,6 +1466,15 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
       return VK_SUCCESS;
    }
 
+   if (wait_prewarm) {
+      hk_bvh_prewarm_wait_name(dev, name);
+      cached = vk_meta_lookup_pipeline(&dev->meta, name, key_size);
+      if (cached != VK_NULL_HANDLE) {
+         *pipeline = cached;
+         return VK_SUCCESS;
+      }
+   }
+
    const VkShaderModuleCreateInfo module_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = spv_size,
@@ -1069,6 +1487,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = &module_info,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .pSpecializationInfo = spec,
             .pName = "main",
          },
       .layout = *layout,
@@ -1076,6 +1495,38 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
 
    return vk_meta_create_compute_pipeline(&dev->vk, &dev->meta, &pipeline_info,
                                           name, key_size, pipeline);
+}
+
+static VkResult
+get_pipeline_spv_specialized(struct hk_device *dev, const char *name,
+                             const uint32_t *spv, uint32_t spv_size,
+                             unsigned push_constant_size,
+                             const VkSpecializationInfo *spec,
+                             VkPipeline *pipeline, VkPipelineLayout *layout)
+{
+   return get_pipeline_spv_specialized_impl(dev, name, spv, spv_size,
+                                            push_constant_size, spec, pipeline,
+                                            layout, true);
+}
+
+static VkResult
+get_pipeline_spv_impl(struct hk_device *dev, const char *name,
+                      const uint32_t *spv, uint32_t spv_size,
+                      unsigned push_constant_size, VkPipeline *pipeline,
+                      VkPipelineLayout *layout, bool wait_prewarm)
+{
+   return get_pipeline_spv_specialized_impl(dev, name, spv, spv_size,
+                                            push_constant_size, NULL, pipeline,
+                                            layout, wait_prewarm);
+}
+
+static VkResult
+get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
+                 uint32_t spv_size, unsigned push_constant_size,
+                 VkPipeline *pipeline, VkPipelineLayout *layout)
+{
+   return get_pipeline_spv_impl(dev, name, spv, spv_size, push_constant_size,
+                                pipeline, layout, true);
 }
 
 static void hk_agx3_dispatch_batched_phase(VkCommandBuffer, struct vk_device *,
@@ -1610,11 +2061,22 @@ hk_as_size(VkGeometryTypeKHR geometry_type, uint32_t leaf_node_count,
           (uint64_t)(internal_node_count + leaf_node_count) * sizeof(uint32_t);
 }
 
+static inline bool
+hk_gen1_state_no_qtb(const struct hk_device *dev,
+                     const struct vk_acceleration_structure_build_state *state)
+{
+   return dev->gen1_records_first &&
+          vk_get_as_geometry_type(state->build_info) !=
+             VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
 static VkDeviceSize
-hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *state)
+hk_agx3_retained_offset(const struct hk_device *dev,
+                        const struct vk_acceleration_structure_build_state *state)
 {
    struct hk_agx3_as_layout layout;
-   if (!hk_gen1_as_layout_init(state->leaf_node_count, &layout))
+   if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                      hk_gen1_state_no_qtb(dev, state), &layout))
       return 0;
    return ALIGN_POT(layout.as_bytes +
       (vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR
@@ -1622,14 +2084,16 @@ hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *stat
 }
 
 static VkDeviceSize
-hk_get_native_as_size(const struct vk_acceleration_structure_build_state *state)
+hk_get_native_as_size(const struct hk_device *dev,
+                      const struct vk_acceleration_structure_build_state *state)
 {
    struct hk_agx3_as_layout layout;
-   if (!hk_gen1_as_layout_init(state->leaf_node_count, &layout))
+   if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                      hk_gen1_state_no_qtb(dev, state), &layout))
       return 0;
    /* The retained jobs, for as many jobs as there can be. */
    if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
-      return hk_agx3_retained_offset(state) +
+      return hk_agx3_retained_offset(dev, state) +
              HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
                                     (uint64_t)state->leaf_node_count);
    return layout.as_bytes +
@@ -1643,7 +2107,7 @@ hk_get_as_size(VkDevice _device,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    if (dev->g17p_native_as)
-      return hk_get_native_as_size(state);
+      return hk_get_native_as_size(dev, state);
    return hk_as_size(vk_get_as_geometry_type(state->build_info),
                      state->leaf_node_count, hk_soft_as_updateable(state));
 }
@@ -2051,7 +2515,9 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
 
          struct hk_agx3_as_layout native;
-         if (!hk_gen1_as_layout_init(state->leaf_node_count, &native)) {
+         if (!hk_gen1_as_layout_init_no_qtb(state->leaf_node_count,
+                                            hk_gen1_state_no_qtb(dev, state),
+                                            &native)) {
             if (dev->gen1_as_lock_ready)
                simple_mtx_unlock(&dev->gen1_as_lock);
             if (items != stack_items)
@@ -2068,8 +2534,8 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
             if (entry) {
                resource_id = (uint32_t)(uintptr_t)entry->data;
                if (resource_id &&
-                   hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages,
-                                        resource_id)) {
+                   hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages,
+                                         resource_id)) {
                   metadata = dev->gen1_as_metadata_pages.va->addr +
                              (uint64_t)resource_id *
                                 LIBAGX_GEN1_AS_METADATA_STRIDE;
@@ -2079,8 +2545,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                   hk_gen1_as_id_to_index(resource_id));
                const uint64_t address = hk_gen1_as_bound_va(dst);
                if (slot->base && address >= slot->base)
-                  slot_bias =
-                     (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+                  slot_bias = hk_gen1_as_slot_delta(address, slot->base);
             }
          }
          if (!metadata) {
@@ -2122,7 +2587,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                .node_bound = native.node_bound, .slot_bound = native.slot_bound,
                .resource_id = resource_id,
                .geometry_type = geom_type,
-               .retained_offset = hk_agx3_retained_offset(state),
+               .retained_offset = hk_agx3_retained_offset(dev, state),
                .build_flags = state->build_info->flags,
                /* An update re-encodes the retained jobs, which refit one
                 * triangle per record, so only triangle structures that cannot
@@ -2133,6 +2598,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
                         !(state->build_info->flags &
                           VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR),
                .homogeneous_opacity = homogeneous_opacity ? 1u : 0u,
+               .records_first = dev->gen1_records_first ? 1u : 0u,
                .metadata = metadata,
             },
             .node_status = 0,
@@ -2215,7 +2681,7 @@ hk_agx3_fill_refit_args(struct hk_cmd_buffer *cmd, struct hk_device *dev,
    const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                      sizeof(struct vk_ir_header), UINT64_C(8));
    *args_out = (struct hk_agx3_refit_args){
-      .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(state),
+      .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(dev, state),
       /* The source may be a compacted copy: its metadata finds its jobs. */
       .metadata = prepare ? hk_gen1_as_metadata_addr(cmd, src) : 0,
       .intermediate_bvh = scratch + state->scratch.ir_offset,
@@ -2459,7 +2925,7 @@ hk_agx3_refit_save_batch(VkCommandBuffer commandBuffer,
          const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                            sizeof(struct vk_ir_header), UINT64_C(8));
          tasks[t] = (struct hk_agx3_refit_args){
-            .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(state),
+            .retained = hk_as_native_va(dst) + hk_agx3_retained_offset(dev, state),
             .intermediate_bvh = scratch + state->scratch.ir_offset,
             .header = scratch + state->scratch.header_offset,
             .plan_nodes = encode + layout.nodes,
@@ -2510,21 +2976,6 @@ hk_agx3_refit_save_batch(VkCommandBuffer commandBuffer,
          hk_agx3_refit_phase(commandBuffer, &states[i], phases[p], 0);
       }
    }
-}
-
-static bool
-hk_agx3_refit_is_direct_triangles(
-   const struct hk_device *dev,
-   const struct vk_acceleration_structure_build_state *state)
-{
-   const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
-   const uint32_t prim_count =
-      info->geometryCount == 1 && state->build_range_infos
-         ? state->build_range_infos[0].primitiveCount : 0;
-   return hk_agx3_refit_uses_direct_triangles(
-      hk_agx3_refit_skips_leaves(dev, state),
-      info->srcAccelerationStructure == info->dstAccelerationStructure,
-      info->geometryCount, prim_count, state->leaf_node_count);
 }
 
 static enum hk_agx3_direct_refit_mode
@@ -2590,22 +3041,20 @@ hk_agx3_direct_refit_mode_for_state(
 /* The updates of one build call, step by step together: each step is a
  * launch per update with one barrier after the step, so a step's launches
  * have no barrier between them and may run side by side (see
- * hk_dispatch_g17p_native()). Per update the steps are: leaves (or, for
- * triangles that place their own, nothing), prepare overlapped with triangle
- * placement, encode the leaf jobs, propagate and wide lower inner levels for
- * large trees, then fuse the top inner levels (or all inner levels for
- * small/medium trees) with envelope finalization in one workgroup. In-place
- * triangle updates load their vertices in the leaf-job encoder: they place no
- * triangles, and only large ones need prepare, beside which they encode a step
- * early. Several small ones encode behind a pass that counts their leaf jobs. */
+ * hk_dispatch_g17p_native()). In-place triangle updates run the single-dispatch
+ * bottom-up direct refit (agx3_direct_refit.comp), batched by vertex-fetch mode
+ * across all BLAS sizes behind an exact GPU grid-sizing pass (or directly for a
+ * single tiny <= 4-triangle BLAS) with zero prepare, propagate, inner, or
+ * refit_top passes. Non-direct updates (out-of-place, AABB, instance, or
+ * indirect updates) run leaves/placement + prepare -> leaf encode -> propagate
+ * + wide lower inner levels -> hk_agx3_refit_top. */
 struct hk_gen1_refit_item {
    uint32_t dst_id;
    uint32_t slot_bias;
    uint64_t dst_meta;
    uint64_t src_meta;
    uint32_t non_empty_geoms;
-   unsigned direct_batch; /* hk_agx3_direct_refit_batch(), if direct_leaf */
-   bool direct_single;
+   enum hk_agx3_direct_refit_mode direct_mode;
    bool direct_leaf;
    bool needs_prepare;
    bool skips_leaves;
@@ -2643,9 +3092,9 @@ hk_gen1_refit_resolve_items(struct hk_cmd_buffer *cmd, struct hk_device *dev,
          src_id = src_entry ? (uint32_t)(uintptr_t)src_entry->data : 0;
       }
       if (!dst_id || !src_id ||
-          !hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, dst_id) ||
+          !hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, dst_id) ||
           (src_id != dst_id &&
-           !hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, src_id))) {
+           !hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, src_id))) {
          ok = false;
          break;
       }
@@ -2655,7 +3104,7 @@ hk_gen1_refit_resolve_items(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       const uint64_t address = hk_gen1_as_bound_va(dst);
       uint32_t bias = 0;
       if (slot->base && address >= slot->base)
-         bias = (uint32_t)((address - slot->base) / LIBAGX_GEN1_AS_SLOT_BYTES);
+         bias = hk_gen1_as_slot_delta(address, slot->base);
       items[i] = (struct hk_gen1_refit_item){
          .dst_id = dst_id,
          .slot_bias = bias,
@@ -2720,16 +3169,15 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    bool any_place = false;
    bool any_unfused = false;
    bool any_encode = false;
-   bool any_non_single_direct[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
    unsigned max_unfused_levels = 0;
-   uint32_t update_count = 0;
+   uint32_t non_direct_count = 0;
    uint32_t prepare_count = 0;
    uint64_t prepare_total_groups = 0;
    uint32_t place_count = 0;
    uint64_t place_total_groups = 0;
-   uint32_t direct_count[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   uint64_t direct_total_groups[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   uint64_t direct_total_geoms[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
+   uint32_t direct_count[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint64_t direct_total_groups[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint64_t direct_total_geoms[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
    uint32_t tri_fused_count = 0;
    uint64_t tri_fused_total_groups = 0;
 
@@ -2764,40 +3212,24 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          }
       }
       it->non_empty_geoms = non_empty_geoms;
-      it->direct_single = hk_agx3_refit_is_direct_triangles(dev, state);
       it->direct_leaf =
          total_prims <= UINT32_MAX &&
          hk_agx3_refit_uses_direct_multi_triangles(
             it->skips_leaves, in_place, non_empty_geoms,
             (uint32_t)total_prims, state->leaf_node_count);
-      assert(!it->direct_single || it->direct_leaf);
       it->needs_prepare =
          hk_agx3_refit_needs_prepare(it->direct_leaf, state->leaf_node_count);
-      update_count++;
       if (it->direct_leaf) {
-         const unsigned b = hk_agx3_direct_refit_batch(
-            hk_agx3_direct_refit_mode_for_state(state), it->fused_all);
-         it->direct_batch = b;
-         direct_count[b]++;
-         direct_total_geoms[b] += non_empty_geoms;
-         direct_total_groups[b] +=
+         const enum hk_agx3_direct_refit_mode m =
+            hk_agx3_direct_refit_mode_for_state(state);
+         it->direct_mode = m;
+         direct_count[m]++;
+         direct_total_geoms[m] += non_empty_geoms;
+         direct_total_groups[m] +=
             hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
             HK_AGX3_GEN1_NODE_GROUP_LANES;
-         any_non_single_direct[b] |= !it->direct_single;
-      }
-      if (it->needs_prepare) {
-         any_prepare = true;
-         prepare_count++;
-         const uint64_t retained_bytes =
-            HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
-                                   (uint64_t)state->leaf_node_count);
-         const uint32_t threads = hk_agx3_refit_prepare_threads(
-            state->leaf_node_count, layout.node_bound, retained_bytes,
-            !in_place,
-            vk_get_as_geometry_type(info) == VK_GEOMETRY_TYPE_INSTANCES_KHR);
-         prepare_total_groups += threads / HK_AGX3_REFIT_GROUP_SIZE;
-      }
-      if (!it->direct_leaf) {
+      } else {
+         non_direct_count++;
          any_encode = true;
          any_place |= it->skips_leaves;
          if (it->skips_leaves) {
@@ -2815,10 +3247,22 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
                HK_AGX3_GEN1_NODE_GROUP_LANES;
          }
+         if (!it->fused_all) {
+            any_unfused = true;
+            max_unfused_levels = MAX2(max_unfused_levels, hk_agx3_refit_levels(state));
+         }
       }
-      if (!it->fused_all) {
-         any_unfused = true;
-         max_unfused_levels = MAX2(max_unfused_levels, hk_agx3_refit_levels(state));
+      if (it->needs_prepare) {
+         any_prepare = true;
+         prepare_count++;
+         const uint64_t retained_bytes =
+            HK_AGX3_RETAINED_BYTES((uint64_t)layout.node_bound,
+                                   (uint64_t)state->leaf_node_count);
+         const uint32_t threads = hk_agx3_refit_prepare_threads(
+            state->leaf_node_count, layout.node_bound, retained_bytes,
+            !in_place,
+            vk_get_as_geometry_type(info) == VK_GEOMETRY_TYPE_INSTANCES_KHR);
+         prepare_total_groups += threads / HK_AGX3_REFIT_GROUP_SIZE;
       }
       if (it->skips_leaves)
          continue;
@@ -2835,57 +3279,61 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    assert(!any_leaves || any_prepare);
 
    const uint32_t max_wg_x = device->physical->properties.maxComputeWorkGroupCount[0];
-   bool batch_direct[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   bool batch_direct_grid[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   bool any_batch_direct_grid = false;
-   struct agx_ptr direct_upload[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   uint64_t direct_ends_gpu[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
-   uint64_t direct_grid_gpu[HK_AGX3_DIRECT_REFIT_BATCH_COUNT] = {0};
+   const uint32_t direct_limit =
+      MIN2(max_wg_x, UINT32_MAX / HK_AGX3_GEN1_NODE_GROUP_LANES);
+   bool direct_uses_grid[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint32_t direct_grid_count[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   bool any_direct_grid = false;
+   struct agx_ptr direct_upload[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint64_t direct_ends_gpu[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
+   uint64_t direct_grid_gpu[HK_AGX3_DIRECT_REFIT_MODE_COUNT] = {0};
 
-   for (unsigned b = 0; b < HK_AGX3_DIRECT_REFIT_BATCH_COUNT; ++b) {
-      batch_direct[b] =
-         hk_agx3_refit_uses_batch_direct(direct_count[b], any_non_single_direct[b]);
-      batch_direct_grid[b] =
-         hk_agx3_refit_uses_direct_grid(direct_count[b],
-                                        hk_agx3_direct_refit_batch_fused_all(b));
-      any_batch_direct_grid |= batch_direct_grid[b];
-      if (!batch_direct[b])
+   for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+      if (!direct_count[m])
          continue;
+      direct_uses_grid[m] =
+         hk_agx3_refit_uses_direct_grid(direct_count[m], direct_total_groups[m]);
+      any_direct_grid |= direct_uses_grid[m];
+      const uint64_t grids =
+         direct_uses_grid[m] ? DIV_ROUND_UP(direct_total_groups[m], direct_limit) : 0;
       const uint64_t direct_tasks_bytes =
-         (uint64_t)direct_count[b] * sizeof(struct hk_agx3_refit_direct_task);
+         (uint64_t)direct_count[m] * sizeof(struct hk_agx3_refit_direct_task);
       const uint64_t direct_geoms_bytes =
-         direct_total_geoms[b] * sizeof(struct vk_bvh_geometry_data);
-      const uint64_t direct_ends_bytes = (uint64_t)direct_count[b] * sizeof(uint32_t);
+         direct_total_geoms[m] * sizeof(struct vk_bvh_geometry_data);
+      const uint64_t direct_ends_bytes = (uint64_t)direct_count[m] * sizeof(uint32_t);
       const uint64_t direct_grid_off =
          ALIGN_POT(direct_tasks_bytes + direct_geoms_bytes + direct_ends_bytes, UINT64_C(16));
-      const uint64_t direct_upload_bytes = direct_grid_off + HK_AGX3_REFIT_GRID_BYTES;
-      if (direct_total_groups[b] > max_wg_x || direct_upload_bytes > UINT32_MAX) {
+      const uint64_t direct_upload_bytes =
+         direct_grid_off + grids * HK_AGX3_REFIT_GRID_BYTES;
+      if (direct_total_groups[m] > UINT32_MAX || grids > UINT32_MAX ||
+          direct_upload_bytes > UINT32_MAX) {
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto out;
       }
+      direct_grid_count[m] = (uint32_t)grids;
 
-      direct_upload[b] = hk_pool_alloc(cmd, (uint32_t)direct_upload_bytes, 16);
-      if (!direct_upload[b].cpu) {
+      direct_upload[m] = hk_pool_alloc(cmd, (uint32_t)direct_upload_bytes, 16);
+      if (!direct_upload[m].cpu) {
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto out;
       }
-      struct hk_agx3_refit_direct_task *tasks = direct_upload[b].cpu;
+      struct hk_agx3_refit_direct_task *tasks = direct_upload[m].cpu;
       struct vk_bvh_geometry_data *geoms =
-         (struct vk_bvh_geometry_data *)((uint8_t *)direct_upload[b].cpu +
+         (struct vk_bvh_geometry_data *)((uint8_t *)direct_upload[m].cpu +
                                          direct_tasks_bytes);
       uint32_t *group_ends =
-         (uint32_t *)((uint8_t *)direct_upload[b].cpu + direct_tasks_bytes +
+         (uint32_t *)((uint8_t *)direct_upload[m].cpu + direct_tasks_bytes +
                       direct_geoms_bytes);
-      const uint64_t geoms_gpu_base = direct_upload[b].gpu + direct_tasks_bytes;
-      direct_ends_gpu[b] = geoms_gpu_base + direct_geoms_bytes;
-      direct_grid_gpu[b] = direct_upload[b].gpu + direct_grid_off;
+      const uint64_t geoms_gpu_base = direct_upload[m].gpu + direct_tasks_bytes;
+      direct_ends_gpu[m] = geoms_gpu_base + direct_geoms_bytes;
+      direct_grid_gpu[m] = direct_upload[m].gpu + direct_grid_off;
       uint32_t t_idx = 0;
       uint32_t g_idx = 0;
       uint32_t cursor = 0;
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
          if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
-             !items[i].direct_leaf || items[i].direct_batch != b)
+             !items[i].direct_leaf || items[i].direct_mode != m)
             continue;
          VK_FROM_HANDLE(vk_acceleration_structure, dst,
                         state->build_info->dstAccelerationStructure);
@@ -2908,32 +3356,35 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                range);
             first += range->primitiveCount;
          }
+         /* Nothing reads per-node status after a direct refit, so pass zero to
+          * skip those stores. */
          tasks[t_idx] = (struct hk_agx3_refit_direct_task){
             .metadata = items[i].dst_meta,
             .bounds = encode + layout.jobs,
             .output_bvh = hk_as_native_va(dst),
-            .status = encode + layout.node_status,
+            .status = 0,
+            .envelope_status = encode + layout.envelope_status,
             .geometries =
                geoms_gpu_base + (uint64_t)g_start * sizeof(struct vk_bvh_geometry_data),
             .geometry_count = g_idx - g_start,
             .slot_bias = items[i].slot_bias,
             .leaf_bound = state->leaf_node_count,
+            .node_bound = layout.node_bound,
+            .resource_id = items[i].dst_id,
+            .build_flags = state->build_info->flags,
          };
          cursor += hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count) /
                    HK_AGX3_GEN1_NODE_GROUP_LANES;
          group_ends[t_idx++] = cursor;
       }
-      assert(t_idx == direct_count[b] && g_idx == direct_total_geoms[b]);
+      assert(t_idx == direct_count[m] && g_idx == direct_total_geoms[m]);
    }
 
-   /* First step: prepare, triangle placement, exact batched direct-refit grid
-    * sizing, and every direct encode that needs no such grid. They have no
-    * barrier between them: prepare writes arrival counters, refit state and
-    * launch geometries, placement writes triangles, and the direct encoders
-    * write bounds, statuses and nodes from retained jobs that an update in
-    * place leaves as they are. */
-   if (any_prepare || any_place || any_batch_direct_grid) {
-      if (any_batch_direct_grid) {
+   /* First step: exact direct-refit grid sizing, single-WG direct refits that
+    * need no grid pass, and non-direct prepare + triangle placement. They have
+    * no barrier between them because they touch disjoint structures. */
+   if (any_prepare || any_place || any_direct_grid) {
+      if (any_direct_grid) {
          VkPipeline grid_pipe;
          VkPipelineLayout grid_layout;
          result = get_pipeline_spv(dev, "hk-agx3-refit-direct-grid",
@@ -2944,18 +3395,20 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          if (result != VK_SUCCESS)
             goto out;
          vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, grid_pipe);
-         for (unsigned b = 0; b < HK_AGX3_DIRECT_REFIT_BATCH_COUNT; ++b) {
-            if (!batch_direct_grid[b])
+         for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+            if (!direct_uses_grid[m])
                continue;
             const struct hk_agx3_refit_direct_grid_args grid_args = {
-               .tasks = direct_upload[b].gpu,
-               .group_ends = direct_ends_gpu[b],
-               .grid = direct_grid_gpu[b],
-               .count = direct_count[b],
+               .tasks = direct_upload[m].gpu,
+               .group_ends = direct_ends_gpu[m],
+               .grid = direct_grid_gpu[m],
+               .count = direct_count[m],
+               .max_groups = direct_limit,
+               .grid_count = direct_grid_count[m],
             };
             vk_common_CmdPushConstants(commandBuffer, grid_layout,
                VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(grid_args), &grid_args);
-            hk_cmd_dispatch_unaligned(commandBuffer, HK_AGX3_REFIT_TOP_GROUP_SIZE, 1, 1);
+            hk_cmd_dispatch_unaligned(commandBuffer, HK_AGX3_REFIT_GROUP_SIZE, 1, 1);
          }
       }
 
@@ -3113,71 +3566,48 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       }
    }
 
-   for (unsigned b = 0; b < HK_AGX3_DIRECT_REFIT_BATCH_COUNT; ++b) {
-      if (!batch_direct[b] || batch_direct_grid[b])
+   for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+      if (!direct_count[m] || direct_uses_grid[m])
          continue;
-      const struct hk_gen1_program *prog =
-         hk_gen1_direct_refit_program(leaf, hk_agx3_direct_refit_batch_mode(b), true);
+      assert(direct_count[m] == 1u && direct_total_groups[m] == 1u);
+      const struct hk_gen1_program *prog = hk_gen1_direct_refit_program(leaf, m);
       VkPipeline direct_pipe;
       VkPipelineLayout direct_layout;
-      result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
-                                sizeof(struct hk_agx3_refit_direct_batch_args),
-                                &direct_pipe, &direct_layout);
-      if (result != VK_SUCCESS)
-         goto out;
-      hk_agx3_dispatch_batched_groups(
-         commandBuffer, device, direct_pipe, direct_layout,
-         direct_upload[b].gpu, direct_ends_gpu[b], direct_count[b],
-         (uint32_t)direct_total_groups[b], HK_AGX3_GEN1_NODE_GROUP_LANES);
-   }
-   for (uint32_t i = 0; i < build_count; ++i) {
-      const struct vk_acceleration_structure_build_state *state = &states[i];
-      if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
-          !items[i].direct_leaf || batch_direct[items[i].direct_batch])
-         continue;
-      assert(items[i].direct_single);
-      const struct hk_gen1_program *prog =
-         hk_gen1_direct_refit_program(
-            leaf, hk_agx3_direct_refit_batch_mode(items[i].direct_batch), false);
-      VkPipeline direct_pipe;
-      VkPipelineLayout direct_layout;
-      result = get_pipeline_spv(dev, prog->name, prog->code, prog->size_B,
-                                sizeof(struct hk_agx3_refit_direct_args),
-                                &direct_pipe, &direct_layout);
-      if (result != VK_SUCCESS)
-         goto out;
-      VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
-      struct hk_agx3_as_layout layout;
-      hk_gen1_as_layout_init(state->leaf_node_count, &layout);
-      const uint64_t scratch = state->build_info->scratchData.deviceAddress;
-      const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
-                                        sizeof(struct vk_ir_header), UINT64_C(8));
-      const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
-      const struct hk_agx3_refit_direct_args direct = {
-         .metadata = items[i].dst_meta,
-         .bounds = encode + layout.jobs,
-         .output_bvh = hk_as_native_va(dst),
-         .status = encode + layout.node_status,
-         .geometry = vk_fill_geometry_data(
-            info->type, 0, 0,
-            info->pGeometries ? &info->pGeometries[0] : info->ppGeometries[0],
-            &state->build_range_infos[0]),
-         .slot_bias = items[i].slot_bias,
-         .leaf_bound = state->leaf_node_count,
+      /* Keep the live metadata lookup and workgroup barrier out of the
+       * regular encoder. Only this one-workgroup variant skips grid sizing. */
+      const VkBool32 tiny = VK_TRUE;
+      const VkSpecializationMapEntry entry = {
+         .constantID = HK_AGX3_REFIT_TINY_ID, .size = sizeof(tiny),
       };
-      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipe);
+      const VkSpecializationInfo spec = {
+         .mapEntryCount = 1, .pMapEntries = &entry,
+         .dataSize = sizeof(tiny), .pData = &tiny,
+      };
+      char name[80];
+      snprintf(name, sizeof(name), "%s-tiny", prog->name);
+      result = get_pipeline_spv_specialized(
+         dev, name, prog->code, prog->size_B,
+         sizeof(struct hk_agx3_refit_direct_batch_args), &spec,
+         &direct_pipe, &direct_layout);
+      if (result != VK_SUCCESS)
+         goto out;
+      const struct hk_agx3_refit_direct_batch_args push = {
+         .tasks = direct_upload[m].gpu,
+         .group_ends = 0,
+         .count = 1u,
+         .base_group = 0u,
+      };
+      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                direct_pipe);
       vk_common_CmdPushConstants(commandBuffer, direct_layout,
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(direct), &direct);
-      hk_cmd_dispatch_unaligned(
-         commandBuffer,
-         hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
+         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      hk_cmd_dispatch_unaligned(commandBuffer, HK_AGX3_GEN1_NODE_GROUP_LANES, 1, 1);
    }
 
    /* The first barrier behind prepare and the direct-refit grid pass makes
-    * their launch geometries visible to the command processor. It is the one
-    * behind the second step when that step has nothing to encode. */
-   const bool second_step = any_encode || any_batch_direct_grid;
-   const bool need_indirect = any_unfused || any_batch_direct_grid;
+    * their launch geometries visible to the command processor. */
+   const bool second_step = any_encode || any_direct_grid;
+   const bool need_indirect = any_unfused || any_direct_grid;
    if (second_step) {
       vk_common_CmdPipelineBarrier(
          commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -3250,12 +3680,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    for (unsigned dispatch_indirect = 0; dispatch_indirect < 2;
         ++dispatch_indirect) {
       if (dispatch_indirect) {
-         for (unsigned b = 0; b < HK_AGX3_DIRECT_REFIT_BATCH_COUNT; ++b) {
-            if (!batch_direct[b] || !batch_direct_grid[b])
+         for (unsigned m = 0; m < HK_AGX3_DIRECT_REFIT_MODE_COUNT; ++m) {
+            if (!direct_uses_grid[m])
                continue;
             const struct hk_gen1_program *prog =
-               hk_gen1_direct_refit_program(
-                  leaf, hk_agx3_direct_refit_batch_mode(b), true);
+               hk_gen1_direct_refit_program(leaf, m);
             VkPipeline direct_pipe;
             VkPipelineLayout direct_layout;
             result = get_pipeline_spv(
@@ -3264,19 +3693,23 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                &direct_pipe, &direct_layout);
             if (result != VK_SUCCESS)
                goto out;
-            const struct hk_agx3_refit_direct_batch_args push = {
-               .tasks = direct_upload[b].gpu,
-               .group_ends = direct_ends_gpu[b],
-               .count = direct_count[b],
-               .base_group = 0,
-            };
             vk_common_CmdBindPipeline(commandBuffer,
                                       VK_PIPELINE_BIND_POINT_COMPUTE,
                                       direct_pipe);
             bound_encode = SINGLE_ENCODE_COUNT;
-            vk_common_CmdPushConstants(commandBuffer, direct_layout,
-               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            hk_cmd_dispatch_indirect_local_addr(commandBuffer, direct_grid_gpu[b]);
+            for (uint32_t s = 0; s < direct_grid_count[m]; ++s) {
+               const struct hk_agx3_refit_direct_batch_args push = {
+                  .tasks = direct_upload[m].gpu,
+                  .group_ends = direct_ends_gpu[m],
+                  .count = direct_count[m],
+                  .base_group = s * direct_limit,
+               };
+               vk_common_CmdPushConstants(commandBuffer, direct_layout,
+                  VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+               hk_cmd_dispatch_indirect_local_addr(
+                  commandBuffer,
+                  direct_grid_gpu[m] + (uint64_t)s * HK_AGX3_REFIT_GRID_BYTES);
+            }
          }
       }
       for (uint32_t i = 0; i < build_count; ++i) {
@@ -3328,6 +3761,14 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                hk_agx3_refit_grid_addr(&layout, encode, HK_AGX3_REFIT_GRID_ENCODE));
       }
    }
+   /* Direct in-place triangle updates already finished every inner node, the
+    * envelope, and live metadata in one dispatch. Return immediately when no
+    * non-direct updates remain in this build call. */
+   if (!non_direct_count) {
+      result = VK_SUCCESS;
+      goto out;
+   }
+
    const bool publish_grids = !second_step && any_unfused;
    vk_common_CmdPipelineBarrier(
       commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -3336,13 +3777,13 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
       0, 1, publish_grids ? &indirect_barrier : &compute_barrier, 0, NULL, 0, NULL);
 
-   /* Propagate and wide lower levels for large updates only; small/medium
-    * updates encode every inner level inside hk_agx3_refit_top below. */
+   /* Propagate and wide lower levels for large non-direct updates only;
+    * small/medium updates encode every inner level inside hk_agx3_refit_top. */
    if (any_unfused) {
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
          if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
-             items[i].fused_all)
+             items[i].direct_leaf || items[i].fused_all)
             continue;
          hk_agx3_refit_phase(commandBuffer, state, HK_AGX3_REFIT_PROPAGATE,
                              hk_agx3_refit_levels(state));
@@ -3355,7 +3796,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
          for (uint32_t i = 0; i < build_count; ++i) {
             const struct vk_acceleration_structure_build_state *state = &states[i];
             if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
-                items[i].fused_all ||
+                items[i].direct_leaf || items[i].fused_all ||
                 level >= hk_agx3_refit_levels(state))
                continue;
             struct hk_agx3_as_layout layout;
@@ -3372,11 +3813,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
 
    /* Fused top inner levels (all inner levels for small/medium trees) and
-    * envelope finalization, one direct workgroup per update (batched into
-    * one dispatch when updating multiple structures). */
+    * envelope finalization, one direct workgroup per non-direct update
+    * (batched into one dispatch when updating multiple structures). */
    const bool batch_top =
-      update_count > 1 &&
-      update_count <= UINT32_MAX / sizeof(struct hk_agx3_refit_top_args);
+      non_direct_count > 1 &&
+      non_direct_count <= UINT32_MAX / sizeof(struct hk_agx3_refit_top_args);
    if (batch_top) {
       VkPipeline top_pipe;
       VkPipelineLayout top_layout;
@@ -3388,7 +3829,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       if (result != VK_SUCCESS)
          goto out;
       struct agx_ptr upload = hk_pool_alloc(
-         cmd, update_count * sizeof(struct hk_agx3_refit_top_args), 8);
+         cmd, non_direct_count * sizeof(struct hk_agx3_refit_top_args), 8);
       if (!upload.cpu) {
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto out;
@@ -3397,7 +3838,8 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       uint32_t idx = 0;
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
-         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
+             items[i].direct_leaf)
             continue;
          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
          struct hk_agx3_as_layout layout;
@@ -3409,7 +3851,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             state->build_info->srcAccelerationStructure ==
             state->build_info->dstAccelerationStructure;
          tasks[idx++] = (struct hk_agx3_refit_top_args){
-            .refit = items[i].direct_leaf ? 0 : encode + layout.state,
+            .refit = encode + layout.state,
             .counters = encode + layout.nodes,
             .bounds = encode + layout.jobs,
             .output_bvh = hk_as_native_va(dst),
@@ -3417,7 +3859,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .envelope_status = encode + layout.envelope_status,
             .metadata = items[i].dst_meta,
             .header = scratch + state->scratch.header_offset,
-            .retained_offset = hk_agx3_retained_offset(state),
+            .retained_offset = hk_agx3_retained_offset(dev, state),
             .leaf_bound = state->leaf_node_count,
             .node_bound = layout.node_bound,
             .slot_bias = items[i].slot_bias,
@@ -3429,11 +3871,11 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                      (items[i].skips_leaves ? HK_AGX3_REFIT_TOP_NO_LEAVES : 0u),
          };
       }
-      assert(idx == update_count);
+      assert(idx == non_direct_count);
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, top_pipe);
       const uint32_t limit = MIN2(max_wg_x, UINT32_MAX / HK_AGX3_REFIT_TOP_GROUP_SIZE);
-      for (uint32_t first = 0; first < update_count;) {
-         const uint32_t groups = MIN2(update_count - first, limit);
+      for (uint32_t first = 0; first < non_direct_count;) {
+         const uint32_t groups = MIN2(non_direct_count - first, limit);
          const struct hk_agx3_refit_top_batch_args push = {
             .tasks = upload.gpu + (uint64_t)first * sizeof(struct hk_agx3_refit_top_args),
          };
@@ -3454,7 +3896,8 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, top_pipe);
       for (uint32_t i = 0; i < build_count; ++i) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
-         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
+         if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE ||
+             items[i].direct_leaf)
             continue;
          VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
          struct hk_agx3_as_layout layout;
@@ -3466,7 +3909,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             state->build_info->srcAccelerationStructure ==
             state->build_info->dstAccelerationStructure;
          const struct hk_agx3_refit_top_args top = {
-            .refit = items[i].direct_leaf ? 0 : encode + layout.state,
+            .refit = encode + layout.state,
             .counters = encode + layout.nodes,
             .bounds = encode + layout.jobs,
             .output_bvh = hk_as_native_va(dst),
@@ -3474,7 +3917,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
             .envelope_status = encode + layout.envelope_status,
             .metadata = items[i].dst_meta,
             .header = scratch + state->scratch.header_offset,
-            .retained_offset = hk_agx3_retained_offset(state),
+            .retained_offset = hk_agx3_retained_offset(dev, state),
             .leaf_bound = state->leaf_node_count,
             .node_bound = layout.node_bound,
             .slot_bias = items[i].slot_bias,
@@ -3615,6 +4058,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
                               const struct vk_acceleration_structure_build_args *args,
                               struct vk_acceleration_structure_build_state *states,
                               uint32_t build_count, uint32_t build_flags,
+                              enum vk_meta_object_key_type key_type,
                               const uint32_t *spv, size_t spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
@@ -3651,7 +4095,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
-      device, meta, VK_META_OBJECT_KEY_LEAF,
+      device, meta, key_type,
       spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
       args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
@@ -3757,8 +4201,43 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                              struct vk_acceleration_structure_build_state *states,
                              uint32_t build_count, uint32_t build_flags)
 {
+   bool all_triangles = true;
+   bool all_instances = true;
+   bool any = false;
+   for (unsigned i = 0; i < build_count; ++i) {
+      if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
+          (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
+         continue;
+      const VkAccelerationStructureBuildGeometryInfoKHR *info =
+         states[i].build_info;
+      for (unsigned j = 0; j < info->geometryCount; ++j) {
+         if (!states[i].build_range_infos[j].primitiveCount)
+            continue;
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+         any = true;
+         all_triangles &= geom->geometryType == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+         all_instances &= geom->geometryType == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      }
+   }
+   if (any && all_triangles) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_TRIANGLES,
+         agx3_gen1_range_batch_build_leaf_triangles_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_triangles_spv));
+   }
+   if (any && all_instances) {
+      return hk_build_leaves_range_batched(
+         commandBuffer, device, meta, args, states, build_count, build_flags,
+         VK_META_OBJECT_KEY_LEAF_INSTANCES,
+         agx3_gen1_range_batch_build_leaf_instances_spv,
+         sizeof(agx3_gen1_range_batch_build_leaf_instances_spv));
+   }
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         agx3_gen1_range_batch_build_leaf_spv,
                                         sizeof(agx3_gen1_range_batch_build_leaf_spv));
 }
@@ -3772,6 +4251,7 @@ hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
 {
    return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
                                         states, build_count, build_flags,
+                                        VK_META_OBJECT_KEY_LEAF,
                                         soft_range_batch_build_leaf_spv,
                                         sizeof(soft_range_batch_build_leaf_spv));
 }
@@ -3788,6 +4268,7 @@ static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops =
    .dense_indirect_leaves = true,
    .leaf_morton_spirv_override = agx3_gen1_leaf_morton_spv,
    .leaf_morton_spirv_override_size = sizeof(agx3_gen1_leaf_morton_spv),
+   .prewarm_wait = hk_bvh_prewarm_wait_common,
 };
 
 /* PLOC merges clusters in rounds that workgroups wait on each other to
@@ -3829,10 +4310,17 @@ static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .build_leaves = hk_soft_build_leaves_batched,
    .allow_fused_leaf_morton = true,
    .dense_indirect_leaves = true,
+   .prewarm_wait = hk_bvh_prewarm_wait_common,
 };
 
 /* ---------------------------------------------------------------- */
 /* vk_device hooks the common builder calls                          */
+
+struct hk_bvh_write_args {
+   uint64_t dst;
+   uint32_t count;
+   uint32_t data[28];
+};
 
 static void
 hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
@@ -3841,11 +4329,7 @@ hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   struct {
-      uint64_t dst;
-      uint32_t count;
-      uint32_t data[28];
-   } args = {
+   struct hk_bvh_write_args args = {
       .dst = addr,
       .count = DIV_ROUND_UP(size, 4),
    };
@@ -3920,6 +4404,7 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_rq_code_alias=NULL;dev->gen1_rq_bound_maps=0;
    dev->gen1_native_rq=false;
    hk_host_as_device_finish(dev);
+   hk_gen1_as_table_patch_finish(dev);
    if (dev->gen1_as_lock_ready) {
       util_dynarray_fini(&dev->gen1_ases);
       if (dev->gen1_as_ids) {
@@ -3970,14 +4455,20 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    dev->gen1_rq_code_alias = agx_va_alloc(&dev->dev, 0x1a224000, 0x4000,
       AGX_VA_USC | AGX_VA_FIXED, UINT64_C(0x10010000000));
    if (!dev->gen1_rq_code_alias) goto fail;
-   /* Nothing writes the programs after this function, so like the shader heaps
-    * they are GPU-cached on drm/aurora. The fixed binds below alias this BO's
-    * own mapping and must have the same memory attribute. */
+   /* Nothing writes the programs or IFT after this function, so like the
+    * shader heaps they are GPU-cached on drm/aurora after flushing our initial
+    * writes. AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE prevents recycling an IFT
+    * BO through the userspace BO cache. */
+   const enum agx_bo_flags ro_gpu_cached =
+      dev->dev.aurora_v2
+         ? (AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE)
+         : 0;
    dev->gen1_rq_code = agx_bo_create(&dev->dev, 11108352, 0x4000,
       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP | AGX_BO_WRITEBACK,
       "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, 0x4000, 0x4000,
-      AGX_BO_WRITEBACK, "Gen1 intersection table");
+      AGX_BO_READONLY | AGX_BO_WRITEBACK | ro_gpu_cached,
+      "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) goto fail;
    uint8_t *code = agx_bo_map(dev->gen1_rq_code);
    uint8_t *ift = agx_bo_map(dev->gen1_rq_ift);
@@ -4104,6 +4595,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (util_has_cache_ops()) {
       util_flush_inval_range(code, 11108352);
       util_flush_inval_range(ift, 0x4000);
+   } else {
+      util_post_flush_fence();
    }
    const uint32_t code_bind_flags =
       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
@@ -4165,6 +4658,10 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
        * allocated per kick by the kernel, and hk_gen1_upload_as_table() owns
        * the writable AS query bank. */
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
+      const enum agx_bo_flags ro_gpu_cached =
+         dev->dev.aurora_v2
+            ? (AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE | AGX_BO_ZERO_ON_REUSE)
+            : 0;
       struct agx_bo **targets[2] = {
          &dev->gen1_rq_state,
          &dev->gen1_rq_compact_state,
@@ -4183,7 +4680,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          const uint64_t size = MAX2(UINT64_C(0x60000),
                                    ALIGN_POT((uint64_t)scs.end[12], 0x4000));
          struct agx_bo *bo = agx_bo_create(&dev->dev, size, 0x4000,
-            AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0), labels[p]);
+            AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0) | ro_gpu_cached,
+            labels[p]);
          if (!bo) {
             hk_gen1_rq_finish(dev);
             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -4200,6 +4698,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
             memset(state + 0x60000, 0, size - 0x60000);
          if (cached)
             util_flush_inval_range(state, size);
+         else
+            util_post_flush_fence();
       }
    }
    if (dev->g17p_native_as) {
@@ -4207,25 +4707,35 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       util_dynarray_init(&dev->gen1_ases, NULL);
       util_dynarray_init(&dev->gen1_as_windows, NULL);
       dev->gen1_as_free_head = UINT32_MAX;
-      dev->gen1_as_lock_ready=true;
+      dev->gen1_as_lock_ready = true;
       dev->gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
-      /* GPU-only live metadata: builds/copies initialize all64 bytes. */
+      const bool gpu_cached_tables = agx_has_gpu_cached_binds(&dev->dev);
+      const enum agx_bo_flags table_bo_flags =
+         gpu_cached_tables ? AGX_BO_GPU_CACHED : 0;
+      const uint32_t table_bind_flags =
+         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+         (gpu_cached_tables ? AGX_BIND_CACHED : 0);
+      dev->gen1_as_table_gpu_patched = gpu_cached_tables;
+      simple_mtx_init(&dev->gen1_as_patch.lock, mtx_plain);
+      dev->gen1_as_patch.lock_ready = true;
+      util_dynarray_init(&dev->gen1_as_table_dirty_ids, NULL);
+      /* GPU-only live metadata and GPU-patched AS table: both stay GPU-cached
+       * when the kernel supports cached binds, avoiding uncached memory reads
+       * on every ray launch and BLAS instance push. */
       const bool tables_ok =
          hk_gen1_sparse_init(dev, &dev->gen1_as_metadata_pages,
-                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, 0,
-                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                             "Gen1 AS live metadata") &&
+                             LIBAGX_GEN1_AS_METADATA_STRIDE, 0, table_bo_flags,
+                             table_bind_flags, "Gen1 AS live metadata") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_address_pages, sizeof(uint64_t),
                              0, 0, DRM_ASAHI_BIND_READ,
                              "Gen1 AS creation addresses") &&
          hk_gen1_sparse_init(dev, &dev->gen1_as_table_pages,
-                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, 0,
-                             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                             "Gen1 AS table") &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_metadata_pages, 0) &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_address_pages, 0) &&
-         hk_gen1_sparse_entry(dev, &dev->gen1_as_table_pages,
-                              HK_GEN1_AS_TABLE_ENTRIES - 1);
+                             HK_GEN1_AS_TABLE_ENTRY_BYTES, 0, table_bo_flags,
+                             table_bind_flags, "Gen1 AS table") &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_metadata_pages, 0) &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_address_pages, 0) &&
+         hk_gen1_sparse_ensure(dev, &dev->gen1_as_table_pages,
+                               HK_GEN1_AS_TABLE_ENTRIES - 1);
       if (!tables_ok || !dev->gen1_as_ids) {
          hk_gen1_rq_finish(dev);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -4356,7 +4866,9 @@ hk_cmd_build_acceleration_structures(
          if ((pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
               pInfos[i].mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) ||
              !compatible || (!triangles && !instances && !aabbs) || primitives > UINT32_MAX ||
-             !hk_gen1_as_layout_init(primitives, &native)) {
+             !hk_gen1_as_layout_init_no_qtb(primitives,
+                                            dev->gen1_records_first && !instances,
+                                            &native)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return;
          }
@@ -4517,6 +5029,34 @@ hk_as_note_build_addrs_qcopy(
    }
 }
 
+static void
+hk_as_cover_note_dst(struct hk_device *dev, VkAccelerationStructureKHR handle)
+{
+   VK_FROM_HANDLE(vk_acceleration_structure, dst, handle);
+   const uint64_t addr = dst ? vk_acceleration_structure_get_va(dst) : 0;
+   if (addr && dst->size) {
+      hk_cover_address_write_ex(dev, addr, dst->size, false, false,
+                                HK_COVER_PHYS_AS);
+   } else {
+      hk_cover_note_physical_write(dev, HK_COVER_PHYS_AS);
+   }
+}
+
+static void
+hk_as_cover_note_build(struct hk_device *dev, uint32_t info_count,
+                       const VkAccelerationStructureBuildGeometryInfoKHR *infos)
+{
+   for (uint32_t i = 0; i < info_count; ++i) {
+      hk_as_cover_note_dst(dev, infos[i].dstAccelerationStructure);
+      if (infos[i].scratchData.deviceAddress) {
+         hk_cover_address_write_tail(dev, infos[i].scratchData.deviceAddress,
+                                     HK_COVER_PHYS_AS);
+      } else {
+         hk_cover_note_physical_write(dev, HK_COVER_PHYS_AS);
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBuildAccelerationStructuresKHR(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
@@ -4527,9 +5067,8 @@ hk_CmdBuildAccelerationStructuresKHR(
    hk_copy_pending_drain_buffers(m5_dispatch_cmd);
    hk_tiled_upload_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
-   /* Scratch is a raw device address with no explicit byte extent. */
    if (infoCount) {
-      p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+      hk_as_cover_note_build(m5_dispatch_dev, infoCount, pInfos);
       hk_as_note_build_addrs_qcopy(m5_dispatch_dev, infoCount, pInfos, NULL);
    }
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
@@ -4562,9 +5101,8 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    hk_fs2cs_release_end(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   /* Scratch is a raw device address with no explicit byte extent. */
    if (infoCount) {
-      p_atomic_set(&dev->cover_physical_writes, true);
+      hk_as_cover_note_build(dev, infoCount, pInfos);
       hk_as_note_build_addrs_qcopy(dev, infoCount, pInfos,
                                    pIndirectDeviceAddresses);
    }
@@ -4719,8 +5257,11 @@ hk_GetDeviceAccelerationStructureCompatibilityKHR(
 /* What a launch of a copy ends in when a later launch of the same copy reads
  * what it wrote. All of them load and store memory through one address, which
  * needs no cache flush where dependencies between storage buffers take none
- * (hk_CmdPipelineBarrier2()): the ordering record is enough. The last launch
- * keeps the flush that consumers of the copy rely on. */
+ * (hk_CmdPipelineBarrier2()): the ordering record is enough. The final launch
+ * of a copy/serialize/deserialize uses AGX_BARRIER_NONE (matching M5); copy
+ * and deserialize record under as_build_recording so the next ray-traversal
+ * consumer flushes once via cdm_stream_has_as_build while explicit Vulkan
+ * barriers govern all other consumers. */
 static enum agx_barrier
 hk_gen1_as_chain_barrier(struct hk_cmd_buffer *cmd)
 {
@@ -4743,11 +5284,13 @@ hk_gen1_as_copy_threads(uint64_t pieces)
 /* Moves the image at image (serialized: inside a serialized blob) by delta
  * slots relative to its traversal base, then restores the instance-record
  * slots the node scan cannot tell apart from nodes, from source. bytes bounds
- * the image. Nothing is recorded for delta 0. */
+ * the image. final_barrier is the trailing barrier on the restore launch.
+ * Nothing is recorded for delta 0. */
 static void
 hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
                   uint64_t bytes, uint32_t delta, uint64_t source,
-                  bool source_serialized, uint64_t metadata)
+                  bool source_serialized, uint64_t metadata,
+                  enum agx_barrier final_barrier)
 {
    if (!delta)
       return;
@@ -4761,7 +5304,7 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
                          hk_gen1_as_chain_barrier(cmd), image, serialized,
                          delta, slots, slot_threads);
    libagx_gen1_as_restore_records(cmd, agx_1d(record_threads),
-                                  AGX_BARRIER_ALL, image, serialized, source,
+                                  final_barrier, image, serialized, source,
                                   source_serialized, metadata, records,
                                   record_threads);
    cmd->state.xfer_global_store_recording = was_xfer;
@@ -4774,7 +5317,7 @@ hk_CmdCopyAccelerationStructureKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
-   p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+   hk_as_cover_note_dst(m5_dispatch_dev, info->dst);
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
       m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
@@ -4815,15 +5358,19 @@ hk_CmdCopyAccelerationStructureKHR(
    const uint32_t threads =
       hk_gen1_as_copy_threads(DIV_ROUND_UP(src->size, 16));
    const bool was_xfer = cmd->state.xfer_global_store_recording;
+   const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.xfer_global_store_recording = true;
+   cmd->state.as_build_recording = true;
    libagx_gen1_as_copy(cmd, agx_1d(threads),
-                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+                      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_NONE,
                       hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
                       0, 0, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
-                     hk_as_native_va(src), false, src_metadata);
+                     hk_as_native_va(src), false, src_metadata,
+                     AGX_BARRIER_NONE);
+   cmd->state.as_build_recording = was_as_build;
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -4880,7 +5427,12 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
-   p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+   if (info->dst.deviceAddress) {
+      hk_cover_address_write_tail(m5_dispatch_dev, info->dst.deviceAddress,
+                                  HK_COVER_PHYS_AS);
+   } else {
+      hk_cover_note_physical_write(m5_dispatch_dev, HK_COVER_PHYS_AS);
+   }
    hk_device_memory_note_qcopy_gpu_bound_addr(m5_dispatch_dev,
                                               info->dst.deviceAddress);
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
@@ -4916,12 +5468,13 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    const bool was_xfer = cmd->state.xfer_global_store_recording;
    cmd->state.xfer_global_store_recording = true;
    libagx_gen1_as_serialize(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
-      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_NONE,
       info->dst.deviceAddress, hk_as_native_va(src),
       metadata, uuid, src->size);
    /* Serialized images are stored relative to their own first slot. */
    hk_gen1_as_rebase(cmd, info->dst.deviceAddress, true, src->size,
-                     delta, hk_as_native_va(src), false, metadata);
+                     delta, hk_as_native_va(src), false, metadata,
+                     AGX_BARRIER_NONE);
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -4932,7 +5485,7 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, m5_dispatch_cmd, commandBuffer);
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
-   p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+   hk_as_cover_note_dst(m5_dispatch_dev, info->dst);
    hk_device_memory_note_qcopy_gpu_bound_addr(m5_dispatch_dev,
                                               info->src.deviceAddress);
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
@@ -4969,21 +5522,28 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    uint32_t invocations = DIV_ROUND_UP(dst->size, 16);
    const uint32_t delta = hk_gen1_as_slot_bias(dev, dst);
    const bool was_xfer = cmd->state.xfer_global_store_recording;
+   const bool was_as_build = cmd->state.as_build_recording;
    cmd->state.xfer_global_store_recording = true;
+   cmd->state.as_build_recording = true;
    libagx_gen1_as_deserialize(cmd, agx_1d(invocations),
       hk_gen1_as_chain_barrier(cmd), hk_as_native_va(dst),
       info->src.deviceAddress, metadata, uuid, dst->size, id);
+   /* Rebase and restore instance-record slot 1 before patching references:
+    * libagx_gen1_as_restore_records() copies slot 1 from the unmodified
+    * serialized image, which would clobber the relocated BLAS VA at
+    * record + 88 if it ran after libagx_gen1_as_deserialize_references(). */
+   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
+                     delta, info->src.deviceAddress, true, metadata,
+                     hk_gen1_as_chain_barrier(cmd));
    simple_mtx_lock(&dev->gen1_as_lock);
    const uint32_t id_bound = hk_gen1_as_index_to_id(
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot));
    simple_mtx_unlock(&dev->gen1_as_lock);
    libagx_gen1_as_deserialize_references(cmd,
-      agx_1d(dst->size / 128),
-      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+      agx_1d(dst->size / 128), AGX_BARRIER_NONE,
       hk_as_native_va(dst), info->src.deviceAddress, map, map_count,
       dev->gen1_as_address_pages.va->addr, id_bound, uuid, dst->size);
-   hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
-                     delta, info->src.deviceAddress, true, metadata);
+   cmd->state.as_build_recording = was_as_build;
    cmd->state.xfer_global_store_recording = was_xfer;
 }
 
@@ -5418,4 +5978,280 @@ uint64_t
 hk_gen1_ray_query_scs_layout(void)
 {
    return hk_gen1_ray_query_scs_layout_for(true);
+}
+
+/* ---------------------------------------------------------------- */
+/* Asynchronous BVH build meta-pipeline pre-warming                  */
+
+struct hk_bvh_prewarm_job {
+   struct util_queue_fence fence;
+   struct hk_device *dev;
+   struct hk_bvh_prewarm_spec spec;
+};
+
+static void
+hk_bvh_prewarm_job_run(void *data, void *gdata, int thread_index)
+{
+   struct hk_bvh_prewarm_job *job = data;
+   struct hk_device *dev = job->dev;
+   if (p_atomic_read(&dev->bvh_prewarm.stopping))
+      return;
+
+   const struct hk_bvh_prewarm_spec *s = &job->spec;
+   switch (s->kind) {
+   case HK_BVH_PREWARM_HK_SPV: {
+      VkPipeline pipeline = VK_NULL_HANDLE;
+      VkPipelineLayout layout = VK_NULL_HANDLE;
+      (void)get_pipeline_spv_impl(dev, s->name, s->spv, s->spv_size,
+                                  s->push_constant_size, &pipeline, &layout,
+                                  false);
+      break;
+   }
+   case HK_BVH_PREWARM_M5_SPV:
+      (void)hk_m5_bvh_prewarm_compile_spv(dev, s->name, s->spv, s->spv_size,
+                                          s->push_constant_size);
+      break;
+   case HK_BVH_PREWARM_COMMON:
+      (void)vk_prewarm_bvh_build_pipeline(&dev->vk, &dev->meta, s->common_type,
+                                          &dev->accel_struct_args,
+                                          s->build_flags);
+      break;
+   case HK_BVH_PREWARM_COMMON_SPV:
+      (void)vk_prewarm_bvh_build_pipeline_spv(
+         &dev->vk, &dev->meta, s->common_type, s->spv, s->spv_size,
+         s->push_constant_size, &dev->accel_struct_args, s->build_flags,
+         s->unaligned_dispatch);
+      break;
+   }
+}
+
+void
+hk_bvh_prewarm_wait_name(struct hk_device *dev, const char *name)
+{
+   if (!dev->bvh_prewarm.queue_ok || !dev->bvh_prewarm.jobs)
+      return;
+
+   for (unsigned i = 0; i < dev->bvh_prewarm.job_count; ++i) {
+      struct hk_bvh_prewarm_job *job = &dev->bvh_prewarm.jobs[i];
+      if ((job->spec.kind == HK_BVH_PREWARM_HK_SPV ||
+           job->spec.kind == HK_BVH_PREWARM_M5_SPV) &&
+          strcmp(job->spec.name, name) == 0) {
+         util_queue_drop_job(&dev->bvh_prewarm.queue, &job->fence);
+         return;
+      }
+   }
+}
+
+void
+hk_bvh_prewarm_wait_common(struct vk_device *device,
+                           enum vk_meta_object_key_type type,
+                           uint32_t build_flags)
+{
+   struct hk_device *dev = container_of(device, struct hk_device, vk);
+   if (!dev->bvh_prewarm.queue_ok || !dev->bvh_prewarm.jobs)
+      return;
+
+   for (unsigned i = 0; i < dev->bvh_prewarm.job_count; ++i) {
+      struct hk_bvh_prewarm_job *job = &dev->bvh_prewarm.jobs[i];
+      if ((job->spec.kind == HK_BVH_PREWARM_COMMON ||
+           job->spec.kind == HK_BVH_PREWARM_COMMON_SPV) &&
+          job->spec.common_type == type &&
+          job->spec.build_flags == build_flags) {
+         util_queue_drop_job(&dev->bvh_prewarm.queue, &job->fence);
+         return;
+      }
+   }
+}
+
+unsigned
+hk_bvh_prewarm_collect_specs(struct hk_device *dev,
+                             struct hk_bvh_prewarm_spec *out, unsigned cap)
+{
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5)
+      return hk_m5_bvh_prewarm_specs(dev, out, cap);
+
+   unsigned n = 0;
+#define ADD(...)                                                               \
+   do {                                                                        \
+      if (n < cap)                                                             \
+         out[n++] = (struct hk_bvh_prewarm_spec)__VA_ARGS__;                   \
+   } while (0)
+#define ADD_HK(pname, pspv, ppush)                                             \
+   ADD({.kind = HK_BVH_PREWARM_HK_SPV, .name = (pname), .spv = (pspv),         \
+        .spv_size = sizeof(pspv), .push_constant_size = (ppush)})
+#define ADD_HK_PROG(prog, ppush)                                               \
+   ADD({.kind = HK_BVH_PREWARM_HK_SPV, .name = (prog).name,                    \
+        .spv = (prog).code, .spv_size = (prog).size_B,                         \
+        .push_constant_size = (ppush)})
+#define ADD_COMMON(ctype, cflags)                                              \
+   ADD({.kind = HK_BVH_PREWARM_COMMON, .common_type = (ctype),                 \
+        .build_flags = (cflags)})
+#define ADD_COMMON_SPV(ctype, cflags, pspv, ppush, unaligned)                  \
+   ADD({.kind = HK_BVH_PREWARM_COMMON_SPV, .common_type = (ctype),             \
+        .build_flags = (cflags), .spv = (pspv), .spv_size = sizeof(pspv),      \
+        .push_constant_size = (ppush), .unaligned_dispatch = (unaligned)})
+
+   ADD_HK("hk-bvh-write", write_spv, sizeof(struct hk_bvh_write_args));
+
+   if (!dev->g17p_native_as) {
+      ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, 0,
+                     soft_range_batch_build_leaf_spv,
+                     sizeof(struct hk_leaf_range_batch_consts), false);
+      ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_MORTON, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_HPLOC, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_LBVH_MAIN, 0);
+      ADD_COMMON(VK_META_OBJECT_KEY_LBVH_GENERATE_IR, 0);
+      ADD_HK("hk-bvh-encode", encode_spv, sizeof(struct hk_encode_args));
+      ADD_HK("hk-bvh-soft-copy", soft_copy_spv, sizeof(struct hk_soft_copy_args));
+      return n;
+   }
+
+   const struct hk_gen1_leaf_programs *leaf =
+      hk_gen1_leaf_programs(dev->gen1_records_first);
+
+   /* Tier 1: initial BLAS/TLAS builds (common stages + Gen1 encode/plan). */
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, 0,
+                  agx3_gen1_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF, VK_BUILD_FLAG_ALWAYS_ACTIVE,
+                  agx3_gen1_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+   ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_LEAF_MORTON, VK_BUILD_FLAG_ALWAYS_ACTIVE);
+   ADD_COMMON(VK_META_OBJECT_KEY_MORTON, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_HPLOC, 0);
+   if (dev->accel_struct_args.hploc_shuffle_max_leaves)
+      ADD_COMMON(VK_META_OBJECT_KEY_HPLOC_SHUFFLE, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_LBVH_MAIN, 0);
+   ADD_COMMON(VK_META_OBJECT_KEY_LBVH_GENERATE_IR, 0);
+
+   ADD_HK("hk-agx3-plan", agx3_plan_spv, sizeof(struct hk_agx3_plan_args));
+   ADD_HK("hk-agx3-plan-pairs", agx3_plan_pairs_spv,
+          sizeof(struct hk_agx3_plan_args));
+   ADD_HK("hk-agx3-plan-fused", agx3_plan_fused_spv,
+          sizeof(struct hk_agx3_plan_args));
+   ADD_HK("hk-agx3-plan-fused-pairs", agx3_plan_fused_pairs_spv,
+          sizeof(struct hk_agx3_plan_args));
+   ADD_HK("hk-agx3-plan-batched", agx3_plan_batched_spv,
+          sizeof(struct hk_agx3_plan_batch_args));
+   ADD_HK("hk-agx3-plan-pairs-batched", agx3_plan_pairs_batched_spv,
+          sizeof(struct hk_agx3_plan_batch_args));
+   ADD_HK_PROG(leaf->node, sizeof(struct hk_agx3_leaf_args));
+   ADD_HK_PROG(leaf->node_pairs, sizeof(struct hk_agx3_leaf_args));
+   ADD_HK("hk-agx3-node-encode-instances", agx3_node_instances_spv,
+          sizeof(struct hk_agx3_leaf_args));
+   ADD_HK("hk-agx3-as-envelope", agx3_envelope_spv,
+          sizeof(struct hk_agx3_envelope_args));
+   ADD_HK("hk-agx3-as-envelope-batched", agx3_envelope_batched_spv,
+          sizeof(struct hk_agx3_envelope_batch_args));
+
+   /* Tier 2: refit / update stages. */
+   ADD_HK("hk-agx3-refit", agx3_refit_spv, sizeof(struct hk_agx3_refit_args));
+   ADD_HK("hk-agx3-refit-save-batched", agx3_refit_save_batched_spv,
+          sizeof(struct hk_agx3_refit_save_batch_args));
+   ADD_HK("hk-agx3-refit-direct-grid", agx3_refit_direct_grid_spv,
+          sizeof(struct hk_agx3_refit_direct_grid_args));
+   ADD_HK("hk-agx3-refit-prepare-batched", agx3_refit_prepare_batched_spv,
+          sizeof(struct hk_agx3_refit_prepare_batch_args));
+   ADD_HK("hk-agx3-refit-leaf-batched", agx3_refit_leaf_batched_spv,
+          sizeof(struct hk_agx3_refit_leaf_batch_args));
+   ADD_HK("hk-agx3-refit-leaf", agx3_refit_leaf_spv,
+          sizeof(struct hk_agx3_refit_leaf_args));
+   ADD_HK_PROG(leaf->refit_direct,
+               sizeof(struct hk_agx3_refit_direct_batch_args));
+   ADD_HK_PROG(leaf->refit_direct_f32,
+               sizeof(struct hk_agx3_refit_direct_batch_args));
+   ADD_HK_PROG(leaf->refit_direct_f16,
+               sizeof(struct hk_agx3_refit_direct_batch_args));
+   ADD_HK_PROG(leaf->refit_encode_triangles_batched,
+               sizeof(struct hk_agx3_refit_encode_batch_args));
+   ADD_HK_PROG(leaf->refit_encode_triangles,
+               sizeof(struct hk_agx3_refit_encode_args));
+   ADD_HK_PROG(leaf->refit_encode, sizeof(struct hk_agx3_refit_encode_args));
+   ADD_HK("hk-agx3-refit-propagate", agx3_refit_propagate_spv,
+          sizeof(struct hk_agx3_refit_args));
+   ADD_HK("hk-agx3-refit-inner", agx3_refit_inner_spv,
+          sizeof(struct hk_agx3_refit_args));
+   ADD_HK("hk-agx3-refit-top-batched", agx3_refit_top_batched_spv,
+          sizeof(struct hk_agx3_refit_top_batch_args));
+   ADD_HK("hk-agx3-refit-top", agx3_refit_top_spv,
+          sizeof(struct hk_agx3_refit_top_args));
+   ADD_COMMON_SPV(VK_META_OBJECT_KEY_LEAF,
+                  VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_NO_HEADER_BOUNDS,
+                  agx3_gen1_range_batch_build_leaf_spv,
+                  sizeof(struct hk_leaf_range_batch_consts), false);
+
+#undef ADD_COMMON_SPV
+#undef ADD_COMMON
+#undef ADD_HK_PROG
+#undef ADD_HK
+#undef ADD
+   return n;
+}
+
+void
+hk_bvh_prewarm_start(struct hk_device *dev)
+{
+   if (!hk_rt_features_enabled(&dev->vk.enabled_features) ||
+       !dev->vk.as_build_ops ||
+       dev->vk.alloc.pfnAllocation != vk_default_allocator()->pfnAllocation)
+      return;
+
+   struct hk_bvh_prewarm_spec specs[64];
+   const unsigned count =
+      hk_bvh_prewarm_collect_specs(dev, specs, ARRAY_SIZE(specs));
+   assert(count <= ARRAY_SIZE(specs));
+   if (!count)
+      return;
+
+   struct hk_bvh_prewarm_job *jobs = calloc(count, sizeof(*jobs));
+   if (!jobs)
+      return;
+
+   /* Reserve one extra ring slot so num_queued <= count < max_jobs always
+    * holds and write_idx never wraps onto read_idx while jobs are queued
+    * (otherwise util_queue_destroy() and util_queue_drop_job() ring scans
+    * execute zero iterations when read_idx == write_idx). */
+   const unsigned threads = CLAMP(util_get_cpu_caps()->nr_cpus / 4, 1, 4);
+   if (!util_queue_init(&dev->bvh_prewarm.queue, "hk_bvh_warm", count + 1,
+                        threads,
+                        UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                           UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                        NULL)) {
+      free(jobs);
+      return;
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      util_queue_fence_init(&jobs[i].fence);
+      jobs[i].dev = dev;
+      jobs[i].spec = specs[i];
+   }
+   dev->bvh_prewarm.jobs = jobs;
+   dev->bvh_prewarm.job_count = count;
+   p_atomic_set(&dev->bvh_prewarm.stopping, 0);
+   dev->bvh_prewarm.queue_ok = true;
+
+   for (unsigned i = 0; i < count; ++i) {
+      util_queue_add_job(&dev->bvh_prewarm.queue, &jobs[i], &jobs[i].fence,
+                         hk_bvh_prewarm_job_run, NULL, 0);
+   }
+}
+
+void
+hk_bvh_prewarm_finish(struct hk_device *dev)
+{
+   if (!dev->bvh_prewarm.queue_ok)
+      return;
+
+   p_atomic_set(&dev->bvh_prewarm.stopping, 1);
+   util_queue_destroy(&dev->bvh_prewarm.queue);
+   dev->bvh_prewarm.queue_ok = false;
+
+   for (unsigned i = 0; i < dev->bvh_prewarm.job_count; ++i)
+      util_queue_fence_destroy(&dev->bvh_prewarm.jobs[i].fence);
+   free(dev->bvh_prewarm.jobs);
+   dev->bvh_prewarm.jobs = NULL;
+   dev->bvh_prewarm.job_count = 0;
 }

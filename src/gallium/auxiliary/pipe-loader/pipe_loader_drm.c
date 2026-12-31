@@ -182,8 +182,10 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
    if (strcmp(ddev->base.driver_name, "vgem") == 0)
       goto fail;
 
-   /* kmsro supports lots of drivers, try as a fallback */
-   if (!ddev->dd && !zink)
+   /* kmsro pairs a display-only KMS node with a separate render node;
+    * never fall back to it for a render node.
+    */
+   if (!ddev->dd && !zink && drmGetNodeTypeFromFd(fd) != DRM_NODE_RENDER)
       ddev->dd = get_driver_descriptor("kmsro");
 
    if (!ddev->dd)

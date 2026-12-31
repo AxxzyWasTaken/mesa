@@ -273,11 +273,38 @@ enum hk_cdm_ssbo_barrier_flags {
     * pending_ssbo_image_flush materializes before any image transfer,
     * non-pure-global meta op, or stream close. */
    HK_CDM_SSBO_BARRIER_ALLOW_XFER_DST = 1u << 8,
+   /* Admit non-discard VkImageMemoryBarrier2 layout transitions carrying
+    * srcAccessMask == 0 && dstAccessMask != 0 (visibility-only half of a
+    * split dependency, e.g. SHADER_READ_ONLY_OPTIMAL ->
+    * DEPTH_STENCIL_ATTACHMENT_OPTIMAL) when the caller has proven every such
+    * target image is safe and has no unflushed writes in the open CDM stream
+    * (and !init && !gfx_open && !fs2cs_stream && !unflushed_avail &&
+    * !xfer_image_active_in_cs && no_linear_image_alias). */
+   HK_CDM_SSBO_BARRIER_ALLOW_CLEAN_VIS_IMAGE_LAYOUT = 1u << 9,
+   /* Admit oldLayout == VK_IMAGE_LAYOUT_UNDEFINED (non-UNDEFINED newLayout)
+    * VkImageMemoryBarrier2 entries carrying no compute/disallowed write access
+    * when the caller has proven every UNDEFINED target image is non-aliasing
+    * optimal, clean against cdm_dirty_img_bloom, and no metadata-init/
+    * graphics/FS2CS/image-xfer/unflushed_avail/linear-alias hazard is active. */
+   HK_CDM_SSBO_BARRIER_ALLOW_CLEAN_UNDEF_IMAGES = 1u << 10,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
                                              uint32_t flags);
 bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
+
+/* Whether every barrier entry in @dep originates strictly from non-CDM stages
+ * (transfer or VDM-only graphics stages, never compute/RT/AS/ALL_COMMANDS/
+ * BOTTOM_OF_PIPE/HOST/COMMAND_PREPROCESS/indirect/conditional), carries no
+ * host/descriptor-buffer/SBT/command-preprocess accesses or QFOTs/pNext, and
+ * has no visibility-only memory/buffer barrier second half. Callers invoke
+ * this only when no graphics, FS2CS, or transfer work is active in the open
+ * CDM stream, and gate image layout transitions with per-image cleanliness
+ * checks against cdm_dirty_img_bloom. */
+bool hk_dependency_is_non_cdm_src_only(const VkDependencyInfo *dep,
+                                       bool allow_undef_images,
+                                       bool allow_vis_image_layout,
+                                       bool allow_non_undef_layout);
 
 /* Whether a sync2 dependency only publishes transfer writes to non-transfer,
  * non-host GPU consumers (optionally batched with empty-source layout-init
@@ -301,6 +328,28 @@ enum hk_coherent_xfer_barrier_flags {
     * caller must track pending_memory_read_flush for descriptor-buffer and
     * ray-tracing SBT consumers. */
    HK_COHERENT_XFER_ALLOW_MEMORY_READ = 1u << 2,
+   /* Enforce stricter image-barrier rules when deferring coherent pure-buffer
+    * transfers inside an open optimal-image compute stream
+    * (cdm_stream_has_images && cdm_stream_optimal_images_only): reject discard
+    * layout transitions (UNDEFINED / PREINITIALIZED / newLayout == UNDEFINED)
+    * and image transfer-write barriers (oldLayout == TRANSFER_DST_OPTIMAL or
+    * transfer-stage write accesses on image barriers). */
+   HK_COHERENT_XFER_OPTIMAL_IMG_STREAM = 1u << 3,
+   /* Admit clean image transitions (including TRANSFER_SRC_OPTIMAL and
+    * non-discard UNDEFINED transitions even under OPTIMAL_IMG_STREAM) when
+    * the open CDM stream contains only pure-buffer global-store transfers
+    * (zero image transfers, zero tiled uploads, no unflushed_avail, no linear
+    * image/buffer alias) and the caller proved every target image clean
+    * against cdm_dirty_img_bloom. Still rejects PREINITIALIZED,
+    * ZERO_INITIALIZED_EXT, newLayout == UNDEFINED, and image transfer writes
+    * under OPTIMAL_IMG_STREAM. */
+   HK_COHERENT_XFER_ALLOW_CLEAN_IMAGES = 1u << 4,
+   /* Admit visibility-only barriers (srcAccessMask == 0 && dstAccessMask != 0)
+    * whose srcStageMask covers transfer, compute/RT/AS, or ALL_COMMANDS when
+    * the open CDM stream holds only pure-buffer global-store transfers,
+    * !unflushed_avail, no active graphics-chain hazard, and any batched image
+    * barriers are proven clean against cdm_dirty_img_bloom. */
+   HK_COHERENT_XFER_ALLOW_VIS_ONLY = 1u << 5,
 };
 
 /* Whether a sync2 dependency contains only non-host, non-descriptor-buffer GPU
@@ -329,6 +378,12 @@ enum hk_render_stores {
    /* A dependency made them available: its first scope holds the writes of a
     * graphics shader stage. */
    HK_RENDER_STORES_AVAILABLE = 1u << 1,
+   /* At least one pending store may write buffer/XFB/BDA memory (relevant to
+    * ro_shadow_writable_live). */
+   HK_RENDER_STORES_BUF = 1u << 2,
+   /* At least one pending store may write VkImage storage memory (relevant to
+    * opt_img_alias_live). */
+   HK_RENDER_STORES_IMG = 1u << 3,
 };
 
 /* Record a dependency after such stores. True if later GPU work may now use

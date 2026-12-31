@@ -26,7 +26,9 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
-__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
+__typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
+__typeof__(hk_get_total_swap_memory) __wrap_hk_get_total_swap_memory;
+__typeof__(hk_dynamic_swap_daemon_active) __wrap_hk_dynamic_swap_daemon_active;
 
 bool
 __wrap_hk_get_cgroup_memory_available(const char *proc_cgroup,
@@ -38,7 +40,11 @@ __wrap_hk_get_cgroup_memory_available(const char *proc_cgroup,
 
 static uint64_t fake_total_ram_B = MIB(63742);
 static uint64_t fake_avail_ram_B = MIB(48000);
+static uint64_t fake_swap_total_B;
 static uint64_t fake_swap_free_B;
+static bool fake_swap_total_ok = true;
+static bool fake_dynamic_pager_active;
+static unsigned dynamic_pager_probes;
 static bool fake_meminfo_ok = true;
 
 static size_t fake_kernel_params_bytes = sizeof(struct drm_asahi_params_global);
@@ -73,10 +79,30 @@ __wrap_os_get_available_system_memory(uint64_t *size)
 }
 
 bool
-__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+__wrap_hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 {
+   *free_ram = 0;
    *swap_free = fake_swap_free_B;
    return true;
+}
+
+bool
+__wrap_hk_get_total_swap_memory(uint64_t *swap_total)
+{
+   if (!fake_swap_total_ok)
+      return false;
+   *swap_total = fake_swap_total_B;
+   return true;
+}
+
+bool
+__wrap_hk_dynamic_swap_daemon_active(const char *socket_path,
+                                     const char *proc_net_unix)
+{
+   assert(socket_path && !strcmp(socket_path, HK_DYNAMIC_SWAP_SOCKET_PATH));
+   assert(proc_net_unix && !strcmp(proc_net_unix, HK_PROC_NET_UNIX_PATH));
+   dynamic_pager_probes++;
+   return fake_dynamic_pager_active;
 }
 
 int
@@ -829,8 +855,10 @@ test_swap_uma_budget(void)
 
    /* Physical RAM pressure (avail_ram / 2 <= reserve) must NOT reuse a cached
     * budget sample within the 500 us window even when swap credit is large.
-    * At 64 MiB (below the old 128 MiB cliff), swap credit still applies;
-    * below the 16 MiB physical floor, swap credit is withheld immediately. */
+    * At 64 MiB, full swap credit applies; at 12 MiB (inside the 4-16 MiB
+    * smooth taper), swap credit tightens smoothly without collapsing budget
+    * below usage; at or below the 4 MiB hard floor, swap credit is withheld
+    * immediately. */
    unsigned reads_before = mem_reads;
    VkPhysicalDeviceMemoryBudgetPropertiesEXT live = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
@@ -845,15 +873,123 @@ test_swap_uma_budget(void)
                                          &props);
    assert(mem_reads == reads_before + 1);
    assert(live.heapBudget[0] > live.heapUsage[0]);
+   const uint64_t budget_64m = live.heapBudget[0];
 
-   sample_time += 1000; /* Still within 500 us TTL. */
-   fake_avail_ram_B = MIB(16) - 1;
+   sample_time += 1000;
+   fake_avail_ram_B = MIB(12);
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 2);
+   assert(live.heapBudget[0] > live.heapUsage[0]);
+   assert(live.heapBudget[0] < budget_64m);
+
+   sample_time += 1000;
+   fake_avail_ram_B = MIB(4);
+   hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
+                                         &props);
+   assert(mem_reads == reads_before + 3);
+   assert(live.heapBudget[0] < live.heapUsage[0]);
+
+   sample_time += 1000;
+   fake_avail_ram_B = MIB(4) - 1;
+   hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
+                                         &props);
+   assert(mem_reads == reads_before + 4);
    assert(live.heapBudget[0] < live.heapUsage[0]);
 
    fake_swap_free_B = 0;
+   simple_mtx_destroy(&pdev.budget_sample.lock);
+   vk_object_base_finish(&pdev.vk.base);
+   vk_object_base_finish(&instance.vk.base);
+}
+
+static void
+test_dynamic_swap_heap_sizing(void)
+{
+   struct hk_instance instance = {0};
+   struct hk_physical_device pdev;
+   struct hk_heap_usage usage;
+   struct agx_aurora_v2_state aurora = {0};
+   vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+   vk_instance_to_handle(&instance.vk);
+   instance.drirc.misc.heap_memory_percent = OS_GPU_HEAP_SIZE_HEURISTIC;
+   init_mock_pdev(&pdev, &instance, &usage);
+   simple_mtx_init(&pdev.budget_sample.lock, mtx_plain);
+   struct hk_memory_heap *heap = &pdev.mem_heaps[0];
+
+   /* 8 GB MacBook Neo (J700): ~7470 MiB usable RAM, drm/aurora advertises
+    * ~6304 MiB sysmem capacity while half_ram is 3735 MiB. */
+   fake_total_ram_B = MIB(7470);
+   fake_avail_ram_B = MIB(5500);
+   fake_meminfo_ok = true;
+   pdev.dev.aurora_v2 = &aurora;
+   pdev.dev.has_memory_limits = true;
+   pdev.dev.params.memory_limit = MIB(6536);
+   pdev.dev.params.client_memory_limit = MIB(6304);
+
+   /* 1. Genuinely swapless host (SwapTotal == 0, no dynamic pager):
+    * hk_system_is_swapless() stays true and clamps heap->size to half_ram. */
+   fake_swap_total_ok = true;
+   fake_swap_total_B = 0;
+   fake_swap_free_B = 0;
+   fake_dynamic_pager_active = false;
+   dynamic_pager_probes = 0;
+   assert(hk_system_is_swapless());
+   assert(dynamic_pager_probes == 1);
+   hk_init_sysmem_heap(&pdev, heap, hk_system_is_swapless(), 0);
+   assert(heap->size == MIB(3735));
+   assert(heap->capacity == MIB(6304));
+
+   /* 2. Dynamic on-demand pager (aurora-pagerd.service) idle at app launch
+    * (SwapTotal == 0, daemon active): hk_system_is_swapless() returns false
+    * so heap->size is NOT permanently frozen at 3735 MiB. */
+   fake_dynamic_pager_active = true;
+   dynamic_pager_probes = 0;
+   assert(!hk_system_is_swapless());
+   assert(dynamic_pager_probes == 1);
+   hk_init_sysmem_heap(&pdev, heap, hk_system_is_swapless(), 0);
+   assert(heap->size == MIB(6304));
+
+   /* Before aurora-pagerd activates a swapfile (SwapFree == 0), budget still
+    * strictly enforces the 1 GiB physical RAM reserve (no phantom credit). */
+   usage.used[0] = MIB(3840);
+   fake_avail_ram_B = MIB(512);
+   fake_swap_free_B = 0;
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT b = query_budget(&pdev);
+   assert(b.heapUsage[0] == MIB(3840));
+   assert(b.heapBudget[0] == MIB(3840) - MIB(512));
+
+   /* Once aurora-pagerd grows swapfiles (~2474 MiB free swap) and MemAvailable
+    * briefly dips to 12 MiB during a BLAS burst, budget smoothly tightens
+    * above heapUsage instead of collapsing to 2828 MiB or getting pinned at
+    * the old 3735 MiB swapless ceiling. */
+   fake_swap_total_B = MIB(6348);
+   fake_swap_free_B = MIB(2474);
+   fake_avail_ram_B = MIB(12);
+   b = query_budget(&pdev);
+   assert(b.heapUsage[0] == MIB(3840));
+   assert(b.heapBudget[0] > MIB(4200) && b.heapBudget[0] < MIB(4300));
+   assert(b.heapBudget[0] <= heap->size);
+
+   /* 3. Static swap / zram (SwapTotal > 0): never probes dynamic pager. */
+   fake_dynamic_pager_active = false;
+   dynamic_pager_probes = 0;
+   assert(!hk_system_is_swapless());
+   assert(dynamic_pager_probes == 0);
+   hk_init_sysmem_heap(&pdev, heap, hk_system_is_swapless(), 0);
+   assert(heap->size == MIB(6304));
+
+   /* 4. Unreadable sysinfo preserves existing fail-open behavior. */
+   fake_swap_total_ok = false;
+   fake_swap_total_B = 0;
+   dynamic_pager_probes = 0;
+   assert(!hk_system_is_swapless());
+   assert(dynamic_pager_probes == 0);
+
+   fake_swap_total_ok = true;
+   fake_swap_total_B = 0;
+   fake_swap_free_B = 0;
+   fake_dynamic_pager_active = false;
    simple_mtx_destroy(&pdev.budget_sample.lock);
    vk_object_base_finish(&pdev.vk.base);
    vk_object_base_finish(&instance.vk.base);
@@ -867,6 +1003,7 @@ main(void)
    test_memory_budget_multi_pdev();
    test_swapless_uma();
    test_swap_uma_budget();
+   test_dynamic_swap_heap_sizing();
    test_memory_budget_no_double_scaling();
 
    puts("uma heap sizing: ok");

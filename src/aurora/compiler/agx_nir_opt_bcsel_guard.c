@@ -2,19 +2,26 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Fold redundant bcsel instructions whose condition is already known at all
- * uses, either from an enclosing nir_if branch or because every intra-block
- * use flows exclusively into the corresponding arm of an outer bcsel on the
- * same (or implying) condition.
+ * Fold redundant bcsel instructions and guarded boolean/comparison operations
+ * whose condition or value is already known at all uses, either from enclosing
+ * nir_if branches (including dominating inner nir_if guards over strictly
+ * lane-local cross-block uses), from disjunctive guard partitions, or because
+ * every intra-block use flows exclusively into the corresponding arm of an
+ * outer bcsel on an implying condition.
  *
  * Predicated / if-converted shaders frequently emit chains of selects such as
  *   s1 = bcsel(c, old_a, new_a)
  *   s2 = bcsel(c, old_b, alu(..., s1))
- * where s1 is only ever observed when c is false. Eliminating s1 (or
- * bypassing a surviving bcsel arm when the proven arm is zero-pressure)
- * removes dead select chains, enables subsequent constant folding and DCE,
- * and lowers register pressure and scratch spilling without duplicating live
- * ranges of surviving selects.
+ * or disjunctively guarded selects such as
+ *   s1 = bcsel(b, u, 0)
+ *   s2 = bcsel(a, u, s1)
+ *   if (a || b) { use(s2); }
+ * where s1/s2 are only ever observed when the guard holds. Eliminating
+ * redundant selects and redundant 1-bit boolean chains (or bypassing a
+ * surviving bcsel arm when the proven arm is zero-pressure) removes dead
+ * select chains, enables subsequent constant folding and DCE, and lowers
+ * register pressure and scratch spilling without duplicating live ranges of
+ * surviving selects.
  */
 
 #include <math.h>
@@ -22,11 +29,15 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 
-/* Bound the fact set and the work spent expanding boolean expression trees.
- * Stopping early only loses opportunities to fold.
+/* Bound the fact set, disjunctive case-splits, cross-block CF walk, and the
+ * work spent expanding boolean expression trees. Stopping early only loses
+ * opportunities to fold.
  */
 #define AGX_BCSEL_GUARD_MAX       64
 #define AGX_BCSEL_GUARD_MAX_DEPTH 4
+#define AGX_BCSEL_DISJ_FACTS_MAX  4
+#define AGX_BCSEL_DISJ_TERMS_MAX  4
+#define AGX_BCSEL_EXTRA_IF_MAX    16
 
 /* Each fact packs (cond->index << 1) | (uint32_t)val. */
 struct agx_bcsel_guard_set {
@@ -454,6 +465,161 @@ agx_project_float_const_cmp(uint8_t fmask, double cf, double cq)
    return qmask;
 }
 
+/* Split an integer scalar into (base & mask), falling back to (s, full_mask). */
+static void
+agx_split_bitmask(nir_scalar s, unsigned bits, nir_scalar *base_out,
+                  uint64_t *mask_out)
+{
+   const uint64_t full = BITFIELD64_MASK(bits);
+   *base_out = s;
+   *mask_out = full;
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
+      return;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   nir_scalar v, c;
+   bool sw;
+   if (!agx_split_var_const(s0, s1, &v, &c, &sw))
+      return;
+
+   *base_out = v;
+   *mask_out = nir_scalar_as_uint(c) & full;
+}
+
+/* Split an integer scalar of the form (v + K) or (v - K) into (v, offset mod
+ * 2^bits). Rejects (K - v), which negates v.
+ */
+static bool
+agx_split_add_const(nir_scalar s, unsigned bits, nir_scalar *base_out,
+                    uint64_t *offset_out)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_iadd && op != nir_op_isub)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   const uint64_t umax = BITFIELD64_MASK(bits);
+   if (op == nir_op_iadd) {
+      nir_scalar v, c;
+      bool sw;
+      if (!agx_split_var_const(s0, s1, &v, &c, &sw))
+         return false;
+      *base_out = v;
+      *offset_out = nir_scalar_as_uint(c) & umax;
+      return true;
+   }
+
+   if (!nir_scalar_is_const(s1) || nir_scalar_is_const(s0))
+      return false;
+   *base_out = s0;
+   *offset_out = (UINT64_C(0) - nir_scalar_as_uint(s1)) & umax;
+   return true;
+}
+
+/* For any integer v in [lo, hi] (lo <= hi), every bit above the highest bit
+ * where lo and hi differ is constant across the entire interval and equals
+ * lo's bit.
+ */
+static inline uint64_t
+agx_interval_fixed_mask(uint64_t lo, uint64_t hi, uint64_t umax)
+{
+   uint64_t diff = (lo ^ hi) & umax;
+   if (!diff)
+      return umax;
+   unsigned msb = 63u - (unsigned)__builtin_clzll(diff);
+   uint64_t var_bits =
+      (msb == 63u) ? ~UINT64_C(0) : ((UINT64_C(1) << (msb + 1u)) - 1u);
+   return (~var_bits) & umax;
+}
+
+/* Project an exact bit-pattern value `val` (masked to `bits` bits) onto the
+ * integer comparison `(qvar vs qconst)` in domain `qdom`.
+ */
+static void
+agx_merge_exact_int_value(enum agx_cmp_domain qdom, bool q_swapped,
+                          uint64_t val, nir_scalar qconst, unsigned bits,
+                          uint8_t *possible, bool *any_ordered_fact,
+                          uint8_t *possible_uint, bool *any_uint,
+                          uint8_t *possible_sint, bool *any_sint)
+{
+   const uint64_t umax = BITFIELD64_MASK(bits);
+   const uint64_t uval = val & umax;
+   const uint64_t cq_u = nir_scalar_as_uint(qconst) & umax;
+
+   if (qdom == AGX_CMP_UINT) {
+      uint8_t qmask = agx_project_uint_const_cmp(0x2u, uval, cq_u, bits);
+      if (q_swapped)
+         qmask = agx_swap_cmp_mask(qmask);
+      *possible &= qmask;
+      *any_ordered_fact = true;
+   } else if (qdom == AGX_CMP_SINT) {
+      int64_t sval = util_sign_extend(uval, bits);
+      uint8_t qmask = agx_project_sint_const_cmp(
+         0x2u, sval, nir_scalar_as_int(qconst), bits);
+      if (q_swapped)
+         qmask = agx_swap_cmp_mask(qmask);
+      *possible &= qmask;
+      *any_ordered_fact = true;
+   } else {
+      /* Exact equality/inequality holds identically in signed and unsigned. */
+      uint8_t qmask = (uval == cq_u) ? 0x2u : 0x5u;
+      *possible_uint &= qmask;
+      *any_uint = true;
+      *possible_sint &= qmask;
+      *any_sint = true;
+   }
+}
+
+/* Merge a known bitmask equality `(x & mf) == cf` (where `(cf & ~mf) == 0`)
+ * against `(x & mq) vs qconst` in domain `qdom`.
+ */
+static void
+agx_merge_bitmask_eq_fact(enum agx_cmp_domain qdom, bool q_swapped,
+                          uint64_t mf, uint64_t cf_u, uint64_t mq,
+                          nir_scalar qconst, uint64_t cq_u, unsigned bits,
+                          uint8_t *possible, bool *any_ordered_fact,
+                          uint8_t *possible_uint, bool *any_uint,
+                          uint8_t *possible_sint, bool *any_sint)
+{
+   if ((cf_u & ~mf) != 0)
+      return;
+   if ((mq & ~mf) == 0) {
+      agx_merge_exact_int_value(qdom, q_swapped, cf_u & mq, qconst, bits,
+                                possible, any_ordered_fact, possible_uint,
+                                any_uint, possible_sint, any_sint);
+   } else if ((cq_u & ~mq) != 0 ||
+              (cf_u & (mf & mq)) != (cq_u & (mf & mq))) {
+      if (qdom == AGX_CMP_INT_EQ) {
+         *possible_uint &= 0x5u;
+         *any_uint = true;
+         *possible_sint &= 0x5u;
+         *any_sint = true;
+      } else {
+         *possible &= 0x5u;
+         *any_ordered_fact = true;
+      }
+   }
+}
+
+/* Project a closed unsigned interval [lo, hi] (lo <= hi) onto (x vs cq). */
+static inline uint8_t
+agx_project_uint_interval_cmp(uint64_t lo, uint64_t hi, uint64_t cq)
+{
+   uint8_t m = 0;
+   if (lo < cq)
+      m |= 0x1u;
+   if (lo <= cq && cq <= hi)
+      m |= 0x2u;
+   if (hi > cq)
+      m |= 0x4u;
+   return m;
+}
+
 static bool
 agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
                            struct agx_bcsel_ssa_cache *ssa_cache,
@@ -537,13 +703,90 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
          continue;
       }
 
-      if (!q_has_const)
-         continue;
-
       nir_scalar fvar = {0}, fconst = {0};
       bool f_swapped = false;
-      if (!agx_split_var_const(flhs, frhs, &fvar, &fconst, &f_swapped) ||
-          fconst.def->bit_size != qconst.def->bit_size)
+      const bool f_has_const =
+         agx_split_var_const(flhs, frhs, &fvar, &fconst, &f_swapped);
+
+      if (!q_has_const) {
+         /* Two-variable unsigned query vs exact zero / UMAX fact:
+          *   x == 0    => y >=_u x (ult(y, x) is false) and x <=_u y
+          *   x == UMAX => x >=_u y (ult(x, y) is false) and y <=_u x
+          */
+         if (qdom == AGX_CMP_UINT && f_has_const &&
+             (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) &&
+             fconst.def->bit_size == qlhs.def->bit_size) {
+            const unsigned bits = fconst.def->bit_size;
+            if (bits < 1 || bits > 64)
+               continue;
+            if (f_swapped)
+               fmask = agx_swap_cmp_mask(fmask);
+            if (fmask != 0x2u)
+               continue;
+            const uint64_t umax = BITFIELD64_MASK(bits);
+            const uint64_t cf = nir_scalar_as_uint(fconst) & umax;
+            if (cf == 0) {
+               if (nir_scalar_equal(qrhs, fvar)) {
+                  possible &= 0x6u;
+                  any_ordered_fact = true;
+               } else if (nir_scalar_equal(qlhs, fvar)) {
+                  possible &= 0x3u;
+                  any_ordered_fact = true;
+               }
+            } else if (cf == umax) {
+               if (nir_scalar_equal(qlhs, fvar)) {
+                  possible &= 0x6u;
+                  any_ordered_fact = true;
+               } else if (nir_scalar_equal(qrhs, fvar)) {
+                  possible &= 0x3u;
+                  any_ordered_fact = true;
+               }
+            }
+         }
+         continue;
+      }
+
+      if (!f_has_const) {
+         /* Strict unsigned ordering between two variables:
+          *   lo <_u hi  =>  hi >_u 0  and  lo <_u UMAX.
+          * Strictly unsigned only: signed ilt(a, b) does not imply b != 0.
+          */
+         if (fdom == AGX_CMP_UINT &&
+             (qdom == AGX_CMP_UINT || qdom == AGX_CMP_INT_EQ) &&
+             (fmask == 0x1u || fmask == 0x4u) &&
+             flhs.def->bit_size == qconst.def->bit_size) {
+            const unsigned bits = qconst.def->bit_size;
+            if (bits < 1 || bits > 64)
+               continue;
+            const uint64_t umax = BITFIELD64_MASK(bits);
+            const uint64_t cq = nir_scalar_as_uint(qconst) & umax;
+            nir_scalar lo_var = (fmask == 0x1u) ? flhs : frhs;
+            nir_scalar hi_var = (fmask == 0x1u) ? frhs : flhs;
+            uint8_t qmask = 0;
+            bool matched = false;
+            if (nir_scalar_equal(qvar, hi_var)) {
+               qmask = agx_project_uint_const_cmp(0x4u, 0, cq, bits);
+               matched = true;
+            } else if (nir_scalar_equal(qvar, lo_var)) {
+               qmask = agx_project_uint_const_cmp(0x1u, umax, cq, bits);
+               matched = true;
+            }
+            if (matched) {
+               if (q_swapped)
+                  qmask = agx_swap_cmp_mask(qmask);
+               if (qdom == AGX_CMP_UINT) {
+                  possible &= qmask;
+                  any_ordered_fact = true;
+               } else {
+                  possible_uint &= qmask;
+                  any_uint = true;
+               }
+            }
+         }
+         continue;
+      }
+
+      if (fconst.def->bit_size != qconst.def->bit_size)
          continue;
 
       if (f_swapped)
@@ -598,46 +841,234 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
          continue;
       }
 
-      if (!nir_scalar_equal(fvar, qvar))
-         continue;
-
       const unsigned bits = qconst.def->bit_size;
       if (bits < 1 || bits > 64)
          continue;
 
-      if (qdom == AGX_CMP_UINT) {
-         uint8_t qmask = agx_project_uint_const_cmp(
-            fmask, nir_scalar_as_uint(fconst), nir_scalar_as_uint(qconst),
-            bits);
-         if (q_swapped)
-            qmask = agx_swap_cmp_mask(qmask);
-         possible &= qmask;
-         any_ordered_fact = true;
-      } else if (qdom == AGX_CMP_SINT) {
-         uint8_t qmask = agx_project_sint_const_cmp(
-            fmask, nir_scalar_as_int(fconst), nir_scalar_as_int(qconst), bits);
-         if (q_swapped)
-            qmask = agx_swap_cmp_mask(qmask);
-         possible &= qmask;
-         any_ordered_fact = true;
-      } else {
-         if (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) {
-            uint8_t um = agx_project_uint_const_cmp(
+      if (nir_scalar_equal(fvar, qvar)) {
+         if (qdom == AGX_CMP_UINT) {
+            uint8_t qmask = agx_project_uint_const_cmp(
                fmask, nir_scalar_as_uint(fconst), nir_scalar_as_uint(qconst),
                bits);
             if (q_swapped)
-               um = agx_swap_cmp_mask(um);
-            possible_uint &= um;
-            any_uint = true;
-         }
-         if (fdom == AGX_CMP_SINT || fdom == AGX_CMP_INT_EQ) {
-            uint8_t sm = agx_project_sint_const_cmp(
+               qmask = agx_swap_cmp_mask(qmask);
+            possible &= qmask;
+            any_ordered_fact = true;
+         } else if (qdom == AGX_CMP_SINT) {
+            uint8_t qmask = agx_project_sint_const_cmp(
                fmask, nir_scalar_as_int(fconst), nir_scalar_as_int(qconst),
                bits);
             if (q_swapped)
-               sm = agx_swap_cmp_mask(sm);
-            possible_sint &= sm;
-            any_sint = true;
+               qmask = agx_swap_cmp_mask(qmask);
+            possible &= qmask;
+            any_ordered_fact = true;
+         } else {
+            if (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) {
+               uint8_t um = agx_project_uint_const_cmp(
+                  fmask, nir_scalar_as_uint(fconst),
+                  nir_scalar_as_uint(qconst), bits);
+               if (q_swapped)
+                  um = agx_swap_cmp_mask(um);
+               possible_uint &= um;
+               any_uint = true;
+            }
+            if (fdom == AGX_CMP_SINT || fdom == AGX_CMP_INT_EQ) {
+               uint8_t sm = agx_project_sint_const_cmp(
+                  fmask, nir_scalar_as_int(fconst), nir_scalar_as_int(qconst),
+                  bits);
+               if (q_swapped)
+                  sm = agx_swap_cmp_mask(sm);
+               possible_sint &= sm;
+               any_sint = true;
+            }
+         }
+         continue;
+      }
+
+      const uint64_t umax = BITFIELD64_MASK(bits);
+      const uint64_t cf_u = nir_scalar_as_uint(fconst) & umax;
+      const uint64_t cq_u = nir_scalar_as_uint(qconst) & umax;
+
+      /* Bitmask equality/inequality and known-prefix bits from unsigned
+       * intervals: (x & mf) ==/!= cf or (x & mf) in [lo, hi] vs (x & mq) vs cq.
+       */
+      nir_scalar fbase = {0}, qbase = {0};
+      uint64_t mf = 0, mq = 0;
+      agx_split_bitmask(fvar, bits, &fbase, &mf);
+      agx_split_bitmask(qvar, bits, &qbase, &mq);
+      if (nir_scalar_equal(fbase, qbase) && (mf != umax || mq != umax)) {
+         if (fmask == 0x2u) {
+            agx_merge_bitmask_eq_fact(qdom, q_swapped, mf, cf_u, mq, qconst,
+                                      cq_u, bits, &possible, &any_ordered_fact,
+                                      &possible_uint, &any_uint, &possible_sint,
+                                      &any_sint);
+         } else if (fmask == 0x5u && (cf_u & ~mf) == 0 &&
+                    (mf & ~mq) == 0 && (cq_u & mf) == cf_u) {
+            if (qdom == AGX_CMP_INT_EQ) {
+               possible_uint &= 0x5u;
+               any_uint = true;
+               possible_sint &= 0x5u;
+               any_sint = true;
+            } else {
+               possible &= 0x5u;
+               any_ordered_fact = true;
+            }
+         } else if (fdom == AGX_CMP_UINT &&
+                    ((fmask == 0x1u && cf_u > 0) ||
+                     (fmask == 0x3u) ||
+                     (fmask == 0x6u) ||
+                     (fmask == 0x4u && cf_u < umax))) {
+            uint64_t lo = (fmask == 0x1u || fmask == 0x3u)
+                             ? 0
+                             : (fmask == 0x6u ? cf_u : cf_u + 1u);
+            uint64_t hi = (fmask == 0x1u)
+                             ? (cf_u - 1u)
+                             : (fmask == 0x3u ? cf_u : umax);
+            hi = MIN2(hi, mf);
+            if (lo <= hi) {
+               uint64_t fixed = agx_interval_fixed_mask(lo, hi, umax);
+               if ((lo & fixed & ~mf) == 0) {
+                  uint64_t eff_mf = mf & fixed;
+                  if (eff_mf) {
+                     agx_merge_bitmask_eq_fact(
+                        qdom, q_swapped, eff_mf, lo & eff_mf, mq, qconst, cq_u,
+                        bits, &possible, &any_ordered_fact, &possible_uint,
+                        &any_uint, &possible_sint, &any_sint);
+                  }
+               }
+            }
+         }
+         continue;
+      }
+
+      /* Shifted unsigned range & offset arithmetic: (v + K) vs C. */
+      nir_scalar qadd_base = {0};
+      uint64_t qoff = 0;
+      if (agx_split_add_const(qvar, bits, &qadd_base, &qoff)) {
+         /* Exact value (from v == cf or (x & mf) == cf covering qadd_base)
+          * evaluates (qadd_base + qoff) mod 2^bits exactly.
+          */
+         if (fmask == 0x2u) {
+            bool have_val = false;
+            uint64_t base_val = 0;
+            if (nir_scalar_equal(fvar, qadd_base)) {
+               base_val = cf_u;
+               have_val = true;
+            } else if ((cf_u & ~mf) == 0) {
+               nir_scalar qb_bm = {0};
+               uint64_t qm_bm = 0;
+               agx_split_bitmask(qadd_base, bits, &qb_bm, &qm_bm);
+               if (nir_scalar_equal(fbase, qb_bm) && (qm_bm & ~mf) == 0) {
+                  base_val = cf_u & qm_bm;
+                  have_val = true;
+               }
+            }
+            if (have_val) {
+               agx_merge_exact_int_value(qdom, q_swapped,
+                                         (base_val + qoff) & umax, qconst,
+                                         bits, &possible, &any_ordered_fact,
+                                         &possible_uint, &any_uint,
+                                         &possible_sint, &any_sint);
+               continue;
+            }
+         }
+
+         /* Plain unsigned interval fact on v projected onto non-wrapping
+          * shifted range query ult/uge(v + qoff, cq_u).
+          */
+         if (qdom == AGX_CMP_UINT &&
+             (fdom == AGX_CMP_UINT || fdom == AGX_CMP_INT_EQ) &&
+             nir_scalar_equal(fvar, qadd_base) && cq_u > 0) {
+            const uint64_t qlo = (UINT64_C(0) - qoff) & umax;
+            if (cq_u - 1u <= umax - qlo) {
+               const uint64_t qhi = qlo + (cq_u - 1u);
+               uint8_t qmask = 0;
+               if ((fmask & 0x1u) && cf_u > 0) {
+                  uint64_t a = 0, b = cf_u - 1u;
+                  if (a <= qhi && b >= qlo)
+                     qmask |= 0x1u;
+                  if (a < qlo || b > qhi)
+                     qmask |= 0x6u;
+               }
+               if (fmask & 0x2u) {
+                  if (cf_u >= qlo && cf_u <= qhi)
+                     qmask |= 0x1u;
+                  else
+                     qmask |= 0x6u;
+               }
+               if ((fmask & 0x4u) && cf_u < umax) {
+                  uint64_t a = cf_u + 1u, b = umax;
+                  if (a <= qhi && b >= qlo)
+                     qmask |= 0x1u;
+                  if (a < qlo || b > qhi)
+                     qmask |= 0x6u;
+               }
+               if (qmask) {
+                  if (q_swapped)
+                     qmask = agx_swap_cmp_mask(qmask);
+                  possible &= qmask;
+                  any_ordered_fact = true;
+               }
+            }
+         }
+         continue;
+      }
+
+      /* Non-wrapping shifted unsigned range fact ult/uge(v + foff, cf_u)
+       * projected onto a plain comparison (v vs cq_u) or onto a masked
+       * comparison on the same base via interval-invariant prefix bits.
+       */
+      nir_scalar fadd_base = {0};
+      uint64_t foff = 0;
+      if (fdom == AGX_CMP_UINT &&
+          (fmask == 0x1u || fmask == 0x6u) && cf_u > 0 &&
+          agx_split_add_const(fvar, bits, &fadd_base, &foff)) {
+         const uint64_t lo = (UINT64_C(0) - foff) & umax;
+         if (cf_u - 1u <= umax - lo) {
+            const uint64_t hi = lo + (cf_u - 1u);
+            if ((qdom == AGX_CMP_UINT || qdom == AGX_CMP_INT_EQ) &&
+                nir_scalar_equal(fadd_base, qvar)) {
+               uint8_t qmask = 0;
+               if (fmask == 0x1u) {
+                  qmask = agx_project_uint_interval_cmp(lo, hi, cq_u);
+               } else {
+                  if (lo > 0)
+                     qmask |= agx_project_uint_interval_cmp(0, lo - 1u, cq_u);
+                  if (hi < umax)
+                     qmask |= agx_project_uint_interval_cmp(hi + 1u, umax, cq_u);
+               }
+               if (qmask) {
+                  if (q_swapped)
+                     qmask = agx_swap_cmp_mask(qmask);
+                  if (qdom == AGX_CMP_UINT) {
+                     possible &= qmask;
+                     any_ordered_fact = true;
+                  } else {
+                     possible_uint &= qmask;
+                     any_uint = true;
+                  }
+               }
+            } else if (fmask == 0x1u) {
+               nir_scalar fadd_bm = {0};
+               uint64_t fadd_m = 0;
+               agx_split_bitmask(fadd_base, bits, &fadd_bm, &fadd_m);
+               if (nir_scalar_equal(fadd_bm, qbase)) {
+                  uint64_t eff_hi = MIN2(hi, fadd_m);
+                  if (lo <= eff_hi) {
+                     uint64_t fixed = agx_interval_fixed_mask(lo, eff_hi, umax);
+                     if ((lo & fixed & ~fadd_m) == 0) {
+                        uint64_t eff_mf = fadd_m & fixed;
+                        if (eff_mf) {
+                           agx_merge_bitmask_eq_fact(
+                              qdom, q_swapped, eff_mf, lo & eff_mf, mq, qconst,
+                              cq_u, bits, &possible, &any_ordered_fact,
+                              &possible_uint, &any_uint, &possible_sint,
+                              &any_sint);
+                        }
+                     }
+                  }
+               }
+            }
          }
       }
    }
@@ -803,6 +1234,22 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
          if (arm->bit_size == 1 && arm->num_components == 1)
             return agx_bcsel_guard_lookup_depth(set, ssa_cache, arm, val,
                                                 depth + 1);
+         return false;
+      }
+      /* Even when the condition is unknown, a 1-bit bcsel whose two arms
+       * evaluate to the same boolean constant under `set` has that constant
+       * value (matching nir_op_iand / nir_op_ior short-circuit semantics).
+       */
+      const nir_def *a1 = alu->src[1].src.ssa;
+      const nir_def *a2 = alu->src[2].src.ssa;
+      bool v1, v2;
+      if (a1->bit_size == 1 && a1->num_components == 1 &&
+          a2->bit_size == 1 && a2->num_components == 1 &&
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, a1, &v1, depth + 1) &&
+          agx_bcsel_guard_lookup_depth(set, ssa_cache, a2, &v2, depth + 1) &&
+          v1 == v2) {
+         *val = v1;
+         return true;
       }
       return false;
    }
@@ -812,9 +1259,9 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
 }
 
 static inline bool
-agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
-                       struct agx_bcsel_ssa_cache *ssa_cache,
-                       const nir_def *cond, bool *val)
+agx_bcsel_guard_lookup_direct(const struct agx_bcsel_guard_set *set,
+                              struct agx_bcsel_ssa_cache *ssa_cache,
+                              const nir_def *cond, bool *val)
 {
    return agx_bcsel_guard_lookup_depth(set, ssa_cache, cond, val, 0);
 }
@@ -969,20 +1416,278 @@ agx_has_scalar_guard(const nir_alu_instr *alu)
 }
 
 static bool
+agx_alu_srcs_equal(const nir_alu_src *a, const nir_alu_src *b, unsigned comps)
+{
+   for (unsigned c = 0; c < comps; ++c) {
+      nir_scalar sa = nir_scalar_resolved(a->src.ssa, a->swizzle[c]);
+      nir_scalar sb = nir_scalar_resolved(b->src.ssa, b->swizzle[c]);
+      if (!nir_scalar_equal(sa, sb))
+         return false;
+   }
+   return true;
+}
+
+static bool
 agx_bcsel_arms_equal(const nir_alu_instr *alu)
 {
    if (alu->op != nir_op_bcsel)
       return false;
+   return agx_alu_srcs_equal(&alu->src[1], &alu->src[2],
+                             alu->def.num_components);
+}
 
-   for (unsigned c = 0; c < alu->def.num_components; ++c) {
-      nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
-                                          alu->src[1].swizzle[c]);
-      nir_scalar s2 = nir_scalar_resolved(alu->src[2].src.ssa,
-                                          alu->src[2].swizzle[c]);
-      if (!nir_scalar_equal(s1, s2))
+struct agx_bcsel_lit {
+   const nir_def *def;
+   bool val;
+};
+
+/* Split a single boolean fact `(def == val)` into a logically equivalent
+ * 2-literal disjunction `a || b`, chasing scalar `mov` and `inot`.
+ */
+static bool
+agx_bcsel_split_disj_step(const nir_def *def, bool val,
+                          struct agx_bcsel_lit *a, struct agx_bcsel_lit *b)
+{
+   for (unsigned d = 0; d < AGX_BCSEL_GUARD_MAX_DEPTH; ++d) {
+      if (!def || def->bit_size != 1 || def->num_components != 1)
          return false;
+      nir_instr *di = nir_def_instr((nir_def *)def);
+      if (di->type != nir_instr_type_alu)
+         return false;
+      const nir_alu_instr *alu = nir_instr_as_alu(di);
+      if (alu->op == nir_op_mov) {
+         def = alu->src[0].src.ssa;
+         continue;
+      }
+      if (alu->op == nir_op_inot) {
+         def = alu->src[0].src.ssa;
+         val = !val;
+         continue;
+      }
+
+      if (alu->op == nir_op_ior && val) {
+         const nir_def *s0 = alu->src[0].src.ssa;
+         const nir_def *s1 = alu->src[1].src.ssa;
+         if (s0->bit_size == 1 && s0->num_components == 1 &&
+             s1->bit_size == 1 && s1->num_components == 1) {
+            *a = (struct agx_bcsel_lit){ s0, true };
+            *b = (struct agx_bcsel_lit){ s1, true };
+            return true;
+         }
+         return false;
+      }
+
+      if (alu->op == nir_op_iand && !val) {
+         const nir_def *s0 = alu->src[0].src.ssa;
+         const nir_def *s1 = alu->src[1].src.ssa;
+         if (s0->bit_size == 1 && s0->num_components == 1 &&
+             s1->bit_size == 1 && s1->num_components == 1) {
+            *a = (struct agx_bcsel_lit){ s0, false };
+            *b = (struct agx_bcsel_lit){ s1, false };
+            return true;
+         }
+         return false;
+      }
+
+      if (alu->op == nir_op_bcsel &&
+          alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1) {
+         const nir_def *c = alu->src[0].src.ssa;
+         bool s1_const = nir_src_is_const(alu->src[1].src);
+         bool s2_const = nir_src_is_const(alu->src[2].src);
+         bool s1_sc = alu->src[1].src.ssa->bit_size == 1 &&
+                      alu->src[1].src.ssa->num_components == 1;
+         bool s2_sc = alu->src[2].src.ssa->bit_size == 1 &&
+                      alu->src[2].src.ssa->num_components == 1;
+         if (val) {
+            if (s1_const && !s2_const && s2_sc &&
+                nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0])) {
+               *a = (struct agx_bcsel_lit){ c, true };
+               *b = (struct agx_bcsel_lit){ alu->src[2].src.ssa, true };
+               return true;
+            }
+            if (s2_const && !s1_const && s1_sc &&
+                nir_src_comp_as_bool(alu->src[2].src, alu->src[2].swizzle[0])) {
+               *a = (struct agx_bcsel_lit){ c, false };
+               *b = (struct agx_bcsel_lit){ alu->src[1].src.ssa, true };
+               return true;
+            }
+         } else {
+            if (s2_const && !s1_const && s1_sc &&
+                !nir_src_comp_as_bool(alu->src[2].src,
+                                      alu->src[2].swizzle[0])) {
+               *a = (struct agx_bcsel_lit){ c, false };
+               *b = (struct agx_bcsel_lit){ alu->src[1].src.ssa, false };
+               return true;
+            }
+            if (s1_const && !s2_const && s2_sc &&
+                !nir_src_comp_as_bool(alu->src[1].src,
+                                      alu->src[1].swizzle[0])) {
+               *a = (struct agx_bcsel_lit){ c, true };
+               *b = (struct agx_bcsel_lit){ alu->src[2].src.ssa, false };
+               return true;
+            }
+         }
+      }
+      return false;
    }
-   return true;
+   return false;
+}
+
+/* Flatten a disjunctive fact into up to AGX_BCSEL_DISJ_TERMS_MAX literals.
+ * Returns the number of literals (>= 2) on success, or 0 if not a useful
+ * disjunction.
+ */
+static unsigned
+agx_bcsel_extract_disj(const nir_def *def, bool val,
+                       struct agx_bcsel_lit out[AGX_BCSEL_DISJ_TERMS_MAX])
+{
+   struct agx_bcsel_lit a, b;
+   if (!agx_bcsel_split_disj_step(def, val, &a, &b))
+      return 0;
+
+   out[0] = a;
+   out[1] = b;
+   unsigned n = 2;
+
+   for (unsigned i = 0; i < n && n < AGX_BCSEL_DISJ_TERMS_MAX;) {
+      if (agx_bcsel_split_disj_step(out[i].def, out[i].val, &a, &b)) {
+         for (unsigned k = n; k > i + 1; --k)
+            out[k] = out[k - 1];
+         out[i] = a;
+         out[i + 1] = b;
+         n++;
+      } else {
+         i++;
+      }
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      nir_instr *li = nir_def_instr((nir_def *)out[i].def);
+      if (li->type == nir_instr_type_load_const &&
+          nir_instr_as_load_const(li)->value[0].b == out[i].val)
+         return 0;
+   }
+   return n;
+}
+
+static bool
+agx_bcsel_guard_lookup(const struct agx_bcsel_guard_set *set,
+                       struct agx_bcsel_ssa_cache *ssa_cache,
+                       const nir_def *cond, bool *val)
+{
+   if (agx_bcsel_guard_lookup_direct(set, ssa_cache, cond, val))
+      return true;
+
+   if (set->conflicting || set->count == 0 || !ssa_cache || !cond ||
+       cond->bit_size != 1 || cond->num_components != 1)
+      return false;
+
+   nir_def *const *ssa_defs = agx_bcsel_ensure_ssa_defs(ssa_cache);
+   if (!ssa_defs)
+      return false;
+   const unsigned ssa_defs_count = ssa_cache->count;
+
+   unsigned disj_tried = 0;
+   for (unsigned i = 0; i < set->count && disj_tried < AGX_BCSEL_DISJ_FACTS_MAX;
+        ++i) {
+      const uint32_t fidx = set->facts[i] >> 1;
+      if (fidx >= ssa_defs_count)
+         continue;
+      nir_def *fdef = ssa_defs[fidx];
+      if (!fdef)
+         continue;
+      const bool fval = (set->facts[i] & 1u) != 0;
+
+      struct agx_bcsel_lit lits[AGX_BCSEL_DISJ_TERMS_MAX];
+      unsigned n = agx_bcsel_extract_disj(fdef, fval, lits);
+      if (n < 2)
+         continue;
+      disj_tried++;
+
+      /* Exact mutually-exclusive, collectively-exhaustive partition:
+       * branch j assumes set && !L_0 && ... && !L_{j-1} && L_j.
+       * Never recurse case-splitting inside branches.
+       */
+      struct agx_bcsel_guard_set prefix;
+      agx_bcsel_guard_copy(&prefix, set);
+      bool all_agree = true;
+      bool agreed = false;
+      unsigned live = 0;
+
+      for (unsigned j = 0; j < n; ++j) {
+         bool known;
+         if (agx_bcsel_guard_lookup_direct(&prefix, ssa_cache, lits[j].def,
+                                           &known)) {
+            if (known == lits[j].val) {
+               if (j == 0) {
+                  all_agree = false;
+                  break;
+               }
+               bool bv;
+               if (!agx_bcsel_guard_lookup_direct(&prefix, ssa_cache, cond,
+                                                  &bv) ||
+                   (live > 0 && bv != agreed)) {
+                  all_agree = false;
+                  break;
+               }
+               agreed = bv;
+               live++;
+               break;
+            }
+            agx_bcsel_guard_add(&prefix, lits[j].def, !lits[j].val, 0);
+            if (prefix.conflicting)
+               break;
+            continue;
+         }
+
+         struct agx_bcsel_guard_set branch;
+         agx_bcsel_guard_copy(&branch, &prefix);
+         agx_bcsel_guard_add(&branch, lits[j].def, lits[j].val, 0);
+         if (!branch.conflicting) {
+            bool bv;
+            if (!agx_bcsel_guard_lookup_direct(&branch, ssa_cache, cond, &bv) ||
+                (live > 0 && bv != agreed)) {
+               all_agree = false;
+               break;
+            }
+            agreed = bv;
+            live++;
+         }
+
+         agx_bcsel_guard_add(&prefix, lits[j].def, !lits[j].val, 0);
+         if (prefix.conflicting)
+            break;
+      }
+
+      if (all_agree && live > 0) {
+         *val = agreed;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static void
+agx_bcsel_resolve_arm(const struct agx_bcsel_guard_set *set,
+                      struct agx_bcsel_ssa_cache *ssa_cache,
+                      nir_alu_src *cur, unsigned comps, unsigned depth)
+{
+   while (depth < AGX_BCSEL_GUARD_MAX_DEPTH && nir_def_is_alu(cur->src.ssa)) {
+      nir_alu_instr *sel = nir_def_as_alu(cur->src.ssa);
+      if (!agx_has_scalar_guard(sel))
+         break;
+      bool cv;
+      if (!agx_bcsel_guard_lookup_direct(set, ssa_cache, sel->src[0].src.ssa,
+                                         &cv))
+         break;
+      const nir_alu_src *arm = &sel->src[cv ? 1 : 2];
+      cur->src = nir_src_for_ssa(arm->src.ssa);
+      for (unsigned c = 0; c < comps; ++c)
+         cur->swizzle[c] = arm->swizzle[cur->swizzle[c]];
+      depth++;
+   }
 }
 
 static inline bool
@@ -997,11 +1702,334 @@ agx_def_is_zero_pressure(const nir_def *d)
    return false;
 }
 
+/* Replacing `alu` with `res` cannot extend a divergent live range if `res` is
+ * already a direct operand of `alu` or is a zero-pressure constant/preamble.
+ */
+static inline bool
+agx_resolved_arm_safe(const nir_alu_instr *alu, const nir_alu_src *res)
+{
+   return res->src.ssa == alu->src[1].src.ssa ||
+          res->src.ssa == alu->src[2].src.ssa ||
+          agx_def_is_zero_pressure(res->src.ssa);
+}
+
+static bool
+agx_bcsel_resolve_under_guards(const struct agx_bcsel_guard_set *set,
+                               struct agx_bcsel_ssa_cache *ssa_cache,
+                               const nir_alu_instr *alu, nir_alu_src *out)
+{
+   if (set->conflicting)
+      return false;
+
+   const unsigned comps = alu->def.num_components;
+   bool cv;
+   if (agx_bcsel_guard_lookup_direct(set, ssa_cache, alu->src[0].src.ssa,
+                                     &cv)) {
+      nir_alu_src res = { NIR_SRC_INIT };
+      const nir_alu_src *arm = &alu->src[cv ? 1 : 2];
+      res.src = nir_src_for_ssa(arm->src.ssa);
+      for (unsigned c = 0; c < comps; ++c)
+         res.swizzle[c] = arm->swizzle[c];
+      agx_bcsel_resolve_arm(set, ssa_cache, &res, comps, 1);
+      if (!agx_resolved_arm_safe(alu, &res))
+         return false;
+      *out = res;
+      return true;
+   }
+
+   struct agx_bcsel_guard_set gt, gf;
+   agx_bcsel_guard_copy(&gt, set);
+   agx_bcsel_guard_add(&gt, alu->src[0].src.ssa, true, 0);
+   agx_bcsel_guard_copy(&gf, set);
+   agx_bcsel_guard_add(&gf, alu->src[0].src.ssa, false, 0);
+   if (gt.conflicting || gf.conflicting)
+      return false;
+
+   nir_alu_src rt = { NIR_SRC_INIT }, rf = { NIR_SRC_INIT };
+   rt.src = nir_src_for_ssa(alu->src[1].src.ssa);
+   rf.src = nir_src_for_ssa(alu->src[2].src.ssa);
+   for (unsigned c = 0; c < comps; ++c) {
+      rt.swizzle[c] = alu->src[1].swizzle[c];
+      rf.swizzle[c] = alu->src[2].swizzle[c];
+   }
+   agx_bcsel_resolve_arm(&gt, ssa_cache, &rt, comps, 1);
+   agx_bcsel_resolve_arm(&gf, ssa_cache, &rf, comps, 1);
+   if (agx_alu_srcs_equal(&rt, &rf, comps)) {
+      if (!agx_resolved_arm_safe(alu, &rt))
+         return false;
+      *out = rt;
+      return true;
+   }
+
+   /* Subsumed outer select: if under (set && cond) the false arm already
+    * resolves to the true arm's value, then bcsel(cond, t, f) == f; and
+    * symmetrically if under (set && !cond) the true arm resolves to the
+    * false arm's value, then bcsel(cond, t, f) == t. Return the original
+    * surviving arm so no live range is extended.
+    */
+   if (nir_def_is_alu(alu->src[2].src.ssa) &&
+       agx_has_scalar_guard(nir_def_as_alu(alu->src[2].src.ssa))) {
+      nir_alu_src rf_t = { NIR_SRC_INIT };
+      rf_t.src = nir_src_for_ssa(alu->src[2].src.ssa);
+      for (unsigned c = 0; c < comps; ++c)
+         rf_t.swizzle[c] = alu->src[2].swizzle[c];
+      agx_bcsel_resolve_arm(&gt, ssa_cache, &rf_t, comps, 1);
+      if (agx_alu_srcs_equal(&rt, &rf_t, comps)) {
+         nir_alu_src res = { NIR_SRC_INIT };
+         res.src = nir_src_for_ssa(alu->src[2].src.ssa);
+         for (unsigned c = 0; c < comps; ++c)
+            res.swizzle[c] = alu->src[2].swizzle[c];
+         *out = res;
+         return true;
+      }
+   }
+
+   if (nir_def_is_alu(alu->src[1].src.ssa) &&
+       agx_has_scalar_guard(nir_def_as_alu(alu->src[1].src.ssa))) {
+      nir_alu_src rt_f = { NIR_SRC_INIT };
+      rt_f.src = nir_src_for_ssa(alu->src[1].src.ssa);
+      for (unsigned c = 0; c < comps; ++c)
+         rt_f.swizzle[c] = alu->src[1].swizzle[c];
+      agx_bcsel_resolve_arm(&gf, ssa_cache, &rt_f, comps, 1);
+      if (agx_alu_srcs_equal(&rt_f, &rf, comps)) {
+         nir_alu_src res = { NIR_SRC_INIT };
+         res.src = nir_src_for_ssa(alu->src[1].src.ssa);
+         for (unsigned c = 0; c < comps; ++c)
+            res.swizzle[c] = alu->src[1].swizzle[c];
+         *out = res;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Resolve a nested bcsel `bcsel(a, x, bcsel(b, x, y))` to a single surviving
+ * arm when either both arms agree directly or every live branch of a
+ * disjunctive guard in `set` agrees on the same underlying value.
+ */
+static bool
+agx_bcsel_resolve_nested(const struct agx_bcsel_guard_set *set,
+                         struct agx_bcsel_ssa_cache *ssa_cache,
+                         const nir_alu_instr *alu, nir_alu_src *out)
+{
+   if (set->conflicting)
+      return false;
+
+   bool has_nested =
+      (nir_def_is_alu(alu->src[1].src.ssa) &&
+       agx_has_scalar_guard(nir_def_as_alu(alu->src[1].src.ssa))) ||
+      (nir_def_is_alu(alu->src[2].src.ssa) &&
+       agx_has_scalar_guard(nir_def_as_alu(alu->src[2].src.ssa)));
+   if (!has_nested)
+      return false;
+
+   if (agx_bcsel_resolve_under_guards(set, ssa_cache, alu, out))
+      return true;
+
+   if (set->count == 0 || !ssa_cache)
+      return false;
+
+   nir_def *const *ssa_defs = agx_bcsel_ensure_ssa_defs(ssa_cache);
+   if (!ssa_defs)
+      return false;
+   const unsigned ssa_defs_count = ssa_cache->count;
+   const unsigned comps = alu->def.num_components;
+
+   unsigned disj_tried = 0;
+   for (unsigned i = 0; i < set->count && disj_tried < AGX_BCSEL_DISJ_FACTS_MAX;
+        ++i) {
+      const uint32_t fidx = set->facts[i] >> 1;
+      if (fidx >= ssa_defs_count)
+         continue;
+      nir_def *fdef = ssa_defs[fidx];
+      if (!fdef)
+         continue;
+      const bool fval = (set->facts[i] & 1u) != 0;
+
+      struct agx_bcsel_lit lits[AGX_BCSEL_DISJ_TERMS_MAX];
+      unsigned n = agx_bcsel_extract_disj(fdef, fval, lits);
+      if (n < 2)
+         continue;
+      disj_tried++;
+
+      struct agx_bcsel_guard_set prefix;
+      agx_bcsel_guard_copy(&prefix, set);
+      bool all_agree = true;
+      nir_alu_src agreed = { NIR_SRC_INIT };
+      unsigned live = 0;
+
+      for (unsigned j = 0; j < n; ++j) {
+         bool known;
+         if (agx_bcsel_guard_lookup_direct(&prefix, ssa_cache, lits[j].def,
+                                           &known)) {
+            if (known == lits[j].val) {
+               if (j == 0) {
+                  all_agree = false;
+                  break;
+               }
+               nir_alu_src bres;
+               if (!agx_bcsel_resolve_under_guards(&prefix, ssa_cache, alu,
+                                                   &bres) ||
+                   (live > 0 && !agx_alu_srcs_equal(&agreed, &bres, comps))) {
+                  all_agree = false;
+                  break;
+               }
+               agreed = bres;
+               live++;
+               break;
+            }
+            agx_bcsel_guard_add(&prefix, lits[j].def, !lits[j].val, 0);
+            if (prefix.conflicting)
+               break;
+            continue;
+         }
+
+         struct agx_bcsel_guard_set branch;
+         agx_bcsel_guard_copy(&branch, &prefix);
+         agx_bcsel_guard_add(&branch, lits[j].def, lits[j].val, 0);
+         if (!branch.conflicting) {
+            nir_alu_src bres;
+            if (!agx_bcsel_resolve_under_guards(&branch, ssa_cache, alu,
+                                                &bres) ||
+                (live > 0 && !agx_alu_srcs_equal(&agreed, &bres, comps))) {
+               all_agree = false;
+               break;
+            }
+            agreed = bres;
+            live++;
+         }
+
+         agx_bcsel_guard_add(&prefix, lits[j].def, !lits[j].val, 0);
+         if (prefix.conflicting)
+            break;
+      }
+
+      if (all_agree && live > 0) {
+         *out = agreed;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+struct agx_cf_if_edge {
+   nir_if *nif;
+   int32_t parent;
+   bool in_then;
+};
+
+struct agx_cf_if_map {
+   int32_t *block_edge;
+   struct agx_cf_if_edge *edges;
+   unsigned num_blocks;
+   unsigned num_edges;
+   unsigned edge_cap;
+   bool oom;
+};
+
+static int32_t
+agx_cf_if_map_push(struct agx_cf_if_map *map, nir_if *nif, int32_t parent,
+                   bool in_then)
+{
+   if (map->oom)
+      return -1;
+   if (map->num_edges == map->edge_cap) {
+      unsigned new_cap = map->edge_cap ? map->edge_cap * 2 : 32;
+      struct agx_cf_if_edge *new_edges =
+         realloc(map->edges, new_cap * sizeof(*new_edges));
+      if (!new_edges) {
+         map->oom = true;
+         return -1;
+      }
+      map->edges = new_edges;
+      map->edge_cap = new_cap;
+   }
+   int32_t idx = (int32_t)map->num_edges++;
+   map->edges[idx].nif = nif;
+   map->edges[idx].parent = parent;
+   map->edges[idx].in_then = in_then;
+   return idx;
+}
+
 static void
-agx_collect_cf_guards(nir_block *block, struct agx_bcsel_guard_set *out)
+agx_cf_if_map_walk(struct agx_cf_if_map *map, struct exec_list *cf_list,
+                   int32_t cur_edge)
+{
+   if (map->oom)
+      return;
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *b = nir_cf_node_as_block(node);
+         if (b->index < map->num_blocks)
+            map->block_edge[b->index] = cur_edge;
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         int32_t te = agx_cf_if_map_push(map, nif, cur_edge, true);
+         int32_t fe = agx_cf_if_map_push(map, nif, cur_edge, false);
+         if (map->oom)
+            return;
+         agx_cf_if_map_walk(map, &nif->then_list, te);
+         agx_cf_if_map_walk(map, &nif->else_list, fe);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         agx_cf_if_map_walk(map, &loop->body, cur_edge);
+         if (nir_loop_has_continue_construct(loop))
+            agx_cf_if_map_walk(map, &loop->continue_list, cur_edge);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+static void
+agx_cf_if_map_init(nir_function_impl *impl, struct agx_cf_if_map *map)
+{
+   memset(map, 0, sizeof(*map));
+   nir_index_blocks(impl);
+   map->num_blocks = impl->num_blocks;
+   if (!map->num_blocks)
+      return;
+   map->block_edge = malloc(map->num_blocks * sizeof(*map->block_edge));
+   if (!map->block_edge) {
+      map->oom = true;
+      return;
+   }
+   for (unsigned i = 0; i < map->num_blocks; ++i)
+      map->block_edge[i] = -1;
+   agx_cf_if_map_walk(map, &impl->body, -1);
+}
+
+static void
+agx_cf_if_map_fini(struct agx_cf_if_map *map)
+{
+   free(map->block_edge);
+   free(map->edges);
+}
+
+static void
+agx_collect_cf_guards(const struct agx_cf_if_map *cf_map, nir_block *block,
+                      struct agx_bcsel_guard_set *out)
 {
    out->count = 0;
    out->conflicting = false;
+   if (cf_map && !cf_map->oom && cf_map->block_edge &&
+       block->index < cf_map->num_blocks) {
+      for (int32_t e = cf_map->block_edge[block->index]; e >= 0;
+           e = cf_map->edges[e].parent) {
+         agx_bcsel_guard_add(out, cf_map->edges[e].nif->condition.ssa,
+                             cf_map->edges[e].in_then, 0);
+      }
+      return;
+   }
+
    nir_cf_node *node = &block->cf_node;
    while (node->parent && node->parent->type != nir_cf_node_function) {
       if (node->parent->type == nir_cf_node_if) {
@@ -1017,21 +2045,266 @@ agx_collect_cf_guards(nir_block *block, struct agx_bcsel_guard_set *out)
 }
 
 static bool
-impl_has_candidate(nir_function_impl *impl)
+agx_intrinsic_is_lane_local(nir_intrinsic_op op)
 {
+   switch (op) {
+   case nir_intrinsic_load_agx:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_predicated_agx:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_load_local_pixel_agx:
+   case nir_intrinsic_store_local_pixel_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_zs_agx:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_load_from_texture_handle_agx:
+   case nir_intrinsic_load_texture_descriptor_word_agx:
+   case nir_intrinsic_load_image_descriptor_word_agx:
+   case nir_intrinsic_pack_format_agx:
+   case nir_intrinsic_unpack_format_agx:
+   case nir_intrinsic_sample_mask_agx:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_store_preamble:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_agx:
+   case nir_intrinsic_global_atomic_swap_agx:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+agx_instr_is_lane_local(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_phi:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_jump:
+   case nir_instr_type_deref:
+      return true;
+   case nir_instr_type_tex:
+      return !nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+   case nir_instr_type_intrinsic:
+      return agx_intrinsic_is_lane_local(
+         nir_instr_as_intrinsic(instr)->intrinsic);
+   default:
+      return false;
+   }
+}
+
+struct agx_cross_lane_taint {
+   BITSET_WORD *tainted;
+   nir_def **worklist;
+   unsigned wl_count;
+   unsigned wl_cap;
+   unsigned ssa_alloc;
+   bool initialized;
+   bool all_tainted;
+};
+
+static bool
+agx_taint_src_cb(nir_src *src, void *state)
+{
+   struct agx_cross_lane_taint *cl = state;
+   if (cl->all_tainted)
+      return false;
+
+   nir_def *d = src->ssa;
+   if (!d || d->index >= cl->ssa_alloc)
+      return true;
+
+   if (BITSET_TEST(cl->tainted, d->index))
+      return true;
+
+   BITSET_SET(cl->tainted, d->index);
+   nir_instr *parent = nir_def_instr(d);
+   if (parent->type == nir_instr_type_load_const ||
+       parent->type == nir_instr_type_undef)
+      return true;
+
+   if (cl->wl_count == cl->wl_cap) {
+      unsigned new_cap = cl->wl_cap ? cl->wl_cap * 2 : 64;
+      nir_def **new_wl = realloc(cl->worklist, new_cap * sizeof(*new_wl));
+      if (!new_wl) {
+         cl->all_tainted = true;
+         return false;
+      }
+      cl->worklist = new_wl;
+      cl->wl_cap = new_cap;
+   }
+   cl->worklist[cl->wl_count++] = d;
+   return true;
+}
+
+/* Lazily mark every SSA definition that can transitively reach any
+ * cross-lane / derivative / subgroup / non-whitelisted instruction.
+ * Pure lane-local shaders allocate nothing and take one linear scan.
+ */
+static void
+agx_ensure_cross_lane_taint(nir_function_impl *impl,
+                            struct agx_cross_lane_taint *cl)
+{
+   if (cl->initialized)
+      return;
+   cl->initialized = true;
+   cl->ssa_alloc = impl->ssa_alloc;
+
    nir_foreach_block(block, impl) {
-      if (block->cf_node.parent &&
-          block->cf_node.parent->type == nir_cf_node_if)
-         return true;
       nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_alu)
+         if (agx_instr_is_lane_local(instr))
             continue;
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu))
-            return true;
+         if (!cl->tainted) {
+            cl->tainted =
+               calloc(BITSET_WORDS(cl->ssa_alloc), sizeof(*cl->tainted));
+            if (!cl->tainted) {
+               cl->all_tainted = true;
+               return;
+            }
+         }
+         nir_foreach_src(instr, agx_taint_src_cb, cl);
+         if (cl->all_tainted)
+            return;
       }
    }
-   return false;
+
+   while (cl->wl_count > 0 && !cl->all_tainted) {
+      nir_def *d = cl->worklist[--cl->wl_count];
+      nir_foreach_src(nir_def_instr(d), agx_taint_src_cb, cl);
+   }
+
+   free(cl->worklist);
+   cl->worklist = NULL;
+   cl->wl_cap = 0;
+}
+
+static inline bool
+agx_def_reaches_cross_lane(nir_function_impl *impl,
+                           struct agx_cross_lane_taint *cl,
+                           const nir_def *def)
+{
+   agx_ensure_cross_lane_taint(impl, cl);
+   if (cl->all_tainted)
+      return true;
+   if (!cl->tainted)
+      return false;
+   if (def->index >= cl->ssa_alloc)
+      return true;
+   return BITSET_TEST(cl->tainted, def->index);
+}
+
+/* Output the block whose enclosing nir_if branches guard `use_src`, returning
+ * false if `use_src` itself is not a lane-local observation.
+ */
+static bool
+agx_use_is_lane_local(const nir_src *use_src, nir_block **use_block_out)
+{
+   if (nir_src_is_if(use_src)) {
+      nir_if *nif = nir_src_use_if(use_src);
+      *use_block_out = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+      return true;
+   }
+
+   nir_instr *use_instr = nir_src_use_instr(use_src);
+   if (!agx_instr_is_lane_local(use_instr))
+      return false;
+
+   if (use_instr->type == nir_instr_type_phi) {
+      nir_phi_src *phi_src = container_of(use_src, nir_phi_src, src);
+      *use_block_out = phi_src->pred;
+      return true;
+   }
+
+   *use_block_out = use_instr->block;
+   return true;
+}
+
+/* Collapse 1-bit scalar bcsel(c, const1, const2) into const, c, or !c
+ * (unwrapping an existing inot to avoid emitting a redundant negation).
+ */
+static bool
+agx_fold_const_arms_bool_bcsel(nir_alu_instr *alu,
+                               struct agx_bcsel_ssa_cache *ssa_cache)
+{
+   if (!agx_has_scalar_guard(alu) || alu->def.bit_size != 1 ||
+       alu->def.num_components != 1)
+      return false;
+   if (!nir_src_is_const(alu->src[1].src) || !nir_src_is_const(alu->src[2].src))
+      return false;
+
+   bool v1 = nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0]);
+   bool v2 = nir_src_comp_as_bool(alu->src[2].src, alu->src[2].swizzle[0]);
+   nir_builder b = nir_builder_at(nir_before_instr(&alu->instr));
+   if (v1 == v2) {
+      nir_def_rewrite_uses(&alu->def, nir_imm_bool(&b, v1));
+   } else if (v1) {
+      nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[0]);
+   } else {
+      nir_def *cdef = alu->src[0].src.ssa;
+      if (nir_def_is_alu(cdef) && nir_def_as_alu(cdef)->op == nir_op_inot) {
+         nir_alu_instr *inv_alu = nir_def_as_alu(cdef);
+         nir_alu_src unwrapped = inv_alu->src[0];
+         unwrapped.swizzle[0] =
+            inv_alu->src[0].swizzle[alu->src[0].swizzle[0]];
+         nir_def_rewrite_uses_with_alu_src(&b, &alu->def, unwrapped);
+      } else {
+         nir_def *inv = nir_inot(&b, cdef);
+         nir_def_rewrite_uses(&alu->def, inv);
+      }
+   }
+   if (ssa_cache->defs && alu->def.index < ssa_cache->count)
+      ssa_cache->defs[alu->def.index] = NULL;
+   nir_instr_remove(&alu->instr);
+   return true;
+}
+
+/* Collect any nir_if guards enclosing `use_edge` beyond `base_cf` (the guards
+ * enclosing `def_edge`) using the precomputed O(depth) CF-if tree.
+ */
+static bool
+agx_collect_extra_cf_guards(const struct agx_cf_if_map *cf_map,
+                            int32_t def_edge, int32_t use_edge,
+                            const struct agx_bcsel_guard_set *base_cf,
+                            struct agx_bcsel_guard_set *out)
+{
+   if (use_edge < 0 || use_edge == def_edge)
+      return false;
+
+   agx_bcsel_guard_copy(out, base_cf);
+   unsigned steps = 0;
+   for (int32_t e = use_edge;
+        e >= 0 && e != def_edge && steps < AGX_BCSEL_EXTRA_IF_MAX;
+        e = cf_map->edges[e].parent, ++steps) {
+      agx_bcsel_guard_add(out, cf_map->edges[e].nif->condition.ssa,
+                          cf_map->edges[e].in_then, 0);
+      if (out->conflicting)
+         return true;
+   }
+
+   return out->count > base_cf->count;
 }
 
 static inline bool
@@ -1054,13 +2327,120 @@ agx_is_scalar_bool_binop(const nir_alu_instr *alu)
    }
 }
 
+/* Decompose a 1-bit scalar iand, ior, or const-arm bcsel into a binary
+ * OR/AND of two possibly-negated 1-bit scalar literals:
+ *   is_or ? (L0 || L1) : (L0 && L1), where L_i = neg_i ? !s_i : s_i.
+ */
+static bool
+agx_decompose_bool_or_and(const nir_alu_instr *alu, bool *is_or,
+                          nir_alu_src *s0, bool *neg0,
+                          nir_alu_src *s1, bool *neg1)
+{
+   if (alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+
+   if (alu->op == nir_op_iand || alu->op == nir_op_ior) {
+      if (alu->src[0].src.ssa->bit_size != 1 ||
+          alu->src[0].src.ssa->num_components != 1 ||
+          alu->src[1].src.ssa->bit_size != 1 ||
+          alu->src[1].src.ssa->num_components != 1)
+         return false;
+      *is_or = (alu->op == nir_op_ior);
+      *s0 = alu->src[0];
+      *neg0 = false;
+      *s1 = alu->src[1];
+      *neg1 = false;
+      return true;
+   }
+
+   if (alu->op == nir_op_bcsel &&
+       alu->src[0].src.ssa->bit_size == 1 &&
+       alu->src[0].src.ssa->num_components == 1) {
+      bool s1_const = nir_src_is_const(alu->src[1].src);
+      bool s2_const = nir_src_is_const(alu->src[2].src);
+      if (s1_const == s2_const)
+         return false;
+      if (s1_const) {
+         if (alu->src[2].src.ssa->bit_size != 1 ||
+             alu->src[2].src.ssa->num_components != 1)
+            return false;
+         bool c1 =
+            nir_src_comp_as_bool(alu->src[1].src, alu->src[1].swizzle[0]);
+         *is_or = c1;
+         *s0 = alu->src[0];
+         *neg0 = !c1;
+         *s1 = alu->src[2];
+         *neg1 = false;
+         return true;
+      } else {
+         if (alu->src[1].src.ssa->bit_size != 1 ||
+             alu->src[1].src.ssa->num_components != 1)
+            return false;
+         bool c2 =
+            nir_src_comp_as_bool(alu->src[2].src, alu->src[2].swizzle[0]);
+         *is_or = c2;
+         *s0 = alu->src[0];
+         *neg0 = c2;
+         *s1 = alu->src[1];
+         *neg1 = false;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static inline bool
+agx_is_pass2_bool_op(const nir_alu_instr *alu)
+{
+   if (agx_is_scalar_bool_binop(alu))
+      return true;
+   if (alu->op == nir_op_bcsel && alu->def.bit_size == 1 &&
+       alu->def.num_components == 1 &&
+       alu->src[0].src.ssa->bit_size == 1 &&
+       alu->src[0].src.ssa->num_components == 1) {
+      return nir_src_is_const(alu->src[1].src) ||
+             nir_src_is_const(alu->src[2].src);
+   }
+   return false;
+}
+
+static bool
+impl_has_candidate(nir_function_impl *impl, bool *has_if_out)
+{
+   bool has_if = false;
+   bool has_cand = false;
+   nir_foreach_block(block, impl) {
+      if (block->cf_node.parent &&
+          block->cf_node.parent->type == nir_cf_node_if) {
+         has_if = true;
+         has_cand = true;
+         break;
+      }
+      if (!has_cand) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu)) {
+               has_cand = true;
+               break;
+            }
+         }
+      }
+   }
+   *has_if_out = has_if;
+   return has_cand;
+}
+
 bool
 agx_nir_opt_bcsel_guard(nir_shader *nir)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
-      if (!impl_has_candidate(impl)) {
+      bool impl_has_if = false;
+      if (!impl_has_candidate(impl, &impl_has_if)) {
          nir_no_progress(impl);
          continue;
       }
@@ -1086,10 +2466,24 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          .count = impl->ssa_alloc,
          .initialized = false,
       };
+      struct agx_cross_lane_taint cross_lane = {0};
+      struct agx_cf_if_map cf_map = {0};
+      if (impl_has_if)
+         agx_cf_if_map_init(impl, &cf_map);
 
       nir_foreach_block(block, impl) {
          struct agx_bcsel_guard_set cf_guards;
-         agx_collect_cf_guards(block, &cf_guards);
+         if (impl_has_if)
+            agx_collect_cf_guards(&cf_map, block, &cf_guards);
+         else {
+            cf_guards.count = 0;
+            cf_guards.conflicting = false;
+         }
+         int32_t def_if_edge =
+            (impl_has_if && !cf_map.oom && cf_map.block_edge &&
+             block->index < cf_map.num_blocks)
+               ? cf_map.block_edge[block->index]
+               : -1;
 
          /* SSA indices are consecutive within each block. Only ALU uses
           * in this block consult the table, so reuse it across blocks.
@@ -1102,16 +2496,19 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             first = MIN2(first, alu->def.index);
             last = alu->def.index;
-            candidate |= agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu);
+            candidate |= agx_has_scalar_guard(alu) ||
+                         agx_bcsel_arms_equal(alu);
             if (!candidate && cf_guards.count > 0) {
                if (alu->def.bit_size == 1 && alu->def.num_components == 1) {
                   candidate = true;
                } else {
                   unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
                   for (unsigned s = 0; s < num_inputs; ++s) {
-                     if (nir_def_is_alu(alu->src[s].src.ssa) &&
-                         agx_has_scalar_guard(
-                            nir_def_as_alu(alu->src[s].src.ssa))) {
+                     nir_def *sdef = alu->src[s].src.ssa;
+                     if ((sdef->bit_size == 1 && sdef->num_components == 1 &&
+                          !nir_src_is_const(alu->src[s].src)) ||
+                         (nir_def_is_alu(sdef) &&
+                          agx_has_scalar_guard(nir_def_as_alu(sdef)))) {
                         candidate = true;
                         break;
                      }
@@ -1139,6 +2536,19 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                guard_id_cap = size;
             }
 
+            /* Cache extra CF guards across instructions in this block (for
+             * defs sharing the same def_if_edge / cf_guards) so a large entry
+             * block feeding many sequential or interleaved ifs avoids repeated
+             * CF-tree walks.
+             */
+            struct agx_extra_cf_slot {
+               int32_t edge;
+               bool had_extra;
+               struct agx_bcsel_guard_set eg;
+            } extra_cf_cache[4];
+            for (unsigned c = 0; c < ARRAY_SIZE(extra_cf_cache); ++c)
+               extra_cf_cache[c].edge = -2;
+
             /* Walk backwards so the guard ID for every local ALU use is
              * initialized before its sources. Sentinel ID 0 represents
              * cf_guards; k > 0 references immutable pool[k - 1].
@@ -1154,22 +2564,91 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                bool have_local = false;
 
                nir_foreach_use_including_if(use_src, &alu->def) {
-                  if (nir_src_is_if(use_src)) {
-                     cur_id = 0;
-                     have_local = false;
-                     first_use = false;
-                     break;
-                  }
-                  nir_instr *use_instr = nir_src_use_instr(use_src);
-                  if (use_instr->block != block ||
-                      use_instr->type != nir_instr_type_alu) {
-                     cur_id = 0;
-                     have_local = false;
-                     first_use = false;
-                     break;
+                  bool local_alu = !nir_src_is_if(use_src) &&
+                                   nir_src_use_instr(use_src)->block == block &&
+                                   nir_src_use_instr(use_src)->type ==
+                                      nir_instr_type_alu;
+                  if (!local_alu) {
+                     nir_block *use_block = NULL;
+                     if (!impl_has_if || cf_map.oom || !cf_map.block_edge ||
+                         !agx_use_is_lane_local(use_src, &use_block) ||
+                         use_block->index >= cf_map.num_blocks) {
+                        cur_id = 0;
+                        have_local = false;
+                        first_use = false;
+                        break;
+                     }
+
+                     int32_t use_edge = cf_map.block_edge[use_block->index];
+                     if (use_edge < 0 || use_edge == def_if_edge ||
+                         agx_def_reaches_cross_lane(impl, &cross_lane,
+                                                    &alu->def)) {
+                        cur_id = 0;
+                        have_local = false;
+                        first_use = false;
+                        break;
+                     }
+
+                     struct agx_extra_cf_slot *slot =
+                        &extra_cf_cache[(unsigned)use_edge & 3u];
+                     if (slot->edge != use_edge) {
+                        slot->edge = use_edge;
+                        slot->had_extra = agx_collect_extra_cf_guards(
+                           &cf_map, def_if_edge, use_edge, &cf_guards,
+                           &slot->eg);
+                     }
+                     if (!slot->had_extra) {
+                        cur_id = 0;
+                        have_local = false;
+                        first_use = false;
+                        break;
+                     }
+
+                     const struct agx_bcsel_guard_set *eg = &slot->eg;
+                     if (eg->conflicting) {
+                        if (first_use) {
+                           g.count = 0;
+                           g.conflicting = true;
+                           have_local = true;
+                           first_use = false;
+                        }
+                        continue;
+                     }
+
+                     if (first_use) {
+                        agx_bcsel_guard_copy(&g, eg);
+                        have_local = true;
+                        first_use = false;
+                     } else if (!have_local) {
+                        assert(cur_id != 0);
+                        if (pool[cur_id - 1].conflicting) {
+                           agx_bcsel_guard_copy(&g, eg);
+                           have_local = true;
+                        } else {
+                           agx_bcsel_guard_copy(&g, &pool[cur_id - 1]);
+                           have_local = true;
+                           agx_bcsel_guard_intersect(&g, eg);
+                           if (!g.conflicting && g.count == cf_guards.count) {
+                              cur_id = 0;
+                              have_local = false;
+                              break;
+                           }
+                        }
+                     } else if (g.conflicting) {
+                        agx_bcsel_guard_copy(&g, eg);
+                     } else {
+                        agx_bcsel_guard_intersect(&g, eg);
+                        if (!g.conflicting && g.count == cf_guards.count) {
+                           cur_id = 0;
+                           have_local = false;
+                           break;
+                        }
+                     }
+                     continue;
                   }
 
-                  nir_alu_instr *use_alu = nir_instr_as_alu(use_instr);
+                  nir_alu_instr *use_alu =
+                     nir_instr_as_alu(nir_src_use_instr(use_src));
                   uint32_t use_id = guard_id[use_alu->def.index - first];
 
                   bool adds_guard = false;
@@ -1344,21 +2823,30 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
 
          /* A forward walk eliminates proven selects and proven 1-bit scalar
           * comparisons/booleans before their users. Track surviving 1-bit
-          * boolean binops for a second partial-simplification pass so non-const
-          * rewrites never disturb precomputed guard sets during Pass 1.
+          * boolean binops and const-arm 1-bit selects for a second
+          * partial-simplification pass so non-const rewrites never disturb
+          * precomputed guard sets during Pass 1.
           */
          bool has_bool_binop = false;
+         bool guard_ids_stale = false;
+         struct agx_failed_lookup {
+            uint32_t def_idx;
+            uint32_t gid;
+         } failed_lookups[16];
+         memset(failed_lookups, 0xff, sizeof(failed_lookups));
+
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
 
             nir_alu_instr *alu = nir_instr_as_alu(instr);
+            uint32_t cur_gid = 0;
             const struct agx_bcsel_guard_set *g;
             if (cf_guards.conflicting) {
                g = &cf_guards;
             } else {
-               uint32_t gid = guard_id[alu->def.index - first];
-               g = gid ? &pool[gid - 1] : &cf_guards;
+               cur_gid = guard_id[alu->def.index - first];
+               g = cur_gid ? &pool[cur_gid - 1] : &cf_guards;
             }
 
             if (agx_bcsel_arms_equal(alu)) {
@@ -1373,6 +2861,7 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
 
             if (agx_has_scalar_guard(alu)) {
                bool val;
+               nir_alu_src resolved;
                if (agx_bcsel_guard_lookup(g, &ssa_cache, alu->src[0].src.ssa,
                                           &val)) {
                   /* The proof covers every use. Compose the arm's swizzle
@@ -1386,6 +2875,16 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   if (ssa_cache.defs && alu->def.index < ssa_cache.count)
                      ssa_cache.defs[alu->def.index] = NULL;
                   nir_instr_remove(instr);
+                  impl_progress = true;
+                  continue;
+               }
+               if (agx_bcsel_resolve_nested(g, &ssa_cache, alu, &resolved)) {
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  nir_def_rewrite_uses_with_alu_src(&b, &alu->def, resolved);
+                  if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                     ssa_cache.defs[alu->def.index] = NULL;
+                  nir_instr_remove(instr);
+                  guard_ids_stale = true;
                   impl_progress = true;
                   continue;
                }
@@ -1407,19 +2906,10 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             if (g->conflicting)
                continue;
 
-            if (agx_is_scalar_bool_binop(alu))
-               has_bool_binop = true;
-
             unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
             bool alu_is_guard = agx_has_scalar_guard(alu);
             for (unsigned s = 0; s < num_inputs; ++s) {
                nir_alu_src *src = &alu->src[s];
-               if (!nir_def_is_alu(src->src.ssa))
-                  continue;
-               nir_alu_instr *sel = nir_def_as_alu(src->src.ssa);
-               if (!agx_has_scalar_guard(sel))
-                  continue;
-
                struct agx_bcsel_guard_set eg;
                const struct agx_bcsel_guard_set *use_g = g;
                if (alu_is_guard && (s == 1 || s == 2)) {
@@ -1428,24 +2918,88 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   use_g = &eg;
                }
 
-               bool val;
-               if (!agx_bcsel_guard_lookup(use_g, &ssa_cache,
-                                           sel->src[0].src.ssa, &val))
-                  continue;
+               if (nir_def_is_alu(src->src.ssa) &&
+                   agx_has_scalar_guard(nir_def_as_alu(src->src.ssa))) {
+                  nir_alu_instr *sel = nir_def_as_alu(src->src.ssa);
+                  bool val;
+                  if (agx_bcsel_guard_lookup(use_g, &ssa_cache,
+                                             sel->src[0].src.ssa, &val)) {
+                     /* Other uses keep this select live. Bypass only arms
+                      * that cannot extend a live range.
+                      */
+                     nir_alu_src *arm = &sel->src[val ? 1 : 2];
+                     if (agx_def_is_zero_pressure(arm->src.ssa)) {
+                        unsigned comps =
+                           nir_ssa_alu_instr_src_components(alu, s);
+                        nir_src_rewrite(&src->src, arm->src.ssa);
+                        for (unsigned c = 0; c < comps; ++c)
+                           src->swizzle[c] = arm->swizzle[src->swizzle[c]];
+                        impl_progress = true;
+                        continue;
+                     }
+                  }
+               }
 
-               /* Other uses keep this select live. Bypass only arms
-                * that cannot extend a live range.
+               /* Substitute proven 1-bit scalar ALU inputs (e.g., outer
+                * comparisons feeding b2i32/inot/bcsel inside an if) with
+                * zero-pressure boolean constants. Memoize failed queries on
+                * (def_idx, cur_gid) so repeated uses of an unproven boolean
+                * def under the same guard set skip redundant tree lookups.
                 */
-               nir_alu_src *arm = &sel->src[val ? 1 : 2];
-               if (!agx_def_is_zero_pressure(arm->src.ssa))
-                  continue;
-
-               unsigned comps = nir_ssa_alu_instr_src_components(alu, s);
-               nir_src_rewrite(&src->src, arm->src.ssa);
-               for (unsigned c = 0; c < comps; ++c)
-                  src->swizzle[c] = arm->swizzle[src->swizzle[c]];
-               impl_progress = true;
+               if (!(alu_is_guard && s == 0) && use_g->count > 0 &&
+                   !use_g->conflicting && src->src.ssa->bit_size == 1 &&
+                   src->src.ssa->num_components == 1 &&
+                   !nir_src_is_const(src->src)) {
+                  const uint32_t sidx = src->src.ssa->index;
+                  bool memo_hit = false;
+                  unsigned fslot = 0;
+                  if (use_g == g) {
+                     fslot = ((sidx * 2654435761u) ^ cur_gid) & 15u;
+                     if (failed_lookups[fslot].def_idx == sidx &&
+                         failed_lookups[fslot].gid == cur_gid) {
+                        memo_hit = true;
+                     } else if (!cf_guards.conflicting &&
+                                nir_def_is_alu(src->src.ssa) &&
+                                !agx_has_scalar_guard(
+                                   nir_def_as_alu(src->src.ssa)) &&
+                                sidx >= first && sidx <= last &&
+                                guard_id[sidx - first] == cur_gid) {
+                        memo_hit = true;
+                     }
+                  }
+                  bool val;
+                  if (!memo_hit) {
+                     if (agx_bcsel_guard_lookup(use_g, &ssa_cache, src->src.ssa,
+                                                &val)) {
+                        nir_builder b = nir_builder_at(nir_before_instr(instr));
+                        nir_src_rewrite(&src->src, nir_imm_bool(&b, val));
+                        src->swizzle[0] = 0;
+                        impl_progress = true;
+                     } else if (use_g == g) {
+                        failed_lookups[fslot].def_idx = sidx;
+                        failed_lookups[fslot].gid = cur_gid;
+                     }
+                  }
+               }
             }
+
+            if (agx_bcsel_arms_equal(alu)) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
+               if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                  ssa_cache.defs[alu->def.index] = NULL;
+               nir_instr_remove(instr);
+               impl_progress = true;
+               continue;
+            }
+
+            if (agx_fold_const_arms_bool_bcsel(alu, &ssa_cache)) {
+               impl_progress = true;
+               continue;
+            }
+
+            if (agx_is_pass2_bool_op(alu))
+               has_bool_binop = true;
          }
 
          if (has_bool_binop && !cf_guards.conflicting) {
@@ -1453,15 +3007,119 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                if (instr->type != nir_instr_type_alu)
                   continue;
                nir_alu_instr *alu = nir_instr_as_alu(instr);
-               if (!agx_is_scalar_bool_binop(alu) ||
-                   nir_def_is_unused(&alu->def) ||
+               if (nir_def_is_unused(&alu->def) ||
                    alu->def.index < first || alu->def.index > last)
+                  continue;
+
+               if (agx_bcsel_arms_equal(alu)) {
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  nir_def_rewrite_uses_with_alu_src(&b, &alu->def, alu->src[1]);
+                  if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                     ssa_cache.defs[alu->def.index] = NULL;
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+                  continue;
+               }
+
+               if (agx_fold_const_arms_bool_bcsel(alu, &ssa_cache)) {
+                  impl_progress = true;
+                  continue;
+               }
+
+               if (!agx_is_pass2_bool_op(alu))
                   continue;
 
                uint32_t gid = guard_id[alu->def.index - first];
                const struct agx_bcsel_guard_set *g =
-                  gid ? &pool[gid - 1] : &cf_guards;
+                  (guard_ids_stale || !gid) ? &cf_guards : &pool[gid - 1];
                if (g->conflicting)
+                  continue;
+
+               bool is_or = false;
+               nir_alu_src srcs[2];
+               bool negs[2];
+               if (agx_decompose_bool_or_and(alu, &is_or, &srcs[0], &negs[0],
+                                             &srcs[1], &negs[1])) {
+                  const bool absorb = is_or;
+                  const bool neutral = !is_or;
+                  bool rewrote = false;
+
+                  /* 1. Simplify when either literal is already known under g. */
+                  for (unsigned s = 0; s < 2; ++s) {
+                     bool sv;
+                     if (!agx_bcsel_guard_lookup(g, &ssa_cache,
+                                                 srcs[s].src.ssa, &sv))
+                        continue;
+
+                     unsigned other = 1u - s;
+                     nir_builder b = nir_builder_at(nir_before_instr(instr));
+                     if ((sv ^ negs[s]) == absorb) {
+                        nir_def_rewrite_uses(&alu->def,
+                                             nir_imm_bool(&b, absorb));
+                     } else if (negs[other]) {
+                        nir_def *inv = nir_inot(&b, srcs[other].src.ssa);
+                        nir_def_rewrite_uses(&alu->def, inv);
+                     } else {
+                        nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
+                                                          srcs[other]);
+                     }
+                     if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                        ssa_cache.defs[alu->def.index] = NULL;
+                     nir_instr_remove(instr);
+                     impl_progress = true;
+                     rewrote = true;
+                     break;
+                  }
+                  if (rewrote)
+                     continue;
+
+                  /* 2. Bidirectional implication on late 1-bit const-arm bcsel
+                   * (AGX lowers boolean AND/OR to const-arm 1-bit bcsel): if
+                   * assuming L_i == neutral proves L_other, then L0 OP L1
+                   * reduces to L_i (when L_other == neutral) or to absorb
+                   * (when L_other == absorb). Prefer non-negated literals
+                   * first to avoid emitting inot.
+                   */
+                  if (alu->op != nir_op_bcsel)
+                     continue;
+                  const unsigned first_s = (negs[0] && !negs[1]) ? 1u : 0u;
+                  for (unsigned step = 0; step < 2; ++step) {
+                     unsigned s = first_s ^ step;
+                     unsigned other = 1u - s;
+                     struct agx_bcsel_guard_set eg;
+                     agx_bcsel_guard_copy(&eg, g);
+                     agx_bcsel_guard_add(&eg, srcs[s].src.ssa,
+                                         neutral ^ negs[s], 0);
+                     if (eg.conflicting)
+                        continue;
+
+                     bool ov;
+                     if (!agx_bcsel_guard_lookup_direct(&eg, &ssa_cache,
+                                                        srcs[other].src.ssa,
+                                                        &ov))
+                        continue;
+
+                     nir_builder b = nir_builder_at(nir_before_instr(instr));
+                     if ((ov ^ negs[other]) == absorb) {
+                        nir_def_rewrite_uses(&alu->def,
+                                             nir_imm_bool(&b, absorb));
+                     } else if (negs[s]) {
+                        nir_def *inv = nir_inot(&b, srcs[s].src.ssa);
+                        nir_def_rewrite_uses(&alu->def, inv);
+                     } else {
+                        nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
+                                                          srcs[s]);
+                     }
+                     if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                        ssa_cache.defs[alu->def.index] = NULL;
+                     nir_instr_remove(instr);
+                     impl_progress = true;
+                     break;
+                  }
+                  continue;
+               }
+
+               if (!agx_is_scalar_bool_binop(alu))
                   continue;
 
                for (unsigned s = 0; s < 2; ++s) {
@@ -1472,39 +3130,11 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
 
                   unsigned other = 1u - s;
                   nir_builder b = nir_builder_at(nir_before_instr(instr));
-                  bool fold_const = false;
-                  bool const_val = false;
-                  bool invert_other = false;
-                  switch (alu->op) {
-                  case nir_op_iand:
-                     if (!sv) {
-                        fold_const = true;
-                        const_val = false;
-                     }
-                     break;
-                  case nir_op_ior:
-                     if (sv) {
-                        fold_const = true;
-                        const_val = true;
-                     }
-                     break;
-                  case nir_op_ixor:
-                  case nir_op_ine:
-                     invert_other = sv;
-                     break;
-                  case nir_op_ieq:
-                     invert_other = !sv;
-                     break;
-                  default:
-                     break;
-                  }
-
-                  if (fold_const) {
-                     nir_def_rewrite_uses(&alu->def,
-                                          nir_imm_bool(&b, const_val));
-                  } else if (invert_other) {
-                     nir_def_rewrite_uses(
-                        &alu->def, nir_inot(&b, alu->src[other].src.ssa));
+                  bool invert_other =
+                     (alu->op == nir_op_ieq) ? !sv : sv;
+                  if (invert_other) {
+                     nir_def *inv = nir_inot(&b, alu->src[other].src.ssa);
+                     nir_def_rewrite_uses(&alu->def, inv);
                   } else {
                      nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
                                                        alu->src[other]);
@@ -1519,6 +3149,9 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
          }
       }
 
+      agx_cf_if_map_fini(&cf_map);
+      free(cross_lane.tainted);
+      free(cross_lane.worklist);
       if (ssa_cache.defs && ssa_cache.defs != ssa_cache.stack_defs)
          free(ssa_cache.defs);
       if (pool != stack_pool)

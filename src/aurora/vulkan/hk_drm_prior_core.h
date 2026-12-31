@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "../lib/agx_drm_g18_staged.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/macros.h"
 
@@ -125,10 +126,18 @@ hk_drm_rebase_prior(struct drm_asahi_cmd_header *h, void *payload,
        (r->legacy.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES)) {
       /* Both tiling prefixes are rebased like the header's. The prefix block
        * ends the payload: M5's form puts it after the priors, G17P's staged
-       * render (drm_asahi_cmd_render_staged) after the ray-query stages. */
-      if (h->size != sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) &&
-          h->size != sizeof(struct drm_asahi_cmd_render_staged))
+       * render (drm_asahi_cmd_render_staged) after the ray-query stages, and
+       * G18's staged scratch render (agx_drm_cmd_render_g18_staged) after the
+       * G18 render resources suffix. */
+      const bool g18_staged =
+         (r->legacy.flags & DRM_ASAHI_RENDER_G18_RESOURCES) != 0;
+      if (g18_staged) {
+         if (h->size != sizeof(struct agx_drm_cmd_render_g18_staged))
+            return false;
+      } else if (h->size != sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) &&
+                 h->size != sizeof(struct drm_asahi_cmd_render_staged)) {
          return false;
+      }
       stage_prefixes_dst =
          (uint8_t *)payload + h->size - sizeof(stage_prefixes);
       memcpy(&stage_prefixes, stage_prefixes_dst, sizeof(stage_prefixes));
@@ -331,19 +340,27 @@ hk_drm_g17p_tiling_cdm_covered(uint64_t whole, uint64_t vertex, uint64_t ta_cdm,
 
 /* Whether a render goes as a staged render for its tiling render prefix alone
  * (vertex, narrower than whole), with the compute prefix the same for both
- * halves. Both DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS and
+ * halves. Both DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS (without
+ * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) and
  * hk_sync_queue::ta_waits_previous mean that tiling naming any render still
- * waits for the previous render on the queue. There a staged render that names
- * a render tiles no earlier than one sent unstaged with its whole prefix, loses
- * direct publication, and only raises the cover through `vertex`. Sent unstaged
- * with its whole prefix, it raises the cover through `whole` so following
- * renders can take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
+ * waits for the previous render on the queue. Classic 27.2 kernels that
+ * advertise DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS alongside
+ * !ta_waits_previous (DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) carry fragment
+ * render priors on the FS ring and can honor a narrower tiling render prefix
+ * directly, even though RETIRED_RENDER_STAMPS stays set for host-published
+ * stage timestamps. Where tiling naming any render still waits for the
+ * previous render, a staged render that names a render tiles no earlier than
+ * one sent unstaged with its whole prefix, loses direct publication, and only
+ * raises the cover through `vertex`; sent unstaged with its whole prefix, it
+ * raises the cover through `whole` so following renders can take
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
 static inline bool
 hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_waits_previous,
                                 bool ta_split, uint64_t whole, uint64_t vertex)
 {
    return (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) &&
+          (!(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) ||
+           (features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS)) &&
           !ta_waits_previous && ta_split && vertex < whole;
 }
 

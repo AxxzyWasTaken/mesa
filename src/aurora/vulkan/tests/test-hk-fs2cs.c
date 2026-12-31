@@ -418,6 +418,29 @@ check_fs_eligibility(void)
       CHECK(!hk_fs2cs_fs_eligible(s, NULL));
       ralloc_free(s);
    }
+
+   /* Reading gl_FragCoord.xy is eligible, while reading gl_FragCoord.z must be
+    * rejected because software z interpolation can differ by 1 ULP from the
+    * hardware rasterizer. */
+   for (unsigned comp = 0; comp < 3; ++comp) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragcoord_comp_fs");
+      b.shader->info.internal = false;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *v = nir_channel(&b, fc, comp);
+      nir_io_semantics out_sem = {
+         .location = FRAG_RESULT_DATA0,
+         .num_slots = 1,
+      };
+      nir_store_output(&b, nir_vec4(&b, v, v, v, v), nir_imm_int(&b, 0),
+                       .io_semantics = out_sem, .write_mask = 0xf);
+      nir_shader_gather_info(b.shader, b.impl);
+      if (comp == 2)
+         CHECK(!hk_fs2cs_fs_eligible(b.shader, NULL));
+      else
+         CHECK(hk_fs2cs_fs_eligible(b.shader, NULL));
+      ralloc_free(b.shader);
+   }
 }
 
 static void
@@ -528,8 +551,9 @@ check_build_2tri_strip_fan_and_list(void)
       ralloc_free(cs);
    }
 
-   /* Indexed 2-tri list (6 verts) targeting UINT RT: full_cover is statically
-    * false so dead_cf drops the fast branch and keeps the general path. */
+   /* Indexed 2-tri list (6 verts) targeting UINT RT: 6-vertex TRI_LIST quads
+    * now emit both the runtime-verified full_cover fast path and the general
+    * slow path. */
    {
       struct hk_fs2cs_key key = {
          .vs_id = 30,
@@ -547,10 +571,43 @@ check_build_2tri_strip_fan_and_list(void)
       CHECK(!uses_txd);
       struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
       CHECK(c.shuffle_xor == 0);
-      CHECK(c.bindless_image_store == 1);
-      CHECK(c.pbe_desc_set_matches == 1);
+      CHECK(c.bindless_image_store == 2);
+      CHECK(c.pbe_desc_set_matches == 2);
       CHECK(c.last_store_type == nir_type_uint32);
       CHECK(c.store_output == 0);
+      ralloc_free(cs);
+   }
+
+   /* 2-tri list (6 verts) with affine textured FS gets affine txl + no
+    * shuffle_xor in its full_cover fast branch, matching strip/fan quads. */
+   {
+      struct hk_fs2cs_key key = {
+         .vs_id = 32,
+         .fs_id = 33,
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 2,
+         .rts = { make_rt_key(HK_FS2CS_RT_FLOAT, 0) },
+      };
+      bool uses_txd = true;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(!uses_txd);
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.tex_tex == 0);
+      CHECK(c.tex_txl >= 1);
+      CHECK(c.bindless_image_store == 2);
+      CHECK(c.pbe_desc_set_matches == 2);
+
+      nir_if *fc_if = find_first_top_if(cs);
+      CHECK(fc_if != NULL);
+      struct fs2cs_nir_counts fast = {0};
+      analyze_cf_list(&fc_if->then_list, key.pbe_set, &fast);
+      CHECK(fast.tex_txl == 1);
+      CHECK(fast.shuffle_xor == 0);
+      CHECK(fast.load_gid == 1);
+      CHECK(fast.load_lid_idx == 0);
       ralloc_free(cs);
    }
 
@@ -2453,37 +2510,59 @@ check_agx3b_block_store_and_chip_support(void)
       CHECK(hk_fs2cs_pbe_set(&vs_s, &fs_s) == 2);
    }
 
-   /* Block-store register/spill budget gate. */
+   /* Block-store register/spill budget gate (capability-based compute CProg). */
+   struct agx_device dev_g15_legacy = {.chip = AGX_CHIP_G15G};
+   struct agx_device dev_g15_spill = {
+      .chip = AGX_CHIP_G15G,
+      .params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH,
+   };
+   struct agx_device dev_g16 = {.chip = AGX_CHIP_G16G};
+   struct agx_device dev_g17p = {.chip = AGX_CHIP_G17P};
+   struct agx_device dev_g13 = {.chip = AGX_CHIP_G13G};
+   struct agx_device dev_g17c = {.chip = AGX_CHIP_G17C};
+
    CHECK(hk_fs2cs_block_store_fs_ok(0));
    CHECK(hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS));
    CHECK(!hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS + 1));
-   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G15G) ==
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g15_legacy) ==
          HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
-   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G16G) ==
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g15_spill) ==
          HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS);
-   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G17P) ==
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g16) ==
          HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS);
-   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G13G) ==
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g17p) ==
+         HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g13) ==
          HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
-   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G17C) ==
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(&dev_g17c) ==
          HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
-   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G15G, 48, false));
-   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G15G, 49, false));
-   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 49, false));
-   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 104, false));
-   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 105, false));
-   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 48, true));
-   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 49, true));
-   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 104, false));
-   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 105, false));
-   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 49, true));
-   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, false, 48));
-   CHECK(hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, false, 49));
-   CHECK(hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G17P, 1, false, 104));
-   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, true, 64));
-   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 2, false, 64));
-   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G15G, 1, false, 64));
-   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G17C, 1, false, 64));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_legacy, 48, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_legacy, 49, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_spill, 49, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_spill, 104, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_spill, 105, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_spill, 48, true));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g15_spill, 49, true));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g16, 49, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g16, 104, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g16, 105, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g16, 48, true));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g16, 49, true));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_dev(&dev_g17p, 104, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g17p, 105, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_dev(&dev_g17p, 49, true));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g15_legacy, 1, false, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g15_spill, 1, false, 48));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(&dev_g15_spill, 1, false, 49));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(&dev_g15_spill, 1, false, 104));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g15_spill, 1, true, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g15_spill, 2, false, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g16, 1, false, 48));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(&dev_g16, 1, false, 49));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(&dev_g17p, 1, false, 104));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g16, 1, true, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g16, 2, false, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(&dev_g17c, 1, false, 64));
    CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G16G, false, false) ==
          HK_FS2CS_MAX_PIXELS);
    CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G16G, false, true) ==
@@ -3358,9 +3437,13 @@ check_fs2cs_audit_regressions(void)
 {
    struct agx_robustness vbo_rs = {0};
 
-   /* 1. 6-vertex TRIANGLE_LIST forces full_cover=false, so else_list is the
-    *    only live branch. With dynamic VS positions and implicit-LOD textures,
-    *    uses_txd must inspect else_list and report true (never dead then_list). */
+   /* 1. 6-vertex TRIANGLE_LIST with dynamic VS positions:
+    *    (a) Without PrimitiveID, full_cover is dynamic and then_list uses
+    *        affine txl (uses_txd == false), while else_list still lowers
+    *        general derivatives to txd + shuffle_xor.
+    *    (b) When the FS reads PrimitiveID, full_cover is statically false so
+    *        else_list is the only live branch and uses_txd must inspect
+    *        else_list and report true (never dead then_list). */
    {
       nir_builder vb = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "vs_dyn_6vert_list");
@@ -3390,16 +3473,63 @@ check_fs2cs_audit_regressions(void)
          .pbe_set = 2,
          .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
       };
-      bool uses_txd = false;
+      bool uses_txd = true;
       nir_shader *cs = hk_nir_build_fs2cs(vb.shader, fs, &key, vbo_rs, &uses_txd);
       CHECK(cs != NULL);
-      CHECK(uses_txd);
-      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
-      CHECK(c.tex_txd >= 1);
-      CHECK(c.shuffle_xor >= 2);
-
+      CHECK(!uses_txd);
+      nir_if *fc_if = find_first_top_if(cs);
+      CHECK(fc_if != NULL);
+      struct fs2cs_nir_counts fast = {0}, slow = {0};
+      analyze_cf_list(&fc_if->then_list, key.pbe_set, &fast);
+      analyze_cf_list(&fc_if->else_list, key.pbe_set, &slow);
+      CHECK(fast.tex_txl == 1 && fast.tex_txd == 0 && fast.shuffle_xor == 0);
+      CHECK(slow.tex_txd >= 1 && slow.shuffle_xor >= 2);
       ralloc_free(cs);
       ralloc_free(fs);
+
+      /* (b) FS reading PrimitiveID forces full_cover=false statically. */
+      nir_builder fb_pid = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_prim_id_tex");
+      nir_def *bary = nir_load_barycentric_pixel(&fb_pid, 32,
+                                                 .interp_mode = INTERP_MODE_SMOOTH);
+      nir_def *in_uv = nir_load_interpolated_input(
+         &fb_pid, 2, 32, bary, nir_imm_int(&fb_pid, 0),
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+         .dest_type = nir_type_float32);
+      nir_tex_instr *tex = nir_tex_instr_create(fb_pid.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, in_uv);
+      tex->src[1] = nir_tex_src_for_ssa(
+         nir_tex_src_texture_handle,
+         nir_bindless_image_agx(&fb_pid, nir_imm_int(&fb_pid, 0), .desc_set = 0));
+      tex->src[2] = nir_tex_src_for_ssa(
+         nir_tex_src_sampler_handle,
+         nir_bindless_image_agx(&fb_pid, nir_imm_int(&fb_pid, 0), .desc_set = 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&fb_pid, &tex->instr);
+      nir_def *pid_f = nir_u2f32(&fb_pid, nir_load_primitive_id(&fb_pid));
+      nir_def *out_c = nir_fadd(&fb_pid, &tex->def,
+                                nir_vec4(&fb_pid, pid_f, pid_f, pid_f, pid_f));
+      nir_store_output(&fb_pid, out_c, nir_imm_int(&fb_pid, 0),
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                       .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(fb_pid.shader, fb_pid.impl);
+
+      uses_txd = false;
+      key.fs_id = 912;
+      nir_shader *cs_pid =
+         hk_nir_build_fs2cs(vb.shader, fb_pid.shader, &key, vbo_rs, &uses_txd);
+      CHECK(cs_pid != NULL);
+      CHECK(uses_txd);
+      struct fs2cs_nir_counts c_pid = analyze_cs(cs_pid, key.pbe_set);
+      CHECK(c_pid.tex_txd >= 1);
+      CHECK(c_pid.shuffle_xor >= 2);
+
+      ralloc_free(cs_pid);
+      ralloc_free(fb_pid.shader);
       ralloc_free(vb.shader);
    }
 
@@ -4246,7 +4376,11 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    CHECK(fast_loops == 1 && slow_loops == 1);
    ralloc_free(cs1_nc);
 
-   /* 2-triangle strip block-store draw: info.internal + app_math_agx, both loops unrollable. */
+   /* 2-triangle strip block-store draw: info.internal + app_math_agx.
+    * With implicit FS derivatives (TEST_FS_AFFINE_TEX), fast_loop stays
+    * unrollable while slow_loop is marked dont_unroll on compute-CProg chips
+    * to avoid 8x cold FS duplication; without compute CProg (legacy G15) or
+    * without implicit derivatives, both loops stay unrollable. */
    struct hk_fs2cs_key key2 = key1;
    key2.num_verts = 4;
    key2.topology = HK_FS2CS_TOPO_TRI_STRIP;
@@ -4270,13 +4404,76 @@ check_app_shader_internal_and_slow_loop_unroll(void)
       }
       foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
          if (en->type == nir_cf_node_loop) {
-            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
             slow_loops++;
          }
       }
    }
    CHECK(fast_loops == 1 && slow_loops == 1);
    ralloc_free(cs2);
+
+   struct hk_fs2cs_key key2_nc = key2;
+   key2_nc.no_compute_cprog = 1;
+   nir_shader *cs2_nc = hk_nir_build_fs2cs(vs, fs, &key2_nc, vbo_rs, NULL);
+   CHECK(cs2_nc != NULL);
+   nir_function_impl *impl2_nc = nir_shader_get_entrypoint(cs2_nc);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2_nc->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2_nc);
+
+   /* Non-deriv 2-triangle strip block-store draw keeps both loops unrollable
+    * even on compute-CProg chips. */
+   nir_builder nd_fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "noderiv_fs");
+   nir_store_output(&nd_fb, nir_imm_vec4(&nd_fb, 0.2f, 0.4f, 0.6f, 1.0f),
+                    nir_imm_int(&nd_fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(nd_fb.shader, nd_fb.impl);
+   nir_shader *cs2_nd = hk_nir_build_fs2cs(vs, nd_fb.shader, &key2, vbo_rs, NULL);
+   CHECK(cs2_nd != NULL);
+   nir_function_impl *impl2_nd = nir_shader_get_entrypoint(cs2_nd);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2_nd->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2_nd);
+   ralloc_free(nd_fb.shader);
 
    /* Rolled heavy (>48-GPR) block-store draws on compute-CProg chips:
     * both fast_loop and slow_loop stay marked dont_unroll for both 1-tri and
@@ -4723,9 +4920,13 @@ check_multidraw_and_multitri_deferral(void)
       {512, 513, 3, 2, false, false, false},
       {512, 256, 4, 2, true, false, true},
       {512, 257, 4, 2, true, false, false},
-      /* Blending puts a quad into the loop, but not three vertices. */
+      /* Blending on 1- or 2-triangle draws stays on the specialized 2-tri path
+       * (with painter's-order slow loop), not multi_tri. 3+ blended triangles
+       * still hit the multi_tri pixel*tri cap. */
       {512, 512, 4, 1, true, true, true},
-      {512, 513, 4, 1, true, true, false},
+      {512, 513, 4, 1, true, true, true},
+      {512, 513, 6, 1, false, true, true},
+      {512, 342, 9, 1, false, true, false},
       {1024, 640, 3, 1, false, true, true},
       /* One triangle in the loop, and two without it. */
       {1024, 640, 4, 1, false, false, true},
@@ -4758,6 +4959,45 @@ check_multidraw_and_multitri_deferral(void)
          CHECK(hk_fs2cs_try_defer_draw(cmd, false, loops[i].count,
                                        loops[i].instances, 0, 0,
                                        0) == deferred);
+         CHECK(cmd->state.fs2cs.pending == deferred);
+         CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
+      }
+   }
+
+   /* A blended quad on a tiny target stays a render on M5, and only there. One
+    * triangle, an opaque quad and a larger target are dispatches as before. A
+    * partial write mask reads the target like blending does. */
+   static const struct {
+      uint32_t w, h, count;
+      bool blend, partial_mask, m5_render;
+   } tiny[] = {
+      {64, 64, 6, true, false, true},
+      {128, 128, 6, true, false, true},
+      {128, 128, 6, false, true, true},
+      {128, 128, 9, true, false, true},
+      {128, 129, 6, true, false, false},
+      {256, 256, 6, true, false, false},
+      {64, 64, 3, true, false, false},
+      {128, 128, 6, false, false, false},
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      dev->dev.chip = chips[c];
+      for (unsigned i = 0; i < ARRAY_SIZE(tiny); ++i) {
+         const uint32_t w = tiny[i].w, h = tiny[i].h;
+         img->vk.extent = (VkExtent3D){w, h, 1};
+         render->area = (VkRect2D){{0, 0}, {w, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, w, h, 0.0f, 1.0f};
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         dyn->cb.attachments[0].blend_enable = tiny[i].blend;
+         dyn->cb.attachments[0].write_mask = tiny[i].partial_mask ? 0x7 : 0xf;
+         cmd->state.fs2cs.pending = false;
+         cmd->state.fs2cs.draw_count = 0;
+         const bool deferred =
+            !tiny[i].m5_render || !agx_chip_g17_m5(chips[c]);
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, tiny[i].count, 1, 0, 0,
+                                       0) == deferred);
+         /* A refused draw leaves nothing behind. */
          CHECK(cmd->state.fs2cs.pending == deferred);
          CHECK(cmd->state.fs2cs.draw_count == (deferred ? 1 : 0));
       }
@@ -6913,6 +7153,857 @@ check_agx3b_uncompressed_tail_mip(void)
    ralloc_free(vb.shader);
 }
 
+static void
+check_2tri_rmw_subrect_clear_and_descbuf(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs_tex = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1. 6-vertex TRI_LIST blended RMW on scalar PBE:
+    *    - fast (full_cover) branch keeps 1 affine txl, 0 shuffle_xor, 1 dst
+    *      load, 1 wg barrier, 1 store.
+    *    - slow (!full_cover) branch uses a rolled 2-tri painter's-order loop
+    *      with 1 dst load + 1 wg barrier before the loop and 1 store after. */
+   {
+      struct hk_fs2cs_key key = {
+         .vs_id = 1200,
+         .fs_id = 1201,
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .needs_dst_read = 1,
+         .pbe_set = 2,
+         .rts = {{
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+            .blend_enable = 1,
+            .color_op = VK_BLEND_OP_ADD,
+            .alpha_op = VK_BLEND_OP_ADD,
+            .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .src_alpha = VK_BLEND_FACTOR_ONE,
+            .dst_alpha = VK_BLEND_FACTOR_ZERO,
+         }},
+      };
+      bool uses_txd = true;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(!uses_txd);
+
+      nir_if *fc_if = find_first_top_if(cs);
+      CHECK(fc_if != NULL);
+      struct fs2cs_nir_counts fast = {0}, slow = {0};
+      analyze_cf_list(&fc_if->then_list, key.pbe_set, &fast);
+      analyze_cf_list(&fc_if->else_list, key.pbe_set, &slow);
+      CHECK(fast.tex_txl == 1 && fast.shuffle_xor == 0);
+      CHECK(fast.bindless_image_load == 1 && fast.wg_barriers == 1 &&
+            fast.bindless_image_store == 1);
+      CHECK(slow.bindless_image_load == 1 && slow.wg_barriers == 1 &&
+            slow.bindless_image_store == 1);
+
+      unsigned slow_tri_loops = 0;
+      foreach_list_typed(nir_cf_node, en, node, &fc_if->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_tri_loops++;
+         }
+      }
+      CHECK(slow_tri_loops == 1);
+      ralloc_free(cs);
+   }
+
+   /* 2. 6-vertex TRI_LIST blended RMW on AGX3B compressed block-store:
+    *    - With compute CProg (no_compute_cprog == 0): full_cover fast/slow
+    *      split is emitted, and slow_loop is rolled (dont_unroll) and contains
+    *      the rolled inner 2-tri painter's-order loop (dont_unroll).
+    *    - Without compute CProg (legacy G15, no_compute_cprog == 1):
+    *      6-vertex TRI_LIST full_cover is gated off so slow_loop sits directly
+    *      in the entrypoint body, stays unrollable (none), and contains the
+    *      rolled inner tri_loop (dont_unroll). */
+   for (unsigned nocprog = 0; nocprog < 2; ++nocprog) {
+      struct hk_fs2cs_key key = {
+         .vs_id = 1202 + nocprog,
+         .fs_id = 1204,
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .needs_dst_read = 1,
+         .pbe_set = 2,
+         .block_fmt = HK_FS2CS_BLOCK_SRGBA8_4,
+         .no_compute_cprog = nocprog,
+         .rts = {{
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+            .blend_enable = 1,
+            .color_op = VK_BLEND_OP_ADD,
+            .alpha_op = VK_BLEND_OP_ADD,
+            .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .src_alpha = VK_BLEND_FACTOR_ONE,
+            .dst_alpha = VK_BLEND_FACTOR_ZERO,
+         }},
+      };
+      bool uses_txd = false;
+      nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
+      CHECK(cs != NULL);
+      CHECK(cs->info.cs.image_block_size_per_thread_agx == 4);
+      CHECK(uses_txd == (nocprog != 0));
+      struct fs2cs_nir_counts c = analyze_cs(cs, key.pbe_set);
+      CHECK(c.bindless_image_store_block == 1);
+
+      struct exec_list *slow_list = NULL;
+      if (nocprog) {
+         slow_list = &nir_shader_get_entrypoint(cs)->body;
+      } else {
+         nir_if *fc_if = find_first_top_if(cs);
+         CHECK(fc_if != NULL);
+         slow_list = &fc_if->else_list;
+      }
+      unsigned slow_loops = 0, inner_tri_loops = 0;
+      foreach_list_typed(nir_cf_node, en, node, slow_list) {
+         if (en->type != nir_cf_node_loop)
+            continue;
+         nir_loop *sl = nir_cf_node_as_loop(en);
+         CHECK(sl->control == (nocprog ? nir_loop_control_none
+                                       : nir_loop_control_dont_unroll));
+         slow_loops++;
+         foreach_list_typed(nir_cf_node, sn, node, &sl->body) {
+            if (sn->type == nir_cf_node_loop) {
+               CHECK(nir_cf_node_as_loop(sn)->control ==
+                     nir_loop_control_dont_unroll);
+               inner_tri_loops++;
+            }
+         }
+      }
+      CHECK(slow_loops == 1 && inner_tri_loops == 1);
+      ralloc_free(cs);
+   }
+
+   /* 3. Descriptor-buffer multi-draw deferral + subrect CmdClearAttachments
+    *    deferral & fusion with Draw 0. */
+   {
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+      struct hk_api_shader *vs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+      struct hk_api_shader *fs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+      struct hk_image *img = calloc(1, sizeof(*img));
+      struct hk_image_view *iview = calloc(1, sizeof(*iview));
+      CHECK(pdev && dev && cmd && vdm_cs && vs_api && fs_api && img && iview);
+
+      dev->dev.chip = AGX_CHIP_G17P;
+      dev->vk.physical = &pdev->vk;
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cmd->sync.in_pass = true;
+      cmd->sync.pass_vdm = vdm_cs;
+      cmd->current_cs.gfx = vdm_cs;
+      vdm_cs->g17p_pass_begins = true;
+
+      img->vk.image_type = VK_IMAGE_TYPE_2D;
+      img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img->vk.extent = (VkExtent3D){128, 128, 1};
+      img->vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      img->plane_count = 1;
+      img->planes[0].layout = (struct ail_layout){
+         .width_px = 128,
+         .height_px = 128,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .policy = AIL_LAYOUT_POLICY_LEGACY,
+         .format = PIPE_FORMAT_R8G8B8A8_SRGB,
+         .renderable = true,
+      };
+      iview->vk.image = &img->vk;
+      iview->vk.format = VK_FORMAT_R8G8B8A8_SRGB;
+      iview->plane_count = 1;
+      iview->planes[0].eot_pbe_valid = true;
+
+      vs_api->vk.stage = MESA_SHADER_VERTEX;
+      fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+      vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = vs;
+      fs_api->variants[0].fs2cs_nir = fs_tex;
+      fs_api->variants[0].b.info.nr_gprs = 24;
+      fs_api->variants[0].info.fs.epilog_key.loc_written = 0x1;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      render->layer_count = 1;
+      render->tilebuffer.nr_samples = 1;
+      render->color_att_count = 1;
+      render->area = (VkRect2D){{0, 0}, {128, 128}};
+      render->color_att[0].iview = iview;
+      render->color_att[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      render->color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+      dyn->rs.conservative_mode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      dyn->vp.viewport_count = 1;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f};
+      dyn->vp.scissor_count = 1;
+      dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {32, 64}};
+      dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+      dyn->ms.sample_mask = 1;
+      dyn->cb.color_write_enables = 0x1;
+      dyn->cal.color_map[0] = 0;
+      dyn->cb.attachments[0].write_mask = 0xf;
+      dyn->cb.attachments[0].blend_enable = true;
+      dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+      dyn->cb.attachments[0].dst_color_blend_factor =
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      dyn->cb.attachments[0].src_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+      dyn->cb.attachments[0].dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+      /* (3a) Subrect clear deferral on compressed R8G8B8A8_SRGB LOAD_OP_LOAD. */
+      const VkClearAttachment catt = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .colorAttachment = 0,
+         .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}}},
+      };
+      const VkClearRect crect = {
+         .rect = {{4, 8}, {28, 56}},
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      CHECK(hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+      CHECK(cmd->state.fs2cs.pending_clear);
+      CHECK(!cmd->state.fs2cs.pending);
+      CHECK(cmd->state.fs2cs.pending_clear_x0 == 4 &&
+            cmd->state.fs2cs.pending_clear_y0 == 8 &&
+            cmd->state.fs2cs.pending_clear_x1 == 32 &&
+            cmd->state.fs2cs.pending_clear_y1 == 64);
+
+      /* Second subrect clear while pending_clear is set refuses deferral. */
+      CHECK(!hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+
+      /* Blended 6-vert TRI_LIST draw with descriptor buffers active fuses with
+       * pending_clear and stays multi-draw eligible. */
+      cmd->state.gfx.descriptors.buffer_active = BITFIELD_BIT(0);
+      cmd->state.gfx.descriptors.root.sets[0] = 0x10000;
+      cmd->state.gfx.descriptors.set_sizes[0] = 0x400;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.pending && cmd->state.fs2cs.pending_clear);
+      CHECK(cmd->state.fs2cs.draw_count == 1);
+      CHECK(cmd->state.fs2cs.multidraw_eligible);
+
+      /* State change snapshots Draw 0's descriptor-buffer state without
+       * flushing, then Draw 1 defers with updated offset. */
+      hk_fs2cs_before_state_change(cmd);
+      CHECK(cmd->state.fs2cs.pending && cmd->state.fs2cs.last_draw_captured);
+      CHECK(cmd->state.fs2cs.multidraw != NULL);
+
+      cmd->state.gfx.descriptors.root.sets[0] = 0x20000;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.draw_count == 2);
+
+      /* Push descriptors still refuse multi-draw eligibility. */
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.pending_clear = false;
+      cmd->state.fs2cs.draw_count = 0;
+      cmd->state.fs2cs.last_draw_captured = false;
+      cmd->state.gfx.descriptors.push_active = BITFIELD_BIT(0);
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+      CHECK(!cmd->state.fs2cs.multidraw_eligible);
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 6, 1, 0, 0, 0));
+
+      /* (3b) Fail-closed subrect clear cases: LOAD_OP_CLEAR, empty clipped
+       * rect, and AGX2 compressed image. */
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.pending_clear = false;
+      cmd->state.gfx.descriptors.push_active = 0;
+
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      CHECK(!hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+      CHECK(!cmd->state.fs2cs.pending_clear);
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+      const VkClearRect oob_rect = {
+         .rect = {{200, 200}, {16, 16}},
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      CHECK(!hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &oob_rect));
+
+      dev->dev.chip = AGX_CHIP_G13G;
+      CHECK(!hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+      img->planes[0].layout.compressed = false;
+      CHECK(hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+      CHECK(cmd->state.fs2cs.pending_clear);
+
+      free(cmd->state.fs2cs.multidraw);
+      free(iview);
+      free(img);
+      free(fs_api);
+      free(vs_api);
+      free(vdm_cs);
+      free(cmd);
+      free(dev);
+      free(pdev);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs_tex);
+}
+
+static void
+check_fs2cs_unblock_paths(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs_tex = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1. primitive_restart requires indexed == 1 and changes the canonical key. */
+   {
+      struct hk_fs2cs_key key = {
+         .vs_id = 1500,
+         .fs_id = 1501,
+         .num_verts = 6,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .indexed = 0,
+         .primitive_restart = 1,
+         .pbe_set = 2,
+         .rts = {{
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+         }},
+      };
+      CHECK(hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, NULL) == NULL);
+
+      key.indexed = 1;
+      struct hk_fs2cs_key key_nopr = key;
+      key_nopr.primitive_restart = 0;
+      uint8_t b_pr[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+      uint8_t b_nopr[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+      const size_t n_pr = hk_fs2cs_pack_canonical_key(&key, b_pr, sizeof(b_pr));
+      const size_t n_nopr =
+         hk_fs2cs_pack_canonical_key(&key_nopr, b_nopr, sizeof(b_nopr));
+      CHECK(n_pr > 0 && n_pr == n_nopr);
+      CHECK(memcmp(b_pr, b_nopr, n_pr) != 0);
+   }
+
+   /* 2. Indexed primitive_restart NIR construction and AGX3B compilation for
+    *    2-tri (num_verts = 3, 4, 6) and multi-tri across LIST/STRIP/FAN on
+    *    both scalar PBE and compressed block-store. */
+   {
+      const struct {
+         uint8_t num_verts;
+         uint8_t topo;
+         uint8_t block_fmt;
+      } cases[] = {
+         {3, HK_FS2CS_TOPO_TRI_LIST, HK_FS2CS_BLOCK_NONE},
+         {4, HK_FS2CS_TOPO_TRI_STRIP, HK_FS2CS_BLOCK_NONE},
+         {4, HK_FS2CS_TOPO_TRI_FAN, HK_FS2CS_BLOCK_NONE},
+         {6, HK_FS2CS_TOPO_TRI_LIST, HK_FS2CS_BLOCK_NONE},
+         {3, HK_FS2CS_TOPO_TRI_LIST, HK_FS2CS_BLOCK_SRGBA8_4},
+         {4, HK_FS2CS_TOPO_TRI_STRIP, HK_FS2CS_BLOCK_SRGBA8_4},
+         {4, HK_FS2CS_TOPO_TRI_FAN, HK_FS2CS_BLOCK_SRGBA8_4},
+         {6, HK_FS2CS_TOPO_TRI_LIST, HK_FS2CS_BLOCK_SRGBA8_4},
+         {HK_FS2CS_NUM_VERTS_MULTI_TRI, HK_FS2CS_TOPO_TRI_LIST,
+          HK_FS2CS_BLOCK_NONE},
+         {HK_FS2CS_NUM_VERTS_MULTI_TRI, HK_FS2CS_TOPO_TRI_STRIP,
+          HK_FS2CS_BLOCK_SRGBA8_4},
+         {HK_FS2CS_NUM_VERTS_MULTI_TRI, HK_FS2CS_TOPO_TRI_FAN,
+          HK_FS2CS_BLOCK_SRGBA8_4},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct hk_fs2cs_key key = {
+            .vs_id = 1510 + i,
+            .fs_id = 1530 + i,
+            .num_verts = cases[i].num_verts,
+            .topology = cases[i].topo,
+            .rt_count = 1,
+            .indexed = 1,
+            .primitive_restart = 1,
+            .needs_dst_read = cases[i].block_fmt != HK_FS2CS_BLOCK_NONE ? 1 : 0,
+            .block_fmt = cases[i].block_fmt,
+            .pbe_set = 2,
+            .rts = {{
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+               .blend_enable = cases[i].block_fmt != HK_FS2CS_BLOCK_NONE ? 1 : 0,
+               .color_op = VK_BLEND_OP_ADD,
+               .alpha_op = VK_BLEND_OP_ADD,
+               .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+               .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+               .src_alpha = VK_BLEND_FACTOR_ONE,
+               .dst_alpha = VK_BLEND_FACTOR_ZERO,
+            }},
+         };
+         nir_shader *cs = hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, NULL);
+         CHECK(cs != NULL);
+
+         /* Multi-tri primitive_restart must contain a rolled adv_loop. */
+         if (cases[i].num_verts == HK_FS2CS_NUM_VERTS_MULTI_TRI) {
+            unsigned dont_unroll_loops = 0;
+            nir_function_impl *impl = nir_shader_get_entrypoint(cs);
+            foreach_list_typed(nir_cf_node, n, node, &impl->body) {
+               if (n->type == nir_cf_node_loop &&
+                   nir_cf_node_as_loop(n)->control ==
+                      nir_loop_control_dont_unroll)
+                  dont_unroll_loops++;
+               else if (n->type == nir_cf_node_if) {
+                  nir_if *nif = nir_cf_node_as_if(n);
+                  foreach_list_typed(nir_cf_node, ln, node, &nif->then_list) {
+                     if (ln->type == nir_cf_node_loop &&
+                         nir_cf_node_as_loop(ln)->control ==
+                            nir_loop_control_dont_unroll)
+                        dont_unroll_loops++;
+                  }
+               }
+            }
+            CHECK(dont_unroll_loops >= 1);
+         }
+
+         /* Compile pure-ALU compressed block-store cases to AGX3B binary on
+          * G15+CProg and G17P and confirm full occupancy (<=104 GPRs, 0 spills). */
+         if (cases[i].block_fmt != HK_FS2CS_BLOCK_NONE) {
+            nir_builder cfb = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "pr_compile_fs");
+            nir_store_output(
+               &cfb, nir_imm_vec4(&cfb, 0.25f, 0.5f, 0.75f, 1.0f),
+               nir_imm_int(&cfb, 0),
+               .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+               .write_mask = 0xf, .src_type = nir_type_float32);
+            nir_shader_gather_info(cfb.shader, cfb.impl);
+            struct hk_fs2cs_key ckey = key;
+            ckey.needs_dst_read = 0;
+            ckey.rts[0].blend_enable = 0;
+            nir_shader *ccs =
+               hk_nir_build_fs2cs(vs, cfb.shader, &ckey, vbo_rs, NULL);
+            CHECK(ccs != NULL);
+            const enum agx_chip chips[2] = {AGX_CHIP_G15G, AGX_CHIP_G17P};
+            for (unsigned c = 0; c < 2; ++c) {
+               nir_shader *cl = nir_shader_clone(NULL, ccs);
+               nir_function_impl *impl = nir_shader_get_entrypoint(cl);
+               nir_builder rb = nir_builder_create(impl);
+               nir_foreach_block(blk, impl) {
+                  nir_foreach_instr_safe(instr, blk) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+                        rb.cursor = nir_before_instr(instr);
+                        nir_def_replace(
+                           &intr->def,
+                           nir_load_preamble(&rb, 1, 64, .base = 0));
+                     } else if (intr->intrinsic ==
+                                nir_intrinsic_bindless_image_agx) {
+                        rb.cursor = nir_before_instr(instr);
+                        nir_intrinsic_set_desc_set(
+                           intr, 4 * nir_intrinsic_desc_set(intr));
+                        const unsigned rec =
+                           nir_src_as_uint(intr->src[0]) /
+                           sizeof(struct hk_native_pbe_descriptor);
+                        nir_src_rewrite(&intr->src[0], nir_imm_int(&rb, rec));
+                     }
+                  }
+               }
+               agx_preprocess_nir_native(cl, chips[c]);
+               struct agx_shader_key akey = {0};
+               akey.dev.chip = chips[c];
+               akey.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+               akey.reserved_preamble = 64;
+               akey.g17p_native_uniforms = true;
+               akey.agx3_native_cprog = true;
+               akey.agx3_cprog_require_qualified = true;
+               akey.agx3_cprog_max_spill_B = 16384u;
+               akey.agx3_cprog_max_local_B = 32768u;
+               akey.agx3_cprog_reject_tex_state = true;
+               struct agx_shader_part part = {0};
+               if (!agx_compile_shader_nir(cl, &akey, &part)) {
+                  fprintf(stderr,
+                          "primitive_restart compile fail i=%u chip=%s: %s\n",
+                          i, agx_chip_name(chips[c]),
+                          agx_last_compile_refusal());
+                  CHECK(false);
+               }
+               CHECK(part.binary != NULL && part.info.binary_size > 16);
+               CHECK(hk_fs2cs_block_store_cs_ok(part.info.nr_gprs,
+                                                part.info.scratch_size,
+                                                part.info.stats.spills,
+                                                part.info.stats.fills));
+               free(part.binary);
+               ralloc_free(cl);
+            }
+            ralloc_free(ccs);
+            ralloc_free(cfb.shader);
+         }
+         ralloc_free(cs);
+      }
+   }
+
+   /* 3. hk_fs2cs_try_defer_draw + hk_fs2cs_try_defer_begin_clear admission:
+    *    multi-viewport/scissor (>= 1 admitted, 0 refused), primitiveRestartEnable
+    *    admitted on indexed draws, and LOAD_OP_CLEAR begin-clear deferral. */
+   {
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+      struct hk_api_shader *vs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+      struct hk_api_shader *fs_api =
+         calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+      struct hk_image *img = calloc(1, sizeof(*img));
+      struct hk_image_view *iview = calloc(1, sizeof(*iview));
+      CHECK(pdev && dev && cmd && vdm_cs && vs_api && fs_api && img && iview);
+
+      dev->dev.chip = AGX_CHIP_G15G;
+      dev->dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      dev->vk.physical = &pdev->vk;
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cmd->sync.in_pass = true;
+      cmd->sync.pass_vdm = vdm_cs;
+      cmd->current_cs.gfx = vdm_cs;
+      vdm_cs->g17p_pass_begins = true;
+
+      img->vk.image_type = VK_IMAGE_TYPE_2D;
+      img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img->vk.extent = (VkExtent3D){128, 128, 1};
+      img->vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      img->plane_count = 1;
+      img->planes[0].layout = (struct ail_layout){
+         .width_px = 128,
+         .height_px = 128,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .policy = AIL_LAYOUT_POLICY_LEGACY,
+         .format = PIPE_FORMAT_R8G8B8A8_SRGB,
+         .renderable = true,
+      };
+      iview->vk.image = &img->vk;
+      iview->vk.format = VK_FORMAT_R8G8B8A8_SRGB;
+      iview->plane_count = 1;
+      iview->planes[0].eot_pbe_valid = true;
+
+      vs_api->vk.stage = MESA_SHADER_VERTEX;
+      fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+      vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = vs;
+      fs_api->variants[0].fs2cs_nir = fs_tex;
+      fs_api->variants[0].b.info.nr_gprs = 24;
+      fs_api->variants[0].info.fs.epilog_key.loc_written = 0x1;
+      cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      render->layer_count = 1;
+      render->tilebuffer.nr_samples = 1;
+      render->color_att_count = 1;
+      render->area = (VkRect2D){{0, 0}, {64, 64}};
+      render->color_att[0].iview = iview;
+      render->color_att[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      render->color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+      struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+      dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+      dyn->rs.conservative_mode =
+         VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      dyn->vp.viewport_count = 2;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+      dyn->vp.scissor_count = 2;
+      dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+      dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+      dyn->ms.sample_mask = 1;
+      dyn->cb.color_write_enables = 0x1;
+      dyn->cal.color_map[0] = 0;
+      dyn->cb.attachments[0].write_mask = 0xf;
+      dyn->cb.attachments[0].blend_enable = true;
+      dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA;
+      dyn->cb.attachments[0].dst_color_blend_factor =
+         VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      dyn->cb.attachments[0].src_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+      dyn->cb.attachments[0].dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      dyn->ia.primitive_restart_enable = true;
+
+      /* (3a) Multi-viewport/scissor (>= 1) + primitiveRestartEnable admitted. */
+      CHECK(hk_fs2cs_try_defer_draw(cmd, true, 6, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.pending);
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.draw_count = 0;
+
+      dyn->vp.viewport_count = 16;
+      dyn->vp.scissor_count = 16;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, true, 10, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.pending);
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.draw_count = 0;
+
+      /* Zero viewports or scissors must still be refused. */
+      dyn->vp.viewport_count = 0;
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, true, 6, 1, 0, 0, 0));
+      dyn->vp.viewport_count = 1;
+      dyn->vp.scissor_count = 0;
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, true, 6, 1, 0, 0, 0));
+      dyn->vp.scissor_count = 1;
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+      /* (3b) hk_fs2cs_try_defer_begin_clear: LOAD_OP_CLEAR only, respects
+       *      coalescing_clear_vdm and pending_clear, and fuses cleanly with
+       *      unaligned incomplete renderArea Draw 0. */
+      const VkClearAttachment catt = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .colorAttachment = 0,
+         .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}}},
+      };
+      const VkClearRect crect = {
+         .rect = {{4, 8}, {28, 56}},
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      render->area = crect.rect;
+      dyn->vp.scissors[0] = crect.rect;
+
+      /* Refused when load_op != LOAD_OP_CLEAR. */
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      CHECK(!hk_fs2cs_try_defer_begin_clear(cmd, &catt, &crect));
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      CHECK(!hk_fs2cs_try_defer_begin_clear(cmd, &catt, &crect));
+
+      /* Refused when coalescing_clear_vdm is active. */
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      cmd->state.coalescing_clear_vdm = true;
+      CHECK(!hk_fs2cs_try_defer_begin_clear(cmd, &catt, &crect));
+      cmd->state.coalescing_clear_vdm = false;
+
+      /* Admitted for LOAD_OP_CLEAR; sets pending_clear_from_begin_rendering. */
+      CHECK(hk_fs2cs_try_defer_begin_clear(cmd, &catt, &crect));
+      CHECK(cmd->state.fs2cs.pending_clear);
+      CHECK(cmd->state.fs2cs.pending_clear_from_begin_rendering);
+      CHECK(cmd->state.fs2cs.pending_clear_x0 == 4 &&
+            cmd->state.fs2cs.pending_clear_y0 == 8 &&
+            cmd->state.fs2cs.pending_clear_x1 == 32 &&
+            cmd->state.fs2cs.pending_clear_y1 == 64);
+
+      /* Second begin clear or CmdClearAttachments while pending refuses. */
+      CHECK(!hk_fs2cs_try_defer_begin_clear(cmd, &catt, &crect));
+      CHECK(!hk_fs2cs_try_defer_clear(cmd, 1, &catt, 1, &crect));
+
+      /* Draw 0 defers cleanly with pending_clear_from_begin_rendering. */
+      CHECK(hk_fs2cs_try_defer_draw(cmd, true, 6, 1, 0, 0, 0));
+      CHECK(cmd->state.fs2cs.pending && cmd->state.fs2cs.pending_clear &&
+            cmd->state.fs2cs.pending_clear_from_begin_rendering);
+
+      free(iview);
+      free(img);
+      free(fs_api);
+      free(vs_api);
+      free(vdm_cs);
+      free(cmd);
+      free(dev);
+      free(pdev);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs_tex);
+}
+
+static void
+check_wg_hoist_setup(void)
+{
+   /* 1. Helper predicates: hk_fs2cs_wg_hoist_setup() and hk_fs2cs_wg_size(). */
+   {
+      struct hk_fs2cs_key k = {
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .no_compute_cprog = 0,
+      };
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 8u);
+
+      k.no_compute_cprog = 1;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.num_verts = 4;
+      k.topology = HK_FS2CS_TOPO_TRI_STRIP;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.num_verts = 6;
+      k.topology = HK_FS2CS_TOPO_TRI_LIST;
+      CHECK(hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.block_fmt = HK_FS2CS_BLOCK_U8NORM_4;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+
+      k.block_fmt = HK_FS2CS_BLOCK_NONE;
+      k.num_verts = HK_FS2CS_NUM_VERTS_MULTI_TRI;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 8u);
+
+      k.needs_dst_read = 1;
+      CHECK(!hk_fs2cs_wg_hoist_setup(&k));
+      CHECK(hk_fs2cs_wg_size(&k) == 16u);
+   }
+
+   /* 2. NIR emission across 3-vert TRI_LIST, 4-vert TRI_STRIP, and 6-vert
+    *    TRI_LIST: no_compute_cprog == 1 hoists setup into shared memory with
+    *    16x16 workgroups and keeps uniform affine txl (0 shuffle_xor), while
+    *    no_compute_cprog == 0 keeps 8x8 workgroups and 0 shared memory. */
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs_tex = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   const struct {
+      uint8_t num_verts;
+      uint8_t topo;
+   } shapes[] = {
+      {3, HK_FS2CS_TOPO_TRI_LIST},
+      {4, HK_FS2CS_TOPO_TRI_STRIP},
+      {6, HK_FS2CS_TOPO_TRI_LIST},
+   };
+
+   for (unsigned s = 0; s < ARRAY_SIZE(shapes); ++s) {
+      for (unsigned nocprog = 0; nocprog < 2; ++nocprog) {
+         struct hk_fs2cs_key key = {
+            .vs_id = 1600 + s * 2 + nocprog,
+            .fs_id = 1620 + s * 2 + nocprog,
+            .num_verts = shapes[s].num_verts,
+            .topology = shapes[s].topo,
+            .rt_count = 1,
+            .no_compute_cprog = nocprog,
+            .pbe_set = 2,
+            .rts = {{
+               .base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+               .write_mask = 0xf,
+               .fs_loc = 0,
+            }},
+         };
+         bool uses_txd = true;
+         nir_shader *cs =
+            hk_nir_build_fs2cs(vs, fs_tex, &key, vbo_rs, &uses_txd);
+         CHECK(cs != NULL);
+         CHECK(!uses_txd);
+
+         const unsigned expect_wg = nocprog ? 16u : 8u;
+         CHECK(cs->info.workgroup_size[0] == expect_wg);
+         CHECK(cs->info.workgroup_size[1] == expect_wg);
+         CHECK(cs->info.workgroup_size[2] == 1u);
+
+         unsigned store_shared = 0, load_shared = 0, shared_barriers = 0;
+         nir_foreach_block(blk, nir_shader_get_entrypoint(cs)) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_store_shared)
+                  store_shared++;
+               else if (intr->intrinsic == nir_intrinsic_load_shared)
+                  load_shared++;
+               else if (intr->intrinsic == nir_intrinsic_barrier &&
+                        nir_intrinsic_execution_scope(intr) ==
+                           SCOPE_WORKGROUP &&
+                        (nir_intrinsic_memory_modes(intr) &
+                         nir_var_mem_shared))
+                  shared_barriers++;
+            }
+         }
+
+         /* Locate full_cover_if (last top-level if: preceded by if (lid == 0)
+          * when wg_hoist_setup is active). */
+         nir_if *fc_if = NULL;
+         foreach_list_typed(nir_cf_node, n, node,
+                            &nir_shader_get_entrypoint(cs)->body) {
+            if (n->type == nir_cf_node_if)
+               fc_if = nir_cf_node_as_if(n);
+         }
+         CHECK(fc_if != NULL);
+         struct fs2cs_nir_counts fast = {0};
+         analyze_cf_list(&fc_if->then_list, key.pbe_set, &fast);
+         CHECK(fast.shuffle_xor == 0);
+         CHECK(fast.tex_txl == 1);
+         CHECK(fast.load_gid == 1);
+         if (nocprog) {
+            CHECK(cs->info.shared_size > 0);
+            CHECK(store_shared > 0 && load_shared > 0);
+            CHECK(shared_barriers == 1);
+         } else {
+            CHECK(cs->info.shared_size == 0);
+            CHECK(store_shared == 0 && load_shared == 0);
+            CHECK(shared_barriers == 0);
+         }
+         ralloc_free(cs);
+      }
+   }
+
+   /* 3. PrimitiveID on 4-vert TRI_STRIP disables full_cover (can_full_cover ==
+    *    false): workgroup size still matches hk_fs2cs_wg_size() (16x16) and no
+    *    shared memory is allocated. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "prim_id_fs");
+      nir_def *pid = nir_u2f32(&fb, nir_load_primitive_id(&fb));
+      nir_store_output(
+         &fb, nir_vec4(&fb, pid, pid, pid, nir_imm_float(&fb, 1.0f)),
+         nir_imm_int(&fb, 0),
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+         .write_mask = 0xf, .src_type = nir_type_float32);
+      nir_shader_gather_info(fb.shader, fb.impl);
+
+      struct hk_fs2cs_key key = {
+         .vs_id = 1650,
+         .fs_id = 1651,
+         .num_verts = 4,
+         .topology = HK_FS2CS_TOPO_TRI_STRIP,
+         .rt_count = 1,
+         .no_compute_cprog = 1,
+         .pbe_set = 2,
+         .rts = {{
+            .base_type = HK_FS2CS_RT_FLOAT,
+            .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+            .write_mask = 0xf,
+            .fs_loc = 0,
+         }},
+      };
+      nir_shader *cs =
+         hk_nir_build_fs2cs(vs, fb.shader, &key, vbo_rs, NULL);
+      CHECK(cs != NULL);
+      CHECK(cs->info.workgroup_size[0] == hk_fs2cs_wg_size(&key));
+      CHECK(cs->info.workgroup_size[1] == hk_fs2cs_wg_size(&key));
+      CHECK(cs->info.shared_size == 0);
+      ralloc_free(cs);
+      ralloc_free(fb.shader);
+   }
+
+   ralloc_free(vs);
+   ralloc_free(fs_tex);
+}
+
 int
 main(void)
 {
@@ -6961,6 +8052,9 @@ main(void)
    check_app_shader_internal_and_slow_loop_unroll();
    check_multi_tri_nir_and_canonical_key();
    check_multidraw_and_multitri_deferral();
+   check_2tri_rmw_subrect_clear_and_descbuf();
+   check_fs2cs_unblock_paths();
+   check_wg_hoist_setup();
    check_ds_untouched_predicates();
    check_ds_footprint_pruning_and_reuse();
    check_ro_stencil_nir_and_r8g8_block_store();

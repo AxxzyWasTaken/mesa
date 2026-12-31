@@ -1021,3 +1021,85 @@ TEST_F(CompactConstants, PromoteConstantsPacksWordInto64BitAlignmentHole)
       EXPECT_EQ(add_w2->src[1].value, 4u);
    }
 }
+
+TEST_F(CompactConstants, Agx3dWideCompareExemptions)
+{
+   /* AGX3D widens 16-bit comparands back to f32 on unfused FCMP, mixed-width
+    * CF float compares, and non-bool-select 32-bit FCMPSEL. Keep exact-fp16
+    * 32-bit constants wide on those ops while still compacting AGX3D
+    * single-half bool-select FCMPSEL, ordinary FADD, and AGX3C (M5) FCMPSEL. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      agx_device_key_set_target(&key->dev, AGX_CHIP_G18G);
+      b->shader->key = key;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index c_tiny = agx_mov_imm(b, 32, 0x39800000u); /* 2^-12 */
+      agx_index c_inf = agx_mov_imm(b, 32, 0x7f800000u);  /* +inf */
+      agx_index c_fcmp = agx_mov_imm(b, 32, fui(56.0f));
+      agx_index c_bool = agx_mov_imm(b, 32, fui(12.0f));
+      agx_index c_add = agx_mov_imm(b, 32, fui(8.0f));
+      agx_index c_cf = agx_mov_imm(b, 32, fui(40.0f));
+
+      agx_instr *sel_tiny = agx_fcmpsel_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), x32, c_tiny, x32, y32,
+         AGX_FCOND_LT);
+      agx_instr *sel_inf = agx_fcmpsel_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), x32, c_inf, y32,
+         agx_immediate(0), AGX_FCOND_EQ);
+      agx_instr *fcmp = agx_fcmp_to(
+         b, agx_temp(b->shader, AGX_SIZE_16), x32, c_fcmp, AGX_FCOND_LT, false);
+      agx_instr *sel_bool = agx_fcmpsel_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), x32, c_bool,
+         agx_immediate(1), agx_immediate(0), AGX_FCOND_LT);
+      agx_instr *add = agx_fadd_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), x32, c_add);
+      agx_instr *if_fcmp = agx_if_fcmp(b, x32, c_cf, 1, AGX_FCOND_LT, false,
+                                       NULL);
+
+      agx_unit_test(b, sel_tiny->dest[0]);
+      agx_unit_test(b, sel_inf->dest[0]);
+      agx_unit_test(b, fcmp->dest[0]);
+      agx_unit_test(b, sel_bool->dest[0]);
+      agx_unit_test(b, add->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      EXPECT_EQ(sel_tiny->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(sel_inf->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(fcmp->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(if_fcmp->src[1].size, AGX_SIZE_32);
+      EXPECT_EQ(sel_bool->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(add->src[1].size, AGX_SIZE_16);
+   }
+
+   /* Contrasting AGX3C (M5): unfused FCMP stays 32-bit, while 32-bit FCMPSEL
+    * natively consumes a 16-bit comparand so it still compacts. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      agx_device_key_set_target(&key->dev, AGX_CHIP_G17S);
+      b->shader->key = key;
+
+      agx_index x32 = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index c_sel = agx_mov_imm(b, 32, 0x39800000u);
+      agx_index c_fcmp = agx_mov_imm(b, 32, fui(56.0f));
+
+      agx_instr *sel = agx_fcmpsel_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), x32, c_sel, x32, y32,
+         AGX_FCOND_LT);
+      agx_instr *fcmp = agx_fcmp_to(
+         b, agx_temp(b->shader, AGX_SIZE_16), x32, c_fcmp, AGX_FCOND_LT, false);
+
+      agx_unit_test(b, sel->dest[0]);
+      agx_unit_test(b, fcmp->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      EXPECT_EQ(sel->src[1].size, AGX_SIZE_16);
+      EXPECT_EQ(fcmp->src[1].size, AGX_SIZE_32);
+   }
+}

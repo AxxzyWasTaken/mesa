@@ -95,36 +95,37 @@ libagx_space_bits_7(uint x)
 /* Reduce power-of-two tile geometry on the CPU. Small tiles can use the
  * seven-bit encoder, but legacy AIL mip tails may use larger square tiles.
  * Keep their high coordinate bits just as the generic helper does. */
-static uint
+static uint64_t
 libagx_copy_image_offset_pow2(uint x, uint y, uint pitch_B,
                               uint tiles_per_row, uint tile_width_log2,
                               uint tile_height_log2, uint blocksize_B,
                               uint tiled)
 {
    if (!tiled)
-      return y * pitch_B + x * blocksize_B;
+      return (uint64_t)y * pitch_B + (uint64_t)x * blocksize_B;
 
    uint tile_width_el = 1u << tile_width_log2;
    uint tile_height_el = 1u << tile_height_log2;
-   uint tile_idx = (y >> tile_height_log2) * tiles_per_row +
-                   (x >> tile_width_log2);
-   uint tile_area_el = 1u << (tile_width_log2 + tile_height_log2);
+   uint64_t tile_idx = (uint64_t)(y >> tile_height_log2) * tiles_per_row +
+                       (x >> tile_width_log2);
    uint tile_x = x & (tile_width_el - 1);
    uint tile_y = y & (tile_height_el - 1);
    uint morton_el = tile_width_log2 <= 7 && tile_height_log2 <= 7
       ? libagx_space_bits_7(tile_x) | (libagx_space_bits_7(tile_y) << 1)
       : libagx_space_bits(tile_x) | (libagx_space_bits(tile_y) << 1);
 
-   return (tile_idx * tile_area_el + morton_el) * blocksize_B;
+   uint64_t el_idx =
+      (tile_idx << (tile_width_log2 + tile_height_log2)) + morton_el;
+   return el_idx * blocksize_B;
 }
 
-static uint
+static uint64_t
 libagx_copy_image_offset(uint x, uint y, uint pitch_B, uint stride_el,
                          uint tile_width_el, uint tile_height_el,
                          uint blocksize_B, uint tiled)
 {
    if (!tiled)
-      return y * pitch_B + x * blocksize_B;
+      return (uint64_t)y * pitch_B + (uint64_t)x * blocksize_B;
 
    uint tw_log2 = 31u - clz(tile_width_el);
    uint th_log2 = 31u - clz(tile_height_el);
@@ -157,10 +158,10 @@ libagx_copy_image(global uint8_t *dest, global uint8_t *src,
    if (aligned_width__6)
       blocksize_B = 1u << (aligned_width__6 - 1);
 
-   uint dest_offset_B = libagx_copy_image_offset_pow2(
+   uint64_t dest_offset_B = libagx_copy_image_offset_pow2(
       dest_x_el + x, dest_y_el + y, dest_pitch_B, dest_tiles_per_row,
       dest_tile_width_log2, dest_tile_height_log2, blocksize_B, dest_tiled);
-   uint src_offset_B = libagx_copy_image_offset_pow2(
+   uint64_t src_offset_B = libagx_copy_image_offset_pow2(
       src_x_el + x, src_y_el + y, src_pitch_B, src_tiles_per_row,
       src_tile_width_log2, src_tile_height_log2, blocksize_B, src_tiled);
 
@@ -467,11 +468,11 @@ libagx_resolve_unorm8x4(global uint8_t *dest, global uint8_t *src,
 
    uint y = id / width_px;
    uint x = id - y * width_px;
-   uint dest_offset_B = libagx_copy_image_offset(
+   uint64_t dest_offset_B = libagx_copy_image_offset(
       dest_x_px + x, dest_y_px + y, dest_pitch_B, dest_stride_el,
       dest_tile_width_el, dest_tile_height_el, 4, dest_tiled);
 
-   uint src_offset_B = libagx_copy_image_offset(
+   uint64_t src_offset_B = libagx_copy_image_offset(
       src_x_px + x, src_y_px + y, 0, src_stride_el,
       src_tile_width_el, src_tile_height_el,
       4 * sample_count, src_tiled);

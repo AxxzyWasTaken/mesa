@@ -258,6 +258,10 @@ lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
    enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
    nir_deref_instr *mat = nir_src_as_deref(intr->src[0]);
    nir_deref_instr *ptr = nir_src_as_deref(intr->src[1]);
+   nir_variable *mem_var = nir_deref_instr_get_variable(ptr);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) |
+      (mem_var ? (enum gl_access_qualifier)mem_var->data.access : 0);
    nir_def *stride = intr->src[2].ssa;
 
    unsigned tsz = glsl_base_type_bit_size(desc.element_type) / 8;
@@ -272,7 +276,7 @@ lower_load(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
                                       nir_imm_int(b, colmaj ? r : c),
                                       desc.element_type, nvec,
                                       scalar_bytes, tsz, robust_ssbo);
-      store_elem(b, mat, e, nir_load_deref(b, at));
+      store_elem(b, mat, e, nir_load_deref_with_access(b, at, access));
    }
 
    nir_instr_remove(&intr->instr);
@@ -287,6 +291,10 @@ lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
    enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
    nir_deref_instr *mat = nir_src_as_deref(intr->src[1]);
    nir_deref_instr *ptr = nir_src_as_deref(intr->src[0]);
+   nir_variable *mem_var = nir_deref_instr_get_variable(ptr);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) |
+      (mem_var ? (enum gl_access_qualifier)mem_var->data.access : 0);
    nir_def *stride = intr->src[2].ssa;
 
    unsigned tsz = glsl_base_type_bit_size(desc.element_type) / 8;
@@ -306,8 +314,9 @@ lower_store(nir_builder *b, struct hash_table *orig, nir_intrinsic_instr *intr,
                                       colmaj ? c : r, colmaj ? r : c,
                                       desc.element_type, nvec,
                                       scalar_bytes, tsz, robust_ssbo);
-      nir_store_deref(b, at,
-                      nir_load_deref(b, elem_deref(b, mat, e)), 0x1);
+      nir_store_deref_with_access(b, at,
+                                  nir_load_deref(b, elem_deref(b, mat, e)),
+                                  0x1, access);
       nir_pop_if(b, nif);
    }
 

@@ -190,6 +190,312 @@ block_is_at_or_after(const struct jmp_none_ctx *jctx, const agx_block *from,
 }
 
 /*
+ * Track pending AGX3 asynchronous scoreboard producers across joined
+ * structured control-flow arms.
+ *
+ * When a joined `if` arm launches an asynchronous operation (such as a texture
+ * sample or memory load) and leaves it in flight across `else`, the AGX3 slot
+ * allocator keeps that scoreboard slot pending inside `else` for correctness
+ * on divergent subgroups. Any instruction in `else` that overwrites or reads
+ * that result (WAW/RAW) or overwrites a late-read source (WAR) must carry a
+ * scoreboard wait bit, which stalls the subgroup for the full async latency
+ * even when EXEC == 0 (all lanes took `then`). Inserting a forward skip jump
+ * (`jmp_exec_none_after`, which carries `AGX3_SLOT_CF_NONE` on joined arms)
+ * lets all-`then` subgroups bypass the wait without draining the scoreboard
+ * and overlap independent texture operations across consecutive `if`s.
+ */
+#define AGX3_PENDING_ASYNC_MAX 16
+
+struct agx3_pending_async {
+   uint16_t dst_lo, dst_hi;
+   uint16_t late_lo[2], late_hi[2];
+   uint8_t nr_late;
+   uint8_t cost;
+   bool texture_read;
+};
+
+struct agx3_pending_set {
+   struct agx3_pending_async ops[AGX3_PENDING_ASYNC_MAX];
+   unsigned count;
+};
+
+static inline bool
+agx3_reg_range(agx_index idx, uint16_t *lo, uint16_t *hi)
+{
+   if (idx.type != AGX_INDEX_REGISTER || idx.memory)
+      return false;
+   unsigned halves = agx_index_size_16(idx);
+   if (!halves)
+      return false;
+   *lo = (uint16_t)idx.value;
+   *hi = (uint16_t)(idx.value + halves);
+   return true;
+}
+
+static inline bool
+agx3_ranges_overlap(uint16_t a_lo, uint16_t a_hi, uint16_t b_lo, uint16_t b_hi)
+{
+   return a_lo < b_hi && b_lo < a_hi;
+}
+
+static uint8_t
+agx3_async_hazard_cost(const agx_context *ctx, const agx_instr *I)
+{
+   if (!agx3_is_async(I)) {
+      switch (I->op) {
+      case AGX_OPCODE_INTERSECT_RAY_GEN1:
+      case AGX_OPCODE_CONTINUE_RAY_GEN1:
+      case AGX_OPCODE_INTERSECT_RAY_M5:
+      case AGX_OPCODE_CONTINUE_RAY_M5:
+      case AGX_OPCODE_ENTER_QUERY_M5:
+         return 50;
+      default:
+         return 0;
+      }
+   }
+
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+      return 50;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_LD_TILE:
+   case AGX_OPCODE_LDCF:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+   case AGX_OPCODE_SCS_LOAD_AGX3:
+   case AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3:
+   case AGX_OPCODE_SCS_LOAD_REGISTER_BASE_AGX3:
+   case AGX_OPCODE_SCS_LOAD_REGISTER_INDEXED_AGX3:
+   case AGX_OPCODE_LOAD_CPROG_AGX3:
+      return 10;
+   case AGX_OPCODE_STACK_STORE:
+      return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ? 10 : 0;
+   default:
+      return 0;
+   }
+}
+
+static bool
+agx3_instr_drains_scoreboard(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_WAIT:
+   case AGX_OPCODE_THREADGROUP_BARRIER:
+   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+   case AGX_OPCODE_SAMPLE_MASK_AGX3:
+   case AGX_OPCODE_JMP_EXEC_ANY:
+   case AGX_OPCODE_ZS_EMIT_AGX3:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+agx3_pending_add(struct agx3_pending_set *set, struct agx3_pending_async entry)
+{
+   if (set->count == AGX3_PENDING_ASYNC_MAX) {
+      memmove(&set->ops[0], &set->ops[1],
+              (AGX3_PENDING_ASYNC_MAX - 1) * sizeof(set->ops[0]));
+      set->count--;
+   }
+   set->ops[set->count++] = entry;
+}
+
+static void
+agx3_pending_merge(struct agx3_pending_set *dst,
+                   const struct agx3_pending_set *src)
+{
+   for (unsigned i = 0; i < src->count; ++i) {
+      const struct agx3_pending_async *cand = &src->ops[i];
+      bool exists = false;
+      for (unsigned j = 0; j < dst->count; ++j) {
+         const struct agx3_pending_async *cur = &dst->ops[j];
+         if (cur->dst_lo == cand->dst_lo && cur->dst_hi == cand->dst_hi &&
+             cur->nr_late == cand->nr_late && cur->cost == cand->cost &&
+             cur->texture_read == cand->texture_read) {
+            bool same_late = true;
+            for (unsigned k = 0; k < cand->nr_late; ++k) {
+               if (cur->late_lo[k] != cand->late_lo[k] ||
+                   cur->late_hi[k] != cand->late_hi[k]) {
+                  same_late = false;
+                  break;
+               }
+            }
+            if (same_late) {
+               exists = true;
+               break;
+            }
+         }
+      }
+      if (!exists)
+         agx3_pending_add(dst, *cand);
+   }
+}
+
+static bool
+agx3_instr_collides_pending(const agx_instr *I,
+                            const struct agx3_pending_async *p)
+{
+   if (p->texture_read &&
+       (I->op == AGX_OPCODE_IMAGE_WRITE || I->op == AGX_OPCODE_DEVICE_STORE ||
+        I->op == AGX_OPCODE_ATOMIC))
+      return true;
+
+   const bool has_dst = p->dst_lo < p->dst_hi;
+
+   if (has_dst) {
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         uint16_t lo, hi;
+         if (agx3_reg_range(I->src[s], &lo, &hi) &&
+             agx3_ranges_overlap(lo, hi, p->dst_lo, p->dst_hi))
+            return true;
+      }
+   }
+
+   for (unsigned d = 0; d < I->nr_dests; ++d) {
+      uint16_t lo, hi;
+      if (!agx3_reg_range(I->dest[d], &lo, &hi))
+         continue;
+      if (has_dst && agx3_ranges_overlap(lo, hi, p->dst_lo, p->dst_hi))
+         return true;
+      for (unsigned k = 0; k < p->nr_late; ++k) {
+         if (agx3_ranges_overlap(lo, hi, p->late_lo[k], p->late_hi[k]))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static uint32_t
+agx3_retire_pending_hazards(struct agx3_pending_set *set, const agx_instr *I,
+                            uint8_t min_cost)
+{
+   if (!set->count || I->op == AGX_OPCODE_EXPORT || I->op == AGX_OPCODE_STOP ||
+       I->op == AGX_OPCODE_BEGIN_CF)
+      return 0;
+
+   uint32_t hazard_cost = 0;
+   unsigned i = 0;
+   while (i < set->count) {
+      if (agx3_instr_collides_pending(I, &set->ops[i])) {
+         if (set->ops[i].cost >= min_cost)
+            hazard_cost += set->ops[i].cost;
+         set->ops[i] = set->ops[--set->count];
+      } else {
+         i++;
+      }
+   }
+   return hazard_cost;
+}
+
+static void
+agx3_record_pending_async(const agx_context *ctx, struct agx3_pending_set *set,
+                          const agx_instr *I)
+{
+   uint8_t cost = agx3_async_hazard_cost(ctx, I);
+   if (!cost)
+      return;
+
+   const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+   struct agx3_pending_async entry = {
+      .cost = cost,
+      .texture_read =
+         I->op == AGX_OPCODE_IMAGE_LOAD && !I->memory_can_reorder,
+   };
+
+   if (I->nr_dests >= 1) {
+      agx_index dest = I->dest[0];
+      if (enc == AGX_ISA_ENCODING_AGX3C &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->sparse &&
+          I->gather == AGX_GATHER_NONE && !I->query_lod &&
+          dest.size == AGX_SIZE_32 && I->mask && !(I->mask & ~0xfu)) {
+         unsigned channels = util_bitcount(I->mask);
+         if (channels < agx_channels(dest))
+            dest.channels_m1 = channels - 1;
+      }
+      uint16_t lo, hi;
+      if (agx3_reg_range(dest, &lo, &hi)) {
+         /* AGX3B 16-bit scalar TPS reloads claim both halves of their 32-bit
+          * register pair in the slot allocator. */
+         if (enc == AGX_ISA_ENCODING_AGX3B && dest.size == AGX_SIZE_16 &&
+             agx_channels(dest) == 1 &&
+             (I->op == AGX_OPCODE_LOAD_CPROG_AGX3 ||
+              (I->op == AGX_OPCODE_STACK_LOAD &&
+               !(I->nr_srcs == 1 &&
+                 (I->src[0].type == AGX_INDEX_REGISTER ||
+                  (I->format == AGX_FORMAT_I8 && I->memory_is_packed)))))) {
+            lo = lo & ~1u;
+            hi = lo + 2;
+         }
+         entry.dst_lo = lo;
+         entry.dst_hi = hi;
+      }
+   }
+
+   /* Mirror late-read source registers from agx3_pack_binary.c. */
+   const bool agx3c_fetch =
+      enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+      (I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD);
+   for (unsigned s = 0; s < I->nr_srcs && entry.nr_late < 2; ++s) {
+      bool late = false;
+      if (enc == AGX_ISA_ENCODING_AGX3C &&
+          ((I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4)) ||
+           (agx3c_fetch && s == 3))) {
+         late = true;
+      } else if (enc == AGX_ISA_ENCODING_AGX3B &&
+                 I->op == AGX_OPCODE_STACK_STORE && s == 0) {
+         late = true;
+      }
+      uint16_t lo, hi;
+      if (late && agx3_reg_range(I->src[s], &lo, &hi)) {
+         entry.late_lo[entry.nr_late] = lo;
+         entry.late_hi[entry.nr_late] = hi;
+         entry.nr_late++;
+      }
+   }
+
+   if (entry.dst_lo < entry.dst_hi || entry.nr_late > 0 || entry.texture_read)
+      agx3_pending_add(set, entry);
+}
+
+static void
+agx3_pending_step_instr(const agx_context *ctx, struct agx3_pending_set *set,
+                        const agx_instr *I)
+{
+   (void)agx3_retire_pending_hazards(set, I, 0);
+   if (agx3_instr_drains_scoreboard(I)) {
+      set->count = 0;
+      return;
+   }
+   agx3_record_pending_async(ctx, set, I);
+}
+
+static bool
+agx3_if_is_joined_arm(const agx_instr *if_I)
+{
+   if (!if_I->target)
+      return false;
+   const agx_instr *first = agx_first_instr((agx_block *)if_I->target);
+   if (!first)
+      return false;
+   if (first->op == AGX_OPCODE_POP_EXEC)
+      return first->nest == 1;
+   if (first->op == AGX_OPCODE_ELSE_ICMP ||
+       first->op == AGX_OPCODE_ELSE_FCMP) {
+      const agx_instr *stop =
+         first->target ? target_stop_instr(first->target, false) : NULL;
+      return stop && stop->op == AGX_OPCODE_POP_EXEC && stop->nest == 1;
+   }
+   return false;
+}
+
+/*
  * Check whether the span between `from_I` and `target` either contains an
  * operation that must be skipped with empty EXEC or reaches `threshold`
  * instruction cost. The branch target is guaranteed to be a forward branch.
@@ -200,12 +506,17 @@ block_is_at_or_after(const struct jmp_none_ctx *jctx, const agx_block *from,
 static bool
 should_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
                   agx_block *target, bool skip_to_end_of_target, bool loop_exit,
-                  uint32_t threshold)
+                  uint32_t threshold, const struct agx3_pending_set *pending,
+                  uint8_t min_hazard_cost)
 {
    if (threshold == 0)
       return true;
 
    uint32_t cost = 0;
+   struct agx3_pending_set sim;
+   bool check_hazards = pending && pending->count > 0;
+   if (check_hazards)
+      sim = *pending;
 
    /* Consider the cost in the rest of this block */
    if (from_I != agx_last_instr(from)) {
@@ -222,6 +533,12 @@ should_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
             return true;
 
          cost += cost_instr(ctx, J);
+         if (check_hazards) {
+            cost += agx3_retire_pending_hazards(&sim, J, min_hazard_cost);
+            if (agx3_instr_drains_scoreboard(J))
+               sim.count = 0;
+            check_hazards = sim.count > 0;
+         }
          if (cost >= threshold)
             return true;
       }
@@ -249,6 +566,12 @@ should_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
             return true;
 
          cost += cost_instr(ctx, I);
+         if (check_hazards) {
+            cost += agx3_retire_pending_hazards(&sim, I, min_hazard_cost);
+            if (agx3_instr_drains_scoreboard(I))
+               sim.count = 0;
+            check_hazards = sim.count > 0;
+         }
          if (cost >= threshold)
             return true;
       }
@@ -266,7 +589,9 @@ static void
 try_insert_jmp_at(agx_context *ctx, const struct jmp_none_ctx *jctx,
                   agx_block *from, agx_instr *from_I, agx_cursor cursor,
                   agx_block *target, bool skip_to_end_of_target, bool loop_exit,
-                  bool uniform_cond, unsigned inverse_probability)
+                  bool uniform_cond, unsigned inverse_probability,
+                  const struct agx3_pending_set *pending,
+                  uint8_t min_hazard_cost)
 {
    /* If the control flow instruction was only inserted for its side effects,
     * there is nowhere to jump. Bail.
@@ -323,7 +648,7 @@ try_insert_jmp_at(agx_context *ctx, const struct jmp_none_ctx *jctx,
       threshold = MAX2(12u, COST_JMP_AGX3 * inverse_probability);
 
    if (!should_insert_jmp(ctx, from, from_I, target, skip_to_end_of_target,
-                          loop_exit, threshold))
+                          loop_exit, threshold, pending, min_hazard_cost))
       return;
 
    agx_builder b = agx_init_builder(ctx, cursor);
@@ -347,6 +672,10 @@ struct cf_scope {
    bool in_else;
    bool has_break;
    bool uniform_cond;
+   bool joined_arm;
+   bool has_pending_then_end;
+   struct agx3_pending_set pending_at_if;
+   struct agx3_pending_set pending_then_end;
 };
 
 struct loop_span {
@@ -562,6 +891,11 @@ agx_opt_jmp_none(agx_context *ctx)
    struct cf_scope_stack scopes;
    cf_scope_stack_init(&scopes);
 
+   const bool track_pending =
+      agx_encoding_is_agx3(ctx->key->dev.encoding) &&
+      !ctx->agx3_arm_join_off && !ctx->agx3_cf_drain_all;
+   struct agx3_pending_set cur_pending = {0};
+
    /* Walk structured control flow in linear order, maintaining the active
     * if/loop nesting stack so deep breaks (nest > 1) and post-pop_exec exits
     * can skip inactive tails (including workgroup rendezvous barriers) while
@@ -586,6 +920,7 @@ agx_opt_jmp_none(agx_context *ctx)
                .target = outer->footer,
             };
             cf_scope_stack_push(&scopes, sc);
+            cur_pending.count = 0;
          }
       }
 
@@ -595,19 +930,44 @@ agx_opt_jmp_none(agx_context *ctx)
          struct cf_scope *arr = scopes.data;
 
          if (I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP) {
+            bool joined_else = false;
+            if (track_pending) {
+               if (agx3_retire_pending_hazards(&cur_pending, I, 0) > 0)
+                  cur_pending.count = 0;
+               const agx_instr *stop =
+                  I->target ? target_stop_instr(I->target, false) : NULL;
+               joined_else = depth > 0 && arr[depth - 1].kind == CF_SCOPE_IF &&
+                             !arr[depth - 1].in_else && stop &&
+                             stop->op == AGX_OPCODE_POP_EXEC && stop->nest == 1;
+            }
             if (depth > 0 && arr[depth - 1].kind == CF_SCOPE_IF &&
                 !arr[depth - 1].in_else) {
                arr[depth - 1].in_else = true;
                arr[depth - 1].target = I->target;
+               if (joined_else) {
+                  arr[depth - 1].joined_arm = true;
+                  arr[depth - 1].has_pending_then_end = true;
+                  arr[depth - 1].pending_then_end = cur_pending;
+                  agx3_pending_merge(&cur_pending,
+                                     &arr[depth - 1].pending_at_if);
+               } else if (track_pending) {
+                  arr[depth - 1].joined_arm = false;
+                  cur_pending.count = 0;
+               }
+            } else if (track_pending) {
+               cur_pending.count = 0;
             }
             /* The target of the else is the last block of the else, so we skip
              * to the end of the block (to start execution with the pop_exec).
              */
             try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
-                              I->target, true, false, I->uniform_cond, 2);
+                              I->target, true, false, I->uniform_cond, 2,
+                              joined_else ? &cur_pending : NULL, 0);
          } else if (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
                     I->op == AGX_OPCODE_BREAK_IF_FCMP) {
             mark_enclosing_ifs_broken(arr, depth, I->nest);
+            if (track_pending)
+               (void)agx3_retire_pending_hazards(&cur_pending, I, 0);
 
             if (I->nest == 1) {
                /* The target of the break is the block immediately after the
@@ -617,7 +977,7 @@ agx_opt_jmp_none(agx_context *ctx)
                      ? agx_prev_block(I->target)
                      : NULL;
                try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I), target,
-                                 true, true, I->uniform_cond, 10);
+                                 true, true, I->uniform_cond, 10, NULL, 0);
             } else if (I->nest > 1 && depth > 0 &&
                        arr[depth - 1].kind == CF_SCOPE_IF &&
                        arr[depth - 1].target) {
@@ -632,20 +992,36 @@ agx_opt_jmp_none(agx_context *ctx)
                const struct cf_scope *enc = &arr[depth - 1];
                try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
                                  enc->target, enc->in_else, false,
-                                 I->uniform_cond && enc->uniform_cond, 10);
+                                 I->uniform_cond && enc->uniform_cond, 10, NULL,
+                                 0);
             }
          } else if (I->op == AGX_OPCODE_BREAK) {
             mark_enclosing_ifs_broken(arr, depth, I->nest);
+            cur_pending.count = 0;
          } else if (I->op == AGX_OPCODE_IF_ICMP ||
                     I->op == AGX_OPCODE_IF_FCMP) {
+            if (track_pending)
+               (void)agx3_retire_pending_hazards(&cur_pending, I, 0);
+
             if (I->target) {
+               const bool joined_if = track_pending && agx3_if_is_joined_arm(I);
+               /* For short `then` arms, only high-latency texture/image/RT
+                * hazards from before the `if` justify emitting an extra skip
+                * jump (avoiding extra branches on common bounds-check ifs
+                * reading a preceding device load). */
                try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
-                                 I->target, false, false, I->uniform_cond, 2);
+                                 I->target, false, false, I->uniform_cond, 2,
+                                 joined_if ? &cur_pending : NULL, 50);
                struct cf_scope sc = {
                   .kind = CF_SCOPE_IF,
                   .target = I->target,
                   .uniform_cond = I->uniform_cond,
+                  .joined_arm = joined_if,
                };
+               if (joined_if)
+                  sc.pending_at_if = cur_pending;
+               else if (track_pending)
+                  cur_pending.count = 0;
                cf_scope_stack_push(&scopes, sc);
             } else if (is_unconditional_push_exec(I) && I->nest == 1) {
                agx_block *next_blk =
@@ -666,13 +1042,16 @@ agx_opt_jmp_none(agx_context *ctx)
                      .target = outer->footer,
                   };
                   cf_scope_stack_push(&scopes, sc);
+                  cur_pending.count = 0;
                } else {
                   struct cf_scope sc = {.kind = CF_SCOPE_GUARD};
                   cf_scope_stack_push(&scopes, sc);
+                  cur_pending.count = 0;
                }
             } else {
                struct cf_scope sc = {.kind = CF_SCOPE_GUARD};
                cf_scope_stack_push(&scopes, sc);
+               cur_pending.count = 0;
             }
          } else if (I->op == AGX_OPCODE_POP_EXEC) {
             bool exited_break_if = false;
@@ -683,6 +1062,23 @@ agx_opt_jmp_none(agx_context *ctx)
                   (void)cf_scope_stack_pop(&scopes);
                   depth--;
                }
+               cur_pending.count = 0;
+            } else if (I->nest == 1 && depth > 0) {
+               struct cf_scope popped = cf_scope_stack_pop(&scopes);
+               depth--;
+               if (popped.kind == CF_SCOPE_IF && popped.has_break) {
+                  exited_break_if = true;
+                  popped_uniform = popped.uniform_cond;
+               }
+               if (track_pending && popped.kind == CF_SCOPE_IF &&
+                   popped.joined_arm) {
+                  agx3_pending_merge(&cur_pending,
+                                     popped.has_pending_then_end
+                                        ? &popped.pending_then_end
+                                        : &popped.pending_at_if);
+               } else if (track_pending) {
+                  cur_pending.count = 0;
+               }
             } else {
                for (unsigned p = 0; p < I->nest && depth > 0; ++p) {
                   struct cf_scope popped = cf_scope_stack_pop(&scopes);
@@ -692,6 +1088,7 @@ agx_opt_jmp_none(agx_context *ctx)
                      popped_uniform = popped.uniform_cond;
                   }
                }
+               cur_pending.count = 0;
             }
 
             arr = scopes.data;
@@ -723,15 +1120,17 @@ agx_opt_jmp_none(agx_context *ctx)
                         try_insert_jmp_at(ctx, &jctx, blk, I,
                                           agx_before_block(next_blk), target,
                                           skip_to_end, loop_exit,
-                                          popped_uniform, 10);
+                                          popped_uniform, 10, NULL, 0);
                      }
                   } else {
                      try_insert_jmp_at(ctx, &jctx, blk, I, agx_after_instr(I),
                                        target, skip_to_end, loop_exit,
-                                       popped_uniform, 10);
+                                       popped_uniform, 10, NULL, 0);
                   }
                }
             }
+         } else if (track_pending) {
+            agx3_pending_step_instr(ctx, &cur_pending, I);
          }
 
          after_loop_backedge = I->op == AGX_OPCODE_JMP_EXEC_ANY;

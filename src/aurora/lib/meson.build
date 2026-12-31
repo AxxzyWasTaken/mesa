@@ -34,6 +34,7 @@ libasahi_lib_files = files(
   'agx_device.c',
   'agx_device_aurora.c',
   'agx_device_aurora.h',
+  'agx_drm_g18_staged.h',
   'agx_bytes.h',
   'agx_linker.c',
   'agx_bg_eot.c',
@@ -143,7 +144,7 @@ libasahi_decode = static_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   gnu_symbol_visibility : 'hidden',
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
   build_by_default : false,
 )
 
@@ -153,7 +154,7 @@ libasahi_decode_shared = shared_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   build_by_default : with_tools.contains('aurora'),
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
 )
 
 if asahi_lib_has_virtio
@@ -410,6 +411,19 @@ if with_tests
       dependencies : [idep_agx_pack, idep_mesautil],
       link_with : [libasahi_lib],
       c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-decode-agx3',
+    executable(
+      'asahi-decode-agx3',
+      files('tests/test-decode-agx3.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+      link_with : [libasahi_decode],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -1009,4 +1023,34 @@ if with_tests
     link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
     c_args: [c_msvc_compat_args, '-UNDEBUG'],
     gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
+  test('asahi-agx-bo-import-unref-aba', executable('asahi-agx-bo-import-unref-aba',
+    files('tests/test-agx-bo-import-unref-aba.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_agx_pack, idep_mesautil, dep_libdrm, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args, '-UNDEBUG'],
+    # LTO would resolve the calls before the linker applies the wrap.
+    link_args: [cc.get_supported_link_arguments('-fno-lto'),
+                '-Wl,--wrap=drmPrimeFDToHandle',
+                '-Wl,--wrap=drmPrimeHandleToFD'],
+    gnu_symbol_visibility: 'hidden'), suite: ['asahi'])
+  test('asahi-agx-lib-medium-fixes', executable('asahi-agx-lib-medium-fixes',
+    files('tests/test-agx-lib-medium-fixes.c'),
+    include_directories: [
+      inc_include, inc_src, inc_asahi, libasahi_lib_includes,
+      include_directories('../libagx'),
+    ],
+    dependencies: [
+      idep_nir, idep_vtn, idep_agx_pack, idep_mesautil, dep_libdrm, dep_dl,
+      dep_thread, idep_libagx_shaders_h,
+    ],
+    link_with: [libasahi_lib, libasahi_compiler, libasahi_layout],
+    c_args: [c_msvc_compat_args]),
+    args: [libagx_spv],
+    suite: ['asahi'])
 endif

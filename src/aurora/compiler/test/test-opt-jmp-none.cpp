@@ -12,6 +12,7 @@
 
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
+#include "agx3_native_stats.h"
 #include "agx_nir.h"
 #include "aurora/isa/disasm.h"
 #include "compiler/nir/nir_builder.h"
@@ -1174,4 +1175,194 @@ TEST(OptJmpNone, CooperativeTileLoadUnrollAndReductionTailJump)
       free(part.binary);
       ralloc_free(b.shader);
    }
+}
+
+/* On AGX3B and AGX3C, when a joined `then` arm leaves an async texture sample
+ * or device load pending across `else`, and `else` collides with that pending
+ * result (WAW/RAW/WAR), agx_opt_jmp_none inserts `jmp_exec_none_after` right
+ * after `else_icmp` so empty-EXEC warps skip the scoreboard wait without
+ * draining. If `then` already consumed the result, if `else` touches unrelated
+ * registers, if the `if` is not joined (nest > 1), or on AGX2, no extra jump
+ * is emitted. */
+TEST(OptJmpNone, Agx3PendingAsyncHazardEmitsElseSkipJump)
+{
+   enum test_case_kind {
+      CASE_TEX_WAW = 0,
+      CASE_LOAD_WAW,
+      CASE_TEX_RETIRED_IN_THEN,
+      CASE_TEX_UNRELATED_ELSE,
+      CASE_NON_JOINED_NEST2,
+   };
+
+   struct target_cfg {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   };
+   const target_cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G},
+   };
+
+   for (const auto &cfg : cfgs) {
+      for (int kind = CASE_TEX_WAW; kind <= CASE_NON_JOINED_NEST2; ++kind) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = cfg.enc;
+         key.dev.chip = cfg.chip;
+
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         agx_block *entry =
+            list_first_entry(&b->shader->blocks, agx_block, link);
+         agx_block *then_blk = agx_test_block(b->shader);
+         agx_block *else_blk = agx_test_block(b->shader);
+         agx_block *merge_blk = agx_test_block(b->shader);
+
+         const unsigned nest = kind == CASE_NON_JOINED_NEST2 ? 2u : 1u;
+         agx_if_icmp(b, agx_register(20, AGX_SIZE_32), agx_zero(), nest,
+                     AGX_ICOND_UEQ, true, else_blk);
+
+         agx_builder tb =
+            agx_init_builder(b->shader, agx_after_block(then_blk));
+         agx_index dst = agx_register(0, AGX_SIZE_32);
+         if (kind == CASE_LOAD_WAW) {
+            agx_device_load_to(&tb, dst, agx_uniform(0, AGX_SIZE_64),
+                               agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, 0);
+         } else {
+            agx_texture_sample_to(
+               &tb, dst, agx_register(10, AGX_SIZE_32), agx_immediate(0),
+               agx_immediate(0), agx_uniform(2, AGX_SIZE_64),
+               agx_uniform(4, AGX_SIZE_64), agx_null(), AGX_DIM_2D,
+               AGX_LOD_MODE_LOD_MIN, 0x1, false, false, false, AGX_GATHER_NONE,
+               false);
+         }
+         if (kind == CASE_TEX_RETIRED_IN_THEN) {
+            agx_fadd_to(&tb, agx_register(8, AGX_SIZE_32), dst, agx_zero());
+         }
+
+         /* In AGX IR, ELSE_ICMP opens `else_blk` and POP_EXEC closes it. */
+         agx_builder eb =
+            agx_init_builder(b->shader, agx_after_block(else_blk));
+         agx_instr *else_I = agx_else_icmp(&eb, agx_zero(), agx_zero(), nest,
+                                           AGX_ICOND_UEQ, false, else_blk);
+         agx_index else_dst = kind == CASE_TEX_UNRELATED_ELSE
+                                 ? agx_register(16, AGX_SIZE_32)
+                                 : dst;
+         agx_mov_imm_to(&eb, else_dst, 0x3f800000u);
+         agx_pop_exec(&eb, nest);
+
+         agx_builder mb =
+            agx_init_builder(b->shader, agx_after_block(merge_blk));
+         agx_stop(&mb);
+
+         agx_opt_jmp_none(b->shader);
+
+         agx_instr *after_else = list_entry(else_I->link.next, agx_instr, link);
+         const bool want_skip =
+            cfg.enc != AGX_ISA_ENCODING_AGX2 &&
+            (kind == CASE_TEX_WAW || kind == CASE_LOAD_WAW);
+
+         if (want_skip) {
+            EXPECT_EQ(after_else->op, AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+               << "enc=" << cfg.enc << " kind=" << kind;
+            EXPECT_EQ(after_else->target, else_blk)
+               << "enc=" << cfg.enc << " kind=" << kind;
+         } else {
+            EXPECT_NE(after_else->op, AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+               << "enc=" << cfg.enc << " kind=" << kind;
+            EXPECT_NE(after_else->op, AGX_OPCODE_JMP_EXEC_NONE)
+               << "enc=" << cfg.enc << " kind=" << kind;
+         }
+
+         (void)entry;
+         ralloc_free(mem);
+      }
+   }
+}
+
+/* End-to-end AGX3B fragment compile: consecutive guarded 2D textures with
+ * short fallback `else` assignments must emit `cndef` + `bn -> cndend` on
+ * every guarded texture without introducing any control-flow drains. */
+TEST(OptJmpNone, Agx3ConsecutiveGuardedTexturesSkipElseWaitsZeroDrain)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "guarded_tex_chain");
+   b.shader->info.internal = false;
+   b.shader->info.io_lowered = true;
+
+   nir_def *flags = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *tex_h = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *smp_h = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *uv = nir_channels(&b, pos, 0x3);
+   nir_def *lod = nir_imm_float16(&b, 0.0);
+   nir_def *one = nir_imm_float16(&b, 1.0);
+
+   nir_def *acc = nir_imm_float16(&b, 0.0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *cond = nir_ine_imm(&b, nir_iand_imm(&b, flags, 1u << i), 0);
+      nir_push_if(&b, cond);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float16;
+      tex->coord_components = 2;
+      tex->texture_index = i;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, uv);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset,
+                                        nir_iadd_imm(&b, tex_h, i * 64));
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+      nir_def_init(&tex->instr, &tex->def, 4, 16);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_def *val = nir_channel(&b, &tex->def, 0);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, val, one);
+      acc = nir_fadd(&b, acc, res);
+   }
+
+   nir_def *out = nir_vec4(&b, acc, acc, acc, one);
+   nir_store_local_pixel_agx(&b, out, nir_imm_intN_t(&b, 0xff, 16),
+                             nir_undef(&b, 2, 16), .base = 0, .write_mask = 0xf,
+                             .format = PIPE_FORMAT_R16_FLOAT);
+
+   agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+
+   agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G16G;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.reserved_preamble = 12;
+   key.no_preamble = true;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   ASSERT_NE(part.binary, nullptr);
+   EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+
+   const auto insns = decode_agx3b_main(part);
+   unsigned cndef_count = 0;
+   unsigned cndef_with_bn = 0;
+   for (size_t i = 0; i < insns.size(); ++i) {
+      if (!insns[i].is_cndef)
+         continue;
+      cndef_count++;
+      if (i + 1 < insns.size() && insns[i + 1].is_bn) {
+         const decoded_insn *tgt =
+            find_at_offset(insns, insns[i + 1].branch_target);
+         ASSERT_NE(tgt, nullptr);
+         EXPECT_TRUE(tgt->is_cndend);
+         cndef_with_bn++;
+      }
+   }
+
+   EXPECT_EQ(cndef_count, 4u);
+   EXPECT_EQ(cndef_with_bn, 4u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
 }

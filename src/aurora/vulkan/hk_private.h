@@ -23,6 +23,11 @@
 #define HK_MIN_SSBO_ALIGNMENT            4
 #define HK_MIN_TEXEL_BUFFER_ALIGNMENT    16
 #define HK_MIN_UBO_ALIGNMENT             64
+/* Vulkan requires acceleration structures to sit on 256-byte boundaries, which
+ * also satisfies GEN1's 64-byte slot granule (LIBAGX_GEN1_AS_SLOT_BYTES). */
+#define HK_MIN_AS_STORAGE_ALIGNMENT      256
+/* Shader binding table buffers must meet shaderGroupBaseAlignment (64 B). */
+#define HK_MIN_SBT_ALIGNMENT             64
 /* A uniform buffer may start at any vec4. Keep allocation, descriptor
  * placement and robust range rounding at their existing 64-byte granule. */
 #define HK_MIN_UBO_OFFSET_ALIGNMENT      16
@@ -303,3 +308,17 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
 #define HK_BORDER_SAMPLER_CUSTOM         (1u << 0)
 #define HK_BORDER_SAMPLER_DEFERRED_RGBA4 (1u << 1)
 #define HK_BORDER_SAMPLER_ALL            (HK_BORDER_SAMPLER_CUSTOM | HK_BORDER_SAMPLER_DEFERRED_RGBA4)
+
+/* Bitmask tracking which M5 layered storage-image store-window modes have been
+ * described on a physical device (G17G/G17D; G17S/G17C have native layer
+ * operands):
+ * - HK_STORE_WINDOW_2D: a one-layer compressed 2D_ARRAY storage view whose
+ *   PBE is 2D (HK_M5_STORE_2D). Ordinary layered stores take a 2-instruction
+ *   2D redirect; image atomics are unaffected.
+ * - HK_STORE_WINDOW_TILED: a >HK_M5_STORE_MAX_SLICES tiled storage view
+ *   whose PBE is a linear window. Both layered stores and atomics need the
+ *   full tiled-window lowering (which also covers HK_M5_STORE_2D stores). */
+#define HK_STORE_WINDOW_2D    (1u << 0)
+#define HK_STORE_WINDOW_TILED (1u << 1)
+#define HK_STORE_WINDOW_MASK \
+   (HK_STORE_WINDOW_2D | HK_STORE_WINDOW_TILED)

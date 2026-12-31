@@ -1533,8 +1533,50 @@ test_sample_fail_closed(void)
                               bytes, &length));
    CHECK(!agx3_tex_stage_copy(AGX_ISA_ENCODING_AGX3C, 0, 0, 9, 0, bytes,
                               &length));
-   CHECK(!agx3_tex_stage_copy(AGX_ISA_ENCODING_AGX3B, 0, 0, 1, 3, bytes,
-                              &length));
+   /* AGX3B staging COPY encodes arbitrary 6-bit wait masks directly; masks
+    * above 6 slots remain rejected (checked above with 1u << 6). */
+   const uint16_t agx3b_waits[] = {0x03, 0x05, 0x15, 0x3f};
+   for (unsigned i = 0; i < sizeof(agx3b_waits) / sizeof(agx3b_waits[0]); ++i) {
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      CHECK(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3B, 0, 2, 1,
+                                      agx3b_waits[i], false, true, bytes,
+                                      &length));
+      CHECK(length == 4 || length == 10);
+      CHECK(agx3_decode(&agx3b_table, bytes, length, AGX3_MN_copy, f) >= 0);
+      uint16_t decoded_wait = 0;
+      for (unsigned bit = 0; bit < 6; ++bit)
+         if (f[30 + bit])
+            decoded_wait |= (uint16_t)(1u << bit);
+      CHECK(decoded_wait == agx3b_waits[i]);
+   }
+   /* AGX3C staging COPY encodes arbitrary 8-bit wait masks directly; masks
+    * above 8 slots remain rejected. */
+   const uint16_t multi_waits[] = {0x03, 0x05, 0x15, 0x81, 0xff};
+   for (unsigned i = 0; i < sizeof(multi_waits) / sizeof(multi_waits[0]); ++i) {
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      CHECK(agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, 0, 2, 1,
+                                      multi_waits[i], false, true, bytes,
+                                      &length));
+      CHECK(length == 4 || length == 8);
+      CHECK(agx3_decode(&agx3c_table, bytes, length, AGX3_MN_copy, f) >= 0);
+      uint16_t decoded_wait = 0;
+      for (unsigned bit = 0; bit < 8; ++bit)
+         if (f[30 + bit])
+            decoded_wait |= (uint16_t)(1u << bit);
+      CHECK(decoded_wait == multi_waits[i]);
+      CHECK(agx3_tex_stage_copy_scalar_m5(0, 140, 2, multi_waits[i], true,
+                                          false, bytes, &length));
+      CHECK(length == 8);
+      memset(f, 0, sizeof(f));
+      CHECK(agx3_decode(&agx3c_table, bytes, length, AGX3_MN_copy, f) >= 0);
+      decoded_wait = 0;
+      for (unsigned bit = 0; bit < 8; ++bit)
+         if (f[30 + bit])
+            decoded_wait |= (uint16_t)(1u << bit);
+      CHECK(decoded_wait == multi_waits[i]);
+   }
+   CHECK(!agx3_tex_stage_copy_hints(AGX_ISA_ENCODING_AGX3C, 0, 2, 1, 0x100,
+                                    false, true, bytes, &length));
    return 0;
 }
 

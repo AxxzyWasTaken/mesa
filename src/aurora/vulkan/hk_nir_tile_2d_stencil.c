@@ -8,6 +8,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_physical_device.h"
 
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
@@ -8089,6 +8090,8 @@ hk_nir_build_tiled_2d_stencil(void *mem_ctx, const nir_shader *orig_nir,
 
    b.shader->info.zero_initialize_shared_memory =
       orig_nir->info.zero_initialize_shared_memory;
+   b.shader->info.float_controls_execution_mode =
+      orig_nir->info.float_controls_execution_mode;
 
    switch (plan->kind) {
    case HK_2D_STENCIL_BOX_BLUR_U8:
@@ -8556,6 +8559,8 @@ hk_nir_build_sobel_nms(void *mem_ctx, const nir_shader *orig_nir,
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.zero_initialize_shared_memory =
       orig_nir->info.zero_initialize_shared_memory;
+   b.shader->info.float_controls_execution_mode =
+      orig_nir->info.float_controls_execution_mode;
 
    build_sobel_nms_kernel(&b, plan, ssbo_addr_format);
 
@@ -8650,7 +8655,8 @@ hk_2d_stencil_validate_dispatch_core(
    bool alias_free, const struct hk_descriptor_state *desc,
    const struct hk_2d_stencil_plan *plan, uint32_t base_x, uint32_t base_y,
    uint32_t base_z, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
-   uint32_t *out_groups_x, uint32_t *out_groups_y)
+   uint32_t max_groups_x, uint32_t max_groups_y, uint32_t *out_groups_x,
+   uint32_t *out_groups_y)
 {
    if (!alias_free || !desc || !plan || !out_groups_x || !out_groups_y)
       return false;
@@ -8682,6 +8688,8 @@ hk_2d_stencil_validate_dispatch_core(
    if (img_bytes > (uint64_t)INT32_MAX)
       return false;
 
+   uint32_t new_groups_x = 0, new_groups_y = 0;
+
    switch (plan->kind) {
    case HK_2D_STENCIL_BOX_BLUR_U8: {
       int32_t radius = 0;
@@ -8710,10 +8718,12 @@ hk_2d_stencil_validate_dispatch_core(
       if (width < 4)
          return false;
 
-      *out_groups_x =
+      new_groups_x =
          DIV_ROUND_UP((uint32_t)width, hk_box_blur_out_w((uint32_t)radius));
-      *out_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
-      return true;
+      new_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+      if ((uint64_t)new_groups_x * (32u * HK_BOX_BLUR_SUBGROUPS) > UINT32_MAX)
+         return false;
+      break;
    }
    case HK_2D_STENCIL_STEREO_SAD_U8: {
       int32_t win_size = 0, d_min = 0, d_max = 0, cost_stride = 0;
@@ -8795,9 +8805,9 @@ hk_2d_stencil_validate_dispatch_core(
                                             a[3].base_addr, cost_bytes))
          return false;
 
-      *out_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
-      *out_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
-      return true;
+      new_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
+      new_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+      break;
    }
    case HK_2D_STENCIL_SOBEL_3X3_U8: {
       if ((uint32_t)width > (uint32_t)INT32_MAX - (plan->tile_w + 16u) ||
@@ -8828,9 +8838,9 @@ hk_2d_stencil_validate_dispatch_core(
                               out_bytes))
          return false;
 
-      *out_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
-      *out_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
-      return true;
+      new_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
+      new_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+      break;
    }
    case HK_2D_STENCIL_FAST9_U8: {
       int32_t border = 0, threshold = 0;
@@ -8888,13 +8898,21 @@ hk_2d_stencil_validate_dispatch_core(
          }
       }
 
-      *out_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
-      *out_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
-      return true;
+      new_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
+      new_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+      break;
    }
    default:
       return false;
    }
+
+   if (new_groups_x == 0 || new_groups_y == 0 ||
+       new_groups_x > max_groups_x || new_groups_y > max_groups_y)
+      return false;
+
+   *out_groups_x = new_groups_x;
+   *out_groups_y = new_groups_y;
+   return true;
 }
 
 bool
@@ -8906,7 +8924,12 @@ hk_2d_stencil_validate_dispatch(const struct hk_device *dev,
                                 uint32_t groups_y, uint32_t groups_z,
                                 uint32_t *out_groups_x, uint32_t *out_groups_y)
 {
-   if (!dev)
+   if (!dev || !dev->vk.physical)
+      return false;
+
+   const uint32_t *max_wg =
+      dev->vk.physical->properties.maxComputeWorkGroupCount;
+   if (max_wg[2] < 1)
       return false;
 
    const bool alias_free =
@@ -8917,5 +8940,5 @@ hk_2d_stencil_validate_dispatch(const struct hk_device *dev,
 
    return hk_2d_stencil_validate_dispatch_core(
       alias_free, desc, plan, base_x, base_y, base_z, groups_x, groups_y,
-      groups_z, out_groups_x, out_groups_y);
+      groups_z, max_wg[0], max_wg[1], out_groups_x, out_groups_y);
 }

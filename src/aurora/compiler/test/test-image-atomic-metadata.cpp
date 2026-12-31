@@ -4,6 +4,7 @@
 #include "agx_test.h"
 extern "C" {
 #include "agx_nir.h"
+#include "agx_nir_texture.h"
 #include "aurora/lib/agx_abi.h"
 }
 
@@ -130,7 +131,8 @@ TEST(ImageAtomicMetadata, SidebandLeavesBufferAtomics)
 static unsigned
 count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
                              enum pipe_format format, unsigned bit_size,
-                             bool swap, uint32_t pbe_w0, uint32_t pbe_w3)
+                             bool swap, uint32_t pbe_w0, uint32_t pbe_w1,
+                             uint32_t pbe_w3)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "pbe atomic blocksize guard");
@@ -166,8 +168,9 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
    }
    while (nir_opt_constant_folding(b.shader)) {}
 
-   /* Substitute the PBE's word 0 (layout/channels) and word 3 (extended) so
-    * constant folding + dead-CF can evaluate the guard statically. */
+   /* Substitute the PBE's word 0 (layout/channels), word 1 (compressed), and
+    * word 3 (extended) so constant folding + dead-CF can evaluate the guard
+    * statically. */
    nir_foreach_block(block, b.impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -181,6 +184,9 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
          if (addr == base) {
             b.cursor = nir_before_instr(instr);
             nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w0));
+         } else if (addr == base + 4) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w1));
          } else if (addr == base + 12) {
             b.cursor = nir_before_instr(instr);
             nir_def_rewrite_uses(&intr->def, nir_imm_int(&b, pbe_w3));
@@ -214,7 +220,7 @@ count_global_atomics_for_pbe(unsigned generation, enum glsl_sampler_dim dim,
 
 TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
 {
-   const uint32_t linear = 1u << 4; /* AGX_LAYOUT_LINEAR */
+   const uint32_t linear = 0u << 4; /* AGX_LAYOUT_LINEAR */
    const uint32_t tiled = 2u << 4; /* AGX_LAYOUT_GPU */
    const uint32_t interchange = 3u << 4; /* AGX_LAYOUT_INTERCHANGE */
    const uint32_t ch_r8 = 0x00u << 6;
@@ -226,99 +232,109 @@ TEST(ImageAtomicMetadata, GuardsMismatchedPbeBlocksize)
 
    for (unsigned generation : {9u, 10u}) {
       SCOPED_TRACE(generation);
-      /* 32-bit atomic: only 4-byte-per-texel uncompressed non-extended PBEs
-       * may run; R8/R16/zeroed/R32G32/extended/interchange are dropped. */
+      const uint32_t compressed = generation == 10u ? (1u << 29) : (1u << 27);
+      const uint32_t mipmapped = generation == 10u ? (1u << 28) : (1u << 26);
+
+      /* 32-bit atomic: uncompressed single-level and mipmapped PBEs (which set
+       * Extended without Compressed) may run; R8/R16/zeroed/R32G32/compressed/
+       * linear-extended/interchange are dropped. */
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32, 0),
+                                             tiled | ch_r32, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_rgba8, 0),
+                                             tiled | ch_rgba8, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r8, 0),
+                                             tiled | ch_r32, mipmapped,
+                                             extended),
+                1u);
+      EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
+                                             PIPE_FORMAT_R32_UINT, 32, false,
+                                             tiled | ch_r8, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r16, 0),
+                                             tiled | ch_r16, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             0, 0),
+                                             0, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32g32, 0),
+                                             tiled | ch_r32g32, 0, 0),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             tiled | ch_r32, extended),
+                                             tiled | ch_r32, compressed,
+                                             extended),
                 0u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R32_UINT, 32, false,
-                                             interchange | ch_r32, 0),
+                                             interchange | ch_r32, 0, 0),
                 0u);
 
       /* 64-bit atomic: accepts 8-byte-per-texel PBE, rejects 4-byte R32. */
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R64_UINT, 64, false,
-                                             tiled | ch_r32g32, 0),
+                                             tiled | ch_r32g32, 0, 0),
                 1u);
       EXPECT_EQ(count_global_atomics_for_pbe(generation, GLSL_SAMPLER_DIM_2D,
                                              PIPE_FORMAT_R64_UINT, 64, false,
-                                             tiled | ch_r32, 0),
+                                             tiled | ch_r32, 0, 0),
                 0u);
 
       /* Storage texel buffer (GLSL_SAMPLER_DIM_BUF) atomics (#2664):
        * linear PBE carries the view's texel size; reject narrower, wider,
-       * zeroed, extended, or interchange views on both atomic and swap. */
+       * zeroed, linear-extended, or interchange views on both atomic and swap. */
       for (bool swap : {false, true}) {
          SCOPED_TRACE(swap);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32, 0),
+                      32, swap, linear | ch_r32, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_rgba8, 0),
+                      32, swap, linear | ch_rgba8, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r8, 0),
+                      32, swap, linear | ch_r8, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r16, 0),
+                      32, swap, linear | ch_r16, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, 0, 0),
+                      32, swap, 0, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32g32, 0),
+                      32, swap, linear | ch_r32g32, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, linear | ch_r32, extended),
+                      32, swap, linear | ch_r32, 0, extended),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R32_UINT,
-                      32, swap, interchange | ch_r32, 0),
+                      32, swap, interchange | ch_r32, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r32g32, 0),
+                      64, swap, linear | ch_r32g32, 0, 0),
                    1u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r8, 0),
+                      64, swap, linear | ch_r8, 0, 0),
                    0u);
          EXPECT_EQ(count_global_atomics_for_pbe(
                       generation, GLSL_SAMPLER_DIM_BUF, PIPE_FORMAT_R64_UINT,
-                      64, swap, linear | ch_r32, 0),
+                      64, swap, linear | ch_r32, 0, 0),
                    0u);
       }
    }
@@ -873,6 +889,268 @@ TEST(EarlyTextureLowering, RewritesCoordAfterStealingPrecedingSources)
       EXPECT_FALSE(agx_nir_lower_agx3d_texture_early(b.shader, false, false));
       EXPECT_GE(nir_tex_instr_src_index(txl, nir_tex_src_offset), 0);
       nir_validate_shader(b.shader, "const_offset_txl_noop");
+      ralloc_free(b.shader);
+   }
+}
+
+/* libagx_image_texel_address_gen9() and libagx_emrt_ms_index_gen9() decode
+ * 34-bit byte offsets (27-bit fields << 7, up to 16 GiB - 128 B). Both
+ * level_offset_B and layer_stride_B must widen to 64 bits before shifting and
+ * multiplying so offsets >= 4 GiB are never truncated to 32 bits. */
+TEST(ImageAtomicMetadata, Gen9Gen10LargeOffsetsPreserve64Bit)
+{
+   const uint64_t pbe_base = UINT64_C(0x100000);
+   const uint64_t img_base = UINT64_C(0x2000000000);
+   const uint32_t width_px = 64;
+   const uint32_t tile_w_log2 = 4; /* 16 px */
+   const uint32_t tile_h_log2 = 4; /* 16 px */
+   const uint32_t tiled = 2u << 4; /* AGX_LAYOUT_GPU */
+   const uint32_t linear = 0u << 4; /* AGX_LAYOUT_LINEAR */
+   const uint32_t ch_r32 = 0x21u << 6;
+
+   auto subst_and_fold = [&](nir_shader *s, const std::map<uint64_t, uint64_t> &mem64,
+                             const std::map<uint64_t, uint32_t> &mem32) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(&intr->def, nir_imm_int64(&b, pbe_base));
+            }
+         }
+      }
+      bool progress;
+      do {
+         progress = false;
+         progress |= nir_opt_constant_folding(s);
+         progress |= nir_opt_algebraic(s);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+                   !nir_src_is_const(intr->src[0]) ||
+                   intr->def.num_components != 1)
+                  continue;
+               const uint64_t addr = nir_src_as_uint(intr->src[0]);
+               if (intr->def.bit_size == 64 && mem64.count(addr)) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_rewrite_uses(&intr->def,
+                                       nir_imm_int64(&b, mem64.at(addr)));
+                  progress = true;
+               } else if (intr->def.bit_size == 32 && mem32.count(addr)) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_rewrite_uses(&intr->def,
+                                       nir_imm_int(&b, mem32.at(addr)));
+                  progress = true;
+               }
+            }
+         }
+         progress |= nir_opt_dead_cf(s);
+         progress |= nir_opt_dce(s);
+      } while (progress);
+   };
+
+   const struct {
+      uint64_t level_offset_B;
+      uint64_t layer_stride_B;
+      uint32_t layer;
+   } cases[] = {
+      {UINT64_C(0x100000080), UINT64_C(0x180000080), 2u},
+      {UINT64_C(0x3ffffff80), UINT64_C(0x3ffffff80), 3u},
+   };
+
+   /* 1. libagx_image_texel_address_gen9() on 2D array imageAtomicAdd (Gen9/Gen10). */
+   for (unsigned generation : {9u, 10u}) {
+      for (const auto &c : cases) {
+         SCOPED_TRACE(::testing::Message()
+                      << "gen=" << generation << " lvl=0x" << std::hex
+                      << c.level_offset_B << " stride=0x" << c.layer_stride_B);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "gen9_large_atomic");
+         /* coord = (0, 0, layer, 0): twiddled pixel index is 0, isolating
+          * level_offset_B + layer * layer_stride_B cleanly. */
+         nir_def *coord = nir_imm_ivec4(&b, 0, 0, (int)c.layer, 0);
+         nir_def *res = nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = true, .format = PIPE_FORMAT_R32_UINT,
+            .atomic_op = nir_atomic_op_iadd);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 4);
+
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+
+         const uint64_t sw =
+            (c.level_offset_B >> 7) | ((uint64_t)tile_w_log2 << 27) |
+            ((uint64_t)tile_h_log2 << 31) | ((c.layer_stride_B >> 7) << 35);
+         const uint32_t w0 = tiled | ch_r32 | ((width_px - 1u) << 24);
+         const uint32_t w1 = 0;
+         const uint64_t native23 = img_base >> 4;
+         const uint32_t w2 = (uint32_t)native23;
+         const uint32_t w3 = (uint32_t)(native23 >> 32);
+
+         std::map<uint64_t, uint64_t> mem64 = {
+            {pbe_base + 0, (uint64_t)w0 | ((uint64_t)w1 << 32)},
+            {pbe_base + 8, native23},
+            {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw},
+         };
+         std::map<uint64_t, uint32_t> mem32 = {
+            {pbe_base + 0, w0},
+            {pbe_base + 4, w1},
+            {pbe_base + 8, w2},
+            {pbe_base + 12, w3},
+            {pbe_base + 20, 0u}, /* level = 0 */
+         };
+         subst_and_fold(b.shader, mem64, mem32);
+         nir_validate_shader(b.shader, "gen9_large_atomic");
+
+         bool found = false;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_global_atomic) {
+                  found = true;
+                  ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+                  const uint64_t expected =
+                     img_base + c.level_offset_B +
+                     (uint64_t)c.layer * c.layer_stride_B;
+                  EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected);
+               }
+            }
+         }
+         EXPECT_TRUE(found);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 2. libagx_emrt_ms_index_gen9() on 2D MS array imageAtomicAdd (Gen9/Gen10)
+    *    with layer_stride_B >= 4 GiB. */
+   for (unsigned generation : {9u, 10u}) {
+      for (const auto &c : cases) {
+         SCOPED_TRACE(::testing::Message()
+                      << "ms_atomic gen=" << generation << " stride=0x"
+                      << std::hex << c.layer_stride_B);
+         const uint32_t samples_log2 = 2; /* 4x MSAA */
+         const uint32_t sample = 3;
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "gen9_ms_large_atomic");
+         nir_def *coord = nir_imm_ivec4(&b, 0, 0, (int)c.layer, 0);
+         nir_def *res = nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, (int)sample),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_MS,
+            .image_array = true, .format = PIPE_FORMAT_R32_UINT,
+            .atomic_op = nir_atomic_op_iadd);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 4);
+
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+
+         const uint64_t sw =
+            ((uint64_t)tile_w_log2 << 27) | ((uint64_t)tile_h_log2 << 31) |
+            ((c.layer_stride_B >> 7) << 35) | ((uint64_t)samples_log2 << 62);
+         const uint32_t w0 = linear | ch_r32;
+         const uint64_t native23 = img_base >> 4;
+         const uint64_t width_addr =
+            pbe_base - 32 + AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET;
+
+         std::map<uint64_t, uint64_t> mem64 = {
+            {pbe_base + 8, native23},
+            {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw},
+         };
+         std::map<uint64_t, uint32_t> mem32 = {
+            {pbe_base + 0, w0},
+            {pbe_base + 4, 0u},
+            {pbe_base + 12, 0u},
+            {width_addr, width_px},
+         };
+         subst_and_fold(b.shader, mem64, mem32);
+         nir_validate_shader(b.shader, "gen9_ms_large_atomic");
+
+         bool found = false;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_global_atomic) {
+                  found = true;
+                  ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+                  const uint64_t expected =
+                     img_base + (uint64_t)sample * 4u +
+                     (uint64_t)c.layer * c.layer_stride_B;
+                  EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected);
+               }
+            }
+         }
+         EXPECT_TRUE(found);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 3. libagx_emrt_ms_index_gen9() via agx_nir_lower_multisampled_image_store
+    *    with layer_stride_B == 4 GiB (0x100000000) and 16 B/sample: the
+    *    per-layer sample stride is 0x10000000 (fits in 32-bit texel index,
+    *    but previously truncated to 0 before dividing by 16). */
+   for (unsigned generation : {9u, 10u | AGX_NIR_TEXTURE_IMAGE_SIDEBAND}) {
+      SCOPED_TRACE(generation);
+      const uint64_t stride_4g = UINT64_C(0x100000000);
+      const uint32_t samples_log2 = 2; /* 4x */
+      const uint32_t sample = 1;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "gen9_ms_store_4g");
+      nir_def *coord = nir_imm_ivec4(&b, 0, 0, 1, 0);
+      nir_bindless_image_store(
+         &b, nir_imm_int(&b, 1), coord, nir_imm_int(&b, (int)sample),
+         nir_imm_ivec4(&b, 1, 2, 3, 4), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_MS, .image_array = true,
+         .format = PIPE_FORMAT_R32G32B32A32_UINT, .src_type = nir_type_uint32);
+
+      agx_nir_lower_multisampled_image_store_for_generation(b.shader,
+                                                            generation);
+
+      const uint64_t sw =
+         ((uint64_t)tile_w_log2 << 27) | ((uint64_t)tile_h_log2 << 31) |
+         ((stride_4g >> 7) << 35) | ((uint64_t)samples_log2 << 62);
+      const uint64_t width_addr =
+         pbe_base - 32 + AGX_G17P_EMRT_ALIGNED_WIDTH_OFFSET;
+      std::map<uint64_t, uint64_t> mem64 = {
+         {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw},
+      };
+      std::map<uint64_t, uint32_t> mem32 = {
+         {width_addr, width_px},
+      };
+      subst_and_fold(b.shader, mem64, mem32);
+      nir_validate_shader(b.shader, "gen9_ms_store_4g");
+
+      bool found = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
+               found = true;
+               const nir_scalar sx = nir_scalar_resolved(intr->src[1].ssa, 0);
+               const nir_scalar sy = nir_scalar_resolved(intr->src[1].ssa, 1);
+               ASSERT_TRUE(nir_scalar_is_const(sx));
+               ASSERT_TRUE(nir_scalar_is_const(sy));
+               const uint32_t expected_idx = (uint32_t)(stride_4g / 16u) + sample;
+               EXPECT_EQ(nir_scalar_as_uint(sx),
+                         expected_idx % AGX_TEXTURE_BUFFER_WIDTH);
+               EXPECT_EQ(nir_scalar_as_uint(sy),
+                         expected_idx / AGX_TEXTURE_BUFFER_WIDTH);
+            }
+         }
+      }
+      EXPECT_TRUE(found);
       ralloc_free(b.shader);
    }
 }

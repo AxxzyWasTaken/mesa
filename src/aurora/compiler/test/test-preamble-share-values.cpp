@@ -385,3 +385,144 @@ TEST(PreambleShareValues, SpeculatedClonesDedupAndHoistUnconditionalStore)
    EXPECT_EQ(main_vec4_loads, 7u);
    ralloc_free(b.shader);
 }
+
+TEST(PreambleShareValues, ReducedBoundDedupAcrossArms)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "preamble reduced bound dedup");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+
+   /* Export one shared bound via preamble, then repeat the exact same
+    * usub_sat(bound, 3) across 6 sibling divergent switch arms so CSE cannot
+    * merge them. Also leave uniform room for only one reduced-bound slot so
+    * deduplication is required for all 6 arms to reuse it. */
+   nir_def *bound = agx_test_load_global_constant(
+      &b, 1, 32, nir_iadd_imm(&b, addr, 64), 4, SPEC);
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_push_if(&b, nir_ieq_imm(&b, lid, i));
+      nir_def *red = nir_usub_sat(&b, bound, nir_imm_int(&b, 3));
+      nir_def *in_bounds = nir_ult(&b, lid, red);
+      nir_def *v = nir_bcsel(&b, in_bounds, nir_iadd_imm(&b, lid, i + 1), acc);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      acc = nir_if_phi(&b, v, acc);
+   }
+   nir_store_global(&b, acc, nir_iadd_imm(&b, addr, 128));
+
+   nir_validate_shader(b.shader, "before reduced bound dedup");
+   /* Start at 500 half-uniforms (compute preamble limit 504): 2 halves for
+    * `bound` + 2 halves for ONE reduced bound = 504. Without dedup, arms 1..5
+    * would either burn 10 extra halves or miss the slot once 504 is reached. */
+   unsigned sizes[] = {500, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, NULL));
+   nir_validate_shader(b.shader, "after reduced bound dedup");
+   nir_opt_dce(b.shader);
+
+   nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+   ASSERT_NE(pre, nullptr);
+
+   unsigned pre_usub = 0;
+   unsigned pre_stores = 0;
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat) {
+            pre_usub++;
+         } else if (instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic ==
+                       nir_intrinsic_store_preamble) {
+            pre_stores++;
+         }
+      }
+   }
+   EXPECT_EQ(pre_usub, 1u);
+   EXPECT_EQ(pre_stores, 2u);
+   EXPECT_EQ(sizes[0], 504u);
+
+   unsigned main_usub = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+            main_usub++;
+      }
+   }
+   EXPECT_EQ(main_usub, 0u);
+   ralloc_free(b.shader);
+}
+
+TEST(PreambleShareValues, ReducedBoundMultiImmDedupAcrossArms)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "preamble reduced bound multi-imm dedup");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+
+   /* Repeat two distinct reduced bounds (sub 3 and sub 1) of the same preamble
+    * bound across 6 sibling divergent arms: export_reduced_bounds must emit
+    * exactly 2 reduced-bound preamble slots (not 12) and reuse both across all
+    * arms. */
+   nir_def *bound = agx_test_load_global_constant(
+      &b, 1, 32, nir_iadd_imm(&b, addr, 64), 4, SPEC);
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_push_if(&b, nir_ieq_imm(&b, lid, i));
+      nir_def *red3 = nir_usub_sat(&b, bound, nir_imm_int(&b, 3));
+      nir_def *red1 = nir_usub_sat(&b, bound, nir_imm_int(&b, 1));
+      nir_def *ok = nir_iand(&b, nir_ult(&b, lid, red3), nir_ult(&b, lid, red1));
+      nir_def *v = nir_bcsel(&b, ok, nir_iadd_imm(&b, lid, i + 1), acc);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      acc = nir_if_phi(&b, v, acc);
+   }
+   nir_store_global(&b, acc, addr);
+
+   nir_validate_shader(b.shader, "before multi-imm reduced bound dedup");
+   unsigned sizes[] = {498, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, NULL));
+   nir_validate_shader(b.shader, "after multi-imm reduced bound dedup");
+   nir_opt_dce(b.shader);
+
+   nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+   ASSERT_NE(pre, nullptr);
+
+   unsigned pre_usub = 0;
+   unsigned pre_stores = 0;
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat) {
+            pre_usub++;
+         } else if (instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic ==
+                       nir_intrinsic_store_preamble) {
+            pre_stores++;
+         }
+      }
+   }
+   EXPECT_EQ(pre_usub, 2u);
+   EXPECT_EQ(pre_stores, 3u);
+   EXPECT_EQ(sizes[0], 504u);
+
+   unsigned main_usub = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_usub_sat)
+            main_usub++;
+      }
+   }
+   EXPECT_EQ(main_usub, 0u);
+   ralloc_free(b.shader);
+}

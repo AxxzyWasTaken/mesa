@@ -115,15 +115,20 @@ struct hk_pack_member {
     * this command buffer (hk_sync_queue_kinds(), hk_sync_cmd_kinds()): other
     * kinds are no wait. */
    uint16_t render_waits;
+   uint16_t render_ta_waits;
    uint16_t render_tail[HK_SYNC_NUM_KINDS];
+   uint16_t render_ta_tail;
    /* The classes those dependencies chain with (hk_sync_chain_kinds_any()),
     * and the classes whose requirement carried in from before this command
     * buffer adds a render wait (hk_sync_queue_carried()). */
    uint16_t chain_waits;
+   uint16_t chain_ta_waits;
    uint16_t chain_tail[HK_SYNC_NUM_KINDS];
    uint16_t carried;
    /* The render subqueue ran work before this command buffer. */
    bool render_ran;
+   /* Device supports split compute TA waits on renders. */
+   bool compute_ta_split;
    /* Pure vkCmdResetQueryPool compute stream (only packs with other
     * query-reset streams so regular compute packets keep NO_QUERY_ACCESS). */
    bool query_reset;

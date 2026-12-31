@@ -18,6 +18,7 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_scratch.h"
+#include "libagx/helper.h"
 #include "util/os_time.h"
 
 #define SEC_NS INT64_C(1000000000)
@@ -27,6 +28,8 @@ struct mock_state {
    unsigned alloc_calls;
    unsigned alloc_failures;
    unsigned free_calls;
+   unsigned mmap_calls;
+   unsigned fail_on_alloc;
    bool alloc_fail;
    bool map_fail;
 };
@@ -38,7 +41,8 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
               enum agx_bo_flags flags, struct agx_va *va)
 {
    assert(va == NULL);
-   if (mock.alloc_fail) {
+   if (mock.alloc_fail ||
+       (mock.fail_on_alloc && mock.alloc_calls + 1 == mock.fail_on_alloc)) {
       mock.alloc_failures++;
       return NULL;
    }
@@ -79,8 +83,10 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 {
    (void)dev;
    (void)fixed_addr;
+   assert(!(bo->flags & AGX_BO_GPU_CACHED));
    if (mock.map_fail)
       return;
+   mock.mmap_calls++;
    bo->_map_size = length ? length : bo->size;
    bo->_map = calloc(1, bo->_map_size);
    assert(bo->_map != NULL);
@@ -321,11 +327,96 @@ test_idle_trim_and_ensure(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_gpu_cached_split_blocks(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev, 2);
+   dev.asahi_cached_binds = true;
+
+   struct agx_scratch s;
+   agx_scratch_init(&dev, &s);
+   s.defer_free = true;
+
+   /* Cached-bind device splits CPU-written header/blocklist (uncached `buf`)
+    * from GPU-only spill blocks (`AGX_BO_GPU_CACHED | AGX_BO_NO_CACHE`). */
+   assert(agx_scratch_alloc(&s, 16, 4));
+   assert(s.buf != NULL && s.blocks_bo != NULL);
+   assert((s.buf->flags & AGX_BO_NO_CACHE) != 0);
+   assert((s.buf->flags & AGX_BO_GPU_CACHED) == 0);
+   assert(s.buf->_map != NULL);
+   assert((s.blocks_bo->flags & (AGX_BO_NO_CACHE | AGX_BO_GPU_CACHED)) ==
+          (AGX_BO_NO_CACHE | AGX_BO_GPU_CACHED));
+   assert(s.blocks_bo->_map == NULL);
+   assert(mock.alloc_calls == 2 && mock.mmap_calls == 1 && mock.free_calls == 0);
+   assert(agx_scratch_size(&s) == s.buf->size + s.blocks_bo->size);
+
+   /* Verify the CPU-written header/blocklist addresses blocks_bo->va->addr. */
+   const uint64_t expected_bl_va =
+      s.buf->va->addr + sizeof(struct agx_helper_header);
+   assert(s.header->cores[0].blocklist == expected_bl_va);
+   const struct agx_helper_block *bl0 =
+      (const struct agx_helper_block *)((const uint8_t *)s.buf->_map +
+                                        sizeof(struct agx_helper_header));
+   const uint32_t expected_base = (uint32_t)(s.blocks_bo->va->addr >> 8);
+   assert((bl0[0].blocks[0] & ~0x3u) == (expected_base & ~0x3u));
+
+   /* Negative: OOM on the second BO (`blocks_bo`) during growth must free the
+    * newly allocated metadata BO cleanly and leave previous BOs intact. */
+   struct agx_bo *orig_buf = s.buf;
+   struct agx_bo *orig_blocks = s.blocks_bo;
+   const uint32_t orig_dwords = s.size_dwords;
+   const uint32_t orig_subgroups = s.subgroups;
+   const size_t orig_total = agx_scratch_size(&s);
+   mock.fail_on_alloc = mock.alloc_calls + 2;
+   assert(!agx_scratch_alloc(&s, 64, 8));
+   mock.fail_on_alloc = 0;
+   assert(mock.alloc_failures >= 1);
+   assert(s.buf == orig_buf && s.blocks_bo == orig_blocks);
+   assert(s.size_dwords == orig_dwords && s.subgroups == orig_subgroups);
+   assert(mock.alloc_calls == 3 && mock.free_calls == 1);
+
+   /* Successful growth with defer_free retires BOTH old BOs atomically. */
+   assert(agx_scratch_alloc(&s, 64, 8));
+   assert(s.buf != orig_buf && s.blocks_bo != orig_blocks);
+   assert(s.blocks_bo->_map == NULL);
+   assert(p_atomic_read(&orig_buf->refcnt) == 1);
+   assert(p_atomic_read(&orig_blocks->refcnt) == 1);
+   assert(mock.free_calls == 1);
+
+   const size_t reaped = agx_scratch_reap_retired(&s);
+   assert(reaped == orig_total);
+   assert(mock.free_calls == 3);
+   assert(dev.bo_cache.size == 0);
+
+   /* Trim releases both active BOs and reports combined byte size. */
+   const size_t active_total = agx_scratch_size(&s);
+   assert(agx_scratch_trim(&s) == active_total);
+   assert(s.buf == NULL && s.blocks_bo == NULL && s.header == NULL);
+   assert(agx_scratch_size(&s) == 0);
+   assert(mock.free_calls == 5);
+
+   /* Ensure re-materializes both BOs at peak capacity. */
+   assert(agx_scratch_ensure(&s, 10 * SEC_NS));
+   assert(s.buf != NULL && s.blocks_bo != NULL);
+   assert((s.blocks_bo->flags & AGX_BO_GPU_CACHED) != 0);
+   assert(s.blocks_bo->_map == NULL);
+   assert(agx_scratch_size(&s) == active_total);
+
+   agx_scratch_fini(&s);
+   assert(s.buf == NULL && s.blocks_bo == NULL);
+   assert(mock.free_calls == mock.alloc_calls);
+   assert(dev.bo_cache.size == 0);
+
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
    test_max_subgroups_and_no_cache();
    test_defer_free_and_reap();
    test_idle_trim_and_ensure();
+   test_gpu_cached_split_blocks();
    return 0;
 }

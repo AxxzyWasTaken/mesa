@@ -51,12 +51,17 @@ static struct {
    uint64_t tcs_patches; /* pipeline statistic */
    uint64_t total;
    uint64_t resolved[5];
+   uint32_t adj_out[64];
+   alignas(16) uint8_t ro_sink[16];
    alignas(16) uint8_t indices[INDICES_B];
    alignas(16) uint8_t memory[HEAP_B];
 } gpu;
 
 /* Units of the heap that another draw takes just before the next reservation */
 static uint32_t rival;
+/* Optional OOB guard for adjacency index-buffer loads: any load touching
+ * [adj_oob_lo, adj_oob_hi) fails immediately. */
+static uint64_t adj_oob_lo, adj_oob_hi;
 
 static uint8_t scratch[4096];
 static uint64_t broadcast[MAX_DEFS];
@@ -77,6 +82,9 @@ memory_ptr(bool is_scratch, uint64_t addr, size_t size)
    const uint64_t base = is_scratch ? 0 : (uintptr_t)&gpu;
    const size_t total = is_scratch ? sizeof(scratch) : sizeof(gpu);
    HK_EVAL_CHECK(addr >= base && addr - base <= total - size);
+   if (!is_scratch && adj_oob_lo < adj_oob_hi) {
+      HK_EVAL_CHECK(addr + size <= adj_oob_lo || addr >= adj_oob_hi);
+   }
    return (is_scratch ? scratch : (uint8_t *)&gpu) + (addr - base);
 }
 
@@ -111,7 +119,7 @@ eval_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
       return true;
 
    case nir_intrinsic_load_ro_sink_address_poly:
-      def[0] = 0;
+      def[0] = (uintptr_t)gpu.ro_sink;
       return true;
 
    case nir_intrinsic_load_global:
@@ -581,6 +589,74 @@ test_tess_indices(void)
    EXPECT(gpu.draw[0] == 0 && aborted());
 }
 
+/* libagx_write_adj_indices_indirect() must subtract `first` from
+ * `index_buffer_range_el` (via poly_index_buffer / poly_index_buffer_range_el)
+ * so out-of-bounds indices read 0 instead of reading past the index buffer. */
+static void
+test_adj_indices_indirect_first_bounds(void)
+{
+   static const unsigned tri_adj_src[6] = {0, 2, 4, 6, 8, 10};
+   const uint32_t vtx_off = 100u;
+
+   for (unsigned index_size_B = 1; index_size_B <= 4; index_size_B <<= 1) {
+      const uint32_t range_el = 8u; /* 8..32 B, strictly within INDICES_B */
+      const uint32_t range_B = range_el * index_size_B;
+      const uint32_t firsts[] = {0u, 4u, 7u, 8u, 20u};
+
+      for (unsigned fi = 0; fi < ARRAY_SIZE(firsts); ++fi) {
+         const uint32_t first = firsts[fi];
+         init(0);
+         memset(gpu.adj_out, 0xff, sizeof(gpu.adj_out));
+
+         /* Fill the in-bounds region with distinct values and poison any
+          * trailing bytes in gpu.indices. */
+         for (uint32_t k = 0; k < range_el; ++k) {
+            const uint32_t val = 10u + k;
+            memcpy(gpu.indices + k * index_size_B, &val, index_size_B);
+         }
+         if (range_B < INDICES_B)
+            memset(gpu.indices + range_B, 0xee, INDICES_B - range_B);
+
+         /* Guard everything past the declared index_buffer_range_el. */
+         adj_oob_lo = (uintptr_t)(gpu.indices + range_B);
+         adj_oob_hi = (uintptr_t)(gpu.indices + INDICES_B);
+
+         nir_builder b = begin("adj indices indirect bounds");
+         hk_test_adj_indices_indirect_emit(
+            &b, address(&b, gpu.adj_out), nir_imm_int(&b, 6),
+            nir_imm_int(&b, first), nir_imm_int(&b, vtx_off),
+            address(&b, gpu.indices), nir_imm_int(&b, range_el),
+            nir_imm_int(&b, index_size_B),
+            nir_imm_int(&b, MESA_PRIM_TRIANGLES_ADJACENCY),
+            nir_imm_int(&b, 1), nir_load_subgroup_invocation(&b));
+         run(&b, 6);
+
+         adj_oob_lo = adj_oob_hi = 0;
+
+         for (unsigned i = 0; i < 6; ++i) {
+            const uint32_t src = tri_adj_src[i];
+            const bool in_bounds = first < range_el && src < range_el - first;
+            const uint32_t expected =
+               vtx_off + (in_bounds ? (10u + first + src) : 0u);
+            EXPECT(gpu.adj_out[i] == expected);
+         }
+      }
+   }
+
+   /* Non-indexed path (index_size_B == 0) still emits first + src. */
+   init(0);
+   memset(gpu.adj_out, 0xff, sizeof(gpu.adj_out));
+   nir_builder b = begin("adj indices indirect non-indexed");
+   hk_test_adj_indices_indirect_emit(
+      &b, address(&b, gpu.adj_out), nir_imm_int(&b, 6), nir_imm_int(&b, 5),
+      nir_imm_int(&b, 999), nir_imm_int64(&b, 0), nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0), nir_imm_int(&b, MESA_PRIM_TRIANGLES_ADJACENCY),
+      nir_imm_int(&b, 1), nir_load_subgroup_invocation(&b));
+   run(&b, 6);
+   for (unsigned i = 0; i < 6; ++i)
+      EXPECT(gpu.adj_out[i] == 5u + tri_adj_src[i]);
+}
+
 int
 main(void)
 {
@@ -590,6 +666,7 @@ main(void)
    test_indices_without_room();
    test_tess_setup();
    test_tess_indices();
+   test_adj_indices_indirect_first_bounds();
    glsl_type_singleton_decref();
 
    if (failures) {

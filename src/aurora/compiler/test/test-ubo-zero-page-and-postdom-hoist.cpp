@@ -447,6 +447,127 @@ TEST_F(UboZeroPageAndPostdomHoist, PostdomNegativeInterveningStoreAndBarrier)
    }
 }
 
+TEST_F(UboZeroPageAndPostdomHoist, PostdomAliasedRoRejectsAndRestrictHoists)
+{
+   /* 0: aliased RO load_agx (no RESTRICT) with store_agx in else arm -> blocked
+    * 1: restrict RO load_agx with global_atomic in else arm -> blocked
+    * 2: restrict RO load_agx with store_agx in else arm -> hoists (perf control)
+    * 3: aliased RO load_agx (no RESTRICT) with no writes in arms -> hoists */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "postdom_alias_ro");
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *other_base = agx_test_load_preamble(&b, 1, 64, 8);
+      nir_def *ucond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 4), 0);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      const unsigned acc =
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+         ((mode == 1 || mode == 2) ? ACCESS_RESTRICT : 0);
+
+      nir_def *t_val = NULL;
+      nir_push_if(&b, ucond);
+      {
+         nir_def *v = emit_load_agx_vec(&b, 1, base, lane, acc);
+         t_val = nir_iadd_imm(&b, v, 1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         if (mode == 0 || mode == 2) {
+            emit_store_agx(&b, lane, other_base, lane);
+         } else if (mode == 1) {
+            nir_global_atomic(&b, 32, other_base, lane,
+                              .atomic_op = nir_atomic_op_iadd);
+         }
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *p = nir_if_phi(&b, t_val, lane);
+
+      nir_def *vm = emit_load_agx_vec(&b, 1, base, lane, acc);
+      emit_out_store(&b, nir_iadd(&b, p, vm), lane);
+
+      const bool expect_hoist = mode >= 2;
+      nir_validate_shader(b.shader, "before postdom_alias_ro");
+      EXPECT_EQ(agx_nir_opt_hoist_if_loads(b.shader), expect_hoist);
+      EXPECT_EQ(count_loads_in_cf_list(&b.impl->body),
+                expect_hoist ? 1u : 2u);
+      nir_validate_shader(b.shader, "after postdom_alias_ro");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(UboZeroPageAndPostdomHoist,
+       PostdomDisjointStoresHoistAndUnknownSideEffectBlocks)
+{
+   /* 0: store_shared in else arm + non-restrict RO load_agx -> hoists
+    * 1: store_scratch in else arm + non-restrict RO load_agx -> hoists
+    * 2: store_output in else arm (FS) + non-restrict RO load_agx -> hoists
+    * 3: sample_mask_agx in else arm (FS) + restrict RO load_agx -> blocked
+    * 4: intersect_ray_agx in else arm + restrict RO load_agx -> blocked */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      SCOPED_TRACE(mode);
+      const bool is_fs = mode == 2 || mode == 3;
+      nir_builder b = nir_builder_init_simple_shader(
+         is_fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE, &agx_nir_options,
+         "postdom_disjoint_and_unknown");
+      if (mode == 0)
+         b.shader->info.shared_size = 256;
+      else if (mode == 1)
+         b.shader->scratch_size = 256;
+
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *ucond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 4), 0);
+      nir_def *lane =
+         is_fs ? nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0))
+               : nir_load_local_invocation_index(&b);
+      const unsigned acc = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                           (mode >= 3 ? ACCESS_RESTRICT : 0);
+
+      nir_def *t_val = NULL;
+      nir_push_if(&b, ucond);
+      {
+         nir_def *v = emit_load_agx_vec(&b, 1, base, lane, acc);
+         t_val = nir_iadd_imm(&b, v, 1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         if (mode == 0) {
+            nir_store_shared(&b, lane,
+                             nir_u2u16(&b, nir_ishl_imm(&b, lane, 2)),
+                             .write_mask = 1, .align_mul = 4);
+         } else if (mode == 1) {
+            nir_store_scratch(&b, lane, nir_imm_int(&b, 0), .align_mul = 4,
+                              .write_mask = 1);
+         } else if (mode == 2) {
+            nir_store_output(&b, lane, nir_imm_int(&b, 0), .write_mask = 1);
+         } else if (mode == 3) {
+            nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_imm_intN_t(&b, 0, 16));
+         } else {
+            nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                                  nir_imm_int64(&b, 0x200),
+                                  nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                  lane);
+         }
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *p = nir_if_phi(&b, t_val, lane);
+
+      nir_def *vm = emit_load_agx_vec(&b, 1, base, lane, acc);
+      emit_out_store(&b, nir_iadd(&b, p, vm), lane);
+
+      const bool expect_hoist = mode < 3;
+      nir_validate_shader(b.shader, "before postdom_disjoint_and_unknown");
+      EXPECT_EQ(agx_nir_opt_hoist_if_loads(b.shader), expect_hoist);
+      EXPECT_EQ(count_loads_in_cf_list(&b.impl->body),
+                expect_hoist ? 1u : 2u);
+      nir_validate_shader(b.shader, "after postdom_disjoint_and_unknown");
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(UboZeroPageAndPostdomHoist, PostdomNegativeMergePhiOperand)
 {
    nir_builder b = nir_builder_init_simple_shader(

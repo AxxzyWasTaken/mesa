@@ -21,6 +21,8 @@ struct hk_query_pool {
 
    struct agx_bo *bo;
    void *bo_map;
+   /* Host-only storage for video query pools in unit tests without DRM BOs. */
+   void *host_storage;
 
    /* For timestamp queries, the kernel-assigned timestamp buffer handle. On
     * the native AGX3 path, occlusion pools bind their availability slots the

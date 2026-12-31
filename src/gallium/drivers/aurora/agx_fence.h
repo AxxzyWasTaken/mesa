@@ -27,6 +27,9 @@ struct pipe_fence_handle {
 
 int agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle);
 void agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle);
+int agx_syncobj_wait_retry(int fd, uint32_t *handles, unsigned count,
+                           int64_t timeout, unsigned flags,
+                           uint32_t *first_signaled);
 
 void agx_fence_reference(struct pipe_screen *pscreen,
                          struct pipe_fence_handle **ptr,

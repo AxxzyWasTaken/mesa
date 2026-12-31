@@ -142,6 +142,7 @@ fixture_fini(struct test_fixture *f)
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.oq_ends);
    util_dynarray_fini(&f->cmd.meta_push_saves);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    free(f->cmd.retained_set);
 }

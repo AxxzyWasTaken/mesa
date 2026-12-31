@@ -90,6 +90,20 @@ lower_tests_zs(nir_shader *s, bool value)
                                      nir_metadata_control_flow, &value);
 }
 
+static bool
+lower_sample_mask_kill_only(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_sample_mask_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[1],
+                   nir_imm_intN_t(b, 0, intr->src[1].ssa->bit_size));
+   nir_intrinsic_set_flags(intr, nir_intrinsic_flags(intr) &
+                                    ~AGX_SAMPLE_MASK_FORCE_TESTS);
+   return true;
+}
+
 static inline bool
 blend_uses_2src(struct agx_blend_rt_key rt)
 {
@@ -374,11 +388,21 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
                               nir_metadata_control_flow, NULL);
 
    /* There is no shader part after the epilog, so we're always responsible for
-    * running our own tests, unless the fragment shader forced early tests.
+    * running our own tests, unless an earlier shader part already ran them.
     */
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
+   if (key->link.already_ran_zs && b->shader->info.fs.uses_discard) {
+      NIR_PASS(_, b->shader, nir_shader_intrinsics_pass,
+               lower_sample_mask_kill_only, nir_metadata_control_flow, NULL);
+      /* An earlier shader part ran Z/S tests before this epilog kill (for
+       * instance a forced-early shader with alpha-to-coverage). Keep the draw
+       * ordered so HSR cannot drop pixels behind killed samples. */
+      force_translucent = true;
+   }
 
    b->shader->info.io_lowered = true;
+   if (key->attachmentless_sidefx)
+      force_translucent = true;
    b->shader->info.fs.uses_fbfetch_output |= force_translucent;
    b->shader->info.fs.uses_sample_shading = key->link.sample_shading;
 }

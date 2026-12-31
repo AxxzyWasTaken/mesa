@@ -130,7 +130,7 @@ visit_instr(nir_instr *instr, uint32_t *cur_modes, unsigned vis_avail_sem)
 
    unsigned access = nir_intrinsic_access(intrin);
 
-   if (access & (ACCESS_CAN_REORDER | ACCESS_COHERENT))
+   if (access & (ACCESS_CAN_REORDER | ACCESS_COHERENT | ACCESS_VULKAN_PRIVATE))
       return false;
 
    if (*cur_modes & modes) {

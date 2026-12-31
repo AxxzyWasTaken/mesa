@@ -143,6 +143,41 @@ is_movable_load(const nir_instr *instr)
 }
 
 static bool
+is_scs_sysval(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_pure_scs_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_scs_agx:
+      return true;
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_register_agx:
+      return nir_intrinsic_flags(intr) == 0;
+   default:
+      return false;
+   }
+}
+
+static bool
 is_movable_instr(const nir_instr *instr)
 {
    if (instr->type == nir_instr_type_alu ||
@@ -152,7 +187,8 @@ is_movable_instr(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (intr->intrinsic == nir_intrinsic_load_preamble)
+   if (intr->intrinsic == nir_intrinsic_load_preamble ||
+       is_scs_sysval(instr) || is_pure_scs_load(instr))
       return true;
    return is_movable_load(instr);
 }
@@ -215,6 +251,8 @@ may_write_memory(const nir_instr *instr)
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (is_barrier(instr))
          return true;
+      if (is_pure_scs_load(instr))
+         return false;
       return !(nir_intrinsic_infos[intr->intrinsic].flags &
                NIR_INTRINSIC_CAN_ELIMINATE);
    }
@@ -400,6 +438,7 @@ collect_switch_tree(nir_if *root_if, struct switch_tree *sw,
 enum gvn_kind {
    GVN_CONST = 1,
    GVN_PREAMBLE,
+   GVN_SCS,
    GVN_ALU,
    GVN_LOAD,
    GVN_ATOMIC,
@@ -422,6 +461,13 @@ struct gvn_key {
       struct {
          uint32_t base;
       } pre;
+      struct {
+         nir_intrinsic_op op;
+         uint8_t num_indices;
+         uint8_t num_srcs;
+         uint32_t const_index[4];
+         uint32_t src_vns[2];
+      } scs;
       struct {
          nir_op op;
          uint8_t fp_math_ctrl;
@@ -493,6 +539,14 @@ hash_gvn_key(const struct gvn_key *k)
    case GVN_PREAMBLE:
       h = mix64(h, k->pre.base);
       break;
+   case GVN_SCS:
+      h = mix64(h, k->scs.op);
+      h = mix64(h, ((uint64_t)k->scs.num_indices << 8) | k->scs.num_srcs);
+      for (unsigned i = 0; i < k->scs.num_indices; ++i)
+         h = mix64(h, k->scs.const_index[i]);
+      for (unsigned i = 0; i < k->scs.num_srcs; ++i)
+         h = mix64(h, k->scs.src_vns[i]);
+      break;
    case GVN_ALU:
       h = mix64(h, k->alu.op);
       h = mix64(h, ((uint64_t)k->alu.fp_math_ctrl << 2) |
@@ -547,6 +601,20 @@ gvn_key_equal(const struct gvn_key *a, const struct gvn_key *b)
       return true;
    case GVN_PREAMBLE:
       return a->pre.base == b->pre.base;
+   case GVN_SCS:
+      if (a->scs.op != b->scs.op ||
+          a->scs.num_indices != b->scs.num_indices ||
+          a->scs.num_srcs != b->scs.num_srcs)
+         return false;
+      for (unsigned i = 0; i < a->scs.num_indices; ++i) {
+         if (a->scs.const_index[i] != b->scs.const_index[i])
+            return false;
+      }
+      for (unsigned i = 0; i < a->scs.num_srcs; ++i) {
+         if (a->scs.src_vns[i] != b->scs.src_vns[i])
+            return false;
+      }
+      return true;
    case GVN_ALU:
       if (a->alu.op != b->alu.op ||
           a->alu.fp_math_ctrl != b->alu.fp_math_ctrl ||
@@ -664,6 +732,17 @@ gvn_lookup_def(struct gvn_ctx *gvn, nir_def *def, uint32_t *vn_out)
       k.num_components = def->num_components;
       k.bit_size = def->bit_size;
       k.pre.base = nir_intrinsic_base(nir_instr_as_intrinsic(di));
+      *vn_out = gvn_intern(gvn, &k);
+      return true;
+   }
+
+   if (is_scs_sysval(di) && nir_block_dominates(di->block, gvn->root_pre)) {
+      struct gvn_key k;
+      memset(&k, 0, sizeof(k));
+      k.kind = GVN_SCS;
+      k.num_components = def->num_components;
+      k.bit_size = def->bit_size;
+      k.scs.op = nir_instr_as_intrinsic(di)->intrinsic;
       *vn_out = gvn_intern(gvn, &k);
       return true;
    }
@@ -880,6 +959,31 @@ gvn_number_instr(struct gvn_ctx *gvn, nir_instr *instr, bool allow_atomic,
          break;
       }
 
+      if (is_scs_sysval(instr) || is_pure_scs_load(instr)) {
+         const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+         if (intr->def.num_components > 4 ||
+             info->num_index_slots > ARRAY_SIZE(k.scs.const_index) ||
+             info->num_srcs > ARRAY_SIZE(k.scs.src_vns))
+            return 0;
+         k.kind = GVN_SCS;
+         k.num_components = intr->def.num_components;
+         k.bit_size = intr->def.bit_size;
+         k.scs.op = intr->intrinsic;
+         k.scs.num_indices = info->num_index_slots;
+         k.scs.num_srcs = info->num_srcs;
+         for (unsigned i = 0; i < info->num_index_slots; ++i)
+            k.scs.const_index[i] = (uint32_t)intr->const_index[i];
+         for (unsigned i = 0; i < info->num_srcs; ++i) {
+            if (intr->src[i].ssa->num_components != 1)
+               return 0;
+            uint32_t svn = 0;
+            if (!gvn_lookup_def(gvn, intr->src[i].ssa, &svn))
+               return 0;
+            k.scs.src_vns[i] = svn;
+         }
+         break;
+      }
+
       if (is_movable_load(instr)) {
          if (intr->def.num_components > 4)
             return 0;
@@ -1018,7 +1122,7 @@ is_simple_lead_if_instr_ok(const nir_instr *instr, bool *has_sidefx)
       return false;
 
    if (intr->intrinsic == nir_intrinsic_load_preamble ||
-       is_movable_load(instr))
+       is_scs_sysval(instr) || is_movable_load(instr))
       return true;
 
    if (is_global_atomic_unused(instr)) {
@@ -1068,6 +1172,8 @@ diamond_is_pure_readonly(nir_if *nif)
              is_barrier(instr))
             return false;
          if (is_agx_load(instr) && !is_readonly_load(instr))
+            return false;
+         if (is_pure_scs_load(instr))
             return false;
          if (!is_movable_instr(instr))
             return false;
@@ -1580,7 +1686,7 @@ try_factor_one_leading_cf(nir_shader *shader, nir_function_impl *impl,
        * arms so no load is ever speculated or reordered past the diamond. */
       util_dynarray_foreach(&deps, nir_instr *, it) {
          nir_instr *di = *it;
-         if (!is_agx_load(di))
+         if (!is_agx_load(di) && !is_pure_scs_load(di))
             continue;
          nir_def *d = nir_instr_def(di);
          const uint32_t vn = gvn.slots[d->index].vn_id;
@@ -1588,7 +1694,7 @@ try_factor_one_leading_cf(nir_shader *shader, nir_function_impl *impl,
             if (a == ref_arm)
                continue;
             nir_instr *ai = _mesa_hash_table_u64_search(ws->arm_vn_map[a], vn);
-            if (!ai || !is_agx_load(ai) ||
+            if (!ai || !(is_agx_load(ai) || is_pure_scs_load(ai)) ||
                 !block_precedes_picked(&sw->arms[a], picked[a], ai->block)) {
                step6_ok = false;
                break;

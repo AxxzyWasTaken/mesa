@@ -40,9 +40,15 @@ static void
 check_pair(unsigned i, uint64_t addr, uint64_t offset, uint64_t size,
            unsigned handle, const struct hk_device *dev)
 {
-   assert(i + 1 < recorded_count);
+   assert((recorded_count & 1) == 0);
+   unsigned half = recorded_count / 2;
+   assert(i < half);
+   /* All RW ops precede all RO shadows so VAs stay strictly ascending across
+    * dual-VA sparse batches. */
+   for (unsigned k = 1; k < recorded_count; ++k)
+      assert(recorded[k - 1].addr + recorded[k - 1].range <= recorded[k].addr);
    const struct drm_asahi_gem_bind_op *rw = &recorded[i],
-                                      *ro = &recorded[i + 1];
+                                      *ro = &recorded[i + half];
    assert(rw->addr == addr && rw->offset == offset && rw->range == size);
    assert(rw->handle == handle);
    assert(rw->flags == (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
@@ -89,7 +95,7 @@ buffer_aliases(struct hk_device *dev, struct hk_device_memory *memory)
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(recorded_count == 4); /* Equal BO offsets must not be merged. */
    check_pair(0, vas[0].addr, pages[0].memoryOffset, AIL_PAGESIZE, 1, dev);
-   check_pair(2, vas[0].addr + AIL_PAGESIZE, pages[1].memoryOffset,
+   check_pair(1, vas[0].addr + AIL_PAGESIZE, pages[1].memoryOffset,
               AIL_PAGESIZE, 1, dev);
    assert(*bits[0] == 3 && *bits[1] == 0);
 
@@ -164,8 +170,9 @@ image_aliases(struct hk_device *dev, struct hk_device_memory *memory)
    assert(hk_sparse_image_bind_memory(dev, &info) == VK_SUCCESS);
    /* A standard tile contains four hardware pages. The two standard tiles
     * alias those same four backing pages at different resource VAs. */
+   assert((recorded_count & 1) == 0);
    unsigned seen[4] = {0};
-   for (unsigned i = 0; i < recorded_count; i += 2) {
+   for (unsigned i = 0; i < recorded_count / 2; ++i) {
       const struct drm_asahi_gem_bind_op *op = &recorded[i];
       check_pair(i, op->addr, op->offset, op->range, 1, dev);
       for (uint64_t j = 0; j < op->range; j += AIL_PAGESIZE) {
@@ -255,7 +262,7 @@ partial_image_miptail(struct hk_device *dev)
    assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
    assert(recorded_count == 4);
    check_pair(0, tail + 0x10000, 0x1ff0000, 0x8000, bo.uapi_handle, dev);
-   check_pair(2, tail + layout->layer_stride_B, 0x1ff8000, 0x8000,
+   check_pair(1, tail + layout->layer_stride_B, 0x1ff8000, 0x8000,
               bo.uapi_handle, dev);
 }
 
@@ -329,8 +336,8 @@ large_image_sparse_miptail_and_view(struct hk_device *dev)
    assert(hk_sparse_image_opaque_bind_memory(dev, &opaque) == VK_SUCCESS);
    assert(recorded_count == 6);
    check_pair(0, noncontig_va.addr, 0, gib4 / 2, 7, dev);
-   check_pair(2, noncontig_va.addr + gib4, gib4 / 2, gib4 / 2, 7, dev);
-   check_pair(4, noncontig_va.addr + 2 * gib4, gib4, gib4 / 2, 7, dev);
+   check_pair(1, noncontig_va.addr + gib4, gib4 / 2, gib4 / 2, 7, dev);
+   check_pair(2, noncontig_va.addr + 2 * gib4, gib4, gib4 / 2, 7, dev);
 
    /* Sparse image view descriptor at layer 2048 of a 2049-layer 4 GiB/layer
     * image: ail_page_to_sparse_index_el() * AIL_SPARSE_ELSIZE_B == 4 GiB must
@@ -403,6 +410,230 @@ large_image_sparse_miptail_and_view(struct hk_device *dev)
    free(pdev);
 }
 
+static void
+check_packed_sparse_view(enum agx_chip chip,
+                         const struct agx_native_texture_descriptor *desc,
+                         bool expect_sparse, uint64_t expect_addr,
+                         unsigned expect_w, unsigned expect_h,
+                         unsigned expect_first_level,
+                         bool check_last_level, unsigned expect_last_level)
+{
+   const enum agx_descriptor_generation gen =
+      agx_chip_descriptor_generation(chip);
+   if (agx_descriptor_generation_is_agx2(gen)) {
+      agx_unpack(stderr, desc, TEXTURE, tex);
+      assert(tex.mode ==
+             (expect_sparse ? AGX_IMAGE_MODE_SPARSE : AGX_IMAGE_MODE_NORMAL));
+      assert(tex.address == expect_addr);
+      assert(tex.width == expect_w && tex.height == expect_h);
+      assert(tex.first_level == expect_first_level);
+      if (check_last_level)
+         assert(tex.last_level == expect_last_level);
+   } else if (gen == AGX_DESCRIPTOR_GENERATION_9) {
+      struct AGX_TEXTURE_GEN9 tex9;
+      assert(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)desc->opaque,
+                                     &tex9));
+      assert(tex9.state_control ==
+             (expect_sparse ? (unsigned)AGX_IMAGE_MODE_SPARSE
+                            : (unsigned)AGX_IMAGE_MODE_NORMAL));
+      assert(tex9.address == expect_addr);
+      assert(tex9.width == expect_w && tex9.height == expect_h);
+      assert(tex9.first_level == expect_first_level);
+      if (check_last_level)
+         assert(tex9.last_level == expect_last_level);
+   } else {
+      assert(gen == AGX_DESCRIPTOR_GENERATION_10);
+      struct AGX_TEXTURE_GEN10 tex10;
+      assert(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)desc->opaque,
+                                      &tex10));
+      assert(tex10.image_mode_enable == expect_sparse);
+      if (expect_sparse) {
+         assert(tex10.image_mode == 1u);
+         assert((expect_addr & 0x3fu) == 0);
+         assert((tex10.address & ~UINT64_C(0x3f)) == expect_addr);
+      } else {
+         assert(tex10.address == expect_addr);
+      }
+      assert(tex10.width == expect_w && tex10.height == expect_h);
+      assert(tex10.first_level == expect_first_level);
+      if (check_last_level)
+         assert(tex10.last_level == expect_last_level);
+   }
+}
+
+/* BLOCK_TEXEL_VIEW_COMPATIBLE uncompressed views of sparse block-compressed
+ * images: sub-folio mip offsets must never produce misaligned/mid-folio sparse
+ * page-table addresses (especially on Gen10 where bits 64..65 overlap). */
+static void
+sparse_block_texel_view_subfolio(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      const enum agx_chip chip = chips[ci];
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *vdev = calloc(1, sizeof(*vdev));
+      assert(pdev && vdev);
+      pdev->dev.chip = chip;
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      vdev->vk.physical = &pdev->vk;
+      vdev->dev.chip = chip;
+      vdev->vk.alloc = *vk_default_allocator();
+      vk_object_base_init(&vdev->vk, &vdev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+      uint8_t sampled_heap_mem[64 * 32] = {0};
+      struct hk_descriptor_free_word avail_word = {0};
+      simple_mtx_init(&vdev->sampled_images.mutex, mtx_plain);
+      vdev->sampled_images.desc_size = 32;
+      vdev->sampled_images.alloc = 64;
+      vdev->sampled_images.max_alloc = 64;
+      vdev->sampled_images.next_desc = 1;
+      vdev->sampled_images.map = sampled_heap_mem;
+      vdev->sampled_images.available.words = &avail_word;
+      vdev->sampled_images.available.word_count = 1;
+
+      /* Case 1: 512x512 BC7 (4 levels, 2 layers). Level 2 is at page 20
+       * (sub-folio: 20 % 256 != 0) with mip_tail_first_lod == 3 and an exact
+       * power-of-two tile grid (4x4 tiles at level 0), so hk_image_view
+       * re-expresses it from level 0 with a folio-aligned sparse table base. */
+      struct hk_image pot_img = {0};
+      pot_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      pot_img.vk.create_flags =
+         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      pot_img.vk.format = VK_FORMAT_BC7_UNORM_BLOCK;
+      pot_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      pot_img.vk.extent = (VkExtent3D){512, 512, 1};
+      pot_img.vk.mip_levels = 4;
+      pot_img.vk.array_layers = 2;
+      pot_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      pot_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      pot_img.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+      pot_img.plane_count = 1;
+      struct ail_layout *pl = &pot_img.planes[0].layout;
+      *pl = (struct ail_layout){
+         .width_px = 512,
+         .height_px = 512,
+         .depth_px = 2,
+         .levels = 4,
+         .sample_count_sa = 1,
+         .sparse_residency = true,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_BPTC_RGBA_UNORM,
+      };
+      ail_make_miptree(pl);
+      assert(pl->mip_tail_first_lod == 3);
+      assert(ail_bytes_to_pages(pl->level_offsets_B[2]) == 20);
+      struct agx_bo pot_map = {.size = pl->sparse_table_size_B};
+      pot_img.planes[0].sparse_map = &pot_map;
+      pot_img.planes[0].sparse_map_addr = UINT64_C(0x100000000);
+      pot_img.planes[0].addr = UINT64_C(0x200000000);
+
+      for (unsigned layer = 0; layer < 2; ++layer) {
+         VkImageViewCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .image = hk_image_to_handle(&pot_img),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R32G32B32A32_UINT,
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .baseMipLevel = 2,
+               .levelCount = 1,
+               .baseArrayLayer = layer,
+               .layerCount = 1,
+            },
+         };
+         VkImageView vh = VK_NULL_HANDLE;
+         assert(hk_CreateImageView(hk_device_to_handle(vdev), &vi, NULL, &vh) ==
+                VK_SUCCESS);
+         VK_FROM_HANDLE(hk_image_view, view, vh);
+         const uint64_t expected_sparse =
+            pot_img.planes[0].sparse_map_addr +
+            ail_page_to_sparse_index_el(pl, layer, 0) *
+               (uint64_t)AIL_SPARSE_ELSIZE_B;
+         check_packed_sparse_view(chip, &view->planes[0].sampled, true,
+                                  expected_sparse, 128, 128, 2, true, 2);
+         hk_DestroyImageView(hk_device_to_handle(vdev), vh, NULL);
+      }
+
+      /* Case 2: 384x384 BC7 (3 levels). Level 0 is 3x3 tiles (9 pages), so
+       * level 1 is sub-folio (page == 9) with odd-tile compressed stride
+       * padding: falls back cleanly to AGX_IMAGE_MODE_NORMAL at the page-
+       * aligned direct VA, while level 0 (page == 0) stays sparse. */
+      struct hk_image npot_img = pot_img;
+      npot_img.vk.extent = (VkExtent3D){384, 384, 1};
+      npot_img.vk.mip_levels = 3;
+      npot_img.vk.array_layers = 1;
+      struct ail_layout *nl = &npot_img.planes[0].layout;
+      *nl = (struct ail_layout){
+         .width_px = 384,
+         .height_px = 384,
+         .depth_px = 1,
+         .levels = 3,
+         .sample_count_sa = 1,
+         .sparse_residency = true,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_BPTC_RGBA_UNORM,
+      };
+      ail_make_miptree(nl);
+      assert(nl->mip_tail_first_lod == 2);
+      assert(ail_bytes_to_pages(nl->level_offsets_B[1]) == 9);
+      struct agx_bo npot_map = {.size = nl->sparse_table_size_B};
+      npot_img.planes[0].sparse_map = &npot_map;
+      npot_img.planes[0].sparse_map_addr = UINT64_C(0x100000000);
+      npot_img.planes[0].addr = UINT64_C(0x200000000);
+
+      {
+         VkImageViewCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .image = hk_image_to_handle(&npot_img),
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R32G32B32A32_UINT,
+            .subresourceRange = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .baseMipLevel = 1,
+               .levelCount = 1,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            },
+         };
+         VkImageView vh = VK_NULL_HANDLE;
+         assert(hk_CreateImageView(hk_device_to_handle(vdev), &vi, NULL, &vh) ==
+                VK_SUCCESS);
+         VK_FROM_HANDLE(hk_image_view, view, vh);
+         const uint64_t expected_direct =
+            npot_img.planes[0].addr + ail_get_layer_level_B(nl, 0, 1);
+         check_packed_sparse_view(chip, &view->planes[0].sampled, false,
+                                  expected_direct, 48, 48, 0, false, 0);
+         hk_DestroyImageView(hk_device_to_handle(vdev), vh, NULL);
+
+         /* Level 0 has page == 0 (folio-aligned) and stays sparse. */
+         vi.subresourceRange.baseMipLevel = 0;
+         vh = VK_NULL_HANDLE;
+         assert(hk_CreateImageView(hk_device_to_handle(vdev), &vi, NULL, &vh) ==
+                VK_SUCCESS);
+         view = hk_image_view_from_handle(vh);
+         check_packed_sparse_view(chip, &view->planes[0].sampled, true,
+                                  npot_img.planes[0].sparse_map_addr, 96, 96,
+                                  0, false, 0);
+         hk_DestroyImageView(hk_device_to_handle(vdev), vh, NULL);
+      }
+
+      simple_mtx_destroy(&vdev->sampled_images.mutex);
+      vk_object_base_finish(&vdev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      free(vdev);
+      free(pdev);
+   }
+}
+
 int
 main(void)
 {
@@ -428,6 +659,7 @@ main(void)
    image_aliases(dev, &image_memory);
    assert(p_atomic_read(&image_memory.has_sparse_binding));
    large_image_sparse_miptail_and_view(dev);
+   sparse_block_texel_view_subfolio();
 
    dev->dev.chip = AGX_CHIP_G16G;
    dev->dev.sparse_ro_offset = UINT64_C(1) << 37;

@@ -931,7 +931,9 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
       case nir_op_fadd:
       case nir_op_fsub:
       case nir_op_fmax:
+      case nir_op_fmax_agx:
       case nir_op_fmin:
+      case nir_op_fmin_agx:
       case nir_op_fmul:
       case nir_op_fmul_rtz:
       case nir_op_fmulz:
@@ -1126,15 +1128,34 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
       break;
    }
 
-   case nir_op_fmax: {
+   case nir_op_fmax:
+   case nir_op_fmax_agx: {
       fp_class_mask left = fneg_fp_class(src_res[0]);
       fp_class_mask right = fneg_fp_class(src_res[1]);
       r = fneg_fp_class(fmin_fp_class(left, right));
+      if (alu->op == nir_op_fmax_agx) {
+         /* Hardware fmax_agx is commutative and returns its second operand on
+          * a +0/-0 tie (including FTZ subnormals), so opposite-signed zero ties
+          * can produce either zero sign regardless of preserve_signed_zero. */
+         const fp_class_mask pos = FP_CLASS_POS_ZERO | FP_CLASS_GT_ZERO_LT_POS_ONE;
+         const fp_class_mask neg = FP_CLASS_NEG_ZERO | FP_CLASS_LT_ZERO_GT_NEG_ONE;
+         if (((src_res[0] & pos) && (src_res[1] & neg)) ||
+             ((src_res[0] & neg) && (src_res[1] & pos)))
+            r |= (src_res[0] | src_res[1]) & FP_CLASS_ANY_ZERO;
+      }
       break;
    }
 
    case nir_op_fmin:
+   case nir_op_fmin_agx:
       r = fmin_fp_class(src_res[0], src_res[1]);
+      if (alu->op == nir_op_fmin_agx) {
+         const fp_class_mask pos = FP_CLASS_POS_ZERO | FP_CLASS_GT_ZERO_LT_POS_ONE;
+         const fp_class_mask neg = FP_CLASS_NEG_ZERO | FP_CLASS_LT_ZERO_GT_NEG_ONE;
+         if (((src_res[0] & pos) && (src_res[1] & neg)) ||
+             ((src_res[0] & neg) && (src_res[1] & pos)))
+            r |= (src_res[0] | src_res[1]) & FP_CLASS_ANY_ZERO;
+      }
       break;
 
    case nir_op_fmul:
@@ -1472,7 +1493,8 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
       break;
    }
 
-   if (nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float)
+   if (nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float ||
+       alu->op == nir_op_fmin_agx || alu->op == nir_op_fmax_agx)
       r = handle_sz(alu, r);
 
    assert((r & FP_CLASS_UNKNOWN) == r);
@@ -1488,16 +1510,17 @@ nir_analyze_fp_class_slow(nir_fp_analysis_state *fp_state, const nir_def *def)
 {
    call_once(&fp_class_tables_once, init_fp_class_tables);
 
-   if (unlikely(fp_state->impl->ssa_alloc > fp_state->size)) {
-      free(fp_state->bitset);
-      free(fp_state->arr);
-      fp_state->max = -1;
-
-      /* Over-allocate, so that we can keep using the allocated table memory
-       * even when new SSA values are added. */
-      fp_state->size = fp_state->impl->ssa_alloc + fp_state->impl->ssa_alloc / 4u;
-      fp_state->bitset = calloc(BITSET_BYTES(fp_state->size), 1);
-      fp_state->arr = malloc(fp_state->size * sizeof(uint16_t));
+   if (unlikely(!fp_state->bitset || fp_state->impl->ssa_alloc > fp_state->size ||
+                def->index >= fp_state->size)) {
+      /* Over-allocate and grow on demand so passes that emit new SSA defs
+       * while reusing fp_state never write past the cache. */
+      const uint32_t old_bytes = fp_state->bitset ? BITSET_BYTES(fp_state->size) : 0;
+      const uint32_t needed = MAX2(fp_state->impl->ssa_alloc, def->index + 1u);
+      fp_state->size = needed + needed / 4u + 16u;
+      const uint32_t new_bytes = BITSET_BYTES(fp_state->size);
+      fp_state->bitset = realloc(fp_state->bitset, new_bytes);
+      memset((char *)fp_state->bitset + old_bytes, 0, new_bytes - old_bytes);
+      fp_state->arr = realloc(fp_state->arr, fp_state->size * sizeof(uint16_t));
    }
 
    struct fp_query query_alloc[64];
@@ -2130,6 +2153,7 @@ unsigned_upper_bound_alu_supported(nir_scalar scalar)
    case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
+   case nir_op_ubitfield_extract:
       return nir_scalar_chase_alu_src(scalar, 0).def->bit_size <= 32;
    case nir_op_fsat:
    case nir_op_fmul:
@@ -2316,6 +2340,18 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
    case nir_op_ubfe:
       *result = bitmask(MIN2(src[2], q.scalar.def->bit_size));
       break;
+   case nir_op_ubitfield_extract: {
+      /* The field is no wider than its source is above the offset. Offsets
+       * past the end are undefined.
+       */
+      nir_scalar offset = nir_scalar_chase_alu_src(q.scalar, 1);
+      uint32_t field = src[0];
+      if (nir_scalar_is_const(offset))
+         field >>= nir_scalar_as_uint(offset) & (q.scalar.def->bit_size - 1u);
+
+      *result = MIN2(field, bitmask(MIN2(src[2], q.scalar.def->bit_size)));
+      break;
+   }
    case nir_op_bfm: {
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       if (nir_scalar_is_const(src1_scalar)) {

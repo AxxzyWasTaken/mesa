@@ -1243,6 +1243,19 @@ verify_instr_pair(struct tail_match_ctx *ctx, nir_instr *it, nir_instr *ie)
          return false;
       if (dt->deref_type == nir_deref_type_array ||
           dt->deref_type == nir_deref_type_ptr_as_array) {
+         /* Keep direct variable array indices direct: turning differing
+          * constant indices into arr[phi(c0, c1)] forces later indirect-deref
+          * lowering to expand the entire array into an if-else tree. */
+         if (nir_deref_mode_may_be(dt, nir_var_shader_in | nir_var_shader_out |
+                                          nir_var_function_temp |
+                                          nir_var_shader_temp)) {
+            nir_def *ut = dt->arr.index.ssa;
+            nir_def *ue = de->arr.index.ssa;
+            if ((nir_def_instr(ut)->type == nir_instr_type_load_const ||
+                 nir_def_instr(ue)->type == nir_instr_type_load_const) &&
+                !const_values_equal(ut, ue))
+               return false;
+         }
          if (!check_src_pair(ctx, &dt->arr.index, &de->arr.index, false))
             return false;
       }
@@ -5479,7 +5492,7 @@ match_arm_scalar_bcsel(nir_def *val, nir_block *arm_blk, nir_block *pre_blk,
 }
 
 static bool
-try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
+try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif, bool in_loop)
 {
    nir_block *pre_blk = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
    nir_block *then_pred = nir_if_last_then_block(nif);
@@ -5549,7 +5562,7 @@ try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
             m.both_arms_single_use_bcsel = su_t && su_e;
             ok = true;
          }
-      } else if (mt && su_t && (ve == bt || ve == at)) {
+      } else if (!in_loop && mt && su_t && (ve == bt || ve == at)) {
          m.c_then = ct;
          m.inv_then = false;
          m.c_else = NULL;
@@ -5557,7 +5570,7 @@ try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
          m.a = at;
          m.b = bt;
          ok = true;
-      } else if (me && su_e && (vt == be || vt == ae)) {
+      } else if (!in_loop && me && su_e && (vt == be || vt == ae)) {
          m.c_then = NULL;
          m.inv_then = (vt == ae);
          m.c_else = ce;
@@ -5640,7 +5653,7 @@ try_sink_phi_bcsel_if(nir_builder *b, nir_if *nif)
 }
 
 static bool
-sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list)
+sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list, bool in_loop)
 {
    bool progress = false;
    foreach_list_typed(nir_cf_node, node, node, list) {
@@ -5649,15 +5662,15 @@ sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list)
          nir_if *nif = nir_cf_node_as_if(node);
          /* Process inner branches first so sunk bcsels become visible to the
           * enclosing branch's merge phis in the same pass. */
-         progress |= sink_phi_bcsel_in_cf_list(b, &nif->then_list);
-         progress |= sink_phi_bcsel_in_cf_list(b, &nif->else_list);
-         progress |= try_sink_phi_bcsel_if(b, nif);
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->then_list, in_loop);
+         progress |= sink_phi_bcsel_in_cf_list(b, &nif->else_list, in_loop);
+         progress |= try_sink_phi_bcsel_if(b, nif, in_loop);
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= sink_phi_bcsel_in_cf_list(b, &loop->body);
-         progress |= sink_phi_bcsel_in_cf_list(b, &loop->continue_list);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->body, true);
+         progress |= sink_phi_bcsel_in_cf_list(b, &loop->continue_list, true);
          break;
       }
       default:
@@ -5679,6 +5692,11 @@ sink_phi_bcsel_in_cf_list(nir_builder *b, struct exec_list *list)
  * handful of 1-bit boolean phis, eliminates duplicate arm selects, and lets
  * the pre-branch inputs die in place at the merge block instead of staying
  * live alongside all arm outputs across divergent if/else execution.
+ *
+ * Inside loops, skip the one-arm (pass-through) case: sinking selects out of a
+ * guarded arm into the unconditional loop merge executes them on every
+ * pass-through iteration and breaks loop-phi coalescing. Two-arm matches still
+ * sink inside loops because both arms already execute selects.
  */
 bool
 agx_nir_opt_sink_phi_bcsel(nir_shader *shader)
@@ -5694,7 +5712,7 @@ agx_nir_opt_sink_phi_bcsel(nir_shader *shader)
       nir_metadata_require(impl, nir_metadata_dominance);
 
       nir_builder b = nir_builder_create(impl);
-      if (sink_phi_bcsel_in_cf_list(&b, &impl->body)) {
+      if (sink_phi_bcsel_in_cf_list(&b, &impl->body, false)) {
          nir_progress(true, impl, nir_metadata_control_flow);
          progress = true;
       } else {

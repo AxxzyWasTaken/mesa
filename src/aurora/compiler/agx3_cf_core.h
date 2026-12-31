@@ -226,10 +226,15 @@ bool agx3_cf_fcmp_zero_imm(enum agx_isa_encoding enc, enum agx3_cf_fcond cond,
 bool agx3_cf_cndst(enum agx_isa_encoding enc, unsigned slot, bool invert,
                    unsigned push_count, uint8_t out[AGX3_CF_MAX_LENGTH],
                    uint8_t *len);
+bool agx3_cf_cndst_wait(enum agx_isa_encoding enc, unsigned slot, bool invert,
+                        unsigned push_count, uint16_t wait_mask,
+                        uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
 bool agx3_cf_cndlt(enum agx_isa_encoding enc, unsigned slot, bool invert,
                    uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
 bool agx3_cf_cndef(enum agx_isa_encoding enc, uint8_t out[AGX3_CF_MAX_LENGTH],
                    uint8_t *len);
+bool agx3_cf_cndef_wait(enum agx_isa_encoding enc, uint16_t wait_mask,
+                        uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
 
 /* cndcf deactivates lanes when (flag[slot] ^ invert) is true until
  * `level_count` exec-mask levels (inside the innermost loop, matching
@@ -240,13 +245,19 @@ bool agx3_cf_cndcf(enum agx_isa_encoding enc, unsigned slot, bool invert,
                    uint8_t *len);
 bool agx3_cf_cndend(enum agx_isa_encoding enc, unsigned pop_count,
                     uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+bool agx3_cf_cndend_wait(enum agx_isa_encoding enc, unsigned pop_count,
+                         uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                         uint8_t *len);
 
-/* Branches. Emit with displacement 0 (a reserved 10-byte template), then patch
- * the byte displacement once the target offset is known. is_bn selects
- * branch-if-none-active (forward, an exec-mask skip) vs branch-if-any-active
- * (the backward loop edge). */
+/* Branches. Emit with displacement 0 (a reserved 10-byte template across
+ * AGX3B/AGX3C/AGX3D), then patch the byte displacement once the target offset
+ * is known. is_bn selects branch-if-none-active (forward, an exec-mask skip)
+ * vs branch-if-any-active (the backward loop edge). */
 bool agx3_cf_branch(enum agx_isa_encoding enc, bool is_bn,
                     uint8_t out[AGX3_CF_MAX_LENGTH], uint8_t *len);
+bool agx3_cf_branch_wait(enum agx_isa_encoding enc, bool is_bn,
+                         uint16_t wait_mask, uint8_t out[AGX3_CF_MAX_LENGTH],
+                         uint8_t *len);
 
 /* OR the signed byte displacement (target - branch_start, must be even) into a
  * reserved branch template in place. Returns false on an odd or out-of-range

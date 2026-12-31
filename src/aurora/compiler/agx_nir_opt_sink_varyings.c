@@ -201,6 +201,7 @@ intrinsic_is_per_lane_safe(nir_intrinsic_op op)
    case nir_intrinsic_hk_border_sampler_agx:
    case nir_intrinsic_unpack_local_pixel_agx:
    case nir_intrinsic_unpack_format_agx:
+   case nir_intrinsic_pack_format_agx:
    case nir_intrinsic_load_sample_groups_agx:
    case nir_intrinsic_load_polygon_stipple_agx:
    case nir_intrinsic_load_api_sample_mask_agx:

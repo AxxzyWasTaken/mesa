@@ -898,7 +898,8 @@ match_mix_channel(nir_alu_instr *root, nir_block *block, struct mix_channel *ch)
 }
 
 static bool
-is_readonly_reorderable_load(const nir_intrinsic_instr *intr)
+is_readonly_reorderable_load(const nir_intrinsic_instr *intr,
+                             bool require_non_aliased)
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_load_constant_agx:
@@ -911,11 +912,110 @@ is_readonly_reorderable_load(const nir_intrinsic_instr *intr)
    }
    case nir_intrinsic_load_agx: {
       enum gl_access_qualifier access = nir_intrinsic_access(intr);
-      return (access & ACCESS_CAN_REORDER) && (access & ACCESS_NON_WRITEABLE) &&
-             !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+      if (!(access & ACCESS_CAN_REORDER) || !(access & ACCESS_NON_WRITEABLE) ||
+          (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
+      return !require_non_aliased || (access & ACCESS_RESTRICT) != 0;
    }
    default:
       return false;
+   }
+}
+
+static bool
+is_constant_only_load(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_ubo: {
+      enum gl_access_qualifier access = nir_intrinsic_has_access(intr)
+                                           ? nir_intrinsic_access(intr)
+                                           : 0;
+      return !(access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+classify_guard_mix_hazard(const nir_instr *instr, bool *is_ext_write,
+                          bool *is_barrier)
+{
+   *is_ext_write = false;
+   *is_barrier = false;
+
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call) {
+      *is_ext_write = true;
+      *is_barrier = true;
+      return;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
+      *is_ext_write = true;
+      *is_barrier = true;
+      return;
+   }
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)
+      return;
+
+   /* Disjoint non-volatile/non-coherent stores (shared, scratch, outputs,
+    * preamble) cannot alias global/SSBO load_agx or texture fetches. */
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return;
+
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      *is_ext_write = true;
+      return;
+
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (deref &&
+          nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                           nir_var_function_temp |
+                                           nir_var_shader_out))
+         return;
+      if (deref &&
+          nir_deref_mode_must_be(deref, nir_var_mem_ssbo | nir_var_mem_global)) {
+         *is_ext_write = true;
+         return;
+      }
+      *is_ext_write = true;
+      *is_barrier = true;
+      return;
+   }
+
+   default:
+      /* Barriers, fences, atomics, interlocks, discards/demotes, and unknown
+       * side-effecting intrinsics conservatively block all non-constant loads
+       * and texture ops from sinking across them. */
+      *is_ext_write = true;
+      *is_barrier = true;
+      return;
    }
 }
 
@@ -938,13 +1038,16 @@ is_explicit_deriv_free_tex(const nir_tex_instr *tex)
 }
 
 static bool
-instr_can_move_into_guard(const nir_instr *instr)
+instr_can_move_into_guard(const nir_instr *instr, bool seen_ext_write,
+                          bool seen_barrier)
 {
    switch (instr->type) {
    case nir_instr_type_alu:
    case nir_instr_type_load_const:
       return true;
    case nir_instr_type_tex:
+      if (seen_ext_write || seen_barrier)
+         return false;
       return is_explicit_deriv_free_tex(nir_instr_as_tex(instr));
    case nir_instr_type_intrinsic: {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -954,7 +1057,9 @@ instr_can_move_into_guard(const nir_instr *instr)
       case nir_intrinsic_bindless_sampler_agx:
          return true;
       default:
-         return is_readonly_reorderable_load(intr);
+         if (seen_barrier && !is_constant_only_load(intr))
+            return false;
+         return is_readonly_reorderable_load(intr, seen_ext_write);
       }
    }
    default:
@@ -973,7 +1078,7 @@ account_instr_cost(const nir_instr *instr, struct slice_cost *cost)
       break;
    case nir_instr_type_intrinsic: {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (is_readonly_reorderable_load(intr))
+      if (is_readonly_reorderable_load(intr, false))
          cost->loads++;
       break;
    }
@@ -1112,14 +1217,25 @@ collect_exclusive_slice(nir_block *block, nir_instr *last_root,
 
    struct slice_cost cost = {0};
    struct seed_ctx sctx = { .block = block, .cand_flag = cand_flag };
+   bool seen_ext_write = false;
+   bool seen_barrier = false;
 
    for (nir_instr *instr = nir_instr_prev(last_root); instr;
         instr = nir_instr_prev(instr)) {
+      bool is_ext_write = false;
+      bool is_barrier = false;
+      classify_guard_mix_hazard(instr, &is_ext_write, &is_barrier);
+      if (is_ext_write || is_barrier) {
+         seen_ext_write |= is_ext_write;
+         seen_barrier |= is_barrier;
+         continue;
+      }
+
       if (!(instr->pass_flags & cand_flag))
          continue;
       if (instr->pass_flags & FLAG_BLEND)
          continue;
-      if (!instr_can_move_into_guard(instr))
+      if (!instr_can_move_into_guard(instr, seen_ext_write, seen_barrier))
          continue;
 
       nir_def *def = nir_instr_def(instr);
@@ -1190,7 +1306,8 @@ block_has_mix_candidate(nir_block *block)
           is_explicit_deriv_free_tex(nir_instr_as_tex(instr))) {
          has_expensive = true;
       } else if (instr->type == nir_instr_type_intrinsic &&
-                 is_readonly_reorderable_load(nir_instr_as_intrinsic(instr))) {
+                 is_readonly_reorderable_load(nir_instr_as_intrinsic(instr),
+                                              false)) {
          has_expensive = true;
       } else if (instr->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);

@@ -80,10 +80,15 @@ jobs:
           docker run --rm "${IMAGE}:${TAG}" sh -c '
             set -eu
             clang --version
+            gcc --version
             ccache --version
             meson --version
             git --version
-            ldconfig -p | grep -q 'libEGL\.so\.1'
+            glslangValidator --version
+            pgrep --version
+            ldconfig -p | grep -q '\''libEGL\.so\.1'\''
+            ldconfig -p | grep -q '\''libvulkan\.so\.1'\''
+            test -f /usr/include/vulkan/vulkan.h
             zstd --version
             zstdmt --version
             tar --version

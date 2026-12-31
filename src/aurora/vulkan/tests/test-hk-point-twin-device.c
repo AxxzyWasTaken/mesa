@@ -393,7 +393,7 @@ check_objects(void)
    PROC(CmdSetColorWriteMaskEXT)(cb, 0, 1, &(VkColorComponentFlags){0xf});
    set_viewport(&fits);
 
-   const struct hk_api_shader *bound = bind_objects(vs, NULL, NULL, fs);
+   const struct hk_api_shader *bound = bind_objects(vs, VK_NULL_HANDLE, VK_NULL_HANDLE, fs);
    set_topology(TRIANGLES);
    draw();
    expect("object, triangles", false, false, bound, false);
@@ -411,7 +411,7 @@ check_objects(void)
    CHECK(bind_objects(vs, tcs[0], tes, fs) == bound);
    draw();
    expect("patches again", false, false, bound, false);
-   bind_objects(NULL, NULL, NULL, NULL);
+   bind_objects(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
 
    const VkShaderEXT all[] = {vs, tcs[0], tcs[1], tes, fs};
    for (unsigned i = 0; i < ARRAY_SIZE(all); ++i)

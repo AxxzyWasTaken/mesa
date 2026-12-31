@@ -603,7 +603,13 @@ eval_coalesced_loads(nir_shader *shader, const uint64_t *bases,
          CHECK(nir_src_is_const(intr->src[1]));
          uint64_t base = nir_src_as_uint(intr->src[0]);
          uint32_t index = nir_src_as_uint(intr->src[1]);
-         uint64_t byte_off = (uint64_t)index << (2 + nir_intrinsic_base(intr));
+         unsigned base_idx = nir_intrinsic_base(intr);
+         int16_t disp = (int16_t)(base_idx >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         unsigned shift = base_idx & ~(AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                       AGX_NIR_MEMORY_BYTE_OFFSET_MASK);
+         int64_t byte_off_s = ((int64_t)index << (2u + shift)) + disp;
+         CHECK(byte_off_s >= 0);
+         uint64_t byte_off = (uint64_t)byte_off_s;
          nir_builder c = nir_builder_at(nir_before_instr(instr));
          nir_def *chans[4] = {NULL};
          if (expect_zero_page)
@@ -721,7 +727,9 @@ eval_vbo_shader(nir_shader *shader, const uint64_t *bases,
          uint32_t index = nir_src_as_uint(intr->src[1]);
          enum pipe_format fmt = nir_intrinsic_format(intr);
          unsigned base_idx = nir_intrinsic_base(intr);
-         unsigned shift = base_idx & ~AGX_NIR_MEMORY_PACKED_COUNT_MASK;
+         int16_t disp = (int16_t)(base_idx >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         unsigned shift = base_idx & ~(AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                                       AGX_NIR_MEMORY_BYTE_OFFSET_MASK);
          unsigned packed = (base_idx & AGX_NIR_MEMORY_PACKED_COUNT_MASK) >>
                            AGX_NIR_MEMORY_PACKED_COUNT_SHIFT;
          nir_builder c = nir_builder_at(nir_before_instr(instr));
@@ -729,7 +737,9 @@ eval_vbo_shader(nir_shader *shader, const uint64_t *bases,
 
          if (fmt == PIPE_FORMAT_R32_UINT) {
             CHECK(packed == 0);
-            uint64_t byte_off = (uint64_t)index << (2u + shift);
+            int64_t byte_off_s = ((int64_t)index << (2u + shift)) + disp;
+            CHECK(byte_off_s >= 0);
+            uint64_t byte_off = (uint64_t)byte_off_s;
             for (unsigned i = 0; i < intr->def.num_components; ++i) {
                uint32_t word = 0;
                if (base == 0) {
@@ -810,27 +820,55 @@ eval_vbo_shader(nir_shader *shader, const uint64_t *bases,
                }
             }
          } else if (fmt == PIPE_FORMAT_R8_UINT) {
-            CHECK(packed == 0);
+            CHECK(disp == 0);
             uint64_t byte_off = (uint64_t)index << shift;
-            for (unsigned i = 0; i < intr->def.num_components; ++i) {
-               uint8_t byte = 0;
-               if (base == 0) {
-                  CHECK(allow_soft_fault);
-                  oob_faults++;
-               } else if (base == AGX_ZERO_PAGE_ADDRESS) {
-                  if (!allow_soft_fault)
-                     CHECK(byte_off + i + 1u <= AGX_ZERO_PAGE_SIZE);
-               } else {
-                  CHECK(base >= mem_base);
-                  uint64_t off = (base - mem_base) + byte_off + i;
-                  if (off + 1u <= mem_size_B) {
-                     byte = mem_bytes[off];
-                  } else {
+            if (packed > 0) {
+               CHECK(intr->def.bit_size == 32);
+               CHECK(intr->def.num_components == 1);
+               CHECK(packed <= 4u);
+               uint32_t word = 0;
+               for (unsigned i = 0; i < packed; ++i) {
+                  uint8_t byte = 0;
+                  if (base == 0) {
                      CHECK(allow_soft_fault);
                      oob_faults++;
+                  } else if (base == AGX_ZERO_PAGE_ADDRESS) {
+                     if (!allow_soft_fault)
+                        CHECK(byte_off + i + 1u <= AGX_ZERO_PAGE_SIZE);
+                  } else {
+                     CHECK(base >= mem_base);
+                     uint64_t off = (base - mem_base) + byte_off + i;
+                     if (off + 1u <= mem_size_B) {
+                        byte = mem_bytes[off];
+                     } else {
+                        CHECK(allow_soft_fault);
+                        oob_faults++;
+                     }
                   }
+                  word |= (uint32_t)byte << (8u * i);
                }
-               chans[i] = nir_imm_intN_t(&c, byte, intr->def.bit_size);
+               chans[0] = nir_imm_int(&c, word);
+            } else {
+               for (unsigned i = 0; i < intr->def.num_components; ++i) {
+                  uint8_t byte = 0;
+                  if (base == 0) {
+                     CHECK(allow_soft_fault);
+                     oob_faults++;
+                  } else if (base == AGX_ZERO_PAGE_ADDRESS) {
+                     if (!allow_soft_fault)
+                        CHECK(byte_off + i + 1u <= AGX_ZERO_PAGE_SIZE);
+                  } else {
+                     CHECK(base >= mem_base);
+                     uint64_t off = (base - mem_base) + byte_off + i;
+                     if (off + 1u <= mem_size_B) {
+                        byte = mem_bytes[off];
+                     } else {
+                        CHECK(allow_soft_fault);
+                        oob_faults++;
+                     }
+                  }
+                  chans[i] = nir_imm_intN_t(&c, byte, intr->def.bit_size);
+               }
             }
          } else if (fmt == PIPE_FORMAT_R8_UNORM ||
                     fmt == PIPE_FORMAT_R8_SNORM) {
@@ -2674,16 +2712,22 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
       }
    }
 
-   /* C. AGX_ROBUSTNESS_GL with coalesce_runtime_bounds=true handles partial
-    *    last stride (40B buffer, stride 36: v0 fast, v1 slow preserves slot 0
-    *    and clamps slot 1 to v0), while coalesce_runtime_bounds=false stays
-    *    100% branchless.
+   /* C. AGX_ROBUSTNESS_GL with coalesce_runtime_bounds=true uses a uniform
+    *    preamble guard so normal and arena-remainder buffers (range >=
+    *    group_max_end) take the fast path with zero divergent control flow
+    *    (in-bounds vertices exact, OOB / partial-last-stride clamped to v0 per
+    *    Vulkan robustBufferAccess binding-wide bounds), while undersized
+    *    (< group_max_end) and 0B buffers fall back cleanly to the slow path;
+    *    coalesce_runtime_bounds=false stays 100% branchless.
     */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+   for (unsigned mode = 0; mode < 7; ++mode) {
       /* mode 0: runtime_bounds=false (branchless check)
-       * mode 1: runtime_bounds=true, 40B, vertex 0 -> fast path
-       * mode 2: runtime_bounds=true, 40B, vertex 1 -> slow path (v1_0, v0_1)
-       * mode 3: runtime_bounds=true, 0B,  vertex 0 -> slow path (0, 0)
+       * mode 1: runtime_bounds=true, 72B, vertex 0 -> fast path (uniform if)
+       * mode 2: runtime_bounds=true, 72B, vertex 5 (OOB) -> fast path (v0)
+       * mode 3: runtime_bounds=true, 40B (arena remainder), v0 -> fast path
+       * mode 4: runtime_bounds=true, 40B (partial last stride), v1 -> fast path (v0)
+       * mode 5: runtime_bounds=true, 4B  (undersized < 8B), v0 -> slow path (v0_0, 0)
+       * mode 6: runtime_bounds=true, 0B,  vertex 0 -> slow path (0, 0)
        */
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "vbo_coalesce_gl_rt_bounds");
@@ -2713,11 +2757,19 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
       CHECK(count_cf_ifs(&b.impl->body) == (rt ? 1u : 0u));
 
       if (rt) {
-         uint32_t mem[10] = {
-            0x10000001u, 0x20000002u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x30000003u,
+         if (mode == 1) {
+            nir_divergence_analysis(b.shader);
+            nir_if *nif = find_first_if(b.impl);
+            CHECK(nif != NULL && !nif->condition.ssa->divergent);
+         }
+         uint32_t mem[18] = {
+            0x10000001u, 0x20000002u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            0x30000003u, 0x40000004u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
          };
-         const uint32_t bsz = (mode == 3) ? 0u : 40u;
-         const unsigned vert = (mode == 2) ? 1u : 0u;
+         const uint32_t bsz = (mode == 6) ? 0u
+                              : (mode == 5) ? 4u
+                              : (mode >= 3 ? 40u : 72u);
+         const unsigned vert = (mode == 2) ? 5u : (mode == 4 ? 1u : 0u);
          uint64_t bases[2];
          uint32_t clamps[2];
          for (unsigned i = 0; i < 2; ++i) {
@@ -2729,7 +2781,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
          eval_vbo_shader(b.shader, bases, clamps, NULL, vert,
                          (const uint8_t *)mem, mem_base, bsz, false,
                          &loads_exec, &oob_faults);
-         CHECK(loads_exec == (mode == 1 ? 1u : 2u));
+         CHECK(loads_exec == (mode <= 4 ? 1u : 2u));
          CHECK(oob_faults == 0);
 
          unsigned stores = 0;
@@ -2741,9 +2793,8 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                if (intr->intrinsic != nir_intrinsic_store_global)
                   continue;
                CHECK(nir_src_is_const(intr->src[0]));
-               uint32_t e0 = mode == 1 ? 0x10000001u
-                             : mode == 2 ? 0x30000003u : 0u;
-               uint32_t e1 = mode == 3 ? 0u : 0x20000002u;
+               uint32_t e0 = mode == 6 ? 0u : 0x10000001u;
+               uint32_t e1 = mode >= 5 ? 0u : 0x20000002u;
                CHECK(nir_src_comp_as_uint(intr->src[0], 0) == e0);
                CHECK(nir_src_comp_as_uint(intr->src[0], 1) == e1);
                stores++;
@@ -3407,14 +3458,15 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
       ralloc_free(b.shader);
    }
 
-   /* H2. Cross-block versioned carried-pressure guard counts unpacked phi
-    *     words: carrying unpacked RGBA8_UNORM (4 words) + RG16_UINT (2 words)
-    *     across an `if` exceeds VBO_CROSS_BLOCK_MAX_CARRIED_WORDS (4), so a0
-    *     stays standalone in b0 while a1+a2 coalesce in b3.
+   /* H2. Cross-block versioned raw-word carrying: carrying compact raw words
+    *     for RGBA8_UNORM (1 raw word) + RG16_UINT (1 raw word) across an `if`
+    *     uses only 2 carried words (<= VBO_CROSS_BLOCK_MAX_CARRIED_WORDS), so
+    *     a0+a1+a2 coalesce into one 4-word R32_UINT load and unpack once in b3
+    *     with exact in-bounds and OOB results.
     */
-   {
+   for (unsigned oob = 0; oob < 2; ++oob) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_cross_block_d3d_unpacked");
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_cross_block_d3d_raw_carry");
       nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
                                    .base = 0, .dest_type = nir_type_uint32);
       nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, nir_channel(&b, a0, 0), 0));
@@ -3447,11 +3499,10 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
          .soft_fault = false,
       };
       CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
-      nir_validate_shader(b.shader, "vbo_cross_block_d3d_unpacked");
+      nir_validate_shader(b.shader, "vbo_cross_block_d3d_raw_carry");
       CHECK(count_cf_ifs(&b.impl->body) == 2);
-      /* No 4-word cross-block R32_UINT load; a0 stays 2-word in b0, while
-       * a1+a2 coalesces into a 2-word R32_UINT load in b3. */
-      unsigned max_r32_c = 0;
+
+      unsigned max_r32_c = 0, unpack_cnt = 0;
       nir_foreach_block(block, b.impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -3460,9 +3511,57 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
                 nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT)
                max_r32_c = MAX2(max_r32_c, intr->def.num_components);
+            else if (intr->intrinsic == nir_intrinsic_unpack_format_agx)
+               unpack_cnt++;
          }
       }
-      CHECK(max_r32_c == 2);
+      CHECK(max_r32_c == 4);
+      CHECK(unpack_cnt == 1);
+
+      uint32_t mem[4] = {
+         10u, 20u,
+         0xff804010u, /* RGBA8_UNORM: 16/255, 64/255, 128/255, 1.0 */
+         0x002a0011u, /* RG16_UINT: 17, 42 */
+      };
+      uint64_t bases[3];
+      uint32_t clamps[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             sizeof(mem), attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, oob ? 2u : 0u,
+                      (const uint8_t *)mem, mem_base, sizeof(mem), false,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (oob ? 3u : 1u));
+      CHECK(oob_faults == 0);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            if (oob) {
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 0)) == fui(2.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 1)) == fui(0.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 2)) == fui(0.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 3)) == fui(0.0f));
+            } else {
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 0)) == fui(11.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 1)) ==
+                     fui(16.0f / 255.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 2)) == fui(1.0f));
+               CHECK(fui(nir_src_comp_as_float(intr->src[0], 3)) == fui(42.0f));
+            }
+            stores++;
+         }
+      }
+      CHECK(stores == 1);
       ralloc_free(b.shader);
    }
 }
@@ -4242,6 +4341,952 @@ check_vs_prolog_exports_last(void)
    }
 }
 
+static void
+check_vbo_raw_carry_uniform_gl_and_fold(void)
+{
+   const uint64_t mem_base = 0x10007000000ull;
+
+   /* 1. 20B interleaved cross-block layout (R32G32_UINT@0 + R8G8B8A8_UINT@16
+    *    in b0, R8G8B8A8_UNORM@8 + R16G16_UINT@12 in b3 across a fallthrough
+    *    `if`) across GL (!soft_fault), D3D (!soft_fault & soft_fault), and
+    *    DISABLED (soft_fault):
+    *    - GL: uniform VBO `if`, 2 fast loads (R32x4 + R32x1 +16B), 1
+    *      unpack_format_agx, fast path for normal & OOB, slow path for
+    *      partial-last-stride (36B) and 0B.
+    *    - D3D: 2 fast loads (0 fast bcsels), 4 slow loads on OOB -> exact 0.
+    *    - DISABLED: 0 VBO `if`s, 2 loads sharing 1 vbo_base + +16B byte_off.
+    */
+   const struct {
+      enum agx_robustness_level level;
+      bool soft_fault;
+      bool rt_bounds;
+      uint32_t buf_size;
+      unsigned vertex;
+      bool expect_fast;
+      bool expect_vbo_if;
+      bool expect_uniform_if;
+   } terrain_cases[] = {
+      /* GL + !soft_fault + rt_bounds */
+      {AGX_ROBUSTNESS_GL, false, true, 40u, 1u, true, true, true},
+      {AGX_ROBUSTNESS_GL, false, true, 40u, 7u, true, true, true},
+      {AGX_ROBUSTNESS_GL, false, true, 36u, 0u, true, true, true},
+      {AGX_ROBUSTNESS_GL, false, true, 36u, 1u, true, true, true},
+      {AGX_ROBUSTNESS_GL, false, true, 16u, 0u, false, true, true},
+      {AGX_ROBUSTNESS_GL, false, true, 0u, 0u, false, true, true},
+      /* D3D + !soft_fault */
+      {AGX_ROBUSTNESS_D3D, false, true, 40u, 1u, true, true, false},
+      {AGX_ROBUSTNESS_D3D, false, true, 40u, 7u, false, true, false},
+      {AGX_ROBUSTNESS_D3D, false, true, 36u, 1u, false, true, false},
+      /* D3D + soft_fault */
+      {AGX_ROBUSTNESS_D3D, true, true, 40u, 1u, true, true, false},
+      {AGX_ROBUSTNESS_D3D, true, true, 40u, 7u, false, true, false},
+      /* DISABLED + soft_fault (branchless, folded +16B) */
+      {AGX_ROBUSTNESS_DISABLED, true, false, 40u, 1u, true, false, false},
+   };
+
+   const uint32_t terrain_mem[10] = {
+      /* v0: pos=(10,20), col=0xff804010, tc=(11,22), light=(1,2,3,4) */
+      10u, 20u, 0xff804010u, 0x0016000bu, 0x04030201u,
+      /* v1: pos=(30,40), col=0x80c02008, tc=(33,44), light=(5,6,7,8) */
+      30u, 40u, 0x80c02008u, 0x002c0021u, 0x08070605u,
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(terrain_cases); ++ci) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_terrain_20b_all");
+      nir_def *a3 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 3, .dest_type = nir_type_uint32);
+      nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, nir_channel(&b, a3, 3), 0));
+      nir_def *t = nir_iadd(&b, nir_channel(&b, a0, 0), nir_channel(&b, a3, 0));
+      nir_push_else(&b, nif);
+      nir_def *e = nir_iadd_imm(&b, nir_channel(&b, a0, 1), 2);
+      nir_pop_if(&b, nif);
+      nir_def *sel = nir_if_phi(&b, t, e);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec4(&b, nir_u2f32(&b, sel),
+                                    nir_channel(&b, a1, 0),
+                                    nir_channel(&b, a1, 3),
+                                    nir_u2f32(&b, nir_channel(&b, a2, 1))),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[4] = {
+         {.format = PIPE_FORMAT_R32G32_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0,
+          .coalesce_runtime_bounds = terrain_cases[ci].rt_bounds},
+         {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 20,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8,
+          .coalesce_runtime_bounds = terrain_cases[ci].rt_bounds},
+         {.format = PIPE_FORMAT_R16G16_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 12,
+          .coalesce_runtime_bounds = terrain_cases[ci].rt_bounds},
+         {.format = PIPE_FORMAT_R8G8B8A8_UINT, .stride = 20,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 16,
+          .coalesce_runtime_bounds = terrain_cases[ci].rt_bounds},
+      };
+      struct agx_robustness rs = {
+         .level = terrain_cases[ci].level,
+         .soft_fault = terrain_cases[ci].soft_fault,
+      };
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_terrain_20b_all");
+      CHECK(count_cf_ifs(&b.impl->body) ==
+            (terrain_cases[ci].expect_vbo_if ? 2u : 1u));
+
+      unsigned unpack_cnt = 0, base_loads = 0, byte_off_16 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_unpack_format_agx)
+               unpack_cnt++;
+            else if (intr->intrinsic == nir_intrinsic_load_vbo_base_agx)
+               base_loads++;
+            else if (intr->intrinsic == nir_intrinsic_load_constant_agx &&
+                     (int16_t)(nir_intrinsic_base(intr) >>
+                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) == 16)
+               byte_off_16++;
+         }
+      }
+      CHECK(unpack_cnt == 1);
+      CHECK(byte_off_16 == 1);
+
+      if (terrain_cases[ci].expect_vbo_if) {
+         nir_if *vbo_if = find_first_if(b.impl);
+         CHECK(vbo_if != NULL);
+         unsigned tl = 0, tb = 0, el = 0;
+         count_if_branch_loads(vbo_if, &tl, &tb, &el);
+         CHECK(tl == 2 && el == 4);
+         if (terrain_cases[ci].level >= AGX_ROBUSTNESS_D3D)
+            CHECK(tb == 0);
+         else
+            CHECK(tb == 1);
+         if (terrain_cases[ci].expect_uniform_if) {
+            nir_divergence_analysis(b.shader);
+            CHECK(!vbo_if->condition.ssa->divergent);
+         }
+      } else {
+         CHECK(base_loads == 1);
+         CHECK(count_load_constant_agx(b.shader, NULL) == 2);
+      }
+
+      uint64_t bases[4];
+      uint32_t clamps[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(
+            mem_base, attribs[i].format, terrain_cases[ci].buf_size,
+            attribs[i].stride, attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, terrain_cases[ci].vertex,
+                      (const uint8_t *)terrain_mem, mem_base,
+                      terrain_cases[ci].buf_size, terrain_cases[ci].soft_fault,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (terrain_cases[ci].expect_fast ? 2u : 4u));
+      if (!terrain_cases[ci].soft_fault)
+         CHECK(oob_faults == 0);
+
+      /* Compute reference values (binding-wide OOB clamp on GL uniform fast
+       * path, per-attribute bounds on slow path and D3D). */
+      uint32_t exp_pos[2] = {0}, exp_tc[2] = {0}, exp_light[4] = {0};
+      float exp_col[4] = {0.0f};
+      const bool gl_fast_binding_oob =
+         terrain_cases[ci].level == AGX_ROBUSTNESS_GL &&
+         terrain_cases[ci].expect_fast &&
+         terrain_cases[ci].vertex > clamps[3];
+      for (unsigned i = 0; i < 4; ++i) {
+         unsigned v = terrain_cases[ci].vertex;
+         bool is_oob = (terrain_cases[ci].level >= AGX_ROBUSTNESS_GL &&
+                        (v > clamps[i] || bases[i] == AGX_ZERO_PAGE_ADDRESS));
+         if (terrain_cases[ci].level >= AGX_ROBUSTNESS_D3D && is_oob)
+            continue;
+         if (bases[i] == AGX_ZERO_PAGE_ADDRESS)
+            continue;
+         if (gl_fast_binding_oob ||
+             (terrain_cases[ci].level >= AGX_ROBUSTNESS_GL && v > clamps[i]))
+            v = 0;
+         const uint32_t *vw = &terrain_mem[v * 5];
+         if (i == 0) {
+            exp_pos[0] = vw[0];
+            exp_pos[1] = vw[1];
+         } else if (i == 1) {
+            for (unsigned c = 0; c < 4; ++c)
+               exp_col[c] = (float)((vw[2] >> (8u * c)) & 0xffu) / 255.0f;
+         } else if (i == 2) {
+            exp_tc[0] = vw[3] & 0xffffu;
+            exp_tc[1] = vw[3] >> 16u;
+         } else {
+            for (unsigned c = 0; c < 4; ++c)
+               exp_light[c] = (vw[4] >> (8u * c)) & 0xffu;
+         }
+      }
+      uint32_t exp_sel = exp_light[3] ? (exp_pos[0] + exp_light[0])
+                                      : (exp_pos[1] + 2u);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 0)) ==
+                  fui((float)exp_sel));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 1)) ==
+                  fui(exp_col[0]));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 2)) ==
+                  fui(exp_col[3]));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 3)) ==
+                  fui((float)exp_tc[1]));
+            stores++;
+         }
+      }
+      CHECK(stores == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Adversarial pressure guard (>4 raw words carried across fallthrough if):
+    *    a0@0 (R32, b0) + a1@4 (RGBA16_UNORM, 2 raw words, b3) + a2@12
+    *    (RGBA16_UNORM, 2 raw words, b3) + a3@20 (RGBA8_UNORM, 1 raw word, b3)
+    *    form a single candidate chunk [0..24) carrying 5 raw words (> 4), so
+    *    cross-block coalescing must reject and leave a0 standalone in b0.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_cross_block_raw_overcap");
+      nir_def *a0 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, a0, 0));
+      nir_def *t = nir_iadd_imm(&b, a0, 1);
+      nir_push_else(&b, nif);
+      nir_def *e = nir_iadd_imm(&b, a0, 2);
+      nir_pop_if(&b, nif);
+      nir_def *sel = nir_if_phi(&b, t, e);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_float32);
+      nir_def *a3 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 3, .dest_type = nir_type_float32);
+      nir_def *s1 = nir_fadd(&b, nir_fadd(&b, nir_channel(&b, a1, 0),
+                                          nir_channel(&b, a1, 1)),
+                             nir_fadd(&b, nir_channel(&b, a1, 2),
+                                      nir_channel(&b, a1, 3)));
+      nir_def *s2 = nir_fadd(&b, nir_fadd(&b, nir_channel(&b, a2, 0),
+                                          nir_channel(&b, a2, 1)),
+                             nir_fadd(&b, nir_channel(&b, a2, 2),
+                                      nir_channel(&b, a2, 3)));
+      nir_def *s3 = nir_fadd(&b, nir_fadd(&b, nir_channel(&b, a3, 0),
+                                          nir_channel(&b, a3, 1)),
+                             nir_fadd(&b, nir_channel(&b, a3, 2),
+                                      nir_channel(&b, a3, 3)));
+      nir_store_global(&b, nir_vec4(&b, nir_u2f32(&b, sel), s1, s2, s3),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[4] = {
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 24, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R16G16B16A16_UNORM, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 4},
+         {.format = PIPE_FORMAT_R16G16B16A16_UNORM, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 12},
+         {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 20},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_D3D};
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_cross_block_raw_overcap");
+      /* a0 must stay in b0 before the user's `if`, NOT hoisted into a versioned
+       * `if` wrapping b0+b3. */
+      nir_block *b0 = nir_start_block(b.impl);
+      unsigned b0_loads = 0;
+      nir_foreach_instr(instr, b0) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_constant_agx)
+            b0_loads++;
+      }
+      CHECK(b0_loads == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Adversarial high live-half pressure (>64 live halves across the
+    *    intervening `if`): even with raw carrying (2 raw words), live-half
+    *    pressure must still reject cross-block coalescing.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_cross_block_live_cap");
+      nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *live[34];
+      nir_def *seed = nir_channel(&b, a0, 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = nir_iadd_imm(&b, seed, i + 10u);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, seed, 0));
+      nir_def *t = nir_iadd_imm(&b, seed, 1);
+      nir_push_else(&b, nif);
+      nir_def *e = nir_iadd_imm(&b, nir_channel(&b, a0, 1), 2);
+      nir_pop_if(&b, nif);
+      nir_def *acc = nir_if_phi(&b, t, e);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         acc = nir_iadd(&b, acc, live[i]);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec4(&b, nir_u2f32(&b, acc),
+                                    nir_channel(&b, a1, 0),
+                                    nir_channel(&b, a1, 3),
+                                    nir_u2f32(&b, nir_channel(&b, a2, 1))),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[3] = {
+         {.format = PIPE_FORMAT_R32G32_UINT, .stride = 16, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 16,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8},
+         {.format = PIPE_FORMAT_R16G16_UINT, .stride = 16, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 12},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_D3D};
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_cross_block_live_cap");
+      unsigned max_r32_c = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_constant_agx &&
+                nir_intrinsic_format(nir_instr_as_intrinsic(instr)) ==
+                   PIPE_FORMAT_R32_UINT)
+               max_r32_c =
+                  MAX2(max_r32_c, nir_instr_as_intrinsic(instr)->def.num_components);
+         }
+      }
+      CHECK(max_r32_c == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Adversarial partial-component read + all 4 sub-word offsets (0,1,2,3) +
+    *    missing alpha (W=1) under versioned D3D raw-word carrying (including
+    *    misaligned base):
+    *    - R8G8B8_UNORM@0 (sub=0, 3B, implicit alpha 1.0)
+    *    - R8_SNORM@3 (sub=3, 1B)
+    *    - R8G8_UNORM@5 (sub=1, 2B — genuinely odd sub-word offset)
+    *    - R16_UINT@10 (sub=2, 2B — upper half of word 2, halves-fetch no-shift)
+    *    - R16G16B16A16_FLOAT@12 reading .x only (def_halves=2 < 4 raw halves ->
+    *      must NOT carry 2 raw words).
+    */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      /* mode 0: aligned in-bounds (fast), mode 1: aligned OOB (slow, D3D),
+       * mode 2: 2B-misaligned in-bounds (slow, runtime_align) */
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_raw_carry_subword_partial");
+      nir_def *a0 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_float32);
+      nir_def *a1 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_float32);
+      nir_def *a3 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 3, .dest_type = nir_type_uint32);
+      nir_def *a4 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 4, .dest_type = nir_type_float32);
+      nir_store_global(&b, a0, nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+      nir_store_global(&b, nir_vec4(&b, a1, nir_channel(&b, a2, 1),
+                                    nir_u2f32(&b, a3), nir_channel(&b, a4, 0)),
+                       nir_imm_int64(&b, 0x10004000010ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[5] = {
+         {.format = PIPE_FORMAT_R8G8B8_UNORM, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0,
+          .coalesce_runtime_align = (mode == 2)},
+         {.format = PIPE_FORMAT_R8_SNORM, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 3,
+          .coalesce_runtime_align = (mode == 2)},
+         {.format = PIPE_FORMAT_R8G8_UNORM, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 5,
+          .coalesce_runtime_align = (mode == 2)},
+         {.format = PIPE_FORMAT_R16_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 10,
+          .coalesce_runtime_align = (mode == 2)},
+         {.format = PIPE_FORMAT_R16G16B16A16_FLOAT, .stride = 20,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 12,
+          .coalesce_runtime_align = (mode == 2)},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_D3D,
+         .soft_fault = false,
+      };
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_raw_carry_subword_partial");
+      CHECK(count_cf_ifs(&b.impl->body) == 1);
+
+      /* Verify partial-read a4 (vec4 load with only .x read out of 8B
+       * R16G16B16A16_FLOAT) did NOT carry 2 raw words: a4 stays unpacked
+       * (4 comps, dead yzw DCE'd) while a0/a1/a2 carry 1 raw word each. */
+      nir_if *nif = find_first_if(b.impl);
+      nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+      unsigned phi_2word = 0;
+      nir_foreach_phi(phi, merge) {
+         if (phi->def.num_components == 2)
+            phi_2word++;
+      }
+      CHECK(phi_2word == 0);
+
+      /* Lay out 20B vertex starting at offset 0 (mode 0/1) or +2 (mode 2). */
+      uint8_t buf[24] = {0};
+      const unsigned shift_B = (mode == 2) ? 2u : 0u;
+      /* bytes 0..2: R8G8B8_UNORM = (0x20, 0x40, 0x80); byte 3: R8_SNORM = -127 (0x81) */
+      buf[shift_B + 0] = 0x20;
+      buf[shift_B + 1] = 0x40;
+      buf[shift_B + 2] = 0x80;
+      buf[shift_B + 3] = 0x81;
+      /* byte 4: sentinel padding (must not leak into a2@5!);
+       * bytes 5..6: R8G8_UNORM = (0x10, 0xc0); bytes 10..11: R16_UINT = 0x1234 */
+      buf[shift_B + 4] = 0xee;
+      buf[shift_B + 5] = 0x10;
+      buf[shift_B + 6] = 0xc0;
+      buf[shift_B + 10] = 0x34;
+      buf[shift_B + 11] = 0x12;
+      /* bytes 12..19: R16G16B16A16_SFLOAT: x = 2.0f (0x4000) */
+      buf[shift_B + 12] = 0x00;
+      buf[shift_B + 13] = 0x40;
+
+      uint64_t bases[5];
+      uint32_t clamps[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(
+            mem_base + shift_B, attribs[i].format, 20u, attribs[i].stride,
+            attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, mode == 1 ? 3u : 0u,
+                      buf, mem_base, sizeof(buf), false, &loads_exec,
+                      &oob_faults);
+      CHECK(loads_exec == (mode == 0 ? 2u : 5u));
+      CHECK(oob_faults == 0);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            uint64_t dst = nir_src_as_uint(intr->src[1]);
+            if (dst == 0x10004000000ull) {
+               const float exp[4] = {
+                  mode == 1 ? 0.0f : 0x20 / 255.0f,
+                  mode == 1 ? 0.0f : 0x40 / 255.0f,
+                  mode == 1 ? 0.0f : 0x80 / 255.0f,
+                  1.0f, /* implicit alpha = 1.0 even on OOB */
+               };
+               for (unsigned c = 0; c < 4; ++c)
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                        fui(exp[c]));
+            } else if (dst == 0x10004000010ull) {
+               const float exp[4] = {
+                  mode == 1 ? 0.0f : -1.0f,
+                  mode == 1 ? 0.0f : 0xc0 / 255.0f,
+                  mode == 1 ? 0.0f : (float)0x1234u,
+                  mode == 1 ? 0.0f : 2.0f,
+               };
+               for (unsigned c = 0; c < 4; ++c)
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                        fui(exp[c]));
+            } else {
+               CHECK(!"unexpected store");
+            }
+            stores++;
+         }
+      }
+      CHECK(stores == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Adversarial adjacent same-block pair in acc_first_pos alongside a
+    *    cross-block chunk: a0@0 (b0) + a1@8 (b3) + a2@12 (b3) plus a3@16 (b0) +
+    *    a4@20 (b0) must coalesce a3+a4 into ONE R32_UINTx2 +16B load (2 fast
+    *    loads total, never split into 3).
+    */
+   for (unsigned oob = 0; oob < 2; ++oob) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_cross_block_with_sb_pair");
+      nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *a3 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 3, .dest_type = nir_type_uint32);
+      nir_def *a4 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 4, .dest_type = nir_type_uint32);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, a3, 0));
+      nir_def *t = nir_iadd(&b, nir_channel(&b, a0, 0), a4);
+      nir_push_else(&b, nif);
+      nir_def *e = nir_iadd_imm(&b, nir_channel(&b, a0, 1), 2);
+      nir_pop_if(&b, nif);
+      nir_def *sel = nir_if_phi(&b, t, e);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec4(&b, nir_u2f32(&b, sel),
+                                    nir_channel(&b, a1, 0),
+                                    nir_channel(&b, a1, 3),
+                                    nir_u2f32(&b, nir_channel(&b, a2, 0))),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[5] = {
+         {.format = PIPE_FORMAT_R32G32_UINT, .stride = 24, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8},
+         {.format = PIPE_FORMAT_R16G16_UINT, .stride = 24, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 12},
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 24, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 16},
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 24, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 20},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_D3D};
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_cross_block_with_sb_pair");
+      CHECK(count_cf_ifs(&b.impl->body) == 2);
+
+      nir_if *vbo_if = find_first_if(b.impl);
+      unsigned tl = 0, tb = 0, el = 0;
+      count_if_branch_loads(vbo_if, &tl, &tb, &el);
+      CHECK(tl == 2 && tb == 0 && el == 5);
+
+      uint32_t mem[6] = {10u, 20u, 0xff0000ffu, 0x00020007u, 1u, 30u};
+      uint64_t bases[5];
+      uint32_t clamps[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             sizeof(mem), attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, oob ? 3u : 0u,
+                      (const uint8_t *)mem, mem_base, sizeof(mem), false,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (oob ? 5u : 2u));
+      CHECK(oob_faults == 0);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 0)) ==
+                  fui(oob ? 2.0f : 40.0f));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 1)) ==
+                  fui(oob ? 0.0f : 1.0f));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 2)) ==
+                  fui(oob ? 0.0f : 1.0f));
+            CHECK(fui(nir_src_comp_as_float(intr->src[0], 3)) ==
+                  fui(oob ? 0.0f : 7.0f));
+            stores++;
+         }
+      }
+      CHECK(stores == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Adversarial dynamic-stride under uniform GL guard: normal stride,
+    *    OOB clamped on fast path, stride==0, 2B-aligned stride (slow), and
+    *    overlapping stride=4B (different clamps -> slow).
+    */
+   {
+      const uint16_t halfs[14] = {
+         0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600,
+         0x4700, 0x4800, 0x4880, 0x4900, 0x4980, 0x4a00,
+         0x4a80, 0x4b00,
+      };
+      const struct {
+         uint32_t stride_B;
+         uint32_t buf_size;
+         unsigned vertex;
+         bool expect_fast;
+         float exp[4];
+      } dyn_gl_cases[] = {
+         {12u, 24u, 1u, true, {7.0f, 8.0f, 9.0f, 10.0f}},
+         {12u, 24u, 9u, true, {1.0f, 2.0f, 3.0f, 4.0f}},
+         {12u, 28u, 1u, true, {7.0f, 8.0f, 9.0f, 10.0f}},
+         {12u, 28u, 2u, true, {1.0f, 2.0f, 3.0f, 4.0f}},
+         {0u, 8u, 999u, true, {1.0f, 2.0f, 3.0f, 4.0f}},
+         {10u, 20u, 1u, false, {6.0f, 7.0f, 8.0f, 9.0f}},
+         {4u, 12u, 2u, false, {5.0f, 6.0f, 3.0f, 4.0f}},
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(dyn_gl_cases); ++ci) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "vbo_dyn_gl_uniform");
+         nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                      .base = 0, .dest_type = nir_type_float32);
+         nir_def *a1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                      .base = 1, .dest_type = nir_type_float32);
+         nir_store_global(&b, nir_vec4(&b, nir_channel(&b, a0, 0),
+                                       nir_channel(&b, a0, 1),
+                                       nir_channel(&b, a1, 0),
+                                       nir_channel(&b, a1, 1)),
+                          nir_imm_int64(&b, 0x10004000000ull),
+                          .align_mul = 4, .write_mask = 0xf);
+
+         struct agx_velem_key attribs[2] = {
+            {.format = PIPE_FORMAT_R16G16_FLOAT, .stride = 0,
+             .has_binding = true, .binding = 0, .has_offset = true,
+             .offset = 0},
+            {.format = PIPE_FORMAT_R16G16_FLOAT, .stride = 0,
+             .has_binding = true, .binding = 0, .has_offset = true,
+             .offset = 4},
+         };
+         struct agx_robustness rs = {
+            .level = AGX_ROBUSTNESS_GL,
+            .soft_fault = false,
+         };
+         CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, true));
+         nir_validate_shader(b.shader, "vbo_dyn_gl_uniform");
+         CHECK(count_cf_ifs(&b.impl->body) == 1);
+         if (ci == 0) {
+            nir_divergence_analysis(b.shader);
+            nir_if *nif = find_first_if(b.impl);
+            CHECK(nif != NULL && !nif->condition.ssa->divergent);
+         }
+
+         uint64_t bases[2];
+         uint32_t clamps[2];
+         uint32_t strides[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            clamps[i] = agx_calculate_vbo_clamp(
+               mem_base, attribs[i].format, dyn_gl_cases[ci].buf_size,
+               dyn_gl_cases[ci].stride_B, attribs[i].offset, &bases[i]);
+            strides[i] = dyn_gl_cases[ci].stride_B / 2u;
+         }
+         unsigned loads_exec = 0, oob_faults = 0;
+         eval_vbo_shader(b.shader, bases, clamps, strides,
+                         dyn_gl_cases[ci].vertex, (const uint8_t *)halfs,
+                         mem_base, dyn_gl_cases[ci].buf_size, false,
+                         &loads_exec, &oob_faults);
+         CHECK(loads_exec == (dyn_gl_cases[ci].expect_fast ? 1u : 2u));
+         CHECK(oob_faults == 0);
+
+         unsigned stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_global)
+                  continue;
+               CHECK(nir_src_is_const(intr->src[0]));
+               for (unsigned c = 0; c < 4; ++c)
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                        fui(dyn_gl_cases[ci].exp[c]));
+               stores++;
+            }
+         }
+         CHECK(stores == 1);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 7. Adversarial AGX2 (!native_raw) negative control: must emit zero
+    *    packed-count, byte-offset, or unpack_format_agx intrinsics.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_negative_control");
+      nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *a3 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 3, .dest_type = nir_type_uint32);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, nir_channel(&b, a3, 0), 0));
+      nir_def *t = nir_iadd_imm(&b, nir_channel(&b, a0, 0), 1);
+      nir_push_else(&b, nif);
+      nir_def *e = nir_iadd_imm(&b, nir_channel(&b, a0, 1), 2);
+      nir_pop_if(&b, nif);
+      nir_def *sel = nir_if_phi(&b, t, e);
+      nir_def *a1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_uint32);
+      nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec4(&b, sel, nir_channel(&b, a1, 0),
+                                    nir_channel(&b, a2, 0),
+                                    nir_channel(&b, a3, 1)),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[4] = {
+         {.format = PIPE_FORMAT_R32G32_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R16G16_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 8,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R16G16_UINT, .stride = 20, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 12,
+          .coalesce_runtime_bounds = true},
+         {.format = PIPE_FORMAT_R8G8B8A8_UINT, .stride = 20,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 16,
+          .coalesce_runtime_bounds = true},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_GL};
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_negative_control");
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            CHECK(intr->intrinsic != nir_intrinsic_unpack_format_agx);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               unsigned base_idx = nir_intrinsic_base(intr);
+               CHECK((base_idx & AGX_NIR_MEMORY_PACKED_COUNT_MASK) == 0);
+               CHECK((base_idx & AGX_NIR_MEMORY_BYTE_OFFSET_MASK) == 0);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Adversarial arena-remainder sweep (range % stride != 0) for static
+    *    stride=28 (RGB32F@0, RGBA8@12, RG32F@16, RG16UI@24) under BOTH
+    *    DISABLED+!soft_fault (promoted to GL) and GL+!soft_fault:
+    *    every remainder r in {0,4,8,12,16,20,24} on range = 280+r (and single-
+    *    vertex range=28) must take the 2-load uniform fast path (never drop to
+    *    the 4-load slow path!), while undersized range=24 (< group_max_end=28)
+    *    must fall back to the 4-load slow path with zero OOB faults.
+    */
+   {
+      uint32_t arena_mem[14] = {
+         /* v0: pos=(1.0,2.0,3.0), col=0xff804020, uv=(4.0,5.0), id=(11,22) */
+         fui(1.0f), fui(2.0f), fui(3.0f), 0xff804020u, fui(4.0f), fui(5.0f),
+         0x0016000bu,
+         /* v1: pos=(6.0,7.0,8.0), col=0x80c06010, uv=(9.0,10.0), id=(33,44) */
+         fui(6.0f), fui(7.0f), fui(8.0f), 0x80c06010u, fui(9.0f), fui(10.0f),
+         0x002c0021u,
+      };
+      const uint32_t sizes[] = {280u, 284u, 288u, 292u, 296u,
+                                300u, 304u, 28u,  24u};
+      for (unsigned lvl = 0; lvl < 2; ++lvl) {
+         for (unsigned si = 0; si < ARRAY_SIZE(sizes); ++si) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_VERTEX, &agx_nir_options, "vbo_arena_rem_28b");
+            nir_def *a0 = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+                                         .base = 0, .dest_type = nir_type_float32);
+            nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                         .base = 1, .dest_type = nir_type_float32);
+            nir_def *a2 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                         .base = 2, .dest_type = nir_type_float32);
+            nir_def *a3 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                         .base = 3, .dest_type = nir_type_uint32);
+            nir_store_global(&b, nir_vec4(&b, nir_channel(&b, a0, 2),
+                                          nir_channel(&b, a1, 1),
+                                          nir_channel(&b, a2, 0),
+                                          nir_u2f32(&b, nir_channel(&b, a3, 1))),
+                             nir_imm_int64(&b, 0x10004000000ull),
+                             .align_mul = 4, .write_mask = 0xf);
+
+            struct agx_velem_key attribs[4] = {
+               {.format = PIPE_FORMAT_R32G32B32_FLOAT, .stride = 28,
+                .has_binding = true, .binding = 0, .has_offset = true,
+                .offset = 0, .coalesce_runtime_bounds = true},
+               {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 28,
+                .has_binding = true, .binding = 0, .has_offset = true,
+                .offset = 12, .coalesce_runtime_bounds = true},
+               {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 28,
+                .has_binding = true, .binding = 0, .has_offset = true,
+                .offset = 16, .coalesce_runtime_bounds = true},
+               {.format = PIPE_FORMAT_R16G16_UINT, .stride = 28,
+                .has_binding = true, .binding = 0, .has_offset = true,
+                .offset = 24, .coalesce_runtime_bounds = true},
+            };
+            struct agx_robustness rs = {
+               .level = lvl == 0 ? AGX_ROBUSTNESS_DISABLED : AGX_ROBUSTNESS_GL,
+               .soft_fault = false,
+            };
+            CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+            nir_validate_shader(b.shader, "vbo_arena_rem_28b");
+            CHECK(count_cf_ifs(&b.impl->body) == 1);
+            if (si == 0) {
+               nir_divergence_analysis(b.shader);
+               nir_if *nif = find_first_if(b.impl);
+               CHECK(nif != NULL && !nif->condition.ssa->divergent);
+            }
+
+            const uint32_t bsz = sizes[si];
+            const bool expect_fast = bsz >= 28u;
+            const unsigned vert = bsz >= 56u ? 1u : 0u;
+            uint64_t bases[4];
+            uint32_t clamps[4];
+            for (unsigned i = 0; i < 4; ++i) {
+               clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                                   bsz, attribs[i].stride,
+                                                   attribs[i].offset, &bases[i]);
+            }
+            unsigned loads_exec = 0, oob_faults = 0;
+            eval_vbo_shader(b.shader, bases, clamps, NULL, vert,
+                            (const uint8_t *)arena_mem, mem_base,
+                            MIN2(bsz, (uint32_t)sizeof(arena_mem)), false,
+                            &loads_exec, &oob_faults);
+            CHECK(loads_exec == (expect_fast ? 2u : 4u));
+            CHECK(oob_faults == 0);
+
+            const float exp[4] = {
+               vert ? 8.0f : 3.0f,
+               vert ? (0x60 / 255.0f) : (0x40 / 255.0f),
+               vert ? 9.0f : 4.0f,
+               bsz < 28u ? 0.0f : (vert ? 44.0f : 22.0f),
+            };
+            unsigned stores = 0;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_store_global)
+                     continue;
+                  CHECK(nir_src_is_const(intr->src[0]));
+                  for (unsigned c = 0; c < 4; ++c)
+                     CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                           fui(exp[c]));
+                  stores++;
+               }
+            }
+            CHECK(stores == 1);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* 9. Adversarial intra-block pressure guard for versioned standalone
+    *    folding:
+    *    - high_pressure=true: 34 live 32-bit ALU values (68 halves > 64) sit
+    *      between early coalesced (a0@0, a1@4) and late (a2@16, a3@32, a4@48)
+    *      in the same block under D3D -> versioned `if` must NOT hoist late
+    *      attributes across the high-pressure ALU (`tl == 1`).
+    *    - high_pressure=false: 2 live values + single late R32@16 fits the
+    *      budget -> folded into the versioned `if` (`tl == 2`).
+    */
+   for (unsigned high_pressure = 0; high_pressure < 2; ++high_pressure) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_intrablock_fold_pressure");
+      nir_def *a0 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *a1 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_uint32);
+      const unsigned n_live = high_pressure ? 34u : 2u;
+      nir_def *live[34];
+      for (unsigned i = 0; i < n_live; ++i)
+         live[i] = nir_iadd_imm(&b, (i & 1u) ? a1 : a0, i + 10u);
+      nir_def *a2 = nir_load_input(&b, high_pressure ? 4 : 1, 32,
+                                   nir_imm_int(&b, 0), .base = 2,
+                                   .dest_type = nir_type_uint32);
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < n_live; ++i)
+         acc = nir_iadd(&b, acc, live[i]);
+      if (high_pressure) {
+         nir_def *a3 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                      .base = 3, .dest_type = nir_type_uint32);
+         nir_def *a4 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                      .base = 4, .dest_type = nir_type_uint32);
+         acc = nir_iadd(&b, acc, nir_channel(&b, a2, 0));
+         acc = nir_iadd(&b, acc, nir_channel(&b, a2, 3));
+         acc = nir_iadd(&b, acc, nir_channel(&b, a3, 0));
+         acc = nir_iadd(&b, acc, nir_channel(&b, a3, 3));
+         acc = nir_iadd(&b, acc, nir_channel(&b, a4, 0));
+         acc = nir_iadd(&b, acc, nir_channel(&b, a4, 3));
+      } else {
+         acc = nir_iadd(&b, acc, a2);
+      }
+      nir_store_global(&b, acc, nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0x1);
+
+      struct agx_velem_key attribs[5] = {
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 64, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R32_UINT, .stride = 64, .has_binding = true,
+          .binding = 0, .has_offset = true, .offset = 4},
+         {.format = high_pressure ? PIPE_FORMAT_R32G32B32A32_UINT
+                                  : PIPE_FORMAT_R32_UINT,
+          .stride = 64, .has_binding = true, .binding = 0, .has_offset = true,
+          .offset = 16},
+         {.format = PIPE_FORMAT_R32G32B32A32_UINT, .stride = 64,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 32},
+         {.format = PIPE_FORMAT_R32G32B32A32_UINT, .stride = 64,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 48},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_D3D,
+         .soft_fault = false,
+      };
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_intrablock_fold_pressure");
+
+      nir_if *vbo_if = find_first_if(b.impl);
+      CHECK(vbo_if != NULL);
+      unsigned tl = 0, tb = 0, el = 0;
+      count_if_branch_loads(vbo_if, &tl, &tb, &el);
+      CHECK(tl == (high_pressure ? 1u : 2u));
+
+      uint32_t mem[16];
+      for (unsigned i = 0; i < 16; ++i)
+         mem[i] = i + 1u;
+      uint64_t bases[5];
+      uint32_t clamps[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             sizeof(mem), attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, 0u, (const uint8_t *)mem,
+                      mem_base, sizeof(mem), false, &loads_exec, &oob_faults);
+      CHECK(oob_faults == 0);
+      uint32_t exp_acc = 0;
+      for (unsigned i = 0; i < n_live; ++i)
+         exp_acc += ((i & 1u) ? mem[1] : mem[0]) + (i + 10u);
+      if (high_pressure)
+         exp_acc += mem[4] + mem[7] + mem[8] + mem[11] + mem[12] + mem[15];
+      else
+         exp_acc += mem[4];
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            CHECK(nir_src_comp_as_uint(intr->src[0], 0) == exp_acc);
+            stores++;
+         }
+      }
+      CHECK(stores == 1);
+      ralloc_free(b.shader);
+   }
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
@@ -4323,6 +5368,7 @@ int main(void)
    check_agx2_vbo_coalescing_and_d3d_fold();
    check_vs_prolog_exports_last();
    check_instanced_divisor_lowering();
+   check_vbo_raw_carry_uniform_gl_and_fold();
    glsl_type_singleton_decref();
    printf("Robust vertex fetch controls: %u passed\n", count);
    return 0;

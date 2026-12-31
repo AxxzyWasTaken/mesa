@@ -63,7 +63,7 @@ bool agx_pbe_agx3_2d_array_pack(
    uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
    uint32_t layers, struct agx_pbe_agx3_descriptor *out);
 
-/* A linear 2D array of one level, Gen9 only: Gen10 has not been tried. */
+/* A linear 2D array of one level (Gen9 and Gen10). */
 bool agx_pbe_agx3_2d_linear_array_pack(
    uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
    uint32_t layers, uint64_t layer_stride_B,

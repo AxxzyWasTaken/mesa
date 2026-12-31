@@ -2159,6 +2159,72 @@ test_generated_gs_cache(void)
       fixture_fini(&f);
    }
    free(cache_slot.data);
+   cache_slot.data = NULL;
+   cache_slot.size = 0;
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+}
+
+static void
+test_conservative_meta_gs_variants_and_cache(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      for (unsigned nv = 0; nv < 2; ++nv) {
+         struct poly_passthrough_gs_key gs = {
+            .prim = MESA_PRIM_TRIANGLES,
+            .outputs = VARYING_BIT_POS |
+                       (nv == 0 ? (VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1))
+                                : BITFIELD64_RANGE(VARYING_SLOT_VAR0, 16)),
+         };
+         for (unsigned i = 0; i < NUM_TOTAL_VARYING_SLOTS; ++i) {
+            gs.output_components[i] = 4;
+            gs.output_types[i] = nir_type_float32;
+         }
+
+         free(cache_slot.data);
+         memset(&cache_slot, 0, sizeof(cache_slot));
+         CHECK(setenv("MESA_SHADER_CACHE_DISABLE", "false", 1) == 0);
+
+         struct poly_gs_info cold_gs_info;
+         for (unsigned pass = 0; pass < 2; ++pass) {
+            struct fixture f;
+            fixture_init(&f, chips[ci]);
+            CHECK(hk_init_internal_shaders(&f.dev->kernels) == VK_SUCCESS);
+            f.pdev->vk.disk_cache = (struct disk_cache *)&cache_slot;
+
+            cache_slot.gets = cache_slot.puts = 0;
+            VkResult result;
+            struct hk_api_shader *s =
+               hk_meta_shader(f.dev, HK_META_GS_CONSERVATIVE, &gs, &result);
+            CHECK(result == VK_SUCCESS && s && s->is_passthrough);
+            CHECK(cache_slot.gets == 1);
+            CHECK(cache_slot.puts == (pass == 0 ? 1u : 0u));
+
+            const struct hk_shader *v_main = hk_main_gs_variant(s);
+            const struct hk_shader *v_cnt = hk_count_gs_variant(s);
+            const struct hk_shader *v_pre = hk_pre_gs_variant(s);
+            const struct hk_shader *v_rast = &s->variants[HK_GS_VARIANT_RAST];
+            const struct hk_shader *v_rsw = hk_rast_sw_gs_variant(s);
+            CHECK(v_main->compiled && v_rast->compiled);
+            CHECK(!v_cnt->compiled && !v_pre->compiled && !v_rsw->compiled);
+            CHECK(v_cnt->info.gs.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED);
+            if (chips[ci] == AGX_CHIP_G17S || chips[ci] == AGX_CHIP_G18G)
+               CHECK(v_rast->b.info.scratch_size == 0);
+
+            if (pass == 0) {
+               cold_gs_info = v_cnt->info.gs;
+            } else {
+               CHECK(!memcmp(&cold_gs_info, &v_cnt->info.gs,
+                             sizeof(cold_gs_info)));
+            }
+
+            hk_destroy_internal_shaders(f.dev, &f.dev->kernels, false);
+            fixture_fini(&f);
+         }
+         free(cache_slot.data);
+         memset(&cache_slot, 0, sizeof(cache_slot));
+      }
+   }
    unsetenv("MESA_SHADER_CACHE_DISABLE");
 }
 #endif
@@ -2180,6 +2246,7 @@ main(void)
 #ifdef ENABLE_SHADER_CACHE
    test_generated_gs_keys();
    test_generated_gs_cache();
+   test_conservative_meta_gs_variants_and_cache();
 #endif
 
    glsl_type_singleton_decref();

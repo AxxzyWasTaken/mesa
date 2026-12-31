@@ -511,6 +511,59 @@ test_dynamic_graphics_state_copy_overlap(void)
                        MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
    assert(!BITSET_TEST(dst.changed_since_pipeline_bind,
                        MESA_VK_DYNAMIC_CB_WRITE_MASKS));
+
+   /* 6. Directed diff recording & count-dependent closure: transitioning
+    * cb.attachment_count 0 -> 1 must close over CB_BLEND_ENABLES,
+    * CB_BLEND_EQUATIONS, and CB_WRITE_MASKS so a later masked replay copies
+    * attachments[0] even if dst held stale values while count was 0. */
+   struct vk_dynamic_graphics_state s0, s1;
+   memset(&s0, 0, sizeof(s0));
+   memset(&s1, 0, sizeof(s1));
+   s0.vi = &src_vi;
+   s1.vi = &src_vi;
+   s0.ms.sample_locations = &src_sl;
+   s1.ms.sample_locations = &src_sl;
+   BITSET_SET(s0.set, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT);
+   BITSET_SET(s0.set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+   BITSET_SET(s0.set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+   BITSET_SET(s0.set, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
+   BITSET_SET(s0.set, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   BITSET_COPY(s1.set, s0.set);
+   s0.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   s1.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   s0.cb.attachment_count = 0;
+   s1.cb.attachment_count = 1;
+   s1.cb.attachments[0].blend_enable = true;
+   s1.cb.attachments[0].write_mask = 0x5;
+   s1.cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_ONE;
+
+   memset(&dst, 0, sizeof(dst));
+   dst.vi = &dst_vi;
+   dst.ms.sample_locations = &dst_sl;
+   vk_dynamic_graphics_state_copy(&dst, &s0);
+   BITSET_DECLARE(diff_01, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   vk_dynamic_graphics_state_copy_record_diff(&dst, &s1, diff_01);
+   assert(BITSET_TEST(diff_01, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT));
+   assert(BITSET_TEST(diff_01, MESA_VK_DYNAMIC_CB_BLEND_ENABLES));
+   assert(BITSET_TEST(diff_01, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+   assert(BITSET_TEST(diff_01, MESA_VK_DYNAMIC_CB_WRITE_MASKS));
+   assert(!BITSET_TEST(diff_01, MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(dst.cb.attachments[0].blend_enable == true);
+   assert(dst.cb.attachments[0].write_mask == 0x5);
+
+   /* Reset dst back to s0 with stale attachment[0] fields, then replay diff_01
+    * via vk_dynamic_graphics_state_copy_masked() and verify exact restoration. */
+   vk_dynamic_graphics_state_copy(&dst, &s0);
+   dst.cb.attachments[0].blend_enable = false;
+   dst.cb.attachments[0].write_mask = 0xf;
+   dst.cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_ZERO;
+   vk_dynamic_graphics_state_clear_dirty(&dst);
+   vk_dynamic_graphics_state_copy_masked(&dst, &s1, diff_01);
+   assert(dst.cb.attachment_count == 1);
+   assert(dst.cb.attachments[0].blend_enable == true);
+   assert(dst.cb.attachments[0].write_mask == 0x5);
+   assert(dst.cb.attachments[0].src_color_blend_factor == VK_BLEND_FACTOR_ONE);
+   assert(!BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_RS_CULL_MODE));
 }
 
 int
@@ -759,6 +812,47 @@ main(void)
    assert(bind_calls == 1 && last_bind_stage_count == 1 &&
           last_bind_stages[0] == MESA_SHADER_FRAGMENT);
    assert(cmd.dynamic_graphics_state.generation == gen_before_p4);
+
+   /* 12. Directed dynamic-state transition cache (positive + negative):
+    * alternating P2 <-> p_diff caches ONLY RS_CULL_MODE in the directed diff
+    * mask, skips re-checking identical states on repeat switches, and
+    * invalidates cleanly when an intervening static setter mutates a
+    * different static state (front_face). */
+   cmd.dyn_state_transition_count = 0;
+   cmd.dyn_state_transition_next = 0;
+   vk_common_CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+   vk_dynamic_graphics_state_clear_dirty(&cmd.dynamic_graphics_state);
+   vk_common_CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, p_diff);
+   assert(cmd.dyn_state_transition_count == 1);
+   assert(BITSET_TEST(cmd.dyn_state_transitions[0].diff,
+                      MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(!BITSET_TEST(cmd.dyn_state_transitions[0].diff,
+                       MESA_VK_DYNAMIC_RS_FRONT_FACE));
+   assert(cmd.dynamic_graphics_state.rs.cull_mode == VK_CULL_MODE_FRONT_BIT);
+
+   vk_common_CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+   assert(cmd.dyn_state_transition_count == 2);
+   assert(cmd.dynamic_graphics_state.rs.cull_mode == VK_CULL_MODE_BACK_BIT);
+
+   /* Second P2 -> p_diff hits the cached directed transition without adding a
+    * third slot, and dirties only RS_CULL_MODE. */
+   vk_dynamic_graphics_state_clear_dirty(&cmd.dynamic_graphics_state);
+   vk_common_CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, p_diff);
+   assert(cmd.dyn_state_transition_count == 2);
+   assert(cmd.dynamic_graphics_state.rs.cull_mode == VK_CULL_MODE_FRONT_BIT);
+   assert(BITSET_TEST(cmd.dynamic_graphics_state.dirty,
+                      MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(!BITSET_TEST(cmd.dynamic_graphics_state.dirty,
+                       MESA_VK_DYNAMIC_RS_FRONT_FACE));
+
+   /* Negative: intervening static setter mutates front_face; next bind of p2
+    * must bypass the cached p_diff -> p2 diff mask and restore front_face! */
+   vk_common_CmdSetFrontFace(cmd_h, VK_FRONT_FACE_CLOCKWISE);
+   assert(cmd.dynamic_graphics_state.rs.front_face == VK_FRONT_FACE_CLOCKWISE);
+   vk_common_CmdBindPipeline(cmd_h, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
+   assert(cmd.dynamic_graphics_state.rs.cull_mode == VK_CULL_MODE_BACK_BIT);
+   assert(cmd.dynamic_graphics_state.rs.front_face ==
+          VK_FRONT_FACE_COUNTER_CLOCKWISE);
 
    vk_common_DestroyPipeline(dev_h, p4, NULL);
    vk_common_DestroyPipeline(dev_h, p_vso2, NULL);

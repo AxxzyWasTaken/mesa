@@ -319,8 +319,10 @@ check_texture(const struct test *t, const char *name, enum pipe_format format,
 static void
 check_buffer(const struct test *t)
 {
-   /* The driver copies buffers on the CPU there */
-   const bool cpu_copies = agx_chip_g17_m5(agx_device(t->screen)->chip);
+   struct agx_context *ctx = driver(t->a);
+   const bool cpu_copies =
+      !(agx_precomp_launchable(ctx, LIBAGX_COPY_UINT4) &&
+        agx_precomp_launchable(ctx, LIBAGX_COPY_UCHAR));
    const enum outcome ordered = cpu_copies ? WAITS : STAGED;
    const enum pipe_format format = PIPE_FORMAT_R8_UNORM;
    const unsigned bind = PIPE_BIND_VERTEX_BUFFER;

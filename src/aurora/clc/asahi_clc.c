@@ -378,7 +378,7 @@ target_supports_program(const char *target, const nir_function *func)
        !strcmp(func->name, "libagx_m5_count_task_invocations"))
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
-      return target_has_spill_decompress(target);
+      return target_has_spill_decompress(target) || !target_is_agx3(target);
    if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
       return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
@@ -422,6 +422,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_gen1_as_deserialize") ||
           !strcmp(func->name, "libagx_gen1_as_deserialize_references") ||
           !strcmp(func->name, "libagx_gen1_as_empty") ||
+          !strcmp(func->name, "libagx_gen1_as_patch_table") ||
           !strcmp(func->name, "libagx_fast_clear") ||
           (target_has_spill_decompress(target) &&
            !strcmp(func->name, "libagx_reset_compression_metadata")) ||
@@ -543,6 +544,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
           !strcmp(func->name, "libagx_dgc_select_actions") ||
           !strcmp(func->name, "libagx_dgc_widen_indices") ||
+          !strcmp(func->name, "libagx_dgc_draw_indexed") ||
           !strcmp(func->name, "libagx_build_dgc_vdm_batch");
 }
 
@@ -767,9 +769,10 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
          key.reserved_preamble += AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
       }
 
-      if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-          !strcmp(libfunc->name, "libagx_agx3_decompress") ||
-          !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata")) {
+      if (key.dev.encoding != AGX_ISA_ENCODING_AGX2 &&
+          (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
+           !strcmp(libfunc->name, "libagx_agx3_decompress") ||
+           !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata"))) {
          key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
          NIR_PASS(_, clone, nir_shader_intrinsics_pass,
                   lower_m5_decompress_load, nir_metadata_none, NULL);

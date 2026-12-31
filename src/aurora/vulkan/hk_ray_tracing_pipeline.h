@@ -94,6 +94,10 @@ struct hk_ray_tracing_pipeline {
     * device-global buffer (stride bytes per concurrent thread slot) rather
     * than compute TPS scratch. */
    uint32_t global_stack_stride;
+
+   /* True when every stage in the pipeline was proven (from pre-lowering NIR)
+    * not to store through a physical storage buffer pointer. */
+   bool cover_no_physical_writes;
 };
 
 /* G18G compute TPS scratch pool is bounded by the kernel's dynamic-high VA

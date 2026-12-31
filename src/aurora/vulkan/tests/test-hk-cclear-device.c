@@ -221,6 +221,28 @@ clear(VkCommandBuffer cb, unsigned image, uint32_t value)
                             1, &range);
 }
 
+static void
+clear_rp(VkCommandBuffer cb, unsigned image, uint32_t value)
+{
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = views[image],
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue.color.uint32 = {value, 0, 0, 1},
+   };
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea.extent = {SIZE, SIZE},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &info);
+   PROC(CmdEndRendering)(cb);
+}
+
 /* A command buffer that ends with the clear. */
 static VkCommandBuffer
 clear_cb(unsigned image, uint32_t value)
@@ -895,6 +917,258 @@ check_gbuffer_formats_and_empty_clear_pass(void)
    PROC(FreeMemory)(device, dsmem, NULL);
 }
 
+/* Non-aliased storage image cleared while layout-hidden (TRANSFER_DST_OPTIMAL
+ * or COLOR_ATTACHMENT_OPTIMAL) survives an unrelated compute dispatch in the
+ * same command buffer, while a barrier exposing GENERAL makes it load. */
+static void
+check_layout_hidden_storage(void)
+{
+   const VkClearColorValue color = {.uint32 = {7, 0, 0, 1}};
+   const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                          1};
+
+   context = "layout-hidden STORAGE clear survives unrelated dispatch";
+   VkCommandBuffer a = begin();
+   PROC(CmdClearColorImage)(a, images[STORAGE],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                            &range);
+   {
+      const VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = XFER,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = COLOR,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = images[STORAGE],
+         .subresourceRange = range,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      PROC(CmdPipelineBarrier2)(a, &dep);
+   }
+   dispatch(a);
+   barrier(a, COMPUTE, COLOR);
+   struct hk_cs *cs_ok = pass(a, STORAGE);
+   end(a);
+   SUBMIT(a);
+   expect(cs_ok, 1, 7);
+
+   context = "layout-hidden STORAGE exposed to GENERAL loads after dispatch";
+   VkCommandBuffer b = begin();
+   PROC(CmdClearColorImage)(b, images[STORAGE],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                            &range);
+   {
+      const VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = XFER,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = COMPUTE | COLOR,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = images[STORAGE],
+         .subresourceRange = range,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      PROC(CmdPipelineBarrier2)(b, &dep);
+   }
+   dispatch(b);
+   barrier(b, COMPUTE, COLOR);
+   struct hk_cs *cs_exp = pass(b, STORAGE);
+   end(b);
+   SUBMIT(b);
+   expect(cs_exp, 0, 0);
+
+   RELEASE(a, b);
+}
+
+/* Kept clear-only render passes at the end of a command buffer (under
+ * ORDERED_PARTIAL_RENDERS / load_hazard_frag) still feed cross-CB hk_cclear
+ * load-op elision when untainted, including after coalescing compressed and
+ * uncompressed clears into one VDM, when followed by a disjoint draw pass, or
+ * across intra-CB / cross-CB compute dispatches while a non-aliased storage
+ * target stays layout-hidden, while cross-CB layout exposure or later VA
+ * aliasing falls back to load. */
+static void
+check_kept_vdm_end_of_cb(void)
+{
+   const bool saved_load_hazard_frag = dev->load_hazard_frag;
+   dev->load_hazard_frag = true;
+
+   const unsigned imgs[] = {STORAGE, ATTACHMENT};
+   for (unsigned i = 0; i < ARRAY_SIZE(imgs); ++i) {
+      const unsigned image = imgs[i];
+      char name[128];
+      snprintf(name, sizeof(name), "kept clear VDM at end of CB, %s",
+               image_name[image]);
+      context = name;
+
+      VkCommandBuffer a = begin();
+      clear_rp(a, image, 11);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, image);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1 && launches(a) == 0,
+                "the clear stays a single VDM render");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 11);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      SUBMIT(a, b);
+      expect(cs, 1, 11);
+      SUBMIT(a);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      RELEASE(a, b);
+   }
+
+   context = "coalesced compressed + uncompressed clear VDM at end of CB";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, COMPRESSED, 0);
+      clear_rp(a, STORAGE, 13);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, STORAGE);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1 && launches(a) == 0,
+                "compressed and uncompressed clears coalesce into one VDM");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 13);
+      SUBMIT(b);
+      expect(cs, 0, 0);
+      RELEASE(a, b);
+   }
+
+   context = "non-tail kept clear VDM followed by disjoint draw pass";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, STORAGE, 13);
+      pass(a, OTHER);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, STORAGE);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 2 && launches(a) == 0,
+                "clear VDM stays ahead of disjoint draw pass");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 13);
+      RELEASE(a, b);
+   }
+
+   context = "non-tail kept clear VDM followed by shader dispatch, STORAGE";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, STORAGE, 13);
+      dispatch(a);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, STORAGE);
+      end(b);
+      VkCommandBuffer c = begin();
+      dispatch(c);
+      barrier(c, COMPUTE, COLOR);
+      struct hk_cs *cs_hidden = pass(c, STORAGE);
+      end(c);
+      VkCommandBuffer d = begin();
+      {
+         const VkImageMemoryBarrier2 bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = COLOR,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = COMPUTE | COLOR,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = images[STORAGE],
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &bar,
+         };
+         PROC(CmdPipelineBarrier2)(d, &dep);
+      }
+      dispatch(d);
+      barrier(d, COMPUTE, COLOR);
+      struct hk_cs *cs_exp = pass(d, STORAGE);
+      end(d);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1,
+                "clear VDM stays across dispatch on non-aliased target");
+      }
+      /* Non-aliased STORAGE cleared in COLOR_ATTACHMENT_OPTIMAL stays
+       * layout-hidden across unrelated compute dispatches in the same CB and
+       * across CBs when no layout-exposing barrier intervenes. */
+      SUBMIT(a, b);
+      expect(cs, 1, 13);
+      SUBMIT(a, c);
+      expect(cs_hidden, 1, 13);
+      /* An exposing barrier to GENERAL before CB d's shader falls back to load. */
+      SUBMIT(a, d);
+      expect(cs_exp, 0, 0);
+      /* A subsequent VA alias bind invalidates hidden_shader at submit. */
+      p_atomic_inc(&dev->image_va_alias_gen);
+      SUBMIT(a, b);
+      expect(cs, 0, 0);
+      SUBMIT(a, c);
+      expect(cs_hidden, 0, 0);
+      RELEASE(a, b, c, d);
+   }
+
+   context = "non-tail kept clear VDM followed by shader dispatch, ATTACHMENT";
+   {
+      VkCommandBuffer a = begin();
+      clear_rp(a, ATTACHMENT, 15);
+      dispatch(a);
+      end(a);
+      VkCommandBuffer b = begin();
+      struct hk_cs *cs = pass(b, ATTACHMENT);
+      end(b);
+
+      if (agx_chip_agx3_path(dev->dev.chip)) {
+         report(renders(a) == 1,
+                "clear VDM stays across dispatch on attachment-only target");
+      }
+      SUBMIT(a, b);
+      expect(cs, 1, 15);
+      RELEASE(a, b);
+   }
+
+   dev->load_hazard_frag = saved_load_hazard_frag;
+}
+
 int
 main(void)
 {
@@ -1051,6 +1325,8 @@ main(void)
       PROC(DestroyBuffer)(device, sparse, NULL);
    }
    check_gbuffer_formats_and_empty_clear_pass();
+   check_layout_hidden_storage();
+   check_kept_vdm_end_of_cb();
 
    context = "teardown";
    PROC(DestroyPipeline)(device, pipeline, NULL);

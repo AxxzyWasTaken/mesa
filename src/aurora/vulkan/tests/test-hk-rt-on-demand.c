@@ -8,6 +8,7 @@
  */
 #include "hk_acceleration_structure.h"
 #include "hk_device.h"
+#include "hk_gen1_rt_indirect_contract.h"
 #include "hk_physical_device.h"
 #include "hk_private.h"
 #include "hk_shader.h"
@@ -414,43 +415,79 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    free(dev);
 }
 
-/* The intersector programs are GPU-cached through both of their mappings, the
- * one GEM_CREATE makes and the fixed binds, or through neither. The CPU edits
- * the acceleration-structure tables while the GPU may read them, so those and
- * everything else initialization maps stay uncached. */
+/* On drm/aurora, the intersector programs, write-once IFT and user state
+ * images, GPU-only live AS metadata, and GPU-patched AS table pages are all
+ * mapped GPU-cached; only the CPU-written creation-address table stays
+ * uncached. On drm/asahi with cached binds, the never-CPU-mapped AS table and
+ * live metadata pages are GPU-cached while CPU-initialized images stay
+ * uncached; without cached binds, everything stays uncached. */
 static void
 test_code_is_gpu_cached(const struct vk_features *features)
 {
    static const struct {
       const char *name;
       bool aurora;
+      bool asahi_cached;
    } cases[] = {
-      {"drm/aurora", true},
-      {"drm/asahi", false},
+      {"drm/aurora", true, false},
+      {"drm/asahi (cached binds)", false, true},
+      {"drm/asahi (uncached)", false, false},
    };
+   const unsigned init_table_pages =
+      DIV_ROUND_UP(HK_GEN1_AS_TABLE_ENTRIES,
+                   16384u / HK_GEN1_AS_TABLE_ENTRY_BYTES);
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       reset_counts();
-      const bool cached = cases[i].aurora;
+      const bool aurora = cases[i].aurora;
+      const bool gpu_tables = aurora || cases[i].asahi_cached;
       struct agx_aurora_v2_state v2 = {0};
       struct hk_device *dev = new_device(AGX_CHIP_G17P, rt_kernel, features);
-      dev->dev.aurora_v2 = cases[i].aurora ? &v2 : NULL;
+      dev->dev.aurora_v2 = aurora ? &v2 : NULL;
+      dev->dev.asahi_cached_binds = cases[i].asahi_cached;
       const VkResult result = hk_device_init_accel_struct_state(dev);
       char what[160];
       snprintf(what, sizeof(what), "%s: init succeeds", cases[i].name);
       T(what, result == VK_SUCCESS && code_bos == 1 &&
                  dev->gen1_rq_bound_maps == RQ_CODE_MAPS);
       snprintf(what, sizeof(what), "%s: code BO mapping", cases[i].name);
-      T(what, cached_code_bos == (cached ? 1 : 0));
+      T(what, cached_code_bos == (aurora ? 1 : 0));
       snprintf(what, sizeof(what), "%s: fixed code binds", cases[i].name);
-      T(what, cached_code_binds == (cached ? RQ_CODE_MAPS : 0));
-      snprintf(what, sizeof(what), "%s: tables and images uncached",
+      T(what, cached_code_binds == (aurora ? RQ_CODE_MAPS : 0));
+      snprintf(what, sizeof(what), "%s: GPU-patched AS table mode",
                cases[i].name);
-      T(what, bo_creates > 1 && binds > RQ_CODE_MAPS &&
-                 cached_other_bos == 0 && cached_other_binds == 0);
+      T(what, dev->gen1_as_table_gpu_patched == gpu_tables);
+      snprintf(what, sizeof(what), "%s: read-only RT image cache flags",
+               cases[i].name);
+      T(what,
+        (bool)(dev->gen1_rq_ift->flags & AGX_BO_GPU_CACHED) == aurora &&
+           (bool)(dev->gen1_rq_state->flags & AGX_BO_GPU_CACHED) == aurora &&
+           (bool)(dev->gen1_rq_compact_state->flags & AGX_BO_GPU_CACHED) ==
+              aurora);
+      snprintf(what, sizeof(what), "%s: sparse AS table/metadata/address flags",
+               cases[i].name);
+      T(what,
+        (bool)(dev->gen1_as_metadata->flags & AGX_BO_GPU_CACHED) ==
+           gpu_tables &&
+           !(dev->gen1_as_addresses->flags & AGX_BO_GPU_CACHED));
+      /* Expected GPU-cached non-code BOs (on drm/aurora):
+       *   3 write-once RT images (IFT + state + compact_state)
+       *   + 1 metadata page + init_table_pages AS table pages.
+       * Expected GPU-cached non-code binds (on aurora or asahi_cached):
+       *   1 metadata page + init_table_pages AS table pages;
+       *   address page 0 stays uncached. */
+      const unsigned expect_cached_other_bos =
+         aurora ? (3u + 1u + init_table_pages) : 0u;
+      const unsigned expect_cached_other_binds =
+         gpu_tables ? (1u + init_table_pages) : 0u;
+      snprintf(what, sizeof(what), "%s: non-code GPU-cached BO and bind counts",
+               cases[i].name);
+      T(what, cached_other_bos == expect_cached_other_bos &&
+                 cached_other_binds == expect_cached_other_binds &&
+                 binds == RQ_CODE_MAPS + 2u + init_table_pages);
       hk_gen1_rq_finish(dev);
       snprintf(what, sizeof(what), "%s: finish releases everything",
                cases[i].name);
-      T(what, rt_resources_released(dev));
+      T(what, rt_resources_released(dev) && !dev->gen1_as_table_gpu_patched);
       free(dev);
    }
 }

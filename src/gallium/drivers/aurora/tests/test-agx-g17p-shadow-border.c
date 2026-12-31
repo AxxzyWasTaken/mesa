@@ -245,9 +245,12 @@ check_uniforms(void)
    struct agx_screen *screen = calloc(1, sizeof(*screen));
    struct agx_context *ctx = calloc(1, sizeof(*ctx));
    struct agx_batch *batch = calloc(1, sizeof(*batch));
-   CHECK(screen && ctx && batch);
+   struct agx_stage_uniforms *stage_uniforms =
+      calloc(MESA_SHADER_STAGES, sizeof(*stage_uniforms));
+   CHECK(screen && ctx && batch && stage_uniforms);
    ctx->base.screen = &screen->pscreen;
    batch->ctx = ctx;
+   batch->stage_uniforms = stage_uniforms;
    struct agx_sampler_state sampler = {
       .uses_custom_border = true,
       .base.compare_func = PIPE_FUNC_GREATER,
@@ -268,6 +271,7 @@ check_uniforms(void)
          CHECK(batch->stage_uniforms[MESA_SHADER_COMPUTE].custom_border_compare_func[31] == expected);
       }
    }
+   free(stage_uniforms);
    free(batch);
    free(ctx);
    free(screen);

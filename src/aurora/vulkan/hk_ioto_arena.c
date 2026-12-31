@@ -23,13 +23,13 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
    struct hk_ioto_arena *arena = &cmd->ioto;
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
-   hk_cmd_pool_free_ioto_span(pool, arena->span);
    if (arena->retired_spans.next) {
-      list_for_each_entry_safe(struct hk_vdm_allocation, span,
-                               &arena->retired_spans, link) {
-         list_del(&span->link);
-         hk_cmd_pool_free_ioto_span(pool, span);
-      }
+      /* First, so that the pool reuses the spans in the same order. */
+      if (arena->span)
+         list_add(&arena->span->link, &arena->retired_spans);
+      hk_cmd_pool_free_ioto_span_list(pool, &arena->retired_spans);
+   } else if (arena->span) {
+      hk_cmd_pool_free_ioto_span(pool, arena->span);
    }
    memset(arena, 0, sizeof(*arena));
 }
@@ -39,20 +39,37 @@ hk_ioto_arena_finish(struct hk_cmd_buffer *cmd)
  * addresses are still live in the recorded stream -- and stays owned by
  * large_bos.
  */
-/* With cached command memory, programs are cleaned per chunk rather than per
- * program: everything below the cursor, which also covers reservations that
- * were never published. */
+/* With cached command memory, slab-backed Ioto spans are kept warm in the CPU
+ * cache throughout recording and cleaned once at command-buffer publication
+ * (hk_cmd_buffer_publish_cached_uploads()) behind the single completion fence.
+ * Retired spans record their exact written prefix in span->used_size so
+ * neither mid-draw overflows nor unwritten tail bytes pay dc civac. */
 bool
 hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
 {
    struct hk_ioto_arena *arena = &cmd->ioto;
 
-   if (arena->map && arena->cursor &&
-       hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
-      util_flush_inval_range_no_fence(arena->map, arena->cursor);
-      return true;
+   if (!hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev))
+      return false;
+
+   bool cleaned = arena->cleaned_retired_bo;
+   arena->cleaned_retired_bo = false;
+
+   if (arena->retired_spans.next) {
+      list_for_each_entry(struct hk_vdm_allocation, span,
+                          &arena->retired_spans, link) {
+         if (span->used_size) {
+            hk_cmd_pool_clean_vdm_range(span, span->used_size);
+            cleaned = true;
+         }
+      }
    }
-   return false;
+
+   if (arena->map && arena->cursor) {
+      util_flush_inval_range_no_fence(arena->map, arena->cursor);
+      cleaned = true;
+   }
+   return cleaned;
 }
 
 static void
@@ -60,10 +77,32 @@ hk_ioto_arena_retire_span(struct hk_ioto_arena *arena)
 {
    if (!arena->span)
       return;
+   arena->span->used_size =
+      MIN2(arena->cursor, (uint32_t)arena->span->size);
    if (!arena->retired_spans.next)
       list_inithead(&arena->retired_spans);
    list_addtail(&arena->span->link, &arena->retired_spans);
    arena->span = NULL;
+}
+
+static void
+hk_ioto_arena_retire_current(struct hk_cmd_buffer *cmd,
+                             struct hk_ioto_arena *arena)
+{
+   if (arena->span) {
+      hk_ioto_arena_retire_span(arena);
+      return;
+   }
+
+   /* Non-span BO fallback chunks (> HK_CMD_BO_SIZE or slab exhaustion) live in
+    * cmd->large_bos without per-chunk used_size tracking, so clean their
+    * written prefix upon retirement and remember that the publication fence is
+    * required even if the newly opened chunk remains empty. */
+   if (arena->map && arena->cursor &&
+       hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
+      util_flush_inval_range_no_fence(arena->map, arena->cursor);
+      arena->cleaned_retired_bo = true;
+   }
 }
 
 static bool
@@ -72,20 +111,25 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_ioto_arena *arena = &cmd->ioto;
 
-   hk_ioto_arena_clean(cmd);
+   /* Start small (16 KiB) for light recordings; as a command buffer overflows,
+    * step up through recyclable slab spans (16 KiB -> 64 KiB -> 128 KiB) before
+    * falling back to per-command-buffer large BOs for > 128 KiB programs or
+    * slab exhaustion. */
+   if (hk_g17p_cached_cmd_memory(&dev->dev) && size <= HK_CMD_BO_SIZE) {
+      uint32_t span_size;
+      if (!arena->map && size <= HK_CMD_SPAN_SIZE)
+         span_size = HK_CMD_SPAN_SIZE;
+      else if (arena->capacity < HK_CMD_STREAM_SPAN_SIZE &&
+               size <= HK_CMD_STREAM_SPAN_SIZE)
+         span_size = HK_CMD_STREAM_SPAN_SIZE;
+      else
+         span_size = HK_CMD_BO_SIZE;
 
-   /* Start small (16 KiB) for light recordings; if a command buffer overflows
-    * the initial span, grow with recyclable 64 KiB slab spans before falling
-    * back to per-command-buffer 128 KiB BOs. */
-   if (hk_g17p_cached_cmd_memory(&dev->dev) && size <= HK_CMD_STREAM_SPAN_SIZE) {
-      const uint32_t span_size =
-         (!arena->map && size <= HK_CMD_SPAN_SIZE) ? HK_CMD_SPAN_SIZE
-                                                   : HK_CMD_STREAM_SPAN_SIZE;
       struct agx_ptr ptr;
       struct hk_vdm_allocation *new_span = NULL;
       if (hk_cmd_pool_alloc_ioto_span_size(hk_cmd_buffer_pool(cmd), span_size,
                                            &ptr, &new_span) == VK_SUCCESS) {
-         hk_ioto_arena_retire_span(arena);
+         hk_ioto_arena_retire_current(cmd, arena);
          arena->bo = NULL;
          arena->span = new_span;
          arena->map = ptr.cpu;
@@ -120,7 +164,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    /* The chunk is retained exactly like the per-program BOs it replaces. */
    util_dynarray_append(&cmd->large_bos, bo);
 
-   hk_ioto_arena_retire_span(arena);
+   hk_ioto_arena_retire_current(cmd, arena);
    arena->bo = bo;
    arena->map = map;
    arena->base = bo->va->addr;
@@ -129,6 +173,20 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    arena->chunk_bytes += bo->size;
 
    return true;
+}
+
+bool ATTRIBUTE_COLD
+hk_ioto_arena_try_grow(struct hk_cmd_buffer *cmd, size_t size)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   /* Synthetic unit-test fixtures that install a mock arena->bo without
+    * initializing dev->vdm.slabs[] or a DRM fd cannot grow through the slab
+    * or BO allocator; let callers decline cleanly. */
+   if (unlikely(!cmd->ioto.span && dev->dev.fd < 0 &&
+                !dev->vdm.slabs[HK_CMD_SLAB_IOTO].next))
+      return false;
+
+   return hk_ioto_arena_grow(cmd, size, "G17P fast bypass");
 }
 
 static_assert(HK_IOTO_PROGRAM_ALIGNMENT == AGX_IOTO_PROGRAM_ALIGNMENT,

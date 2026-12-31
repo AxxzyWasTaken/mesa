@@ -339,7 +339,7 @@ agx3_slot_compute_first_use(const struct agx3_slot_instr *instrs, unsigned n,
 struct agx3_slot_state {
    uint16_t pending, entry_pending, active_reader_slots, carrier_reader_slots;
    uint16_t active_load_slots, texture_read_slots, retire_cf_slots;
-   uint16_t local_store_slots;
+   uint16_t local_store_slots, retire_reuse_slots;
    bool has_reg_slots;
    bool waited[9], reissuable[9], load_overflow[9];
    uint8_t join_class[9], join_count[9], load_count[9];
@@ -519,6 +519,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
     * instruction, used together with `pending` like retire_cf_slots. */
    uint16_t local_store_slots = 0;
 
+   /* Slots whose outstanding generation was issued with retire_before_reuse
+    * (e.g. an early nonterminal UVSW) and must be waited before any later
+    * asynchronous producer may reuse that slot. */
+   uint16_t retire_reuse_slots = 0;
+
    unsigned next = 0; /* round-robin cursor into 0..nslots-1 */
    unsigned depth = 0; /* open structured control-flow levels */
 
@@ -634,6 +639,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       if (I->retire_before_cf && !I->is_async)
          goto out_free;
       if (I->before_local_store && !I->is_async)
+         goto out_free;
+      if (I->retire_before_reuse && !I->is_async)
          goto out_free;
 
       out[i].pending_before = pending;
@@ -786,6 +793,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_load_count[slot] = 0;
             slot_load_overflow[slot] = false;
             active_load_slots &= (uint16_t)~bit;
+            retire_reuse_slots &= (uint16_t)~bit;
             pending &= (uint16_t)~bit;
          }
       }
@@ -797,6 +805,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       AGX3_CLEAR_LOAD_MASK(retired);
       carrier_reader_slots &= (uint16_t)~retired;
       entry_pending &= (uint16_t)~war_mask;
+      retire_reuse_slots &= (uint16_t)~retired;
       pending &= (uint16_t)~war_mask;
 
       uint8_t reader_slot = 0;
@@ -860,7 +869,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                   continue;
                if (slot_reg_count[candidate] == 0 &&
                    slot_reader_count[candidate] == 0 &&
-                   !(active_load_slots & bit))
+                   !(active_load_slots & bit) &&
+                   !(retire_reuse_slots & bit))
                   slot = candidate;
             }
             if (!slot && (I->reissues_live_slot || I->join_class)) {
@@ -951,6 +961,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_waited[slot] = true;
          }
 
+         if ((retire_reuse_slots & (1u << (slot - 1))) && !slot_waited[slot]) {
+            wait_mask |= (uint16_t)(1u << (slot - 1));
+            slot_waited[slot] = true;
+         }
+
          /* A joined queue must complete before an incompatible producer
           * replaces it. In particular, an SCS completion or a texture
           * publication must not inherit a pending device-read generation. */
@@ -965,6 +980,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          out[i].war_mask = war_mask;
          out[i].slot = slot;
          entry_pending &= (uint16_t)~wait_mask;
+         retire_reuse_slots &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
          pending |= (uint16_t)(1u << (slot - 1));
 
@@ -988,6 +1004,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             texture_read_slots &= (uint16_t)~slot_bit;
             retire_cf_slots &= (uint16_t)~slot_bit;
             local_store_slots &= (uint16_t)~slot_bit;
+            retire_reuse_slots &= (uint16_t)~slot_bit;
          }
          /* A live generation the slot is reissued over keeps its texture
           * reads: one wait of the slot retires both. */
@@ -997,6 +1014,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             retire_cf_slots |= slot_bit;
          if (I->before_local_store)
             local_store_slots |= slot_bit;
+         if (I->retire_before_reuse)
+            retire_reuse_slots |= slot_bit;
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
@@ -1039,6 +1058,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          out[i].war_mask = war_mask;
          out[i].slot = 0;
          entry_pending &= (uint16_t)~wait_mask;
+         retire_reuse_slots &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
          u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask))
             slot_first_use[rb + 1] = n;
@@ -1108,6 +1128,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          texture_read_slots = 0;
          retire_cf_slots = 0;
          local_store_slots = 0;
+         retire_reuse_slots = 0;
          for (unsigned slot = 1; slot <= nslots; ++slot) {
             slot_waited[slot] = true;
             slot_reissuable[slot] = false;
@@ -1146,6 +1167,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       (S)->texture_read_slots = texture_read_slots;                          \
       (S)->retire_cf_slots = retire_cf_slots;                                \
       (S)->local_store_slots = local_store_slots;                            \
+      (S)->retire_reuse_slots = retire_reuse_slots;                          \
       if (active_load_slots) {                                               \
          memcpy((S)->load_count, slot_load_count, sizeof(slot_load_count));  \
          memcpy((S)->load_overflow, slot_load_overflow,                      \
@@ -1197,6 +1219,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       texture_read_slots = (S)->texture_read_slots;                          \
       retire_cf_slots = (S)->retire_cf_slots;                                \
       local_store_slots = (S)->local_store_slots;                            \
+      retire_reuse_slots = (S)->retire_reuse_slots;                          \
       if (active_load_slots) {                                               \
          memcpy(slot_load_count, (S)->load_count, sizeof(slot_load_count));  \
          memcpy(slot_load_overflow, (S)->load_overflow,                      \
@@ -1296,6 +1319,9 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       local_store_slots = (uint16_t)((local_store_slots & pending) |         \
                                      ((S)->local_store_slots &               \
                                       (S)->pending));                        \
+      retire_reuse_slots = (uint16_t)((retire_reuse_slots & pending) |       \
+                                      ((S)->retire_reuse_slots &             \
+                                       (S)->pending));                       \
       pending |= (S)->pending;                                               \
       entry_pending |= (S)->entry_pending;                                   \
       carrier_reader_slots = (uint16_t)((carrier_reader_slots &              \

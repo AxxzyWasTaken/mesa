@@ -7,6 +7,8 @@
 #ifndef HK_AGX3_NODE_H
 #define HK_AGX3_NODE_H
 
+#include "../../libagx/agx3_as_margin.h"
+
 TYPE(uvec3, 4);
 
 #define RO_TYPE(type, align)                                                  \
@@ -180,19 +182,28 @@ gen1_write_header(uint64_t image, bool live, bool instances, uint version,
 
 /* Root word t of a node with `count` children: its header bits, then the
  * bounds of child t (lo, hi) quantized against the node's base and
- * exponent. Clears `ok` when the bounds do not fit. */
+ * exponent. Clears `ok` when the bounds do not fit. For HK_AGX3_NODE_MIXED,
+ * `count` packs HK_AGX3_MIXED_COUNTS(inner_count, leaf_count) with lanes
+ * 0..inner_count-1 as inner children and lanes inner_count..total-1 as leaf
+ * boxes (capacity = 1, w0 = 0xa2, w7 = 0x40c0 | (type << 8) | control). */
 uint64_t
 root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
           uint slot_bias, vec3 base, uvec3 exponent, vec3 lo, vec3 hi, inout bool ok)
 {
    bool leaf = kind == HK_AGX3_NODE_LEAF, instances = kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = kind == HK_AGX3_NODE_AABBS;
-   uint capacity = max(min(count, 4u), 1u);
+   bool mixed = kind == HK_AGX3_NODE_MIXED;
+   uint inner_count = mixed ? HK_AGX3_MIXED_INNER_COUNT(count)
+                            : ((leaf || instances || aabbs) ? 0u : count);
+   uint leaf_count = mixed ? HK_AGX3_MIXED_LEAF_COUNT(count)
+                           : ((leaf || instances || aabbs) ? count : 0u);
+   uint total = inner_count + leaf_count;
+   uint capacity = mixed ? 1u : max(min(leaf_count, 4u), 1u);
    uint word = 0u;
    uint high = 0u;
    if (t == 0)
       word = (instances ? 0xe1u : 0xa0u) |
-             (leaf ? capacity << 1 : 0u) | (exponent.x << 8);
+             ((leaf || mixed) ? capacity << 1 : 0u) | (exponent.x << 8);
    else if (t <= 3)
       word = floatBitsToUint(base[t - 1u]) >> 16;
    else if (t == 4)
@@ -204,12 +215,13 @@ root_word(uint t, uint count, uint kind, uint triangle_type0, uint child_slot,
    else
       word = instances ? (0x1a00u | (count == 8u ? 0x3fu : count << 3))
              : aabbs ? (0x18c0u | (count == 8u ? 0x3fu : count << 3))
+             : mixed ? (0x40c0u | (triangle_type0 << 8) | (count & 0x3fu))
              : leaf ? (0x40c0u | (triangle_type0 << 8) |
                                  (count == 8u ? 0x3fu : count << 3))
                     : (0x1f00u | (count == 8u ? 0u : count));
-   if (t < count) {
-      if (leaf || instances || aabbs)
-         word |= (t << 16) | (1u << 20);
+   if (t < total) {
+      if (leaf || instances || aabbs || (mixed && t >= inner_count))
+         word |= ((t - inner_count) << 16) | (1u << 20);
       for (uint a = 0; a < 3; ++a) {
          float s = step(exponent[a]);
          float inv_s = inv_step(exponent[a]);

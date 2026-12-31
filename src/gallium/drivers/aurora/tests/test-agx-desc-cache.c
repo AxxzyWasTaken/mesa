@@ -365,6 +365,35 @@ check_sampler_cache(struct pipe_screen *screen, unsigned ctx_flags)
    CHECK(s1->uses_custom_border);
    CHECK(s2->uses_custom_border);
 
+   /* ASTC custom-border samplers must pack cleanly on AGX2 and skip the
+    * unused AGX2 border payload on AGX3 while keeping custom_border[]. */
+   const enum pipe_format astc_fmts[] = {
+      PIPE_FORMAT_ASTC_4x4,
+      PIPE_FORMAT_ASTC_4x4_SRGB,
+      PIPE_FORMAT_ASTC_4x4_FLOAT,
+   };
+   const struct agx_border_packed zero_border = {0};
+   for (unsigned ai = 0; ai < ARRAY_SIZE(astc_fmts); ++ai) {
+      struct pipe_sampler_state astc_desc = s1_desc;
+      astc_desc.border_color_format = astc_fmts[ai];
+      struct agx_sampler_state *sa = pctx->create_sampler_state(pctx, &astc_desc);
+      CHECK(sa != NULL);
+      CHECK(sa->uses_custom_border);
+      if (agx3) {
+         CHECK(memcmp(&sa->border, &zero_border, sizeof(zero_border)) == 0);
+         CHECK(memcmp(sa->custom_border, astc_desc.border_color.ui,
+                      sizeof(sa->custom_border)) == 0);
+      } else {
+         struct agx_border_packed expected_border = {0};
+         agx_pack_border(&expected_border, astc_desc.border_color.ui,
+                         astc_fmts[ai]);
+         CHECK(memcmp(&sa->border, &expected_border, sizeof(expected_border)) ==
+               0);
+         CHECK(memcmp(&sa->border, &zero_border, sizeof(zero_border)) != 0);
+      }
+      pctx->delete_sampler_state(pctx, sa);
+   }
+
    if (!agx3) {
       CHECK(s0->native_packed == 0);
       CHECK(s1->native_packed == 0);

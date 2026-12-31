@@ -277,6 +277,540 @@ map_thread(void *data)
    return NULL;
 }
 
+struct test_img {
+   struct hk_image img;
+   struct hk_device_memory mem;
+   struct agx_bo bo;
+   struct agx_va va;
+   void *raw_alloc;
+   size_t raw_size;
+   bool guarded;
+};
+
+static void
+create_test_img(struct hk_device *dev, struct test_img *t,
+                VkImageType image_type, VkFormat vk_format,
+                enum pipe_format pipe_format, enum ail_tiling tiling,
+                uint32_t width, uint32_t height, uint32_t depth_or_layers,
+                uint32_t levels, bool guarded)
+{
+   memset(t, 0, sizeof(*t));
+   t->img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   t->img.vk.image_type = image_type;
+   t->img.vk.format = vk_format;
+   t->img.vk.extent = (VkExtent3D){
+      .width = width,
+      .height = height,
+      .depth = image_type == VK_IMAGE_TYPE_3D ? depth_or_layers : 1,
+   };
+   t->img.vk.mip_levels = levels;
+   t->img.vk.array_layers = image_type == VK_IMAGE_TYPE_3D ? 1 : depth_or_layers;
+   t->img.plane_count = 1;
+   t->img.planes[0].layout = (struct ail_layout){
+      .width_px = width,
+      .height_px = height,
+      .depth_px = depth_or_layers,
+      .sample_count_sa = 1,
+      .levels = levels,
+      .mipmapped_z = image_type == VK_IMAGE_TYPE_3D,
+      .tiling = tiling,
+      .format = pipe_format,
+   };
+   ail_make_miptree(&t->img.planes[0].layout);
+
+   const size_t sz = (size_t)t->img.planes[0].layout.size_B;
+   const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+   void *map_ptr = NULL;
+   if (guarded) {
+      /* Place the image BO immediately before an inaccessible PROT_NONE guard
+       * page so any single byte written past layout.size_B traps with SIGSEGV. */
+      const size_t rw_pages = align64(sz, pg);
+      t->raw_size = rw_pages + pg;
+      t->raw_alloc = mmap(NULL, t->raw_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      assert(t->raw_alloc != MAP_FAILED);
+      assert(mprotect((char *)t->raw_alloc + rw_pages, pg, PROT_NONE) == 0);
+      map_ptr = (char *)t->raw_alloc + (rw_pages - sz);
+      t->guarded = true;
+   } else {
+      t->raw_size = sz;
+      t->raw_alloc = calloc(1, sz);
+      assert(t->raw_alloc != NULL);
+      map_ptr = t->raw_alloc;
+   }
+
+   t->va = (struct agx_va){.addr = 0x200000000, .size_B = sz};
+   t->bo = (struct agx_bo){
+      .dev = &dev->dev,
+      .size = sz,
+      .va = &t->va,
+      ._map = map_ptr,
+      ._map_size = sz,
+   };
+   t->mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   t->mem.vk.size = sz;
+   t->mem.bo = &t->bo;
+   t->mem.copy_map = map_ptr;
+   t->img.planes[0].mem = &t->mem;
+   t->img.planes[0].bo_offset_B = 0;
+}
+
+static void
+destroy_test_img(struct test_img *t)
+{
+   if (t->guarded)
+      assert(munmap(t->raw_alloc, t->raw_size) == 0);
+   else
+      free(t->raw_alloc);
+}
+
+static void
+fill_pattern_bytes(uint8_t *buf, size_t n, uint32_t seed)
+{
+   for (size_t i = 0; i < n; ++i)
+      buf[i] = (uint8_t)((seed * 131u + i * 37u + (i >> 8) * 17u) ^ 0x5au);
+}
+
+static void
+upload_subresource_bytes(VkDevice device, struct hk_image *img, uint32_t level,
+                         uint32_t base_layer, uint32_t layer_count,
+                         const uint8_t *src_bytes)
+{
+   const struct ail_layout *layout = &img->planes[0].layout;
+   const uint32_t mip_w = u_minify(layout->width_px, level);
+   const uint32_t mip_h = u_minify(layout->height_px, level);
+   const uint32_t bw = util_format_get_blockwidth(layout->format);
+   const uint32_t bh = util_format_get_blockheight(layout->format);
+   const uint32_t bsz = util_format_get_blocksize(layout->format);
+
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      /* Populate linear image directly in block units so subsampled 2x1 linear
+       * images work identically to uncompressed ones. */
+      const uint32_t w_el = DIV_ROUND_UP(mip_w, bw);
+      const uint32_t h_el = DIV_ROUND_UP(mip_h, bh);
+      const uint64_t stride = ail_get_linear_stride_B(layout, level);
+      const size_t row_B = (size_t)w_el * bsz;
+      const size_t layer_B = row_B * h_el;
+      uint8_t *base = (uint8_t *)img->planes[0].mem->copy_map +
+                      ail_get_layer_level_B(layout, base_layer, level);
+      for (uint32_t l = 0; l < layer_count; ++l) {
+         uint8_t *dst_l = base + l * layout->layer_stride_B;
+         const uint8_t *src_l = src_bytes + l * layer_B;
+         for (uint32_t y = 0; y < h_el; ++y)
+            memcpy(dst_l + y * stride, src_l + y * row_B, row_B);
+      }
+      return;
+   }
+
+   const VkMemoryToImageCopyEXT region = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
+      .pHostPointer = src_bytes,
+      .imageSubresource =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = level,
+            .baseArrayLayer = img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : base_layer,
+            .layerCount = img->vk.image_type == VK_IMAGE_TYPE_3D ? 1 : layer_count,
+         },
+      .imageOffset = {0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D ? (int32_t)base_layer : 0},
+      .imageExtent = {mip_w, mip_h, img->vk.image_type == VK_IMAGE_TYPE_3D ? layer_count : 1},
+   };
+   const VkCopyMemoryToImageInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
+      .dstImage = hk_image_to_handle(img),
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   assert(hk_CopyMemoryToImageEXT(device, &info) == VK_SUCCESS);
+}
+
+static void
+download_subresource_bytes(VkDevice device, struct hk_image *img, uint32_t level,
+                           uint32_t base_layer, uint32_t layer_count,
+                           uint8_t *dst_bytes)
+{
+   const struct ail_layout *layout = &img->planes[0].layout;
+   const uint32_t mip_w = u_minify(layout->width_px, level);
+   const uint32_t mip_h = u_minify(layout->height_px, level);
+   const uint32_t bw = util_format_get_blockwidth(layout->format);
+   const uint32_t bh = util_format_get_blockheight(layout->format);
+   const uint32_t bsz = util_format_get_blocksize(layout->format);
+
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      const uint32_t w_el = DIV_ROUND_UP(mip_w, bw);
+      const uint32_t h_el = DIV_ROUND_UP(mip_h, bh);
+      const uint64_t stride = ail_get_linear_stride_B(layout, level);
+      const size_t row_B = (size_t)w_el * bsz;
+      const size_t layer_B = row_B * h_el;
+      const uint8_t *base = (const uint8_t *)img->planes[0].mem->copy_map +
+                            ail_get_layer_level_B(layout, base_layer, level);
+      for (uint32_t l = 0; l < layer_count; ++l) {
+         const uint8_t *src_l = base + l * layout->layer_stride_B;
+         uint8_t *dst_l = dst_bytes + l * layer_B;
+         for (uint32_t y = 0; y < h_el; ++y)
+            memcpy(dst_l + y * row_B, src_l + y * stride, row_B);
+      }
+      return;
+   }
+
+   const VkImageToMemoryCopyEXT region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
+      .pHostPointer = dst_bytes,
+      .imageSubresource =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = level,
+            .baseArrayLayer = img->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : base_layer,
+            .layerCount = img->vk.image_type == VK_IMAGE_TYPE_3D ? 1 : layer_count,
+         },
+      .imageOffset = {0, 0, img->vk.image_type == VK_IMAGE_TYPE_3D ? (int32_t)base_layer : 0},
+      .imageExtent = {mip_w, mip_h, img->vk.image_type == VK_IMAGE_TYPE_3D ? layer_count : 1},
+   };
+   const VkCopyImageToMemoryInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_MEMORY_INFO_EXT,
+      .srcImage = hk_image_to_handle(img),
+      .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   assert(hk_CopyImageToMemoryEXT(device, &info) == VK_SUCCESS);
+}
+
+static void
+verify_i2i_case(struct hk_device *dev, VkImageType src_type, VkFormat src_vk,
+                enum pipe_format src_pf, enum ail_tiling src_tiling,
+                uint32_t src_w, uint32_t src_h, uint32_t src_d,
+                uint32_t src_levels, uint32_t src_level, uint32_t src_x_el,
+                uint32_t src_y_el, uint32_t src_z, VkImageType dst_type,
+                VkFormat dst_vk, enum pipe_format dst_pf,
+                enum ail_tiling dst_tiling, uint32_t dst_w, uint32_t dst_h,
+                uint32_t dst_d, uint32_t dst_levels, uint32_t dst_level,
+                uint32_t dst_x_el, uint32_t dst_y_el, uint32_t dst_z,
+                uint32_t copy_w_el, uint32_t copy_h_el, uint32_t copy_layers,
+                bool guard_dst, uint32_t seed)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   struct test_img src_t, dst_t;
+   create_test_img(dev, &src_t, src_type, src_vk, src_pf, src_tiling, src_w,
+                   src_h, src_d, src_levels, false);
+   create_test_img(dev, &dst_t, dst_type, dst_vk, dst_pf, dst_tiling, dst_w,
+                   dst_h, dst_d, dst_levels, guard_dst);
+
+   const uint32_t src_bw = util_format_get_blockwidth(src_pf);
+   const uint32_t src_bh = util_format_get_blockheight(src_pf);
+   const uint32_t dst_bw = util_format_get_blockwidth(dst_pf);
+   const uint32_t dst_bh = util_format_get_blockheight(dst_pf);
+   const uint32_t bsz = util_format_get_blocksize(src_pf);
+   assert(bsz == util_format_get_blocksize(dst_pf));
+
+   const uint32_t src_mip_w = u_minify(src_w, src_level);
+   const uint32_t src_mip_h = u_minify(src_h, src_level);
+   const uint32_t dst_mip_w = u_minify(dst_w, dst_level);
+   const uint32_t dst_mip_h = u_minify(dst_h, dst_level);
+   const uint32_t src_w_el = DIV_ROUND_UP(src_mip_w, src_bw);
+   const uint32_t src_h_el = DIV_ROUND_UP(src_mip_h, src_bh);
+   const uint32_t dst_w_el = DIV_ROUND_UP(dst_mip_w, dst_bw);
+   const uint32_t dst_h_el = DIV_ROUND_UP(dst_mip_h, dst_bh);
+
+   const uint32_t src_slices =
+      src_type == VK_IMAGE_TYPE_3D ? u_minify(src_d, src_level) : src_d;
+   const uint32_t dst_slices =
+      dst_type == VK_IMAGE_TYPE_3D ? u_minify(dst_d, dst_level) : dst_d;
+
+   const size_t src_layer_B = (size_t)src_w_el * src_h_el * bsz;
+   const size_t dst_layer_B = (size_t)dst_w_el * dst_h_el * bsz;
+   uint8_t *src_ref = malloc(src_layer_B * src_slices);
+   uint8_t *dst_expected = malloc(dst_layer_B * dst_slices);
+   uint8_t *dst_actual = malloc(dst_layer_B * dst_slices);
+   assert(src_ref && dst_expected && dst_actual);
+
+   fill_pattern_bytes(src_ref, src_layer_B * src_slices, seed);
+   fill_pattern_bytes(dst_expected, dst_layer_B * dst_slices, seed + 0x101u);
+
+   upload_subresource_bytes(device, &src_t.img, src_level, 0, src_slices,
+                            src_ref);
+   upload_subresource_bytes(device, &dst_t.img, dst_level, 0, dst_slices,
+                            dst_expected);
+
+   /* Build VkImageCopy2 with extent in SOURCE texels (clamped to src mip
+    * bounds, as Vulkan requires for non-block-aligned mips). */
+   const uint32_t sx_px = src_x_el * src_bw;
+   const uint32_t sy_px = src_y_el * src_bh;
+   const uint32_t ext_w_px = MIN2(copy_w_el * src_bw, src_mip_w - sx_px);
+   const uint32_t ext_h_px = MIN2(copy_h_el * src_bh, src_mip_h - sy_px);
+   const uint32_t dx_px = dst_x_el * dst_bw;
+   const uint32_t dy_px = dst_y_el * dst_bh;
+
+   const VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = src_level,
+            .baseArrayLayer = src_type == VK_IMAGE_TYPE_3D ? 0 : src_z,
+            .layerCount = src_type == VK_IMAGE_TYPE_3D ? 1 : copy_layers,
+         },
+      .srcOffset = {(int32_t)sx_px, (int32_t)sy_px,
+                    src_type == VK_IMAGE_TYPE_3D ? (int32_t)src_z : 0},
+      .dstSubresource =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = dst_level,
+            .baseArrayLayer = dst_type == VK_IMAGE_TYPE_3D ? 0 : dst_z,
+            .layerCount = dst_type == VK_IMAGE_TYPE_3D ? 1 : copy_layers,
+         },
+      .dstOffset = {(int32_t)dx_px, (int32_t)dy_px,
+                    dst_type == VK_IMAGE_TYPE_3D ? (int32_t)dst_z : 0},
+      .extent = {ext_w_px, ext_h_px,
+                 src_type == VK_IMAGE_TYPE_3D ? copy_layers : 1},
+   };
+   const VkCopyImageToImageInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_IMAGE_INFO_EXT,
+      .srcImage = hk_image_to_handle(&src_t.img),
+      .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .dstImage = hk_image_to_handle(&dst_t.img),
+      .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+   assert(hk_CopyImageToImageEXT(device, &info) == VK_SUCCESS);
+
+   /* Compute expected destination element grid (including untouched border
+    * elements and untouched layers/slices). */
+   for (uint32_t l = 0; l < copy_layers; ++l) {
+      const uint8_t *s_l = src_ref + (src_z + l) * src_layer_B;
+      uint8_t *d_l = dst_expected + (dst_z + l) * dst_layer_B;
+      for (uint32_t y = 0; y < copy_h_el; ++y) {
+         memcpy(d_l + ((size_t)(dst_y_el + y) * dst_w_el + dst_x_el) * bsz,
+                s_l + ((size_t)(src_y_el + y) * src_w_el + src_x_el) * bsz,
+                (size_t)copy_w_el * bsz);
+      }
+   }
+
+   memset(dst_actual, 0xaa, dst_layer_B * dst_slices);
+   download_subresource_bytes(device, &dst_t.img, dst_level, 0, dst_slices,
+                              dst_actual);
+   assert(memcmp(dst_actual, dst_expected, dst_layer_B * dst_slices) == 0);
+
+   free(src_ref);
+   free(dst_expected);
+   free(dst_actual);
+   destroy_test_img(&src_t);
+   destroy_test_img(&dst_t);
+}
+
+static void
+test_mixed_tiling_and_compressed_image_to_image(struct hk_device *dev)
+{
+   /* 1. Mixed Linear <-> Optimal (H20): full & sub-rect copies, mip > 0,
+    *    AIL_TILING_GPU and AIL_TILING_TWIDDLED. */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_LINEAR, 96, 80, 1, 1, 0, 13, 7, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_GPU, 130, 110, 1, 2, 0, 19, 23, 0, 57, 49, 1, true, 10);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_GPU, 130, 110, 1, 3, 1, 5, 9, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_LINEAR, 80, 70, 1, 1, 0, 11, 6, 0, 41, 33, 1, true, 11);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_LINEAR, 64, 64, 1, 1, 0, 4, 8, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_TWIDDLED, 80, 72, 1, 1, 0, 6, 10, 0, 48, 40, 1, true, 12);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_TWIDDLED, 80, 72, 1, 1, 0, 6, 10, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_LINEAR, 64, 64, 1, 1, 0, 4, 8, 0, 48, 40, 1, true, 13);
+
+   /* 2. Tiled <-> Tiled block-compressed <-> uncompressed format
+    *    reinterpretation (H21), including guard-paged dst BOs to catch any
+    *    OOB write (e.g. 512x512 BC1 -> 128x128 R32G32 16x over-write bug). */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 512, 512, 1, 1, 0, 0, 0, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 128, 128, 1, 1, 0, 0, 0, 0, 128, 128, 1, true, 20);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 128, 128, 1, 1, 0, 0, 0, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 512, 512, 1, 1, 0, 0, 0, 0, 128, 128, 1, true, 21);
+
+   /* Non-block-aligned BC1 mips (149x73 -> mip0 38x19, mip1 74x36 -> 19x9,
+    * mip2 37x18 -> 10x5, mip3 18x9 -> 5x3, mip4 9x4 -> 3x1, mip5 4x2 -> 1x1,
+    * mip6 2x1 -> 1x1, mip7 1x1 -> 1x1) <-> R32G32 both directions. */
+   for (uint32_t lvl = 0; lvl < 8; ++lvl) {
+      const uint32_t mw = u_minify(149, lvl);
+      const uint32_t mh = u_minify(73, lvl);
+      const uint32_t bw_el = DIV_ROUND_UP(mw, 4);
+      const uint32_t bh_el = DIV_ROUND_UP(mh, 4);
+      verify_i2i_case(dev,
+         VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+         AIL_TILING_GPU, 149, 73, 1, 8, lvl, 0, 0, 0,
+         VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+         AIL_TILING_GPU, bw_el, bh_el, 1, 1, 0, 0, 0, 0, bw_el, bh_el, 1, true,
+         30 + lvl);
+      verify_i2i_case(dev,
+         VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+         AIL_TILING_GPU, bw_el, bh_el, 1, 1, 0, 0, 0, 0,
+         VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+         AIL_TILING_GPU, 149, 73, 1, 8, lvl, 0, 0, 0, bw_el, bh_el, 1, true,
+         40 + lvl);
+   }
+
+   /* Sub-rect targeting the partial edge/corner block of a 5x5 BC1 mip (2x2
+    * blocks; block (1,1) covers only 1x1 pixel at (4,4))! */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 4, 4, 1, 1, 0, 2, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 5, 5, 1, 1, 0, 1, 1, 0, 1, 1, 1, true, 50);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 5, 5, 1, 1, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 4, 4, 1, 1, 0, 2, 1, 0, 1, 1, 1, true, 51);
+
+   /* BC7 (4x4, 16B) <-> R32G32B32A32_UINT (1x1, 16B) non-aligned sub-rect +
+    * multi-tile crossing (tile size 32x32 blocks = 128x128 px). */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC7_UNORM_BLOCK, PIPE_FORMAT_BPTC_RGBA_UNORM,
+      AIL_TILING_GPU, 195, 141, 1, 2, 0, 5, 3, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_GPU, 50, 40, 1, 1, 0, 2, 4, 0,
+      44, 33, 1, true, 60);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_GPU, 50, 40, 1, 1, 0, 2, 4, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC7_UNORM_BLOCK, PIPE_FORMAT_BPTC_RGBA_UNORM,
+      AIL_TILING_GPU, 195, 141, 1, 2, 0, 5, 3, 0, 44, 33, 1, true, 61);
+
+   /* ETC2_R8G8B8 (4x4, 8B) <-> R32G32_UINT (1x1, 8B), both tiled and mixed. */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, PIPE_FORMAT_ETC2_RGB8,
+      AIL_TILING_GPU, 37, 29, 1, 3, 1, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 10, 8, 1, 1, 0, 2, 1, 0, 4, 3, 1, true, 70);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, PIPE_FORMAT_ETC2_RGB8,
+      AIL_TILING_GPU, 37, 29, 1, 3, 1, 0, 0, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_LINEAR, 8, 6, 1, 1, 0, 1, 1, 0, 5, 4, 1, true, 71);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_LINEAR, 8, 6, 1, 1, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, PIPE_FORMAT_ETC2_RGB8,
+      AIL_TILING_GPU, 37, 29, 1, 3, 1, 0, 0, 0, 5, 4, 1, true, 72);
+
+   /* ASTC_5x4 (5x4, 16B) and ASTC_12x10 (12x10, 16B) <-> R32G32B32A32_UINT:
+    * non-power-of-two block dimensions across multiple tiles and partial mips,
+    * both tiled<->tiled and linear<->tiled! */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_GPU, 183, 137, 1, 2, 0, 2, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_GPU, 40, 36, 1, 1, 0, 1, 1, 0,
+      35, 34, 1, true, 80);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_GPU, 40, 36, 1, 1, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_GPU, 183, 137, 1, 2, 0, 2, 1, 0, 35, 34, 1, true, 81);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_LINEAR, 6, 5, 1, 1, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_GPU, 13, 9, 1, 1, 0, 0, 0, 0, 3, 3, 1, true, 82);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_GPU, 13, 9, 1, 1, 0, 0, 0, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_LINEAR, 6, 5, 1, 1, 0, 2, 1, 0,
+      3, 3, 1, true, 83);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, PIPE_FORMAT_ASTC_12x10,
+      AIL_TILING_GPU, 25, 21, 1, 3, 0, 0, 0, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_GPU, 3, 3, 1, 1, 0, 0, 0, 0,
+      3, 3, 1, true, 84);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_UINT,
+      PIPE_FORMAT_R32G32B32A32_UINT, AIL_TILING_LINEAR, 3, 3, 1, 1, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_12x10_UNORM_BLOCK, PIPE_FORMAT_ASTC_12x10,
+      AIL_TILING_GPU, 25, 21, 1, 3, 2, 0, 0, 0, 1, 1, 1, true, 85);
+
+   /* Compressed <-> compressed with non-aligned mips & sub-rect offsets. */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_GPU, 37, 29, 1, 2, 0, 1, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, PIPE_FORMAT_ASTC_5x4,
+      AIL_TILING_TWIDDLED, 43, 35, 1, 1, 0, 2, 2, 0, 7, 7, 1, true, 86);
+
+   /* 3. Linear <-> Linear with subsampled 2x1 format (4B/2px) to verify
+    *    element-unit addressing prevents 2x row over-copy! */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_G8B8G8R8_422_UNORM,
+      PIPE_FORMAT_G8B8_G8R8_UNORM, AIL_TILING_LINEAR, 32, 16, 1, 1, 0, 3, 2, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_G8B8G8R8_422_UNORM,
+      PIPE_FORMAT_G8B8_G8R8_UNORM, AIL_TILING_LINEAR, 24, 14, 1, 1, 0, 2, 1, 0,
+      10, 9, 1, true, 90);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_G8B8G8R8_422_UNORM,
+      PIPE_FORMAT_G8B8_G8R8_UNORM, AIL_TILING_LINEAR, 32, 16, 1, 1, 0, 2, 1, 0,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      AIL_TILING_LINEAR, 16, 16, 1, 1, 0, 1, 2, 0, 11, 10, 1, true, 91);
+
+   /* 4. Multi-layer 2D arrays and 3D slices across mixed & tiled layouts
+    *    (3D <-> 3D, 3D <-> 2D array, 2D array <-> 3D, 2D linear array <-> 3D). */
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 21, 13, 4, 2, 0, 1, 1, 1,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 8, 6, 4, 1, 0, 2, 1, 1, 5, 3, 2, true, 100);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 10, 8, 4, 1, 0, 1, 1, 1,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 21, 17, 5, 1, 0, 1, 1, 2, 5, 4, 3, true, 101);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 21, 17, 5, 1, 0, 1, 1, 1,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_GPU, 10, 8, 4, 1, 0, 2, 1, 1, 5, 4, 3, true, 102);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_LINEAR, 10, 8, 4, 1, 0, 1, 1, 1,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 21, 17, 4, 1, 0, 1, 1, 1, 5, 4, 2, true, 103);
+
+   verify_i2i_case(dev,
+      VK_IMAGE_TYPE_3D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, PIPE_FORMAT_DXT1_RGBA,
+      AIL_TILING_GPU, 21, 17, 4, 1, 0, 1, 1, 1,
+      VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32_UINT,
+      AIL_TILING_LINEAR, 10, 8, 4, 1, 0, 1, 1, 1, 5, 4, 2, true, 104);
+}
+
 int
 main(void)
 {
@@ -330,14 +864,17 @@ main(void)
 
    static uint32_t in[W * H], out[W * H];
 
-   /* Unmapped: the first copy maps the memory for the copies, leaves the
-    * application's mapping unmapped, and lands in the memory. */
+   /* Unmapped: private non-placed BO keeps its cached bo._map across unmap
+    * while mem.map is cleared; the first host image copy allocates its own
+    * independent mem.copy_map without disturbing bo._map. */
+   void *cached_bo_map = data;
    unmap(device, memory, false);
-   assert(!bo._map);
+   assert(!mem.map && bo._map == cached_bo_map);
    const unsigned before_copies = mmaps;
    fill(in, 1);
    to_image(device, &a, in);
-   assert(mem.copy_map && !bo._map && mmaps == before_copies + 1);
+   assert(mem.copy_map && mem.copy_map != cached_bo_map &&
+          bo._map == cached_bo_map && mmaps == before_copies + 1);
    void *copy_map = mem.copy_map;
    backing_texels(&a, 0, out);
    assert(!memcmp(in, out, sizeof(in)));
@@ -352,16 +889,18 @@ main(void)
    assert(mmaps == before_copies + 1 && mem.copy_map == copy_map);
 
    /* Mapped at a placed address: the copies keep their mapping, and what
-    * they write shows through the application's. */
+    * they write shows through the application's. Placed mapping releases any
+    * stale cached non-placed bo._map before creating the independent map. */
    void *placed =
       mmap(NULL, SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
    assert(placed != MAP_FAILED);
    data = map(device, memory, placed);
-   assert(bo._map == placed);
+   assert(mem.map == placed && mem.map_owned && !bo._map);
    const unsigned placed_mmaps = mmaps;
    fill(in, 2);
    to_image(device, &a, in);
-   assert(bo._map == placed && mem.map == placed && mmaps == placed_mmaps);
+   assert(!bo._map && mem.map == placed && mem.map_owned &&
+          mmaps == placed_mmaps);
    assert(mem.copy_map == copy_map && mapped_rw(copy_map, SIZE));
    const uint32_t stride_B = ail_get_linear_stride_B(&a.planes[0].layout, 0);
    for (unsigned y = 0; y < H; ++y)
@@ -373,19 +912,21 @@ main(void)
    /* Unmapped with the range kept reserved: the copies leave the reservation
     * inaccessible and the application's mapping unmapped. */
    unmap(device, memory, true);
-   assert(!bo._map && reserved(placed, SIZE));
+   assert(!mem.map && !mem.map_owned && !bo._map && reserved(placed, SIZE));
    fill(in, 3);
    to_image(device, &a, in);
-   assert(!bo._map && reserved(placed, SIZE) && mem.copy_map == copy_map);
+   assert(!mem.map && !bo._map && reserved(placed, SIZE) &&
+          mem.copy_map == copy_map);
    backing_texels(&a, 0, out);
    assert(!memcmp(in, out, sizeof(in)));
 
    /* Placed again, then unmapped: neither moves nor removes the copies'
     * mapping, which a copy on another thread could be using meanwhile. */
    data = map(device, memory, placed);
-   assert(bo._map == placed && mapped_rw(copy_map, SIZE));
+   assert(mem.map == placed && mem.map_owned && !bo._map &&
+          mapped_rw(copy_map, SIZE));
    unmap(device, memory, false);
-   assert(!bo._map && mapped_rw(copy_map, SIZE));
+   assert(!mem.map && !mem.map_owned && !bo._map && mapped_rw(copy_map, SIZE));
    fill(in, 4);
    to_image(device, &a, in);
    backing_texels(&a, 0, out);
@@ -395,7 +936,7 @@ main(void)
 
    /* Two threads copy into the two images of memory no copy has mapped yet,
     * and both map it at once: one mapping is kept, the other unmapped, and
-    * both copies land in the memory. */
+    * both copies land in the memory, leaving bo._map untouched (NULL). */
    struct hk_device_memory mem2 = {0};
    mem2.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
    mem2.vk.size = SIZE;
@@ -418,7 +959,7 @@ main(void)
    mmap_rendezvous = NULL;
    pthread_barrier_destroy(&rendezvous);
    assert(mmaps == race_mmaps + 2 && munmaps == race_munmaps + 1);
-   assert(mem2.copy_map && mapped_rw(mem2.copy_map, SIZE));
+   assert(mem2.copy_map && !bo._map && mapped_rw(mem2.copy_map, SIZE));
    backing_texels(&a, 0, out);
    assert(!memcmp(jobs[0].texels, out, sizeof(out)));
    backing_texels(&b, SIZE / 2, out);
@@ -468,15 +1009,15 @@ main(void)
    dev->dev.ops.bo_mmap_independent = true;
    pthread_barrier_destroy(&start);
 
+   test_mixed_tiling_and_compressed_image_to_image(dev);
+
    util_dynarray_fini(&mem.cover_writes);
    simple_mtx_destroy(&mem.shader_reach.lock);
    close(backing);
    simple_mtx_destroy(&dev->dev.bo_mmap_lock);
    vk_object_base_finish(&dev->vk.base);
    free(dev);
-   puts("PASS: host image copies keep their own mapping through unmapped, "
-        "placed and reserved mappings and two copying threads; a BO's "
-        "shared mapping is made once when two threads map it first, in "
-        "place on a backend that cannot map a copy");
+   puts("PASS: host image copies keep their own mapping, handle all linear/optimal "
+        "combinations, and scale block-compressed/format-reinterpreting regions");
    return 0;
 }

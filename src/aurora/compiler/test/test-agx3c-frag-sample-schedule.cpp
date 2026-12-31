@@ -1549,6 +1549,67 @@ TEST(FragTestSchedule, ShadingSamplesStayBelowTheTest)
    }
 }
 
+/* A shader that reads the depth attachment it writes must read it first. All
+ * the results are used below the depth write, so moving the samples down to
+ * their uses saves registers, and only the key keeps them above it. */
+TEST(FragTestSchedule, ReadsOfOwnDepthStayAboveTheDepthWrite)
+{
+   for (const test_chip &c : test_chips) {
+      for (bool reads_own_zs : {false, true}) {
+         SCOPED_TRACE(std::string(c.name) + " reads_own_zs " +
+                      std::to_string(reads_own_zs));
+         frag_schedule_shader s;
+         frag_shader_init(&s, false);
+         s.key.dev.encoding = c.encoding;
+         s.key.dev.chip = c.chip;
+         s.key.fs.reads_own_zs = reads_own_zs;
+
+         agx_builder *b = s.b;
+         b->cursor = agx_after_block(s.entry);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index depth = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_instr *cc = agx_collect_to(b, coords, 2);
+         cc->src[0] = cx;
+         cc->src[1] = cy;
+
+         agx_index texel[12];
+         for (unsigned i = 0; i < ARRAY_SIZE(texel); ++i) {
+            texel[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            agx_texture_sample_to(b, texel[i], coords, agx_immediate(0),
+                                  agx_immediate(0), agx_immediate(i),
+                                  agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                  AGX_LOD_MODE_AUTO_LOD, 0xf, false, false,
+                                  false, AGX_GATHER_NONE, false);
+         }
+
+         agx_instr *I = agx_isa_is_agx3(c.encoding)
+                           ? agx_zs_emit_agx3(b, depth, 1)
+                           : agx_zs_emit(b, agx_immediate(0xff), depth, 1);
+
+         agx_index sum = agx_mov_imm(b, 32, 0);
+         for (unsigned i = 0; i < ARRAY_SIZE(texel); ++i) {
+            agx_instr *sp = agx_split(b, 4, texel[i]);
+            for (unsigned ch = 0; ch < 4; ++ch) {
+               sp->dest[ch] = agx_temp(b->shader, AGX_SIZE_32);
+               sum = agx_fadd(b, sum, sp->dest[ch]);
+            }
+         }
+         agx_unit_test(b, sum);
+
+         agx_pressure_schedule(s.b->shader);
+         agx_ilp_schedule(s.b->shader);
+         const unsigned above = place_samples(s.body, I).above;
+         if (reads_own_zs)
+            EXPECT_EQ(above, ARRAY_SIZE(texel));
+         else
+            EXPECT_LT(above, ARRAY_SIZE(texel));
+         ralloc_free(s.mem);
+      }
+   }
+}
+
 /* Without a test, all samples go first. */
 TEST(FragTestSchedule, SamplesBatchWithoutATest)
 {
@@ -1564,5 +1625,116 @@ TEST(FragTestSchedule, SamplesBatchWithoutATest)
       agx_ilp_schedule(s.b->shader);
       EXPECT_GE(place_samples(s.body, NULL).batch, 4u);
       ralloc_free(s.mem);
+   }
+}
+
+/* Externally visible device side effects (DEVICE_STORE, IMAGE_WRITE, ATOMIC)
+ * after SAMPLE_MASK / ZS_EMIT must never hoist above the discard/zs_emit in
+ * either pressure or ILP scheduling — including blocks with >= 4 samples that
+ * enter agx_ilp_schedule()'s sample-hoisting fallback. Prior side effects stay
+ * before the discard/zs_emit. */
+TEST(FragTestSchedule, DeviceSideEffectsStayOrderedWithDiscardAndZsEmit)
+{
+   enum sidefx_kind { STORE, IMAGE_WRITE, ATOMIC };
+   auto instr_pos = [](agx_block *blk, const agx_instr *target) {
+      unsigned pos = 0;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I == target)
+            return pos;
+         pos++;
+      }
+      return UINT_MAX;
+   };
+
+   for (const test_chip &c : test_chips) {
+      for (enum frag_test test : {DISCARD, DEPTH_WRITE}) {
+         for (enum sidefx_kind kind : {STORE, IMAGE_WRITE, ATOMIC}) {
+            SCOPED_TRACE(std::string(c.name) + " test=" + std::to_string(test) +
+                         " kind=" + std::to_string(kind));
+            frag_schedule_shader s;
+            frag_shader_init(&s, false);
+            s.key.dev.encoding = c.encoding;
+            s.key.dev.chip = c.chip;
+            agx_builder *b = s.b;
+            b->cursor = agx_after_block(s.entry);
+
+            agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+            agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+            agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+            agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+            agx_instr *cc = agx_collect_to(b, coords, 2);
+            cc->src[0] = cx;
+            cc->src[1] = cy;
+
+            /* 4 samples ahead of the discard so the block enters the >= 4
+             * sample fallback in agx_ilp_schedule(), and feed their sum into
+             * the discard condition so the discard depends on the samples
+             * while the subsequent side effect depends only on preloaded `val`
+             * (making it immediately ready if the DAG edge were missing). */
+            agx_index sum = agx_mov_imm(b, 32, 0);
+            for (unsigned i = 0; i < 4; ++i) {
+               agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+               agx_texture_sample_to(b, texel, coords, agx_immediate(0),
+                                     agx_immediate(0), agx_immediate(i),
+                                     agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                     AGX_LOD_MODE_AUTO_LOD, 0xf, false, false,
+                                     false, AGX_GATHER_NONE, false);
+               agx_instr *sp = agx_split(b, 4, texel);
+               for (unsigned ch = 0; ch < 4; ++ch)
+                  sp->dest[ch] = agx_temp(b->shader, AGX_SIZE_32);
+               sum = agx_fadd(b, sum, agx_fadd(b, sp->dest[0], sp->dest[1]));
+            }
+
+            agx_instr *prior = agx_device_store(
+               b, val, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+               AGX_FORMAT_I32, 1, 0, false);
+
+            const bool agx3 = agx_isa_is_agx3(c.encoding);
+            agx_instr *test_instr = NULL;
+            if (test == DEPTH_WRITE) {
+               test_instr = agx3 ? agx_zs_emit_agx3(b, sum, 1)
+                                 : agx_zs_emit(b, agx_immediate(0xff), sum, 1);
+            } else {
+               agx_index live = agx_temp(b->shader, AGX_SIZE_16);
+               agx_fcmpsel_to(b, live, sum, agx_immediate_f(0.5f),
+                              agx_immediate(0), agx_immediate(1),
+                              AGX_FCOND_LT);
+               test_instr = agx3
+                               ? agx_sample_mask_agx3(b, agx_immediate(1),
+                                                      live, 0)
+                               : agx_sample_mask(b, agx_immediate(0xff), live);
+            }
+
+            agx_instr *after = NULL;
+            if (kind == STORE) {
+               after = agx_device_store(b, val, agx_uniform(0, AGX_SIZE_64),
+                                        agx_immediate(1), AGX_FORMAT_I32, 1, 0,
+                                        false);
+            } else if (kind == IMAGE_WRITE) {
+               agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+               agx_instr *dc = agx_collect_to(b, data, 4);
+               for (unsigned ch = 0; ch < 4; ++ch)
+                  dc->src[ch] = val;
+               after = agx_image_write(b, data, coords, agx_immediate(0),
+                                       agx_uniform(8, AGX_SIZE_64),
+                                       agx_immediate(0), AGX_DIM_2D, false);
+            } else {
+               agx_index old = agx_temp(b->shader, AGX_SIZE_32);
+               after = agx_atomic_to(b, old, val, agx_uniform(0, AGX_SIZE_64),
+                                     agx_immediate(2), AGX_ATOMIC_OPC_ADD);
+               agx_unit_test(b, old);
+            }
+            agx_unit_test(b, sum);
+
+            agx_pressure_schedule(b->shader);
+            EXPECT_LT(instr_pos(s.body, prior), instr_pos(s.body, test_instr));
+            EXPECT_LT(instr_pos(s.body, test_instr), instr_pos(s.body, after));
+
+            agx_ilp_schedule(b->shader);
+            EXPECT_LT(instr_pos(s.body, prior), instr_pos(s.body, test_instr));
+            EXPECT_LT(instr_pos(s.body, test_instr), instr_pos(s.body, after));
+            ralloc_free(s.mem);
+         }
+      }
    }
 }

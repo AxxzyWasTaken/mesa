@@ -894,8 +894,9 @@ TEST_F(AGX3BLevelWord, CleanupSingleUseUnfusedPublicationsOnAGX3B)
       EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
    }
 
-   /* 5. Negative: shadow publication with direct uniform ref stays published
-    * (non-published shadow samples require a GPR comparator). */
+   /* 5. Single-use shadow publication with direct uniform ref is cleaned up
+    * now that non-published split shadow samples directly stage uniform and
+    * immediate comparators. */
    {
       native n(MESA_SHADER_FRAGMENT);
       agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
@@ -909,8 +910,8 @@ TEST_F(AGX3BLevelWord, CleanupSingleUseUnfusedPublicationsOnAGX3B)
       auto pubs = n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3);
       ASSERT_EQ(pubs.size(), 1u);
       ASSERT_EQ(pubs[0]->src[2].type, AGX_INDEX_UNIFORM);
-      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
-      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      EXPECT_TRUE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 0u);
       agx_dce(n.b->shader, true);
       EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
    }
@@ -1140,9 +1141,11 @@ TEST_F(AGX3BLevelWord, WideStagingPreservesStageCacheReuse)
    agx_stop(b);
 
    agx_block *block = agx_start_block(b->shader);
-   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, s0, true),
+   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, s0, true,
+                                       false, false),
              s1);
-   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3C, block, s0, true),
+   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3C, block, s0, true,
+                                       false, false),
              nullptr);
 
    util_dynarray bin;

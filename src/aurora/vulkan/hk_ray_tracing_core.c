@@ -241,9 +241,26 @@ hk_rt_pipeline_stack_size(const struct hk_rt_stack_sizes *sizes,
     * stage that called it, and the deepest such stage is already counted
     * above. A chain of callables is bounded only through
     * maxRayRecursionDepth's required minimum of 31, so reserve that many
-    * frames when one can form. */
-   total = add_sat_u64(total, mul_sat_u64(callables_nest ? 31u : 1u,
-                                          sizes->callable));
+    * 16-byte-aligned frames plus the outer caller's aligned frame and
+    * return record when one can form (intersection and any-hit shaders
+    * cannot execute callables). */
+   if (callables_nest && sizes->callable) {
+      uint64_t callable_base =
+         add_sat_u64(align16_u64(sizes->raygen), HK_RT_RETURN_RECORD_SIZE);
+      if (recursion_depth >= 1) {
+         const uint64_t trace_base = add_sat_u64(
+            sizes->raygen,
+            add_sat_u64(mul_sat_u64(recursion_depth - 1u, deeper_level),
+                        add_sat_u64(align16_u64(deeper_level),
+                                    HK_RT_RETURN_RECORD_SIZE)));
+         callable_base = max2_u64(callable_base, trace_base);
+      }
+      const uint64_t callable_total = add_sat_u64(
+         callable_base, mul_sat_u64(31u, align16_u64(sizes->callable)));
+      total = max2_u64(total, callable_total);
+   } else {
+      total = add_sat_u64(total, sizes->callable);
+   }
 
    return clamp_u32(total);
 }

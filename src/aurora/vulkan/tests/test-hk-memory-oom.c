@@ -50,7 +50,7 @@ __typeof__(agx_bo_export) __wrap_agx_bo_export;
 __typeof__(agx_bo_import) __wrap_agx_bo_import;
 __typeof__(agx_bo_import_host_ptr) __wrap_agx_bo_import_host_ptr;
 __typeof__(hk_get_cgroup_memory_available) __wrap_hk_get_cgroup_memory_available;
-__typeof__(hk_get_free_swap_memory) __wrap_hk_get_free_swap_memory;
+__typeof__(hk_get_free_memory) __wrap_hk_get_free_memory;
 __typeof__(__vk_errorf) __wrap___vk_errorf;
 __typeof__(os_get_available_system_memory) __wrap_os_get_available_system_memory;
 __typeof__(os_get_total_physical_memory) __wrap_os_get_total_physical_memory;
@@ -60,7 +60,7 @@ __typeof__(os_time_get_nano) __wrap_os_time_get_nano;
  * independent of the machine it runs on. */
 static uint64_t fake_available = UINT64_C(64) * 1024 * MIB;
 static uint64_t fake_total = UINT64_C(32) * 1024 * MIB;
-static uint64_t fake_swap_free;
+static uint64_t fake_free_ram, fake_swap_free;
 static int64_t fake_now_ns = INT64_C(1000000000);
 static bool meminfo_readable = true;
 static bool swap_readable = true;
@@ -100,10 +100,11 @@ __wrap_os_get_total_physical_memory(uint64_t *size)
 }
 
 bool
-__wrap_hk_get_free_swap_memory(uint64_t *swap_free)
+__wrap_hk_get_free_memory(uint64_t *free_ram, uint64_t *swap_free)
 {
    if (!swap_readable)
       return false;
+   *free_ram = fake_free_ram;
    *swap_free = fake_swap_free;
    return true;
 }
@@ -171,6 +172,8 @@ mock_bo_mmap_fail(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 static uint32_t bind_log_flags[8];
 static uint64_t bind_log_addrs[8];
 static unsigned bind_log_count;
+/* agx_bo_bind() fails at this address. 0: at none. */
+static uint64_t bind_fail_addr;
 
 int
 __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
@@ -182,7 +185,7 @@ __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t address,
       bind_log_addrs[bind_log_count] = address;
       bind_log_count++;
    }
-   return bind_fails ? -1 : 0;
+   return bind_fails || (bind_fail_addr && address == bind_fail_addr) ? -1 : 0;
 }
 
 void
@@ -822,26 +825,96 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    assert(meminfo_reads == 1);
 
    /* 3. Swap-backed admissions must NOT populate the 10 ms meminfo cache:
-    * MemAvailable at 64 MiB (below the old 128 MiB cliff, typical under active
-    * zram paging on 8 GiB Macs) still admits allocations while swap is free,
-    * and dropping MemAvailable below the 16 MiB physical floor without
-    * advancing fake_now_ns must immediately refuse the next allocation and
-    * report over-budget (heapBudget < heapUsage). */
+    * MemAvailable at 64 MiB (full credit) and during a transient 12 MiB dip
+    * (inside the 4-16 MiB smooth taper) both read live meminfo and admit
+    * bounded allocations while swap is free, whereas dropping to or below the
+    * 4 MiB hard physical floor without advancing fake_now_ns must immediately
+    * refuse the next allocation and report over-budget (heapBudget < heapUsage). */
    fake_available = 64 * MIB;
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 2);
    hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
    agx_bo_cache_evict_all(&dev->dev);
-   fake_available = 16 * MIB - 1;
-   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   fake_available = 12 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 3);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   fake_available = 4 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 4);
+   fake_available = 4 * MIB - 1;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 5);
    pdev->budget_sample.when_ns = 0;
    assert(heap_budget(pdev) < *heap->used);
    assert(heap_budget(pdev) == 1);
 
+   /* Pinned shmem BOs can drive MemAvailable to zero with free RAM still
+    * above the taper. Both entry points must see the drop to the hard floor
+    * immediately, without advancing the cache clock. */
+   fake_total = 8 * gib;
+   fake_available = 0;
+   fake_free_ram = 68 * MIB;
+   fake_swap_free = 2677 * MIB;
+   const uint64_t credit = 2 * fake_swap_free / 3;
+   const uint64_t headroom =
+      vk_physical_device_heap_budget(credit - gib, 0.9f, heap->size, 0);
+   check_budget(dev, "Pinned shmem", headroom);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   fake_free_ram = 3 * MIB;
+   assert(heap_budget(pdev) == 1);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   fake_free_ram = 0;
+
+   /* 3b. Live 8 GiB MacBook Neo dynamic-swap burst (7680 MiB RAM, 2474 MiB
+    * free swap): a brief dip to 12 MiB admits a 64 MiB BLAS allocation while
+    * rejecting an oversized 512 MiB spike; dropping to 8 MiB or exhausting
+    * swap cleanly fails with VK_ERROR_OUT_OF_DEVICE_MEMORY, and BO-cache
+    * eviction recovers if freeing idle BOs lifts MemAvailable above the 4 MiB
+    * hard floor. */
+   fake_total = 7680 * MIB;
+   heap->capacity = heap->size = heap->allocation_limit = 6304 * MIB;
+   fake_swap_free = 2474 * MIB;
+   fake_available = 12 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+
+   bo_calls = 0;
+   assert(alloc(dev, 512 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+   fake_available = 8 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+   fake_available = 12 * MIB;
+   fake_swap_free = gib;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(bo_calls == 0);
+
+   /* Evicting an idle 8 MiB cached BO lifts MemAvailable from 4 MiB (hard
+    * floor, zero swap credit) to 12 MiB (smooth taper) and admits a 64 MiB
+    * request with 2474 MiB free swap. */
+   fake_swap_free = 2474 * MIB;
+   free_returns_available = true;
+   cache_bo(dev, 8 * MIB);
+   set_fake_available(4 * MIB);
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   free_returns_available = false;
+
+   fake_total = 16 * gib;
+   heap->capacity = heap->size = heap->allocation_limit = 13 * gib;
+   fake_swap_free = 6 * gib;
+
    /* 4. Unreadable swap falls back cleanly to physical RAM only. */
    set_fake_available(768 * MIB);
    swap_readable = false;
+   assert(heap_budget(pdev) == 1);
    assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    swap_readable = true;
 
@@ -898,6 +971,132 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    fake_total = 32 * gib;
    set_fake_available(64 * gib);
    limited = true;
+}
+
+static bool
+bind_logged(uint64_t address)
+{
+   for (unsigned i = 0; i < bind_log_count; ++i) {
+      if (bind_log_addrs[i] == address)
+         return true;
+   }
+   return false;
+}
+
+/* VK_KHR_maintenance6: vkBindBufferMemory2() attempts every bind, also after
+ * one has failed, and reports each one in its VkBindMemoryStatus. The second
+ * of three binds fails here. */
+static void
+test_bind_buffer_memory2_status(struct hk_device *dev)
+{
+   const uint64_t saved_ro_offset = dev->dev.sparse_ro_offset;
+   const uint64_t ro_offset = UINT64_C(0x8000000000);
+   dev->dev.sparse_ro_offset = ro_offset;
+
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   passing = 32;
+   assert(alloc(dev, MIB, &memory) == VK_SUCCESS);
+
+   struct agx_va vas[3];
+   struct hk_buffer buffers[3] = {0};
+   VkResult results[3];
+   VkBindMemoryStatusKHR statuses[3];
+   VkBindBufferMemoryInfo binds[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      vas[i] = (struct agx_va){
+         .addr = UINT64_C(0x1000000000) + i * 2 * AIL_PAGESIZE,
+         .size_B = 2 * AIL_PAGESIZE,
+      };
+      vk_object_base_init(&dev->vk, &buffers[i].vk.base, VK_OBJECT_TYPE_BUFFER);
+      buffers[i].vk.size = AIL_PAGESIZE;
+      statuses[i] = (VkBindMemoryStatusKHR){
+         .sType = VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS_KHR,
+         .pResult = &results[i],
+      };
+      binds[i] = (VkBindBufferMemoryInfo){
+         .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+         .pNext = &statuses[i],
+         .buffer = hk_buffer_to_handle(&buffers[i]),
+         .memory = memory,
+         .memoryOffset = i * AIL_PAGESIZE,
+      };
+   }
+
+   /* Capture/replay buffers have an address of their own. First the
+    * read-write mapping fails, then the read-only one. */
+   for (unsigned i = 0; i < 3; ++i) {
+      buffers[i].va = &vas[i];
+      buffers[i].vk.device_address = vas[i].addr;
+   }
+   const uint64_t fail_addrs[] = {vas[1].addr, vas[1].addr + ro_offset};
+   for (unsigned c = 0; c < ARRAY_SIZE(fail_addrs); ++c) {
+      for (unsigned i = 0; i < 3; ++i)
+         results[i] = VK_RESULT_MAX_ENUM;
+      bind_log_count = 0;
+      bind_fail_addr = fail_addrs[c];
+      const VkResult result =
+         hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds);
+      bind_fail_addr = 0;
+
+      assert(result == VK_ERROR_UNKNOWN);
+      assert(results[0] == VK_SUCCESS);
+      assert(results[1] == VK_ERROR_UNKNOWN);
+      assert(results[2] == VK_SUCCESS);
+      assert(bind_logged(vas[2].addr));
+      assert(bind_logged(vas[2].addr + ro_offset));
+   }
+
+   /* Without a status, a failed bind does not stop the later ones either. */
+   binds[1].pNext = NULL;
+   results[2] = VK_RESULT_MAX_ENUM;
+   bind_log_count = 0;
+   bind_fail_addr = vas[1].addr;
+   assert(hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds) ==
+          VK_ERROR_UNKNOWN);
+   bind_fail_addr = 0;
+   assert(results[2] == VK_SUCCESS);
+   assert(bind_logged(vas[2].addr + ro_offset));
+   binds[1].pNext = &statuses[1];
+
+   /* An acceleration structure that is not 16 KiB-aligned needs a traversal
+    * base, and there is no memory for one. */
+   for (unsigned i = 0; i < 3; ++i) {
+      buffers[i].va = NULL;
+      buffers[i].vk.device_address = 0;
+      results[i] = VK_RESULT_MAX_ENUM;
+   }
+   buffers[1].vk.usage = VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+   struct vk_acceleration_structure as = {
+      .buffer = &buffers[1].vk,
+      .offset = 256,
+      .size = 256,
+   };
+   const struct hk_gen1_as_slot slot = {.as = &as, .window = UINT32_MAX};
+   simple_mtx_init(&dev->gen1_as_lock, mtx_plain);
+   util_dynarray_init(&dev->gen1_ases, NULL);
+   util_dynarray_append(&dev->gen1_ases, slot);
+   dev->g17p_native_as = true;
+   bo_fails = true;
+   const VkResult result =
+      hk_BindBufferMemory2(hk_device_to_handle(dev), 3, binds);
+   bo_fails = false;
+   dev->g17p_native_as = false;
+   util_dynarray_fini(&dev->gen1_ases);
+   simple_mtx_destroy(&dev->gen1_as_lock);
+
+   assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(results[0] == VK_SUCCESS);
+   assert(results[1] == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(results[2] == VK_SUCCESS);
+   assert(buffers[2].vk.device_address ==
+          hk_device_memory_addr(hk_device_memory_from_handle(memory)) +
+             2 * AIL_PAGESIZE);
+
+   for (unsigned i = 0; i < 3; ++i)
+      vk_object_base_finish(&buffers[i].vk.base);
+   hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.sparse_ro_offset = saved_ro_offset;
 }
 
 int
@@ -1479,11 +1678,14 @@ main(void)
    vk_object_base_init(&dev->vk, &cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
    cmd.vk.pool = &cmd_pool.vk;
    util_dynarray_init(&cmd.large_bos, NULL);
+   util_dynarray_init(&cmd.pool_large_bos, NULL);
    struct agx_ptr slow = hk_pool_alloc_from_slow(
       &cmd, &cmd.uploader.main, HK_CMD_BO_SIZE + 4096, 16, HK_CMD_BO_MAIN);
    assert(slow.cpu == NULL && slow.gpu == 0);
    assert(cmd.vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(util_dynarray_num_elements(&cmd.large_bos, struct agx_bo *) == 0);
+   assert(util_dynarray_num_elements(&cmd.pool_large_bos, struct agx_bo *) == 0);
+   util_dynarray_fini(&cmd.pool_large_bos);
    util_dynarray_fini(&cmd.large_bos);
    agx_bo_cache_evict_all(&dev->dev);
    assert(!pinned && !dev->dev.bo_cache.size);
@@ -1732,13 +1934,72 @@ main(void)
       assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
    }
 
-   /* (e) Coexistence with a host-pointer import promotes in both orders and
-    *     drops cleanly when either side is freed. */
+   /* (e) Coexistence with a PRIVATE_ANON host-pointer import stays unpromoted
+    *     (anonymous private pages cannot back a dma-buf), while coexistence
+    *     with a memfd host import promotes in both orders and drops cleanly
+    *     when either side is freed (even while PRIVATE_ANON remains live). */
    {
       VkDeviceMemory fd_mem_h = VK_NULL_HANDLE;
+      VkDeviceMemory hm_memfd = VK_NULL_HANDLE;
+      const int mfd = memfd_create("hk-scoped-fd-test", MFD_CLOEXEC);
+      assert(mfd >= 0);
+      assert(ftruncate(mfd, host_sz) == 0);
+      void *memfd_a =
+         mmap(NULL, host_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+      assert(memfd_a != MAP_FAILED);
+
       passing = 32;
       assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
-      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev));
+      assert(dev->alias_live == 0 && !hk_cdm_alias_scope(dev) &&
+             dev->host_alias.fd_aliasable_host_imports == 0);
+
+      import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      assert(import_info.fd >= 0);
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &import_alloc,
+                               &allocator, &fd_mem_h) == VK_SUCCESS);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      /* Adding a read-only regular file host import while scoped_fd_live > 0
+       * also stays unpromoted (ro_file_ok). */
+      char ro_path[] = "/tmp/hk-scoped-fd-ro-XXXXXX";
+      const int ro_fd = mkstemp(ro_path);
+      assert(ro_fd >= 0);
+      unlink(ro_path);
+      assert(ftruncate(ro_fd, host_sz) == 0);
+      void *ro_file_a =
+         mmap(NULL, host_sz, PROT_READ, MAP_PRIVATE, ro_fd, 0);
+      assert(ro_file_a != MAP_FAILED);
+      VkDeviceMemory hm_ro = VK_NULL_HANDLE;
+      instance->drirc.misc.host_memory_import_read_only = true;
+      assert(alloc_host(dev, ro_file_a, host_sz, &hm_ro) == VK_SUCCESS);
+      instance->drirc.misc.host_memory_import_read_only = false;
+      assert(dev->host_alias.fd_aliasable_host_imports == 0 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+      hk_FreeMemory(hk_device_to_handle(dev), hm_ro, &allocator);
+      munmap(ro_file_a, host_sz);
+      close(ro_fd);
+
+      /* Adding a memfd host import while scoped_fd_live > 0 promotes. */
+      assert(alloc_host(dev, memfd_a, host_sz, &hm_memfd) == VK_SUCCESS);
+      assert(dev->host_alias.fd_aliasable_host_imports == 1 &&
+             dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
+             hk_cdm_alias_scope(dev));
+
+      /* Freeing the memfd drops fd_host_promoted even while priv_a lives. */
+      hk_FreeMemory(hk_device_to_handle(dev), hm_memfd, &allocator);
+      assert(dev->host_alias.scoped_fd_live == 1 &&
+             dev->host_alias.fd_aliasable_host_imports == 0 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
+             !hk_cdm_alias_scope(dev));
+
+      /* Reverse order: memfd live before scoped fd allocation also promotes. */
+      hk_FreeMemory(hk_device_to_handle(dev), fd_mem_h, &allocator);
+      assert(alloc_host(dev, memfd_a, host_sz, &hm_memfd) == VK_SUCCESS);
+      assert(dev->host_alias.fd_aliasable_host_imports == 1 &&
+             !dev->host_alias.fd_host_promoted && dev->alias_live == 0);
 
       import_info.fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
       assert(import_info.fd >= 0);
@@ -1748,22 +2009,18 @@ main(void)
              dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
              hk_cdm_alias_scope(dev));
 
-      hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
-      assert(dev->host_alias.scoped_fd_live == 1 &&
-             !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
-             !hk_cdm_alias_scope(dev));
-
-      assert(alloc_host(dev, priv_a, host_sz, &hm0) == VK_SUCCESS);
-      assert(dev->host_alias.fd_host_promoted && dev->alias_live == 1 &&
-             hk_cdm_alias_scope(dev));
-
       hk_FreeMemory(hk_device_to_handle(dev), fd_mem_h, &allocator);
       assert(dev->host_alias.scoped_fd_live == 0 &&
              !dev->host_alias.fd_host_promoted && dev->alias_live == 0 &&
              !hk_cdm_alias_scope(dev));
 
+      hk_FreeMemory(hk_device_to_handle(dev), hm_memfd, &allocator);
       hk_FreeMemory(hk_device_to_handle(dev), hm0, &allocator);
-      assert(dev->alias_live == 0 && dev->va_alias_resources == 0);
+      assert(dev->host_alias.fd_aliasable_host_imports == 0 &&
+             dev->alias_live == 0 && dev->va_alias_resources == 0);
+
+      munmap(memfd_a, host_sz);
+      close(mfd);
    }
    dev->host_alias.scoped_fd = false;
    dev->host_alias.dynamic = false;
@@ -2038,6 +2295,7 @@ main(void)
       pdev->mem_type_count = saved_count;
    }
 
+   test_bind_buffer_memory2_status(dev);
    test_budget_admission(dev);
    test_cgroup_memory_budget(dev);
    test_swap_zram_budget_admission(dev);

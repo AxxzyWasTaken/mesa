@@ -363,8 +363,10 @@ struct nir_cmat_tensor_load {
    uint32_t split_row_index:15;
    uint32_t view_has_dims:1;
    uint32_t split_col_index:15;
+   uint32_t access; /* enum gl_access_qualifier */
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
+   uint16_t pad;
 };
 
 #define nir_const_value_to_array(arr, c, components, m) \
@@ -2082,9 +2084,9 @@ typedef struct nir_call_instr {
    nir_src params[];
 } nir_call_instr;
 
-#define NIR_CMAT_CALL_MAX_CONST_INDEX 5
+#define NIR_CMAT_CALL_MAX_CONST_INDEX 6
 #define NIR_CMAT_CALL_LAYOUT_OFFSET 0
-#define NIR_CMAT_CALL_DESC_OFFSET 3
+#define NIR_CMAT_CALL_DESC_OFFSET 4
 
 typedef enum {
    /*
@@ -2137,14 +2139,15 @@ static inline nir_cmat_reduce nir_cmat_call_reduce_flags(nir_cmat_call_instr *ca
 static inline struct nir_cmat_tensor_load nir_cmat_call_tensor_load_info(nir_cmat_call_instr *call)
 {
    struct nir_cmat_tensor_load tl;
-   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 4 == sizeof(tl));
    memcpy(&tl, &call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], sizeof(tl));
    return tl;
 }
 
 static inline void nir_cmat_call_set_tensor_load_info(nir_cmat_call_instr *call, struct nir_cmat_tensor_load tl)
 {
-   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 3 >= sizeof(tl));
+   STATIC_ASSERT(sizeof(call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET]) * 4 == sizeof(tl));
+   tl.pad = 0;
    memcpy(&call->const_index[NIR_CMAT_CALL_LAYOUT_OFFSET], &tl, sizeof(tl));
 }
 
@@ -7148,6 +7151,9 @@ bool nir_repair_ssa(nir_shader *shader);
 
 void nir_convert_loop_to_lcssa(nir_loop *loop);
 bool nir_convert_to_lcssa(nir_shader *shader, bool skip_invariants, bool skip_bool_invariants);
+nir_component_mask_t
+nir_uniform_local_invocation_id_components(const nir_shader *shader,
+                                           nir_divergence_options options);
 void nir_divergence_analysis_impl(nir_function_impl *impl, nir_divergence_options options);
 void nir_divergence_analysis(nir_shader *shader);
 void nir_custom_divergence_analysis(nir_shader *shader, nir_divergence_options options);
@@ -7884,6 +7890,7 @@ struct nir_lower_coopmat_args {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   bool robust_ssbo;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,

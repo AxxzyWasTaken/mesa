@@ -790,8 +790,8 @@ unwritten(const struct test *t, uint32_t b)
           (b >= hk_root_descriptor_offset(dynamic_buffers) &&
            b < hk_root_descriptor_offset(set_dynamic_buffer_start)) ||
           (b >= hk_root_descriptor_offset(dynamic_buffer_sizes) &&
-           b < hk_root_descriptor_offset(g16_host_unif)) ||
-          (t->math && b >= hk_root_descriptor_offset(g16_host_unif));
+           b < hk_root_descriptor_offset(host_unif)) ||
+          (t->math && b >= hk_root_descriptor_offset(host_unif));
 }
 
 /* Compare what the shaders may read. Tables name themselves, and a dispatch its
@@ -980,6 +980,7 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
    CHECK(orig.in_stride_B == sizeof(struct sequence));
    CHECK(orig.max_count == SEQUENCES);
    CHECK(orig.vdm_template != 0 && orig.sub_vdm != 0 &&
+         orig.sub_vdm_compact != 0 && orig.chunk_vdm_stride_B > 0 &&
          orig.vdm_record_dwords > 0);
    CHECK(orig.return_link_compact != 0);
 
@@ -1003,10 +1004,10 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
       CHECK(orig.dgc_desc != 0);
 
       /* The CPU cannot compute from what it does not know. */
-      static const uint32_t none[ARRAY_SIZE(bound[0].table[0].g16_host_unif)];
+      static const uint32_t none[ARRAY_SIZE(bound[0].table[0].host_unif)];
       if (t->math && !warm) {
          const struct hk_root_descriptor_table *base = uploads[0].cpu;
-         CHECK(!memcmp(base->g16_host_unif, none, sizeof(none)));
+         CHECK(!memcmp(base->host_unif, none, sizeof(none)));
       }
 
       memcpy(&dgc_copy, cpu_address(cmd, orig.dgc_desc, sizeof(dgc_copy)),
@@ -1057,8 +1058,7 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
 
    const uint64_t descs_host[1] = {(uint64_t)(uintptr_t)&sim};
    const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
-   for (uint32_t lid = 0; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid)
-      libagx_build_dgc_vdm_lane(descs_host, &wg, 1, 0, lid);
+   libagx_build_dgc_vdm_wg_host(descs_host, &wg, 1, 0);
 
    const uint32_t expected_action_off =
       t->kind == DRAW_INDEXED ? (uint32_t)offsetof(struct sequence, draw_indexed)
@@ -1177,6 +1177,8 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    upload_count = 0;
    desc_address = 0;
    prologs_checked = 0;
+   const uint32_t pre_flushes_before =
+      cmd->current_cs.pre_gfx ? cmd->current_cs.pre_gfx->stats.flushes : 0;
    execute(t, cb, commands);
    struct hk_cs *pre = cmd->current_cs.pre_gfx;
    const bool gpu_built = !t->only && pre && pre->dgc_vdm_pending.wg_count > 0;
@@ -1191,6 +1193,23 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    if (gpu_built) {
       CHECK(generated == 1);
       verify_gpu_vdm_batch(t, cmd, pre, bound, count, warm);
+   }
+   if (t->ib) {
+      CHECK(cmd->current_cs.gfx != NULL);
+      CHECK(cmd->current_cs.gfx->stats.robust_index_draws >= SEQUENCES * views);
+      CHECK(pre != NULL);
+      /* libagx_dgc_draw_indexed() is pure global memory: it must not mark
+       * pending_image_write_flush or emit spurious image-write CDM flushes
+       * between sequences on AGX3/M5 (only the per-sequence dgc_prep flush
+       * from queued root patching may fire). */
+      CHECK(!pre->pending_image_write_flush);
+      if (!t->counted && !t->push && !t->index && !t->tint && !t->vb &&
+          (agx_chip_native_agx3(dev->dev.chip) ||
+           agx_chip_g17_m5(dev->dev.chip)) &&
+          agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) {
+         CHECK(pre->stats.flushes == pre_flushes_before + SEQUENCES * views);
+         CHECK(pre->pending_pre_gfx_overlap_class == HK_PRE_GFX_OVERLAP_VDM);
+      }
    }
 
    /* The state is what it was: the root of a draw behind them is. */
@@ -1227,9 +1246,9 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
          memcpy(&table, up->cpu, up->size);
 
          /* The CPU cannot compute from what it does not know. */
-         static const uint32_t none[ARRAY_SIZE(table.g16_host_unif)];
+         static const uint32_t none[ARRAY_SIZE(table.host_unif)];
          if (t->math && !warm)
-            CHECK(!memcmp(table.g16_host_unif, none, sizeof(none)));
+            CHECK(!memcmp(table.host_unif, none, sizeof(none)));
 
          const struct libagx_dgc_root root = {
             .address = (uintptr_t)&table,
@@ -1450,6 +1469,68 @@ check_batched_gfx(void)
       PROC(DestroyPipeline)(device, pipeline, NULL);
       printf("ok   %s\n", t->name);
    }
+}
+
+/* Counted action-only graphics DGC must respect info->indirectAddressSize when
+ * deciding VDM stream-link truncation eligibility: synthetic args_size_B must
+ * never bypass hk_vdm_truncate_common_eligible(). */
+static void
+check_counted_only_bounds(void)
+{
+   name = "counted action-only bounds";
+   const struct test t = {name, DRAW, .only = true, .counted = true};
+   fill_sequences(&t);
+   pipeline = create_pipeline(&t);
+   VkIndirectCommandsLayoutEXT commands = create_commands_layout(&t);
+
+   static const struct {
+      uint64_t indirect_size;
+      bool fits;
+   } cases[] = {
+      {sizeof(struct sequence) * SEQUENCES, true},
+      {sizeof(struct sequence) * 2, false},
+      {4, false},
+   };
+
+   keep_uploads = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      VkCommandBuffer cb = begin(&t, 0);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkGeneratedCommandsInfoEXT info = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .shaderStages = STAGES,
+         .indirectCommandsLayout = commands,
+         .indirectAddress = address + SEQUENCES_B,
+         .indirectAddressSize = cases[i].indirect_size,
+         .maxSequenceCount = SEQUENCES,
+         .sequenceCountAddress = address + COUNT_B,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &info);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      if (!agx_chip_agx3_path(dev->dev.chip) &&
+          agx_chip_vdm_stream_link_supported(dev->dev.chip)) {
+         struct hk_cs *pre = cmd->current_cs.pre_gfx;
+         CHECK(pre != NULL);
+         if (cases[i].fits) {
+            CHECK(pre->vdm_truncate_pending.count == 1);
+            CHECK(pre->stats.cmds == 0);
+         } else {
+            CHECK(pre->vdm_truncate_pending.count == 0);
+            CHECK(pre->stats.cmds > 0);
+         }
+      }
+
+      end(&t, cb);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   keep_uploads = true;
+   upload_count = 0;
+
+   PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
+   printf("ok   %s\n", name);
 }
 
 /* What vkd3d-proton asks for before it uses the extension, and the least the
@@ -1696,6 +1777,7 @@ main(void)
       check(&tests[i]);
    check_many();
    check_batched_gfx();
+   check_counted_only_bounds();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);
    PROC(DestroyImageView)(device, color_view, NULL);

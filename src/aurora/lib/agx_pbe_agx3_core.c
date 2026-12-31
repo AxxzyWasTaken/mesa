@@ -27,7 +27,8 @@
 #define AGX_PBE_LINEAR_MAX_LAYERS 2048u
 #define AGX_PBE_LINEAR_LAYER_ALIGN_B 128u
 #define AGX_PBE_LINEAR_LAYER_STRIDE_SHIFT 11u
-#define AGX_PBE_LINEAR_LAYER_STRIDE_BITS 27u
+#define AGX_PBE_LINEAR_LAYER_STRIDE_BITS_GEN9 27u
+#define AGX_PBE_LINEAR_LAYER_STRIDE_BITS_GEN10 28u
 
 static bool
 layout_is_strided(uint8_t layout)
@@ -292,7 +293,7 @@ agx_pbe_agx3_2d_array_pack(
 
 /* The row stride of a linear descriptor takes the place of the layer count, so
  * a linear array has both that count and the layer stride in word2, like the
- * Gen9 texture descriptor.
+ * Gen9/Gen10 texture descriptor (27-bit stride on Gen9, 28-bit on Gen10).
  */
 bool
 agx_pbe_agx3_2d_linear_array_pack(
@@ -303,15 +304,20 @@ agx_pbe_agx3_2d_linear_array_pack(
    if (out)
       memset(out, 0, sizeof(*out));
 
-   if (generation != AGX_PBE_AGX3_GENERATION_9 || !fields ||
+   if ((generation != AGX_PBE_AGX3_GENERATION_9 &&
+        generation != AGX_PBE_AGX3_GENERATION_10) || !fields ||
        fields->layout != AGX_PBE_LAYOUT_LINEAR || fields->compressed ||
        !layers || layers > AGX_PBE_LINEAR_MAX_LAYERS ||
        layer_stride_B < AGX_PBE_LINEAR_LAYER_ALIGN_B ||
        layer_stride_B % AGX_PBE_LINEAR_LAYER_ALIGN_B)
       return false;
 
+   const unsigned stride_bits =
+      generation == AGX_PBE_AGX3_GENERATION_10
+         ? AGX_PBE_LINEAR_LAYER_STRIDE_BITS_GEN10
+         : AGX_PBE_LINEAR_LAYER_STRIDE_BITS_GEN9;
    const uint64_t stride = layer_stride_B / AGX_PBE_LINEAR_LAYER_ALIGN_B - 1;
-   if (stride >> AGX_PBE_LINEAR_LAYER_STRIDE_BITS ||
+   if (stride >> stride_bits ||
        !agx_pbe_agx3_2d_pack(generation, fields, out))
       return false;
 

@@ -23,6 +23,7 @@
 #include "agx3c_va.h"
 #include "pool.h"
 #include "agx_scratch.h"
+#include "vdrm.h"
 
 #define MIB (1024ull * 1024ull)
 
@@ -41,6 +42,9 @@ struct mock_state {
    bool bind_fail;
    uint64_t bind_fail_addr;
    bool expect_bo_map_locked;
+   bool check_cache_detach;
+   uint32_t reuse_handle;
+   struct agx_bo *replacement;
    bool expect_willneed_unlocked;
    bool madvise_retain;
    unsigned dontneed_calls;
@@ -50,6 +54,15 @@ struct mock_state {
    unsigned mmap_offset_queries;
    unsigned mmap_calls;
    unsigned munmap_calls;
+   size_t last_mmap_length;
+   void *last_mmap_fixed_addr;
+   bool check_va_alive_during_bo_free;
+   bool check_alias_during_bo_free;
+   bool check_usc_during_bo_free;
+   uint64_t expected_main_free_during_bo_free;
+   uint64_t expected_alias_free_during_bo_free;
+   uint64_t expected_usc_free_during_bo_free;
+   unsigned va_alive_checks;
    bool alloc_va;
    bool alloc_fail;
    bool map_fail;
@@ -82,11 +95,31 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
    if (mock.alloc_va) {
-      bo->va = agx_va_alloc(dev, size, align, 0, 0);
+      const enum agx_va_flags va_flags =
+         (flags & AGX_BO_LOW_VA) ? AGX_VA_USC : 0;
+      bo->va = agx_va_alloc(dev, size, align, va_flags, 0);
       assert(bo->va != NULL);
       bo->align = agx_bo_va_align(size, align, bo->va);
    }
    return bo;
+}
+
+static void
+check_eviction_locks(struct agx_device *dev, uint32_t handle)
+{
+   if (!mock.check_cache_detach)
+      return;
+
+   /* Re-enter both nonrecursive locks, including during VM_BIND retries.
+    * The handle slot must already be clear at munmap and GEM_CLOSE. */
+   simple_mtx_lock(&dev->bo_cache.lock);
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   simple_mtx_lock(&dev->bo_map_lock);
+   if (handle) {
+      struct agx_bo *slot = agx_lookup_bo(dev, handle);
+      assert(!memcmp(slot, &((struct agx_bo){}), sizeof(*slot)));
+   }
+   simple_mtx_unlock(&dev->bo_map_lock);
 }
 
 static int
@@ -94,6 +127,7 @@ mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
              uint32_t count)
 {
    assert(count >= 1);
+   check_eviction_locks(dev, 0);
    mock.bind_batches++;
    mock.bind_calls += count;
    mock.last_bind_count = count;
@@ -117,6 +151,8 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 {
    assert(bo->_map == NULL);
    mock.mmap_calls++;
+   mock.last_mmap_fixed_addr = fixed_addr;
+   mock.last_mmap_length = length;
    if (mock.map_fail)
       return;
    if (!bo->has_mmap_offset) {
@@ -136,6 +172,7 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 static void
 mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
 {
+   check_eviction_locks(dev, bo->handle);
    mock.munmap_calls++;
    if (mock.real_maps)
       free(bo->_map);
@@ -156,13 +193,34 @@ assert_bo_cache_unlocked(struct agx_device *dev)
 static void
 mock_bo_free(struct agx_device *dev, uint32_t handle)
 {
-   /* Deferred free invariant: bo_cache.lock must never be held across
-    * agx_bo_free(), while eviction from agx_bo_unreference() preserves
-    * bo_map_lock. */
    assert_bo_cache_unlocked(dev);
+   check_eviction_locks(dev, handle);
+
+   /* Model immediate kernel reuse before GEM_CLOSE returns to the caller. */
+   if (mock.reuse_handle == handle) {
+      const uint32_t saved = mock.next_handle;
+      mock.reuse_handle = 0;
+      mock.next_handle = handle - 1;
+      mock.replacement =
+         agx_bo_create(dev, AIL_PAGESIZE, 0, AGX_BO_NO_CACHE, "replacement");
+      mock.next_handle = saved;
+   }
 
    if (mock.expect_bo_map_locked)
       simple_mtx_assert_locked(&dev->bo_map_lock);
+
+   if (mock.check_va_alive_during_bo_free) {
+      assert(dev->main_heap.free_size == mock.expected_main_free_during_bo_free);
+      if (mock.check_alias_during_bo_free) {
+         assert(dev->g17p_vdm_alias_heap.free_size ==
+                mock.expected_alias_free_during_bo_free);
+      }
+      if (mock.check_usc_during_bo_free) {
+         assert(dev->usc_heap.free_size ==
+                mock.expected_usc_free_during_bo_free);
+      }
+      mock.va_alive_checks++;
+   }
 
    mock.total_freed++;
    if (mock.freed_count < ARRAY_SIZE(mock.freed_handles)) {
@@ -1954,6 +2012,91 @@ test_aurora_v2_bo_cache_hot_path_zero_unbinds(void)
 }
 
 static void
+test_cache_eviction_handle_reuse(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   mock.alloc_va = true;
+
+   /* Evict an older cached BO while the cache is full and verify immediate
+    * kernel handle reuse on the evicted handle works with both cache and map
+    * locks dropped. */
+   struct agx_bo *a = agx_bo_create(&dev, 128 * MIB, 0, 0, "a");
+   struct agx_bo *b = agx_bo_create(&dev, 128 * MIB, 0, 0, "b");
+   struct agx_bo *c = agx_bo_create(&dev, AIL_PAGESIZE, 0, 0, "c");
+   assert(a && b && c && agx_bo_map(a));
+   const uint32_t handle = a->handle;
+   agx_bo_unreference(&dev, a);
+   agx_bo_unreference(&dev, b);
+
+   mock.check_cache_detach = true;
+   mock.reuse_handle = handle;
+   agx_bo_unreference(&dev, c);
+   assert(mock.munmap_calls == 1 && mock.total_freed == 1);
+   assert(mock.replacement == a && a->handle == handle);
+   assert(a->size == AIL_PAGESIZE && a->refcnt == 1 && a->va);
+
+   agx_bo_cache_evict_all(&dev);
+   assert(mock.bind_batches == 2 && mock.bind_calls == 3);
+   assert(a->handle == handle && a->refcnt == 1);
+   mock.check_cache_detach = false;
+   mock.expect_bo_map_locked = true;
+   agx_bo_unreference(&dev, a);
+   finish_mock_device(&dev);
+}
+
+static void
+test_shareable_bo_not_cached(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   mock.expect_bo_map_locked = true;
+
+   const size_t sz = 4 * MIB;
+   struct agx_bo *sh =
+      agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE, "shareable");
+   assert(sh != NULL);
+   const uint32_t h_sh = sh->handle;
+
+   /* Unreferencing an unexported AGX_BO_SHAREABLE BO must free it immediately
+    * under bo_map_lock rather than caching an unpurgeable BO. */
+   agx_bo_unreference(&dev, sh);
+   assert(dev.bo_cache.size == 0);
+   assert(mock.total_freed == 1);
+   assert(mock.freed_count == 1 && mock.freed_handles[0] == h_sh);
+   assert(mock.dontneed_calls == 0);
+   assert(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE));
+
+   /* A subsequent AGX_BO_SHAREABLE allocation must miss the cache and call
+    * bo_alloc directly. */
+   const unsigned allocs_before = mock.alloc_calls;
+   struct agx_bo *sh2 = agx_bo_create(&dev, sz, AIL_PAGESIZE,
+                                      AGX_BO_SHAREABLE | AGX_BO_WRITEBACK,
+                                      "shareable-wb");
+   assert(sh2 != NULL);
+   assert(mock.alloc_calls == allocs_before + 1);
+   assert(dev.bo_cache.hits == 0);
+   agx_bo_unreference(&dev, sh2);
+   assert(dev.bo_cache.size == 0);
+   assert(mock.total_freed == 2);
+
+   /* Private BOs of the same size remain cache-eligible. */
+   struct agx_bo *priv = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "private");
+   assert(priv != NULL);
+   const uint32_t h_priv = priv->handle;
+   agx_bo_unreference(&dev, priv);
+   assert(dev.bo_cache.size == sz);
+   assert(agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, 0));
+   struct agx_bo *reused = agx_bo_create(&dev, sz, AIL_PAGESIZE, 0, "reused");
+   assert(reused && reused->handle == h_priv);
+   agx_bo_unreference(&dev, reused);
+
+   finish_mock_device(&dev);
+}
+
+static void
 test_aurora_v2_bo_free_list_batching_and_fallback(void)
 {
    struct agx_device dev;
@@ -1962,6 +2105,7 @@ test_aurora_v2_bo_free_list_batching_and_fallback(void)
    dev.aurora_v2 = &v2;
    dev.chip = AGX_CHIP_G17P;
    mock.alloc_va = true;
+   mock.check_cache_detach = true;
    mock.ignore_freed_overflow = true;
    util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
                       UINT64_C(0x10000000));
@@ -2398,12 +2542,18 @@ test_aurora_v2_bo_madvise(void)
    struct agx_bo *p1 = agx_bo_create(&dev, AIL_PAGESIZE, AIL_PAGESIZE, 0, "p1");
    assert(b1 && sh && p1);
    const uint32_t h1 = b1->handle;
+   const uint32_t hsh = sh->handle;
 
+   mock.freed_count = 0;
    agx_bo_unreference(&dev, b1);
    agx_bo_unreference(&dev, sh);
+   /* Shareable BOs bypass bo_cache and are freed immediately rather than
+    * sitting unpurgeable in the cache. */
+   assert(mock.freed_count == 1 && mock.freed_handles[0] == hsh);
+   assert(dev.bo_cache.size == sz);
+   assert(!agx_bo_cache_has(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE));
    simple_mtx_lock(&dev.bo_cache.lock);
    b1->cached_ns -= INT64_C(500) * 1000 * 1000;
-   sh->cached_ns -= INT64_C(500) * 1000 * 1000;
    simple_mtx_unlock(&dev.bo_cache.lock);
    agx_bo_unreference(&dev, p1);
 
@@ -2411,7 +2561,6 @@ test_aurora_v2_bo_madvise(void)
    assert(ctx.last_handle == h1);
    assert(ctx.last_madv == DRM_AURORA_GEM_MADV_DONTNEED);
    assert(b1->purgeable);
-   assert(!sh->purgeable);
    assert(dev.bo_cache.madvise == 1);
 
    /* WILLNEED with retained == 1 reuses the cached BO. */
@@ -3078,6 +3227,278 @@ test_bo_cache_huge_align_interop_and_preference(void)
    }
 }
 
+extern const agx_device_ops_t agx_virtio_device_ops;
+
+static struct {
+   unsigned calls;
+   uint32_t last_handle;
+   size_t last_size;
+   void *last_placed_addr;
+   void *return_ptr;
+} mock_vdrm_map;
+
+static void *
+mock_vdrm_bo_map(struct vdrm_device *vdev, uint32_t handle, size_t size,
+                 void *placed_addr)
+{
+   (void)vdev;
+   mock_vdrm_map.calls++;
+   mock_vdrm_map.last_handle = handle;
+   mock_vdrm_map.last_size = size;
+   mock_vdrm_map.last_placed_addr = placed_addr;
+   return mock_vdrm_map.return_ptr;
+}
+
+static void
+test_bo_map_placed_size_owned_and_virtio(void)
+{
+   /* 1. agx_bo_map_placed() validates _map_size == wanted_size on both the
+    *    lockless fast path and locked path, and remaps when a shorter placed
+    *    mapping is followed by a full agx_bo_map() or a different length at
+    *    the same fixed address. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+
+      const size_t full_sz = 64 * 1024;
+      const size_t part_sz = 16 * 1024;
+      const size_t mid_sz = 32 * 1024;
+      void *const fixed = (void *)(uintptr_t)0x30000000ull;
+
+      struct agx_bo *bo = agx_bo_create(&dev, full_sz, AIL_PAGESIZE, 0, "pl");
+      CHECK(bo != NULL);
+
+      void *p = agx_bo_map_placed(bo, fixed, part_sz);
+      CHECK(p == fixed && bo->_map == fixed && bo->_map_size == part_sz);
+      CHECK(mock.mmap_calls == 1 && mock.munmap_calls == 0);
+      CHECK(mock.last_mmap_fixed_addr == fixed &&
+            mock.last_mmap_length == part_sz);
+
+      /* Same fixed_addr + same length hits the lockless fast path. */
+      CHECK(agx_bo_map_placed(bo, fixed, part_sz) == fixed);
+      CHECK(mock.mmap_calls == 1 && mock.munmap_calls == 0);
+
+      /* Same fixed_addr + larger length must unmap and remap. */
+      p = agx_bo_map_placed(bo, fixed, mid_sz);
+      CHECK(p == fixed && bo->_map == fixed && bo->_map_size == mid_sz);
+      CHECK(mock.mmap_calls == 2 && mock.munmap_calls == 1);
+      CHECK(mock.last_mmap_fixed_addr == fixed &&
+            mock.last_mmap_length == mid_sz);
+
+      /* Full agx_bo_map() must NOT return the truncated placed mapping. */
+      p = agx_bo_map(bo);
+      CHECK(p != NULL && p != fixed && bo->_map == p &&
+            bo->_map_size == full_sz);
+      CHECK(mock.mmap_calls == 3 && mock.munmap_calls == 2);
+      CHECK(mock.last_mmap_fixed_addr == NULL && mock.last_mmap_length == 0);
+
+      /* Calling agx_bo_map() again hits the lockless fast path. */
+      CHECK(agx_bo_map(bo) == p);
+      CHECK(mock.mmap_calls == 3 && mock.munmap_calls == 2);
+
+      /* agx_bo_map_owned() with fixed_addr + length leaves bo->_map untouched
+       * and clears *size on failure. */
+      size_t owned_size = 0xdeadbeefu;
+      void *owned = agx_bo_map_owned(bo, fixed, part_sz, &owned_size);
+      CHECK(owned == fixed && owned_size == part_sz);
+      CHECK(bo->_map == p && bo->_map_size == full_sz);
+      agx_bo_unmap_owned(bo, owned, owned_size);
+      CHECK(bo->_map == p && bo->_map_size == full_sz);
+
+      mock.map_fail = true;
+      owned_size = 0xdeadbeefu;
+      CHECK(agx_bo_map_owned(bo, fixed, part_sz, &owned_size) == NULL);
+      CHECK(owned_size == 0);
+      CHECK(bo->_map == p && bo->_map_size == full_sz);
+      mock.map_fail = false;
+
+      agx_bo_unreference(&dev, bo);
+      finish_mock_device(&dev);
+   }
+
+   /* 2. AGX_BO_ZERO_ON_REUSE on a BO with a shorter _map_size remaps to the
+    *    full bo->size before memset(map, 0, bo->size). */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.real_maps = true;
+
+      const size_t full_sz = 64 * 1024;
+      const size_t part_sz = 16 * 1024;
+      void *const fixed = (void *)(uintptr_t)0x30000000ull;
+
+      struct agx_bo *bo = agx_bo_create(&dev, full_sz, AIL_PAGESIZE, 0, "zr");
+      CHECK(bo != NULL);
+      const uint32_t h = bo->handle;
+      void *part_map = agx_bo_map_placed(bo, fixed, part_sz);
+      CHECK(part_map != NULL && bo->_map_size == part_sz);
+      memset(part_map, 0xaa, part_sz);
+      agx_bo_unreference(&dev, bo);
+
+      const unsigned munmaps_before = mock.munmap_calls;
+      const unsigned mmaps_before = mock.mmap_calls;
+      struct agx_bo *reused =
+         agx_bo_create(&dev, full_sz, AIL_PAGESIZE, AGX_BO_ZERO_ON_REUSE, "zr2");
+      CHECK(reused != NULL && reused->handle == h);
+      CHECK(mock.munmap_calls == munmaps_before + 1);
+      CHECK(mock.mmap_calls == mmaps_before + 1);
+      CHECK(reused->_map_size == full_sz);
+      CHECK(bytes_all_eq((const uint8_t *)reused->_map, full_sz, 0x00));
+
+      agx_bo_unreference(&dev, reused);
+      finish_mock_device(&dev);
+   }
+
+   /* 3. agx_virtio_device_ops.bo_mmap honors explicit length and clears
+    *    _map_size on vdrm_bo_map() failure. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+
+      static const struct vdrm_device_funcs vfuncs = {
+         .bo_map = mock_vdrm_bo_map,
+      };
+      struct vdrm_device vdev = {.funcs = &vfuncs};
+      dev.vdrm = &vdev;
+
+      struct agx_bo bo = {
+         .dev = &dev,
+         .size = 64 * 1024,
+         .handle = 17,
+      };
+      void *const fixed = (void *)(uintptr_t)0x40000000ull;
+
+      memset(&mock_vdrm_map, 0, sizeof(mock_vdrm_map));
+      mock_vdrm_map.return_ptr = fixed;
+      agx_virtio_device_ops.bo_mmap(&dev, &bo, fixed, 16 * 1024);
+      CHECK(mock_vdrm_map.calls == 1);
+      CHECK(mock_vdrm_map.last_handle == 17);
+      CHECK(mock_vdrm_map.last_size == 16 * 1024);
+      CHECK(mock_vdrm_map.last_placed_addr == fixed);
+      CHECK(bo._map == fixed && bo._map_size == 16 * 1024);
+
+      /* length == 0 falls back to bo->size. */
+      bo._map = NULL;
+      bo._map_size = 0;
+      mock_vdrm_map.return_ptr = (void *)(uintptr_t)0x50000000ull;
+      agx_virtio_device_ops.bo_mmap(&dev, &bo, NULL, 0);
+      CHECK(mock_vdrm_map.calls == 2);
+      CHECK(mock_vdrm_map.last_size == bo.size);
+      CHECK(mock_vdrm_map.last_placed_addr == NULL);
+      CHECK(bo._map == (void *)(uintptr_t)0x50000000ull &&
+            bo._map_size == bo.size);
+
+      /* Failed map clears _map and _map_size. */
+      bo._map = NULL;
+      bo._map_size = 0;
+      mock_vdrm_map.return_ptr = NULL;
+      agx_virtio_device_ops.bo_mmap(&dev, &bo, fixed, 16 * 1024);
+      CHECK(mock_vdrm_map.calls == 3);
+      CHECK(bo._map == NULL && bo._map_size == 0);
+
+      dev.vdrm = NULL;
+      finish_mock_device(&dev);
+   }
+}
+
+/* On stock drm/asahi, GEM_CLOSE (dev->ops.bo_free) is what unbinds the BO's
+ * GPU mapping in the kernel. The userspace GPU VA (and VDM alias) must stay
+ * allocated until after bo_free() returns, so another thread cannot allocate
+ * and VM_BIND the same VA range while the kernel still holds the old mapping. */
+static void
+test_stock_asahi_bo_free_va_recycled_after_gem_close(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   assert(!dev.is_virtio && !dev.aurora_v2);
+   dev.chip = AGX_CHIP_G17P;
+   mock.alloc_va = true;
+   mock.expect_bo_map_locked = true;
+   util_vma_heap_init(&dev.usc_heap, UINT64_C(0x1100000000), UINT64_C(1) << 32);
+   util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
+                      UINT64_C(0x10000000));
+
+   const uint64_t main_init = dev.main_heap.free_size;
+   const uint64_t usc_init = dev.usc_heap.free_size;
+   const uint64_t alias_init = dev.g17p_vdm_alias_heap.free_size;
+
+   /* 1. Single uncached BO with guard_bound=false and guard_bound=true, plus
+    *    a G17P VDM alias. */
+   for (unsigned guard = 0; guard < 2; ++guard) {
+      struct agx_bo *bo = agx_bo_create(&dev, 2 * AIL_PAGESIZE, AIL_PAGESIZE,
+                                        AGX_BO_NO_CACHE, "va-order");
+      CHECK(bo != NULL && bo->va != NULL);
+      bo->va->guard_bound = guard != 0;
+      bo->g17p_vdm_alias =
+         util_vma_heap_alloc(&dev.g17p_vdm_alias_heap, bo->size, AIL_PAGESIZE);
+      CHECK(bo->g17p_vdm_alias != 0);
+
+      mock.check_va_alive_during_bo_free = true;
+      mock.check_alias_during_bo_free = true;
+      mock.check_usc_during_bo_free = false;
+      mock.expected_main_free_during_bo_free = dev.main_heap.free_size;
+      mock.expected_alias_free_during_bo_free =
+         dev.g17p_vdm_alias_heap.free_size;
+      mock.va_alive_checks = 0;
+
+      agx_bo_unreference(&dev, bo);
+
+      CHECK(mock.va_alive_checks == 1);
+      CHECK(dev.main_heap.free_size == main_init);
+      CHECK(dev.g17p_vdm_alias_heap.free_size == alias_init);
+      mock.check_va_alive_during_bo_free = false;
+      mock.check_alias_during_bo_free = false;
+   }
+
+   /* 2. Low-VA shader BO from usc_heap. */
+   {
+      struct agx_bo *bo = agx_bo_create(
+         &dev, AIL_PAGESIZE, AIL_PAGESIZE,
+         AGX_BO_LOW_VA | AGX_BO_EXEC | AGX_BO_NO_CACHE, "usc-order");
+      CHECK(bo != NULL && bo->va != NULL);
+      CHECK(dev.usc_heap.free_size < usc_init);
+
+      mock.check_va_alive_during_bo_free = true;
+      mock.check_alias_during_bo_free = false;
+      mock.check_usc_during_bo_free = true;
+      mock.expected_main_free_during_bo_free = main_init;
+      mock.expected_usc_free_during_bo_free = dev.usc_heap.free_size;
+      mock.va_alive_checks = 0;
+
+      agx_bo_unreference(&dev, bo);
+
+      CHECK(mock.va_alive_checks == 1);
+      CHECK(dev.usc_heap.free_size == usc_init);
+      mock.check_va_alive_during_bo_free = false;
+      mock.check_usc_during_bo_free = false;
+   }
+
+   /* 3. Cache eviction path (agx_bo_free_list) also closes GEM before VA free. */
+   {
+      struct agx_bo *bo = agx_bo_create(&dev, 4 * AIL_PAGESIZE, AIL_PAGESIZE, 0,
+                                        "evict-order");
+      CHECK(bo != NULL && bo->va != NULL);
+      const uint64_t free_while_live = dev.main_heap.free_size;
+      agx_bo_unreference(&dev, bo);
+      CHECK(dev.main_heap.free_size == free_while_live);
+
+      mock.check_va_alive_during_bo_free = true;
+      mock.expected_main_free_during_bo_free = free_while_live;
+      mock.va_alive_checks = 0;
+
+      agx_bo_cache_evict_all(&dev);
+
+      CHECK(mock.va_alive_checks == 1);
+      CHECK(dev.main_heap.free_size == main_init);
+      mock.check_va_alive_during_bo_free = false;
+   }
+
+   mock.expect_bo_map_locked = false;
+   util_vma_heap_finish(&dev.g17p_vdm_alias_heap);
+   util_vma_heap_finish(&dev.usc_heap);
+   finish_mock_device(&dev);
+}
+
 #undef CHECK
 
 int
@@ -3149,6 +3570,8 @@ main(int argc, char **argv)
    test_aurora_v2_bo_free_unbind_single();
    test_aurora_v2_bo_free_unbind_failure_quarantine();
    test_aurora_v2_bo_cache_hot_path_zero_unbinds();
+   test_cache_eviction_handle_reuse();
+   test_shareable_bo_not_cached();
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();
@@ -3158,6 +3581,8 @@ main(int argc, char **argv)
    test_zero_on_reuse_cache_interop();
    test_va_huge_align_promotion_and_fallback();
    test_bo_cache_huge_align_interop_and_preference();
+   test_bo_map_placed_size_owned_and_virtio();
+   test_stock_asahi_bo_free_va_recycled_after_gem_close();
 
    printf("agx bo cache: ok\n");
    return 0;

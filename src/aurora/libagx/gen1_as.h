@@ -72,6 +72,12 @@ struct libagx_gen1_as_address {
    uint32_t reserved;
 };
 
+struct libagx_gen1_as_table_patch {
+   uint32_t resource_id;
+   uint32_t reserved;
+   uint64_t base;
+};
+
 static inline uint64_t
 libagx_gen1_as_serial_image_offset(uint64_t handles)
 {

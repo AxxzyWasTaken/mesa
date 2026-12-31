@@ -962,12 +962,19 @@ main(void)
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
             NULL);
 
-      /* Negative: secondary CBs, zls_changed, or no active depth/stencil. */
-      bad_n = next;
-      bad_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
-      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+      /* Secondary CBs support speculative deferred-color continuation too. */
+      struct hk_pass_merge_pass_desc sec_p = prev;
+      struct hk_pass_merge_pass_desc sec_n = next;
+      sec_p.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &sec_n, &res) ==
             NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &sec_p, &sec_n, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
 
+      /* Negative: zls_changed, or no active depth/stencil. */
       bad_n = next;
       bad_n.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
@@ -1290,6 +1297,140 @@ main(void)
                                          &res) == NULL);
       CHECK(res.is_subset && res.color_remapped);
       CHECK(res.color_tile_to_api[0] == 0 && res.color_tile_to_api[2] == 1);
+   }
+
+   /* Colour attachments that an instance leaves alone are unbound for a
+    * continuation only when intra-pass local read is impossible: NONE/NONE,
+    * no resolve, no feedback-loop or local-read layout, and nothing chained
+    * that asks for work. Depth and stencil are never unbound. */
+   {
+      const VkImageView view = (VkImageView)(uintptr_t)0x300;
+      const VkRenderingAttachmentInfo none = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_NONE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      VkRenderingAttachmentInfo load = none;
+      load.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+
+      CHECK(hk_pass_merge_color_att_unaccessed(&none));
+      CHECK(!hk_pass_merge_color_att_unaccessed(NULL));
+
+      VkRenderingAttachmentInfo a = none;
+      a.imageView = VK_NULL_HANDLE;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+
+      a = none;
+      a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      CHECK(hk_pass_merge_color_att_unaccessed(&a));
+
+      a = none;
+      a.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+
+      a = none;
+      a.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+
+      const VkAttachmentLoadOp loads[] = {
+         VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR,
+         VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+      for (unsigned i = 0; i < sizeof(loads) / sizeof(loads[0]); ++i) {
+         a = none;
+         a.loadOp = loads[i];
+         CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+      }
+      const VkAttachmentStoreOp stores[] = {VK_ATTACHMENT_STORE_OP_STORE,
+                                            VK_ATTACHMENT_STORE_OP_DONT_CARE};
+      for (unsigned i = 0; i < sizeof(stores) / sizeof(stores[0]); ++i) {
+         a = none;
+         a.storeOp = stores[i];
+         CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+      }
+      a = none;
+      a.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+
+      VkAttachmentFeedbackLoopInfoEXT loop = {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+         .feedbackLoopEnable = VK_TRUE,
+      };
+      a = none;
+      a.pNext = &loop;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+      loop.feedbackLoopEnable = VK_FALSE;
+      CHECK(hk_pass_merge_color_att_unaccessed(&a));
+
+      VkRenderingAttachmentFlagsInfoKHR att_flags = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = VK_RENDERING_ATTACHMENT_INPUT_ATTACHMENT_FEEDBACK_BIT_KHR,
+      };
+      a = none;
+      a.pNext = &att_flags;
+      CHECK(!hk_pass_merge_color_att_unaccessed(&a));
+      att_flags.flags = 0;
+      CHECK(hk_pass_merge_color_att_unaccessed(&a));
+
+      /* Nothing to unbind: the info itself comes back. */
+      struct hk_pass_merge_accessed out;
+      VkRenderingAttachmentInfo color[3] = {load, load, load};
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+         .layerCount = 1,
+         .colorAttachmentCount = 3,
+         .pColorAttachments = color,
+         .pDepthAttachment = &load,
+         .pStencilAttachment = NULL,
+      };
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+
+      /* Only unaccessed colour slots are unbound when allowed. */
+      color[1] = none;
+      const VkRenderingInfo *got =
+         hk_pass_merge_accessed_info(&info, true, &out);
+      CHECK(got == &out.info && got->pColorAttachments == out.color);
+      CHECK(got->colorAttachmentCount == 3 && got->flags == info.flags);
+      CHECK(got->pColorAttachments[0].imageView == view);
+      CHECK(got->pColorAttachments[1].imageView == VK_NULL_HANDLE);
+      CHECK(got->pColorAttachments[2].imageView == view);
+      CHECK(got->pDepthAttachment == &load && !got->pStencilAttachment);
+      CHECK(color[1].imageView == view);
+
+      /* When intra-pass local read is possible, colour slots stay bound. */
+      CHECK(hk_pass_merge_accessed_info(&info, false, &out) == &info);
+
+      /* Suspending and resuming passes never unbind colour slots. */
+      info.flags = VK_RENDERING_SUSPENDING_BIT;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+      info.flags = VK_RENDERING_RESUMING_BIT;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+      info.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+
+      /* Depth and stencil are NEVER unbound even when NONE/NONE: intra-pass
+       * write-then-test is valid Vulkan without any barrier or extension. */
+      color[1] = load;
+      info.pStencilAttachment = &none;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+      info.pDepthAttachment = &none;
+      info.pStencilAttachment = &load;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+      info.pStencilAttachment = &none;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
+
+      /* Even when a colour slot IS unbound, NONE/NONE depth and stencil stay
+       * intact on the returned VkRenderingInfo. */
+      color[1] = none;
+      got = hk_pass_merge_accessed_info(&info, true, &out);
+      CHECK(got == &out.info && got->pColorAttachments == out.color);
+      CHECK(got->pColorAttachments[1].imageView == VK_NULL_HANDLE);
+      CHECK(got->pDepthAttachment == &none);
+      CHECK(got->pStencilAttachment == &none);
+
+      info.colorAttachmentCount = HK_PASS_MERGE_MAX_COLOR + 1;
+      CHECK(hk_pass_merge_accessed_info(&info, true, &out) == &info);
    }
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);

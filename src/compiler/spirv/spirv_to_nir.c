@@ -6335,6 +6335,15 @@ vtn_handle_hit_object(struct vtn_builder *b, SpvOp opcode,
       return;
 
    case SpvOpHitObjectRecordMissNV:
+      nir_hit_object_record_miss(nb, &vtn_nir_deref(b, w[1])->def,
+                                 nir_imm_int(nb, 0),
+                                 vtn_ssa_value(b, w[2])->def,
+                                 vtn_ssa_value(b, w[3])->def,
+                                 vtn_ssa_value(b, w[4])->def,
+                                 vtn_ssa_value(b, w[5])->def,
+                                 vtn_ssa_value(b, w[6])->def);
+      return;
+
    case SpvOpHitObjectRecordMissEXT:
       nir_hit_object_record_miss(nb, &vtn_nir_deref(b, w[1])->def,
                                  vtn_ssa_value(b, w[2])->def,

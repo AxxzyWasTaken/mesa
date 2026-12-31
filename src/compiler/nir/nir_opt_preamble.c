@@ -62,6 +62,7 @@ typedef struct def_state {
 
    unsigned size, align;
    nir_preamble_class class;
+   nir_preamble_class orig_class;
 
    nir_intrinsic_instr *store;
    nir_instr *cloned_instr;
@@ -870,11 +871,9 @@ replace_for_block(nir_builder *b, opt_preamble_ctx *ctx,
          }
       }
 
-      if (state->candidate) {
-         state->cloned_instr = clone;
-         state->cloned_unconditionally =
-            clone->block->cf_node.parent == &b->impl->cf_node;
-      }
+      state->cloned_instr = clone;
+      state->cloned_unconditionally =
+         clone->block->cf_node.parent == &b->impl->cf_node;
    }
 }
 
@@ -1128,7 +1127,7 @@ trim_candidates(opt_preamble_ctx *ctx, nir_function_impl *impl,
          const unsigned num_components = def->num_components;
          nir_component_mask_t components = slot_root(state)->components;
          if (!components || def->bit_size < 32 ||
-             state->class != nir_preamble_class_general ||
+             state->orig_class != nir_preamble_class_general ||
              state->full_size % num_components)
             components = nir_component_mask(num_components);
 
@@ -1150,7 +1149,8 @@ typedef struct {
 static unsigned
 assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
                unsigned num_candidates, bool multiple_classes, unsigned *size,
-               storage_gap *gaps, unsigned *num_gaps, unsigned max_gaps)
+               storage_gap *gaps, unsigned *num_gaps, unsigned max_gaps,
+               unsigned *general_prefix_end)
 {
    const nir_opt_preamble_options *options = ctx->options;
    unsigned num_replaced = 0;
@@ -1159,13 +1159,19 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
 
    if (num_gaps)
       *num_gaps = 0;
+   if (general_prefix_end)
+      *general_prefix_end = num_candidates;
 
-   for (unsigned i = 0; i < num_candidates; i++)
+   for (unsigned i = 0; i < num_candidates; i++) {
       candidates[i]->replaced = false;
+      candidates[i]->class = candidates[i]->orig_class;
+   }
+
+   bool general_full = false;
 
    for (unsigned i = 0; i < num_candidates; i++) {
       def_state *state = candidates[i];
-      nir_preamble_class c = state->class;
+      nir_preamble_class c = state->orig_class;
       assert(state->cloned_instr);
 
       /* Reuse the storage of a candidate with the same clone. */
@@ -1176,40 +1182,74 @@ assign_storage(const opt_preamble_ctx *ctx, def_state **candidates,
          state->offset = first->offset;
          state->class = first->class;
       } else {
-         const unsigned prev_size = size[c];
-         size[c] = ALIGN_POT(size[c], state->align);
-
          assert(c < ARRAY_SIZE(options->preamble_storage_size));
 
-         if (size[c] + state->size > options->preamble_storage_size[c]) {
-            /* If there's only a single class and it's full, early-exit. If we have
-             * multiple classes, we do not early-exit as one class filling up does
-             * not necessarily mean the others are. This could be optimized but
-             * it doesn't really matter.
-             */
-            if (!multiple_classes) {
-               size[c] = prev_size;
-               break;
+         if (c == nir_preamble_class_general) {
+            if (general_full) {
+               if (!multiple_classes)
+                  break;
+               continue;
             }
 
-            /* Try falling back on on the default class */
-            state->class = nir_preamble_class_general;
-            c = state->class;
-            size[c] = ALIGN_POT(size[c], state->align);
-            if (size[c] + state->size > options->preamble_storage_size[c])
+            const unsigned prev_size = size[c];
+            const unsigned aligned = ALIGN_POT(prev_size, state->align);
+            if (aligned + state->size > options->preamble_storage_size[c]) {
+               if (!general_full && general_prefix_end)
+                  *general_prefix_end = i;
+               general_full = true;
+               if (!multiple_classes)
+                  break;
                continue;
+            }
+
+            if (gaps && num_gaps && aligned > prev_size &&
+                *num_gaps < max_gaps) {
+               gaps[(*num_gaps)++] = (storage_gap){
+                  .start = prev_size,
+                  .end = aligned,
+               };
+            }
+
+            state->class = c;
+            state->offset = aligned;
+            size[c] = aligned + state->size;
+         } else {
+            const unsigned prev_size = size[c];
+            const unsigned aligned = ALIGN_POT(prev_size, state->align);
+            if (aligned + state->size <= options->preamble_storage_size[c]) {
+               state->class = c;
+               state->offset = aligned;
+               size[c] = aligned + state->size;
+            } else {
+               /* Try falling back on the default class. */
+               if (general_full)
+                  continue;
+
+               const unsigned prev_gen = size[nir_preamble_class_general];
+               const unsigned aligned_gen =
+                  ALIGN_POT(prev_gen, state->align);
+               if (aligned_gen + state->size >
+                   options->preamble_storage_size[nir_preamble_class_general]) {
+                  if (!general_full && general_prefix_end)
+                     *general_prefix_end = i;
+                  general_full = true;
+                  continue;
+               }
+
+               if (gaps && num_gaps && aligned_gen > prev_gen &&
+                   *num_gaps < max_gaps) {
+                  gaps[(*num_gaps)++] = (storage_gap){
+                     .start = prev_gen,
+                     .end = aligned_gen,
+                  };
+               }
+
+               state->class = nir_preamble_class_general;
+               state->offset = aligned_gen;
+               size[nir_preamble_class_general] = aligned_gen + state->size;
+            }
          }
 
-         if (!multiple_classes && gaps && num_gaps && size[c] > prev_size &&
-             *num_gaps < max_gaps) {
-            gaps[(*num_gaps)++] = (storage_gap){
-               .start = prev_size,
-               .end = size[c],
-            };
-         }
-
-         state->offset = size[c];
-         size[c] += state->size;
          _mesa_hash_table_insert(&slots, state->cloned_instr, state);
       }
 
@@ -1264,9 +1304,10 @@ compute_stays_only(opt_preamble_ctx *ctx, nir_function_impl *impl)
 static void
 fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
                   def_state **candidates, unsigned num_candidates, bool trim,
-                  unsigned *size, storage_gap *gaps, unsigned num_gaps,
+                  unsigned *size, storage_gap *gaps, unsigned *num_gaps_ptr,
                   unsigned max_gaps)
 {
+   unsigned num_gaps = *num_gaps_ptr;
    const unsigned limit =
       ctx->options->preamble_storage_size[nir_preamble_class_general];
 
@@ -1347,6 +1388,7 @@ fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
             gaps[g].start = tail_start;
          }
 
+         state->class = nir_preamble_class_general;
          state->offset = off;
          state->replaced = true;
          _mesa_hash_table_insert(&slots, state->cloned_instr, state);
@@ -1358,7 +1400,7 @@ fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
          continue;
 
       /* Otherwise try remaining tail space up to the storage limit. */
-      const unsigned prev_size = size[0];
+      const unsigned prev_size = size[nir_preamble_class_general];
       const unsigned off = ALIGN_POT(prev_size, state->align);
       if (off + state->size <= limit) {
          if (off > prev_size && num_gaps < max_gaps) {
@@ -1367,14 +1409,1213 @@ fill_storage_gaps(opt_preamble_ctx *ctx, nir_function_impl *impl,
                .end = off,
             };
          }
+         state->class = nir_preamble_class_general;
          state->offset = off;
-         size[0] = off + state->size;
+         size[nir_preamble_class_general] = off + state->size;
          state->replaced = true;
          _mesa_hash_table_insert(&slots, state->cloned_instr, state);
       }
    }
 
+   *num_gaps_ptr = num_gaps;
    _mesa_hash_table_fini(&slots, NULL);
+}
+
+static void
+run_allocation_rounds(opt_preamble_ctx *ctx, nir_function_impl *impl,
+                      def_state **candidates, unsigned num_candidates,
+                      bool multiple_classes, bool trim,
+                      const unsigned *initial_size, unsigned *size,
+                      storage_gap *gaps, unsigned *num_gaps,
+                      unsigned max_gaps, unsigned *general_prefix_end)
+{
+   const unsigned size_count =
+      multiple_classes ? nir_preamble_num_classes : 1;
+   memcpy(size, initial_size, size_count * sizeof(*size));
+
+   unsigned num_replaced =
+      assign_storage(ctx, candidates, num_candidates, multiple_classes, size,
+                     gaps, num_gaps, max_gaps, general_prefix_end);
+
+   for (unsigned i = 0; trim && i < 4; i++) {
+      for (unsigned j = 0; j < impl->ssa_alloc; j++) {
+         if (ctx->states[j].leader)
+            ctx->states[j].replaced = ctx->states[j].leader->replaced;
+      }
+
+      const unsigned prev_replaced = num_replaced;
+      trim_candidates(ctx, impl, impl->ssa_alloc);
+      memcpy(size, initial_size, size_count * sizeof(*size));
+      num_replaced = assign_storage(ctx, candidates, num_candidates,
+                                    multiple_classes, size, gaps, num_gaps,
+                                    max_gaps, general_prefix_end);
+      assert(num_replaced >= prev_replaced);
+      if (num_replaced == prev_replaced)
+         break;
+   }
+
+   fill_storage_gaps(ctx, impl, candidates, num_candidates, trim, size,
+                     gaps, num_gaps, max_gaps);
+}
+
+struct stay_val_accum {
+   const opt_preamble_ctx *ctx;
+   const unsigned *stay_users;
+   const float *stay_val;
+   float sum;
+};
+
+static bool
+accum_stay_src_val(nir_src *src, void *data)
+{
+   struct stay_val_accum *acc = data;
+   const unsigned s = src->ssa->index;
+   const def_state *src_state = &acc->ctx->states[s];
+   if (src_state->can_move && src_state->stays && !src_state->must_stay &&
+       !src_state->candidate && acc->stay_users[s] > 0) {
+      acc->sum += acc->stay_val[s] / acc->stay_users[s];
+   }
+   return true;
+}
+
+struct promoted_ancestor {
+   nir_def *def;
+   float stay_val;
+   float benefit;
+   float density;
+   unsigned full_size;
+   unsigned eff_size;
+   unsigned align;
+   nir_preamble_class class;
+   nir_component_mask_t components;
+};
+
+static int
+promoted_ancestor_sort(const void *a_, const void *b_)
+{
+   const struct promoted_ancestor *a = a_;
+   const struct promoted_ancestor *b = b_;
+   if (a->density < b->density)
+      return 1;
+   if (a->density > b->density)
+      return -1;
+   if (a->def->index < b->def->index)
+      return -1;
+   if (a->def->index > b->def->index)
+      return 1;
+   return 0;
+}
+
+static bool
+instr_is_trivial_pack_or_move(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_pack_32_2x16_split:
+   case nir_op_pack_32_2x16:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_pack_64_2x32:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y:
+   case nir_op_unpack_32_2x16_split_x:
+   case nir_op_unpack_32_2x16_split_y:
+      return true;
+   default:
+      return false;
+   }
+}
+
+struct cone_walk_ctx {
+   const opt_preamble_ctx *ctx;
+   const unsigned *uncovered_users;
+   const bool *evicted_alive;
+   uint32_t *cone_gen;
+   uint32_t cur_cone_gen;
+   unsigned *temp_rem;
+   unsigned *stack;
+   unsigned sp;
+   unsigned *cone_nodes;
+   unsigned num_cone_nodes;
+   unsigned cap;
+};
+
+static bool
+push_cone_src(nir_src *src, void *data)
+{
+   struct cone_walk_ctx *c = data;
+   const unsigned s = src->ssa->index;
+   const def_state *st = &c->ctx->states[s];
+   if (!st->can_move || !st->stays || c->uncovered_users[s] == 0 ||
+       c->evicted_alive[s])
+      return true;
+
+   if (c->cone_gen[s] != c->cur_cone_gen) {
+      c->cone_gen[s] = c->cur_cone_gen;
+      c->temp_rem[s] = c->uncovered_users[s];
+   }
+   if (c->temp_rem[s] > 0) {
+      c->temp_rem[s]--;
+      if (c->temp_rem[s] == 0 && c->sp < c->cap) {
+         c->stack[c->sp++] = s;
+         c->cone_nodes[c->num_cone_nodes++] = s;
+      }
+   }
+   return true;
+}
+
+static float
+compute_killed_cone(const opt_preamble_ctx *ctx, nir_def *const *defs_by_idx,
+                    const unsigned *uncovered_users, const bool *evicted_alive,
+                    nir_def *root, uint32_t *cone_gen, uint32_t *cur_cone_gen_ptr,
+                    unsigned *temp_rem, unsigned *stack, unsigned *cone_nodes,
+                    unsigned cap, unsigned *num_cone_nodes_out)
+{
+   const uint32_t cur_gen = ++(*cur_cone_gen_ptr);
+   struct cone_walk_ctx c = {
+      .ctx = ctx,
+      .uncovered_users = uncovered_users,
+      .evicted_alive = evicted_alive,
+      .cone_gen = cone_gen,
+      .cur_cone_gen = cur_gen,
+      .temp_rem = temp_rem,
+      .stack = stack,
+      .sp = 0,
+      .cone_nodes = cone_nodes,
+      .num_cone_nodes = 0,
+      .cap = cap,
+   };
+
+   const unsigned r = root->index;
+   cone_gen[r] = cur_gen;
+   temp_rem[r] = 0;
+   c.stack[c.sp++] = r;
+   c.cone_nodes[c.num_cone_nodes++] = r;
+
+   while (c.sp > 0) {
+      const unsigned idx = c.stack[--c.sp];
+      nir_def *def = defs_by_idx[idx];
+      if (!def)
+         continue;
+      nir_foreach_src(nir_def_instr(def), push_cone_src, &c);
+   }
+
+   float saved_cost = 0.0f;
+   for (unsigned i = 0; i < c.num_cone_nodes; i++) {
+      nir_def *def = defs_by_idx[c.cone_nodes[i]];
+      if (def)
+         saved_cost += get_instr_cost(nir_def_instr(def), ctx->options);
+   }
+   *num_cone_nodes_out = c.num_cone_nodes;
+   return saved_cost;
+}
+
+struct resurrect_walk_ctx {
+   const opt_preamble_ctx *ctx;
+   const bool *evicted_alive;
+   const uint32_t *cone_gen;
+   uint32_t cur_cone_gen;
+   const unsigned *temp_rem;
+   uint32_t *visit_gen;
+   uint32_t gen;
+   unsigned *stack;
+   unsigned sp;
+   unsigned *out_nodes;
+   unsigned num_out_nodes;
+   unsigned cap;
+};
+
+static bool
+push_resurrect_src(nir_src *src, void *data)
+{
+   struct resurrect_walk_ctx *w = data;
+   const unsigned s = src->ssa->index;
+   if (w->visit_gen[s] == w->gen || w->evicted_alive[s])
+      return true;
+   const def_state *st = &w->ctx->states[s];
+   if (!st->can_move || st->replaced)
+      return true;
+   /* A staying node resurrects if promoting the candidate ancestor would
+    * otherwise have killed it. */
+   const bool killed_by_promo =
+      w->cone_gen && w->cone_gen[s] == w->cur_cone_gen && w->temp_rem[s] == 0;
+   if (st->stays && !killed_by_promo)
+      return true;
+   w->visit_gen[s] = w->gen;
+   if (w->sp < w->cap) {
+      w->stack[w->sp++] = s;
+      if (w->out_nodes)
+         w->out_nodes[w->num_out_nodes++] = s;
+   }
+   return true;
+}
+
+static float
+resurrect_cost_for_candidate(const opt_preamble_ctx *ctx,
+                             nir_def *const *defs_by_idx,
+                             const int *group_head, const int *group_next,
+                             const bool *evicted_alive,
+                             const uint32_t *cone_gen, uint32_t cur_cone_gen,
+                             const unsigned *temp_rem, def_state *cand,
+                             uint32_t *visit_gen, uint32_t gen,
+                             unsigned *stack, unsigned *out_nodes,
+                             unsigned *num_out_nodes, unsigned cap)
+{
+   struct resurrect_walk_ctx w = {
+      .ctx = ctx,
+      .evicted_alive = evicted_alive,
+      .cone_gen = cone_gen,
+      .cur_cone_gen = cur_cone_gen,
+      .temp_rem = temp_rem,
+      .visit_gen = visit_gen,
+      .gen = gen,
+      .stack = stack,
+      .sp = 0,
+      .out_nodes = out_nodes,
+      .num_out_nodes = num_out_nodes ? *num_out_nodes : 0,
+      .cap = cap,
+   };
+
+   const unsigned cand_idx = (unsigned)(cand - ctx->states);
+   if (visit_gen[cand_idx] != gen && !evicted_alive[cand_idx]) {
+      visit_gen[cand_idx] = gen;
+      w.stack[w.sp++] = cand_idx;
+      if (w.out_nodes)
+         w.out_nodes[w.num_out_nodes++] = cand_idx;
+   }
+
+   if (group_head) {
+      for (int m = group_head[cand_idx]; m >= 0; m = group_next[m]) {
+         if (visit_gen[m] != gen && !evicted_alive[m] && w.sp < w.cap) {
+            visit_gen[m] = gen;
+            w.stack[w.sp++] = (unsigned)m;
+            if (w.out_nodes)
+               w.out_nodes[w.num_out_nodes++] = (unsigned)m;
+         }
+      }
+   }
+
+   float cost = 0.0f;
+   while (w.sp > 0) {
+      const unsigned idx = w.stack[--w.sp];
+      nir_def *def = defs_by_idx[idx];
+      if (!def)
+         continue;
+      nir_instr *instr = nir_def_instr(def);
+      cost += get_instr_cost(instr, ctx->options);
+      nir_foreach_src(instr, push_resurrect_src, &w);
+   }
+   if (num_out_nodes)
+      *num_out_nodes = w.num_out_nodes;
+   return cost;
+}
+
+struct anc_check_ctx {
+   const opt_preamble_ctx *ctx;
+   const bool *promoted;
+   uint32_t *visit_gen;
+   uint32_t gen;
+   unsigned *stack;
+   unsigned sp;
+   unsigned cap;
+   bool found;
+};
+
+static bool
+push_staying_src(nir_src *src, void *data)
+{
+   struct anc_check_ctx *w = data;
+   const unsigned s = src->ssa->index;
+   if (w->promoted[s]) {
+      w->found = true;
+      return false;
+   }
+   if (w->visit_gen[s] == w->gen)
+      return true;
+   const def_state *st = &w->ctx->states[s];
+   if (!st->can_move || !st->stays)
+      return true;
+   w->visit_gen[s] = w->gen;
+   if (w->sp < w->cap)
+      w->stack[w->sp++] = s;
+   return true;
+}
+
+static bool
+has_promoted_staying_ancestor(const opt_preamble_ctx *ctx,
+                              nir_def *const *defs_by_idx,
+                              const bool *promoted, nir_def *root,
+                              uint32_t *visit_gen, uint32_t *gen_ptr,
+                              unsigned *stack, unsigned cap)
+{
+   const uint32_t gen = ++(*gen_ptr);
+   struct anc_check_ctx w = {
+      .ctx = ctx,
+      .promoted = promoted,
+      .visit_gen = visit_gen,
+      .gen = gen,
+      .stack = stack,
+      .sp = 0,
+      .cap = cap,
+      .found = false,
+   };
+
+   visit_gen[root->index] = gen;
+   w.stack[w.sp++] = root->index;
+
+   while (w.sp > 0 && !w.found) {
+      const unsigned idx = w.stack[--w.sp];
+      nir_def *def = defs_by_idx[idx];
+      if (!def)
+         continue;
+      nir_foreach_src(nir_def_instr(def), push_staying_src, &w);
+   }
+   return w.found;
+}
+
+struct cover_ctx {
+   const opt_preamble_ctx *ctx;
+   unsigned *uncovered_users;
+   unsigned *stack;
+   unsigned sp;
+   unsigned cap;
+};
+
+static bool
+decrement_staying_src(nir_src *src, void *data)
+{
+   struct cover_ctx *c = data;
+   const unsigned s = src->ssa->index;
+   const def_state *st = &c->ctx->states[s];
+   if (!st->can_move || !st->stays || c->uncovered_users[s] == 0)
+      return true;
+   c->uncovered_users[s]--;
+   if (c->uncovered_users[s] == 0 && c->sp < c->cap)
+      c->stack[c->sp++] = s;
+   return true;
+}
+
+static void
+mark_staying_cone_covered(const opt_preamble_ctx *ctx,
+                          nir_def *const *defs_by_idx,
+                          unsigned *uncovered_users, nir_def *root,
+                          unsigned *stack, unsigned cap)
+{
+   struct cover_ctx c = {
+      .ctx = ctx,
+      .uncovered_users = uncovered_users,
+      .stack = stack,
+      .sp = 0,
+      .cap = cap,
+   };
+   c.stack[c.sp++] = root->index;
+   while (c.sp > 0) {
+      const unsigned idx = c.stack[--c.sp];
+      nir_def *def = defs_by_idx[idx];
+      if (!def)
+         continue;
+      nir_foreach_src(nir_def_instr(def), decrement_staying_src, &c);
+   }
+}
+
+static bool
+try_place_in_gaps_or_tail(unsigned *size, unsigned limit, storage_gap *gaps,
+                          unsigned *num_gaps_ptr, unsigned max_gaps,
+                          unsigned alloc_size, unsigned align,
+                          unsigned *out_offset)
+{
+   unsigned num_gaps = *num_gaps_ptr;
+   for (unsigned g = 0; g < num_gaps; g++) {
+      const unsigned off = ALIGN_POT(gaps[g].start, align);
+      if (off + alloc_size > gaps[g].end)
+         continue;
+
+      const unsigned tail_start = off + alloc_size;
+      const unsigned gap_start = gaps[g].start;
+      const unsigned gap_end = gaps[g].end;
+
+      if (off > gap_start && tail_start < gap_end) {
+         gaps[g].end = off;
+         if (num_gaps < max_gaps) {
+            gaps[num_gaps++] = (storage_gap){
+               .start = tail_start,
+               .end = gap_end,
+            };
+         }
+      } else if (off > gap_start) {
+         gaps[g].end = off;
+      } else {
+         gaps[g].start = tail_start;
+      }
+
+      *num_gaps_ptr = num_gaps;
+      *out_offset = off;
+      return true;
+   }
+
+   const unsigned prev_size = size[nir_preamble_class_general];
+   const unsigned off = ALIGN_POT(prev_size, align);
+   if (off + alloc_size <= limit) {
+      if (off > prev_size && num_gaps < max_gaps) {
+         gaps[num_gaps++] = (storage_gap){
+            .start = prev_size,
+            .end = off,
+         };
+      }
+      size[nir_preamble_class_general] = off + alloc_size;
+      *num_gaps_ptr = num_gaps;
+      *out_offset = off;
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+instr_is_memory_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ssbo_intel:
+   case nir_intrinsic_load_ssbo_ir3:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_bounded:
+   case nir_intrinsic_load_global_constant_bounded:
+   case nir_intrinsic_load_global_constant_offset:
+   case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_constant:
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_agx:
+   case nir_intrinsic_load_buffer_amd:
+   case nir_intrinsic_load_const_ir3:
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_uniform:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_is_buffer_descriptor_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX);
+}
+
+static bool
+instr_is_address_chain_alu(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   switch (nir_instr_as_alu(instr)->op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_imul:
+   case nir_op_imadshl_agx:
+   case nir_op_imsubshl_agx:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_u2u64:
+   case nir_op_i2i64:
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_pack_64_2x32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+all_staying_uses_feed_only_mem_loads(const opt_preamble_ctx *ctx,
+                                     const nir_def *def, unsigned depth)
+{
+   if (depth > 3)
+      return false;
+
+   bool saw_use = false;
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *use_instr = nir_src_use_instr(use);
+      nir_def *ud = nir_instr_def(use_instr);
+      if (ud && ctx->states[ud->index].can_move && !ctx->states[ud->index].stays)
+         continue;
+      saw_use = true;
+      if (instr_is_memory_load(use_instr))
+         continue;
+      if (ud && instr_is_address_chain_alu(use_instr) &&
+          all_staying_uses_feed_only_mem_loads(ctx, ud, depth + 1))
+         continue;
+      return false;
+   }
+   return saw_use;
+}
+
+static bool
+candidate_protected_from_eviction(const nir_def *def)
+{
+   if (!def)
+      return true;
+   if (def->bit_size == 64)
+      return true;
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+       intr->intrinsic == nir_intrinsic_bindless_sampler_agx)
+      return true;
+   return nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX);
+}
+
+struct evicted_dep_ctx {
+   const opt_preamble_ctx *ctx;
+   bool *evicted_alive;
+   unsigned *stack;
+   unsigned sp;
+   unsigned cap;
+};
+
+static bool
+push_evicted_staying_src(nir_src *src, void *data)
+{
+   struct evicted_dep_ctx *w = data;
+   const unsigned s = src->ssa->index;
+   if (w->evicted_alive[s])
+      return true;
+   const def_state *st = &w->ctx->states[s];
+   if (!st->can_move || !st->stays)
+      return true;
+   w->evicted_alive[s] = true;
+   if (w->sp < w->cap)
+      w->stack[w->sp++] = s;
+   return true;
+}
+
+static void
+mark_evicted_staying_deps(const opt_preamble_ctx *ctx,
+                          nir_def *const *defs_by_idx, bool *evicted_alive,
+                          const unsigned *res_nodes, unsigned num_res_nodes,
+                          unsigned *stack, unsigned cap)
+{
+   struct evicted_dep_ctx w = {
+      .ctx = ctx,
+      .evicted_alive = evicted_alive,
+      .stack = stack,
+      .sp = 0,
+      .cap = cap,
+   };
+
+   for (unsigned i = 0; i < num_res_nodes; i++) {
+      const unsigned idx = res_nodes[i];
+      evicted_alive[idx] = true;
+      if (w.sp < w.cap)
+         w.stack[w.sp++] = idx;
+   }
+
+   while (w.sp > 0) {
+      const unsigned idx = w.stack[--w.sp];
+      nir_def *def = defs_by_idx[idx];
+      if (!def)
+         continue;
+      nir_foreach_src(nir_def_instr(def), push_evicted_staying_src, &w);
+   }
+}
+
+/* When preamble storage saturates and leaves candidates unreplaced in main,
+ * their shared upstream ancestors (uniform if/else phis, UBO/constant loads,
+ * uniform branch conditions) were originally skipped as candidates because all
+ * their uses were movable. Those ancestors are already reconstructed and cloned
+ * in the preamble under exact uniform control flow and speculation guards.
+ *
+ * Promote high-density staying ancestors in two phases:
+ *   (A) Evicting promotion (restricted to uniform if/else phis): promote a
+ *       uniform phi that eliminates a uniform control-flow diamond and its
+ *       loads from main when it decisively beats the true resurrection cost of
+ *       the lowest-density unprotected replaced general tail (> 1.5x margin),
+ *       triggering a clean full re-allocation so component trimming stays
+ *       exact;
+ *   (B) Zero-eviction backfill: place remaining staying non-candidate
+ *       ancestors into leftover alignment gaps or unused tail space (or reuse
+ *       an already-stored candidate clone) with zero evictions.
+ */
+static void
+promote_saturated_ancestors(opt_preamble_ctx *ctx, nir_function_impl *impl,
+                            def_state ***candidates_ptr,
+                            unsigned *num_candidates_ptr,
+                            unsigned general_prefix_end,
+                            bool multiple_classes, bool *trim_ptr,
+                            const unsigned *initial_size, unsigned *size,
+                            storage_gap *gaps, unsigned *num_gaps_ptr,
+                            unsigned max_gaps)
+{
+   def_state **candidates = *candidates_ptr;
+   unsigned num_candidates = *num_candidates_ptr;
+
+   bool any_unreplaced = false;
+   for (unsigned i = 0; i < num_candidates; i++) {
+      if (!candidates[i]->replaced) {
+         any_unreplaced = true;
+         break;
+      }
+   }
+   if (!any_unreplaced)
+      return;
+
+   const nir_opt_preamble_options *options = ctx->options;
+   const unsigned n = impl->ssa_alloc;
+   const unsigned limit =
+      options->preamble_storage_size[nir_preamble_class_general];
+
+   for (unsigned j = 0; j < n; j++) {
+      if (ctx->states[j].leader)
+         ctx->states[j].replaced = ctx->states[j].leader->replaced;
+   }
+   compute_stays_only(ctx, impl);
+
+   nir_def **defs_by_idx = calloc(n, sizeof(*defs_by_idx));
+   unsigned *stay_users = calloc(n, sizeof(*stay_users));
+   float *stay_val = calloc(n, sizeof(*stay_val));
+   nir_component_mask_t *stay_comps = calloc(n, sizeof(*stay_comps));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         defs_by_idx[def->index] = def;
+         def_state *state = &ctx->states[def->index];
+         if (!state->can_move || !state->stays)
+            continue;
+
+         unsigned users = 0;
+         nir_component_mask_t read = 0;
+         nir_foreach_use_including_if(use, def) {
+            if (nir_src_is_if(use)) {
+               users++;
+               read |= 1;
+               continue;
+            }
+            nir_def *ud = nir_instr_def(nir_src_use_instr(use));
+            if (ud && ctx->states[ud->index].can_move &&
+                !ctx->states[ud->index].stays)
+               continue;
+            users++;
+            read |= nir_src_components_read(use);
+         }
+         stay_users[def->index] = users;
+         stay_comps[def->index] = read;
+      }
+   }
+
+   /* Forward-propagate staying cone cost in topological (program) order. */
+   unsigned promo_cap = 64;
+   unsigned num_promos = 0;
+   struct promoted_ancestor *promos = malloc(promo_cap * sizeof(*promos));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         def_state *state = &ctx->states[def->index];
+         if (!state->can_move || !state->stays || state->must_stay)
+            continue;
+
+         struct stay_val_accum acc = {
+            .ctx = ctx,
+            .stay_users = stay_users,
+            .stay_val = stay_val,
+            .sum = get_instr_cost(instr, options),
+         };
+         nir_foreach_src(instr, accum_stay_src_val, &acc);
+         stay_val[def->index] = acc.sum;
+
+         if (state->may_replace || !state->cloned_instr ||
+             instr->type == nir_instr_type_load_const ||
+             instr->type == nir_instr_type_undef ||
+             avoid_instr(instr, options))
+            continue;
+
+         /* Do not cut right below an un-hoisted memory/descriptor load by
+          * promoting a pure address/index ALU whose only staying consumers are
+          * memory loads: the load still executes in main and shortening its
+          * address chain can hurt downstream rematerialization heuristics. */
+         if (instr->type == nir_instr_type_alu &&
+             all_staying_uses_feed_only_mem_loads(ctx, def, 0))
+            continue;
+
+         const float benefit =
+            acc.sum - options->rewrite_cost_cb(def, options->cb_data);
+         if (acc.sum <= 0.0f || benefit <= 0.0f)
+            continue;
+
+         unsigned u_size = 0, u_align = 0;
+         nir_preamble_class u_class = nir_preamble_class_general;
+         options->def_size(def, &u_size, &u_align, &u_class);
+         if (u_size == 0)
+            continue;
+         if (!multiple_classes && u_class != nir_preamble_class_general)
+            continue;
+
+         nir_component_mask_t comps = nir_component_mask(def->num_components);
+         unsigned eff_size = u_size;
+         if (options->trim_unused_components && def->num_components > 1 &&
+             def->bit_size >= 32 && u_class == nir_preamble_class_general &&
+             u_size % def->num_components == 0 && stay_comps[def->index]) {
+            comps = stay_comps[def->index];
+            eff_size = u_size / def->num_components * util_bitcount(comps);
+            if (comps == nir_component_mask(def->num_components))
+               eff_size = u_size;
+         }
+
+         /* Avoid promoting a partial/trimmed buffer-descriptor slice (e.g. a
+          * lone .z size component) out of main while the descriptor's users
+          * stay behind. */
+         if (instr_is_buffer_descriptor_load(instr) &&
+             comps != nir_component_mask(def->num_components))
+            continue;
+
+         const unsigned class_limit =
+            u_class == nir_preamble_class_general
+               ? limit
+               : MAX2(options->preamble_storage_size[u_class], limit);
+         if (eff_size == 0 || eff_size > class_limit)
+            continue;
+
+         if (num_promos == promo_cap) {
+            promo_cap *= 2;
+            promos = realloc(promos, promo_cap * sizeof(*promos));
+         }
+         promos[num_promos++] = (struct promoted_ancestor){
+            .def = def,
+            .stay_val = acc.sum,
+            .benefit = benefit,
+            .density = acc.sum / eff_size,
+            .full_size = u_size,
+            .eff_size = eff_size,
+            .align = u_align,
+            .class = u_class,
+            .components = comps,
+         };
+      }
+   }
+
+   if (num_promos == 0) {
+      free(promos);
+      free(defs_by_idx);
+      free(stay_users);
+      free(stay_val);
+      free(stay_comps);
+      return;
+   }
+
+   qsort(promos, num_promos, sizeof(*promos), promoted_ancestor_sort);
+
+   /* Build leader -> member chains for share_equal_values resurrection cost. */
+   int *group_head = NULL;
+   int *group_next = NULL;
+   if (options->share_equal_values) {
+      group_head = malloc(n * sizeof(*group_head));
+      group_next = malloc(n * sizeof(*group_next));
+      for (unsigned j = 0; j < n; j++) {
+         group_head[j] = -1;
+         group_next[j] = -1;
+      }
+      for (unsigned j = 0; j < n; j++) {
+         if (ctx->states[j].leader) {
+            const unsigned l = (unsigned)(ctx->states[j].leader - ctx->states);
+            group_next[j] = group_head[l];
+            group_head[l] = (int)j;
+         }
+      }
+   }
+
+   /* Collect unique-slot replaced general candidates from the contiguous
+    * assign_storage prefix ONLY (never gap-filled low-density tail items!),
+    * and map all already-replaced cloned instructions. */
+   def_state **unique_gen = malloc(num_candidates * sizeof(*unique_gen));
+   unsigned num_unique_gen = 0;
+   struct hash_table replaced_clones;
+   _mesa_pointer_hash_table_init(&replaced_clones, NULL);
+
+   for (unsigned i = 0; i < num_candidates; i++) {
+      def_state *st = candidates[i];
+      if (!st->replaced)
+         continue;
+      if (_mesa_hash_table_search(&replaced_clones, st->cloned_instr))
+         continue;
+      _mesa_hash_table_insert(&replaced_clones, st->cloned_instr, st);
+      if (i < general_prefix_end && st->class == nir_preamble_class_general)
+         unique_gen[num_unique_gen++] = st;
+   }
+   for (unsigned j = 0; j < n; j++) {
+      def_state *st = &ctx->states[j];
+      if (!st->leader || !st->replaced || !st->cloned_instr)
+         continue;
+      if (!_mesa_hash_table_search(&replaced_clones, st->cloned_instr))
+         _mesa_hash_table_insert(&replaced_clones, st->cloned_instr, st);
+   }
+
+   unsigned *uncovered_users = malloc(n * sizeof(*uncovered_users));
+   memcpy(uncovered_users, stay_users, n * sizeof(*uncovered_users));
+   bool *promoted = calloc(n, sizeof(*promoted));
+   bool *evicted_alive = calloc(n, sizeof(*evicted_alive));
+   uint32_t *visit_gen = calloc(n, sizeof(*visit_gen));
+   uint32_t gen = 0;
+   uint32_t *cone_gen = calloc(n, sizeof(*cone_gen));
+   uint32_t cur_cone_gen = 0;
+   unsigned *temp_rem = calloc(n, sizeof(*temp_rem));
+   unsigned *stack = malloc(n * sizeof(*stack));
+   unsigned *cone_nodes = malloc(n * sizeof(*cone_nodes));
+   unsigned *resurrect_nodes = malloc(n * sizeof(*resurrect_nodes));
+
+   struct promoted_ancestor *phase_a = malloc(num_promos * sizeof(*phase_a));
+   unsigned num_phase_a = 0;
+
+   /* Phase A: select a strict anti-chain of staying ancestors that eliminate
+    * high-value memory/CF work and decisively beat the true resurrection cost
+    * of the lowest-density unprotected general-prefix tail. Promotions that
+    * require zero evictions (fitting into existing tail/gaps or reusing an
+    * already-stored clone) are deferred to Phase B to avoid reallocation churn.
+    */
+   int tail = (int)num_unique_gen - 1;
+   unsigned free_tail =
+      limit > size[nir_preamble_class_general]
+         ? limit - size[nir_preamble_class_general]
+         : 0;
+
+   for (unsigned i = 0; i < num_promos; i++) {
+      struct promoted_ancestor p = promos[i];
+      const unsigned idx = p.def->index;
+      if (p.class != nir_preamble_class_general)
+         continue;
+      if (uncovered_users[idx] == 0 || evicted_alive[idx])
+         continue;
+      if (has_promoted_staying_ancestor(ctx, defs_by_idx, promoted, p.def,
+                                        visit_gen, &gen, stack, n))
+         continue;
+
+      /* Already stored in the preamble? Let Phase B reuse it without churning
+       * the general allocation. */
+      def_state *st = &ctx->states[idx];
+      if (_mesa_hash_table_search(&replaced_clones, st->cloned_instr))
+         continue;
+
+      /* Fits in unused tail space without evicting anything? Let Phase B place
+       * it cleanly in-place with zero evictions. */
+      if (p.eff_size <= free_tail)
+         continue;
+
+      /* Compute the EXACT dead cone killed in main by promoting p.def. */
+      unsigned num_cone = 0;
+      const float true_saved = compute_killed_cone(
+         ctx, defs_by_idx, uncovered_users, evicted_alive, p.def, cone_gen,
+         &cur_cone_gen, temp_rem, stack, cone_nodes, n, &num_cone);
+      if (num_cone <= 1 && instr_is_trivial_pack_or_move(nir_def_instr(p.def)))
+         continue;
+
+      const float true_benefit =
+         true_saved - options->rewrite_cost_cb(p.def, options->cb_data);
+      if (true_saved <= 0.0f || true_benefit <= 0.0f)
+         continue;
+
+      /* Only evict existing preamble slots to promote a uniform if/else phi
+       * that eliminates a uniform control-flow diamond (and its loads) from
+       * main. Never evict slots for standalone loads or ALU ops. */
+      const nir_instr *pi = nir_def_instr(p.def);
+      if (pi->type != nir_instr_type_phi)
+         continue;
+
+      const float true_density = true_saved / p.eff_size;
+      p.stay_val = true_saved;
+      p.benefit = true_benefit;
+      p.density = true_density;
+
+      int new_tail = tail;
+      unsigned new_free_tail = free_tail;
+      unsigned needed = p.eff_size - new_free_tail;
+      new_free_tail = 0;
+
+      unsigned freed = 0;
+      float evict_cost = 0.0f;
+      bool can_evict = true;
+      unsigned num_res_nodes = 0;
+      const uint32_t rgen = ++gen;
+
+      while (freed < needed && new_tail >= 0) {
+         def_state *e = unique_gen[new_tail];
+         const unsigned e_idx = (unsigned)(e - ctx->states);
+         if (candidate_protected_from_eviction(defs_by_idx[e_idx])) {
+            can_evict = false;
+            break;
+         }
+         const float e_density = e->value / e->size;
+         if (true_density <= 1.5f * e_density) {
+            can_evict = false;
+            break;
+         }
+         evict_cost += resurrect_cost_for_candidate(
+            ctx, defs_by_idx, group_head, group_next, evicted_alive, cone_gen,
+            cur_cone_gen, temp_rem, e, visit_gen, rgen, stack, resurrect_nodes,
+            &num_res_nodes, n);
+         freed += e->size;
+         new_tail--;
+      }
+
+      if (can_evict && freed >= needed && true_benefit > 1.5f * evict_cost) {
+         tail = new_tail;
+         free_tail = new_free_tail + (freed - needed);
+         promoted[idx] = true;
+         mark_evicted_staying_deps(ctx, defs_by_idx, evicted_alive,
+                                   resurrect_nodes, num_res_nodes, stack, n);
+         mark_staying_cone_covered(ctx, defs_by_idx, uncovered_users, p.def,
+                                   stack, n);
+         phase_a[num_phase_a++] = p;
+      }
+   }
+
+   if (num_phase_a > 0) {
+      candidates = realloc(candidates,
+                           (num_candidates + num_phase_a) * sizeof(*candidates));
+      *candidates_ptr = candidates;
+
+      for (unsigned i = 0; i < num_phase_a; i++) {
+         const struct promoted_ancestor *p = &phase_a[i];
+         def_state *st = &ctx->states[p->def->index];
+         st->may_replace = true;
+         st->value = p->stay_val;
+         st->benefit = p->benefit;
+         st->size = p->full_size;
+         st->full_size = p->full_size;
+         st->align = p->align;
+         st->class = p->class;
+         st->orig_class = p->class;
+         st->components = nir_component_mask(p->def->num_components);
+         *trim_ptr |= options->trim_unused_components &&
+                      p->def->num_components > 1;
+         candidates[num_candidates++] = st;
+      }
+      *num_candidates_ptr = num_candidates;
+
+      /* Reset replacement state and restore full component sizes before a
+       * clean re-allocation from initial_size. */
+      for (unsigned j = 0; j < n; j++) {
+         def_state *st = &ctx->states[j];
+         st->replaced = false;
+         if (st->may_replace && defs_by_idx[j]) {
+            st->components = nir_component_mask(defs_by_idx[j]->num_components);
+            st->size = st->full_size;
+         }
+      }
+
+      if (*trim_ptr) {
+         join_merged_clones(ctx, n);
+         trim_candidates(ctx, impl, n);
+      }
+
+      qsort(candidates, num_candidates, sizeof(*candidates), candidate_sort);
+      run_allocation_rounds(ctx, impl, candidates, num_candidates,
+                            multiple_classes, *trim_ptr, initial_size, size,
+                            gaps, num_gaps_ptr, max_gaps, NULL);
+   }
+
+   /* Phase B: zero-eviction backfill of any remaining alignment gaps or tail
+    * space (or reuse of an already-stored clone) with staying non-candidate
+    * ancestors. */
+   bool have_free_space = (*num_gaps_ptr > 0) ||
+                          (size[nir_preamble_class_general] < limit);
+   if (have_free_space || _mesa_hash_table_num_entries(&replaced_clones) > 0) {
+      /* Refresh staying state after Phase A (if it ran). */
+      if (num_phase_a > 0) {
+         for (unsigned j = 0; j < n; j++) {
+            if (ctx->states[j].leader)
+               ctx->states[j].replaced = ctx->states[j].leader->replaced;
+         }
+         compute_stays_only(ctx, impl);
+         _mesa_hash_table_clear(&replaced_clones, NULL);
+         for (unsigned i = 0; i < num_candidates; i++) {
+            def_state *st = candidates[i];
+            if (st->replaced &&
+                !_mesa_hash_table_search(&replaced_clones, st->cloned_instr))
+               _mesa_hash_table_insert(&replaced_clones, st->cloned_instr, st);
+         }
+         for (unsigned j = 0; j < n; j++) {
+            def_state *st = &ctx->states[j];
+            if (st->leader && st->replaced && st->cloned_instr &&
+                !_mesa_hash_table_search(&replaced_clones, st->cloned_instr))
+               _mesa_hash_table_insert(&replaced_clones, st->cloned_instr, st);
+         }
+         memset(uncovered_users, 0, n * sizeof(*uncovered_users));
+         memset(promoted, 0, n * sizeof(*promoted));
+         memset(evicted_alive, 0, n * sizeof(*evicted_alive));
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               nir_def *def = nir_instr_def(instr);
+               if (!def || !ctx->states[def->index].can_move ||
+                   !ctx->states[def->index].stays)
+                  continue;
+               unsigned users = 0;
+               nir_component_mask_t read = 0;
+               nir_foreach_use_including_if(use, def) {
+                  if (nir_src_is_if(use)) {
+                     users++;
+                     read |= 1;
+                     continue;
+                  }
+                  nir_def *ud = nir_instr_def(nir_src_use_instr(use));
+                  if (ud && ctx->states[ud->index].can_move &&
+                      !ctx->states[ud->index].stays)
+                     continue;
+                  users++;
+                  read |= nir_src_components_read(use);
+               }
+               uncovered_users[def->index] = users;
+               stay_comps[def->index] = read;
+            }
+         }
+      }
+
+      unsigned b_cap = 16;
+      unsigned num_b = 0;
+      def_state **phase_b = malloc(b_cap * sizeof(*phase_b));
+
+      for (unsigned i = 0; i < num_promos; i++) {
+         const struct promoted_ancestor *p = &promos[i];
+         const unsigned idx = p->def->index;
+         def_state *st = &ctx->states[idx];
+         if (st->may_replace || !st->stays || uncovered_users[idx] == 0)
+            continue;
+         if (p->class != nir_preamble_class_general)
+            continue;
+         if (has_promoted_staying_ancestor(ctx, defs_by_idx, promoted, p->def,
+                                           visit_gen, &gen, stack, n))
+            continue;
+
+         unsigned num_cone = 0;
+         const float true_saved = compute_killed_cone(
+            ctx, defs_by_idx, uncovered_users, evicted_alive, p->def, cone_gen,
+            &cur_cone_gen, temp_rem, stack, cone_nodes, n, &num_cone);
+         if (num_cone <= 1 &&
+             instr_is_trivial_pack_or_move(nir_def_instr(p->def)))
+            continue;
+
+         const float true_benefit =
+            true_saved - options->rewrite_cost_cb(p->def, options->cb_data);
+         if (true_saved <= 0.0f || true_benefit <= 0.0f)
+            continue;
+
+         nir_component_mask_t comps = nir_component_mask(p->def->num_components);
+         unsigned eff_size = p->full_size;
+         if (options->trim_unused_components && p->def->num_components > 1 &&
+             p->def->bit_size >= 32 && p->full_size % p->def->num_components == 0 &&
+             stay_comps[idx]) {
+            comps = stay_comps[idx];
+            eff_size = p->full_size / p->def->num_components *
+                       util_bitcount(comps);
+            if (comps == nir_component_mask(p->def->num_components))
+               eff_size = p->full_size;
+         }
+
+         if (instr_is_buffer_descriptor_load(nir_def_instr(p->def)) &&
+             comps != nir_component_mask(p->def->num_components))
+            continue;
+
+         struct hash_entry *ce =
+            _mesa_hash_table_search(&replaced_clones, st->cloned_instr);
+         if (ce) {
+            const def_state *existing = ce->data;
+            if (existing->leader || existing->components != comps)
+               continue;
+            st->offset = existing->offset;
+            st->class = existing->class;
+         } else {
+            unsigned off = 0;
+            if (!try_place_in_gaps_or_tail(size, limit, gaps, num_gaps_ptr,
+                                           max_gaps, eff_size, p->align, &off))
+               continue;
+            st->offset = off;
+            st->class = nir_preamble_class_general;
+            _mesa_hash_table_insert(&replaced_clones, st->cloned_instr, st);
+         }
+
+         st->may_replace = true;
+         st->replaced = true;
+         st->value = true_saved;
+         st->benefit = true_benefit;
+         st->full_size = p->full_size;
+         st->size = eff_size;
+         st->align = p->align;
+         st->orig_class = nir_preamble_class_general;
+         st->components = comps;
+
+         promoted[idx] = true;
+         mark_staying_cone_covered(ctx, defs_by_idx, uncovered_users, p->def,
+                                   stack, n);
+
+         if (num_b == b_cap) {
+            b_cap *= 2;
+            phase_b = realloc(phase_b, b_cap * sizeof(*phase_b));
+         }
+         phase_b[num_b++] = st;
+      }
+
+      if (num_b > 0) {
+         candidates = realloc(candidates,
+                              (num_candidates + num_b) * sizeof(*candidates));
+         *candidates_ptr = candidates;
+         memcpy(candidates + num_candidates, phase_b,
+                num_b * sizeof(*candidates));
+         *num_candidates_ptr = num_candidates + num_b;
+      }
+      free(phase_b);
+   }
+
+   _mesa_hash_table_fini(&replaced_clones, NULL);
+   free(unique_gen);
+   free(group_head);
+   free(group_next);
+   free(uncovered_users);
+   free(promoted);
+   free(evicted_alive);
+   free(visit_gen);
+   free(cone_gen);
+   free(temp_rem);
+   free(stack);
+   free(cone_nodes);
+   free(resurrect_nodes);
+   free(phase_a);
+   free(promos);
+   free(defs_by_idx);
+   free(stay_users);
+   free(stay_val);
+   free(stay_comps);
 }
 
 static nir_intrinsic_instr *
@@ -1641,6 +2882,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
             if (state->benefit > 0) {
                options->def_size(def, &state->size, &state->align,
                                  &state->class);
+               state->orig_class = state->class;
                state->full_size = state->size;
                state->components = nir_component_mask(def->num_components);
                trim |= options->trim_unused_components &&
@@ -1749,37 +2991,24 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
       trim_candidates(&ctx, impl, impl->ssa_alloc);
    }
 
-   /* Without trimming, the caller's array may cover the general class only. */
-   unsigned initial_size[nir_preamble_num_classes];
-   if (trim)
-      memcpy(initial_size, size, sizeof(initial_size));
+   /* Without multiple classes, the caller's array may cover the general class
+    * only. */
+   unsigned initial_size[nir_preamble_num_classes] = {0};
+   const unsigned size_count =
+      multiple_classes ? nir_preamble_num_classes : 1;
+   memcpy(initial_size, size, size_count * sizeof(*size));
+
    storage_gap gaps[256];
    unsigned num_gaps = 0;
-   unsigned num_replaced = assign_storage(&ctx, candidates, num_candidates,
-                                          multiple_classes, size, gaps,
-                                          &num_gaps, ARRAY_SIZE(gaps));
+   unsigned general_prefix_end = num_candidates;
+   run_allocation_rounds(&ctx, impl, candidates, num_candidates,
+                         multiple_classes, trim, initial_size, size, gaps,
+                         &num_gaps, ARRAY_SIZE(gaps), &general_prefix_end);
 
-   for (unsigned i = 0; trim && !multiple_classes && i < 4; i++) {
-      for (unsigned j = 0; j < impl->ssa_alloc; j++) {
-         if (ctx.states[j].leader)
-            ctx.states[j].replaced = ctx.states[j].leader->replaced;
-      }
-
-      const unsigned prev_replaced = num_replaced;
-      trim_candidates(&ctx, impl, impl->ssa_alloc);
-      memcpy(size, initial_size, sizeof(initial_size));
-      num_replaced = assign_storage(&ctx, candidates, num_candidates,
-                                    multiple_classes, size, gaps, &num_gaps,
-                                    ARRAY_SIZE(gaps));
-      assert(num_replaced >= prev_replaced);
-      if (num_replaced == prev_replaced)
-         break;
-   }
-
-   if (!multiple_classes) {
-      fill_storage_gaps(&ctx, impl, candidates, num_candidates, trim, size,
-                        gaps, num_gaps, ARRAY_SIZE(gaps));
-   }
+   promote_saturated_ancestors(&ctx, impl, &candidates, &num_candidates,
+                               general_prefix_end, multiple_classes, &trim,
+                               initial_size, size, gaps, &num_gaps,
+                               ARRAY_SIZE(gaps));
 
    /* Store the candidates and map them to their stores. Reuse existing stores
     * where multiple candidates map to the same cloned instruction in the

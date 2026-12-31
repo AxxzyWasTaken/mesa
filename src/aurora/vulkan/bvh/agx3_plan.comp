@@ -265,6 +265,7 @@ instance_pointers(uint next_slot)
 #define HK_AGX3_LEAF_COUNT 15u /* hk_agx3_plan_node.leaf_count without flags */
 #define HK_AGX3_ARRIVED    16u /* one of two solved children is ready */
 #define HK_AGX3_SOLVED     32u
+#define HK_AGX3_LEAF_NON_OPAQUE 64u /* non-opaque leaf/pair/cluster under mixed opacity */
 #define HK_AGX3_FOREST_CLUSTER   0x80000000u /* in first */
 #define HK_AGX3_FOREST_NATIVE_8  0x80000000u /* in parent */
 
@@ -282,6 +283,19 @@ bool
 split_clusters()
 {
    return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
+/* G15 (records_first) static BY_AREA triangle BLASes can mix inner children
+ * (slots child_slot + 0..I-1) and inline leaf records (slots child_slot +
+ * I..I+L-1) in one 64-byte BVH8 node. ALLOW_UPDATE structures keep pure inner
+ * and pure leaf jobs so retained-topology refit shaders need no changes. */
+bool
+allow_mixed()
+{
+   return args.records_first != 0u &&
+          args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
+          (args.build_flags & HK_AGX3_PLAN_BUILD_ALLOW_UPDATE) == 0u &&
+          plan_by_area();
 }
 
 #ifdef HK_AGX3_PLAN_FUSED
@@ -330,9 +344,42 @@ load_collapse_node(uint index)
    bool both = max(n.child.x, n.child.y) < HK_AGX3_LINK_BAD;
    bool pair = (node.depth & HK_AGX3_PLAN_PAIR) != 0u;
 #endif
+   bool split_cluster =
+      split_clusters() ||
+      (allow_mixed() &&
+       (args.homogeneous_opacity != 0u ||
+        (n.leaf_count & HK_AGX3_LEAF_NON_OPAQUE) == 0u));
    n.solve = !pair && ((n.leaf_count & HK_AGX3_LEAF_COUNT) > 8u ||
-                       (split_clusters() && both));
+                       (split_cluster && both));
    return n;
+}
+
+/* Whether an unsolved leaf primitive or triangle pair can be inlined directly
+ * as a leaf box inside an ancestor mixed node. When opacity is mixed across
+ * the build, only opaque leaves/pairs inline so no mixed node can ever combine
+ * opaque (type 8) and non-opaque (type 16) leaf boxes. */
+bool
+can_inline_leaf(uint index)
+{
+   if (!allow_mixed())
+      return false;
+   bool is_leaf_prim = index < args.leaf_bound;
+#ifdef HK_AGX3_PLAN_FUSED
+   uint lc = s_leaf_count[index];
+#ifdef HK_AGX3_PLAN_PAIRS
+   bool is_pair_node = is_pair(index);
+#else
+   bool is_pair_node = false;
+#endif
+#else
+   hk_agx3_plan_node node = DEREF(INDEX(hk_agx3_plan_node, args.nodes, index));
+   uint lc = node.leaf_count;
+   bool is_pair_node = !is_leaf_prim && (node.depth & HK_AGX3_PLAN_PAIR) != 0u;
+#endif
+   if (!is_leaf_prim && !is_pair_node)
+      return false;
+   return args.homogeneous_opacity != 0u ||
+          (lc & HK_AGX3_LEAF_NON_OPAQUE) == 0u;
 }
 
 REF(hk_agx3_plan_forest)
@@ -369,12 +416,16 @@ load_forest(uint index, bool solved)
          f.height[i] = uint16_t(from.height[i >> 1] >> ((i & 1u) * 16u));
       }
    } else {
-      /* A leaf or a cluster: one native node for any budget. */
-      float area = half_area(index);
+      /* An inlinable leaf or pair costs zero extra BVH8 nodes and zero extra
+       * levels when placed directly in its parent mixed node; any other leaf
+       * or unsplit cluster becomes one native node for any budget. */
+      bool inline_leaf = can_inline_leaf(index);
+      float area = inline_leaf ? 0.0 : half_area(index);
+      uint16_t h = inline_leaf ? uint16_t(0u) : uint16_t(1u);
       [[unroll]]
       for (uint i = 0; i < 8; ++i) {
          f.cost[i] = area;
-         f.height[i] = uint16_t(1u);
+         f.height[i] = h;
       }
    }
    return f;
@@ -447,9 +498,13 @@ solve(uint id, collapse_node node, forest a, forest b)
    hk_agx3_plan_forest record;
    record.first_budgets = first;
    record.second_budgets = second;
+   bool mixed = allow_mixed();
    [[unroll]]
    for (uint n = 2; n <= 8; ++n) {
-      bool better = cluster ? split[n].cost < best : split[n].cost <= best;
+      bool better = cluster
+         ? (split[n].cost < best ||
+            (mixed && split[n].cost == best && split[n].height < levels))
+         : split[n].cost <= best;
       best = better ? split[n].cost : best;
       first = better ? uint(split[n].share) : first;
       second = better ? n - uint(split[n].share) : second;
@@ -673,6 +728,8 @@ count_leaves(uint start)
       if (count + sp > 8)
          return 9;
    }
+   if (have_opacity && opacity == 0u && allow_mixed())
+      count |= HK_AGX3_LEAF_NON_OPAQUE;
    return count;
 }
 
@@ -680,9 +737,16 @@ void
 initialize_fused(uint tid)
 {
    uint bound = min(args.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES);
+   bool track_non_opaque = allow_mixed() && args.homogeneous_opacity == 0u;
    for (uint id = tid; id < bound; id += HK_AGX3_PLAN_FUSED_GROUP_SIZE) {
       s_parent[id] = 0xffffffffu;
       uint lc = id < args.leaf_bound ? 1u : 0u;
+      if (track_non_opaque && id < args.leaf_bound) {
+         REF(vk_ir_triangle_node) triangle = REF(vk_ir_triangle_node)(
+            OFFSET(args.intermediate_bvh, source_offset(id)));
+         if ((DEREF(triangle).geometry_id_and_flags & VK_GEOMETRY_OPAQUE) == 0u)
+            lc |= HK_AGX3_LEAF_NON_OPAQUE;
+      }
       uint jw = HK_AGX3_FUSED_NO_JOB;
 #ifdef HK_AGX3_PLAN_PAIRS
       uint pf = 0u;
@@ -692,6 +756,8 @@ initialize_fused(uint tid)
       }
       if (pf != 0u) {
          lc = 1u;
+         if (track_non_opaque && (pf & HK_AGX3_PLAN_PAIR_OPAQUE) == 0u)
+            lc |= HK_AGX3_LEAF_NON_OPAQUE;
          jw |= HK_AGX3_FUSED_PAIR |
                ((pf & HK_AGX3_PLAN_PAIR_OPAQUE) != 0u ? HK_AGX3_FUSED_PAIR_OPAQUE : 0u);
       }
@@ -767,16 +833,21 @@ select_by_area(uint id)
          fail(HK_AGX3_PLAN_INDEX);
       return false;
    }
-   /* A leaf or cluster below the solved nodes follows its parent. */
+   /* A leaf or cluster below the solved nodes follows its parent; inlinable
+    * leaves/pairs never receive their own job except as the sole root. */
    bool solved = load_collapse_node(id).solve;
-   if (!solved && (id == root || !load_collapse_node(parent).solve))
-      return id == root;
+   if (!solved) {
+      if (id == root)
+         return true;
+      if (can_inline_leaf(id) || !load_collapse_node(parent).solve)
+         return false;
+   }
    uint from = solved ? id : parent;
    if ((s_leaf_count[from] & HK_AGX3_SOLVED) == 0u) {
       fail(HK_AGX3_PLAN_CYCLE);
       return false;
    }
-   if (!solved && !split_clusters())
+   if (!solved && !split_clusters() && !allow_mixed())
       return true;
    bool native, cluster;
    uint budget = collapse_budget(from, native, cluster);
@@ -880,10 +951,11 @@ emit_fused(uint id)
                break;
             }
             uint current = stack[--sp];
-            /* An inner node's children are the next nodes down with a job. */
+            /* An inner node's children are the next nodes down with a job, or
+             * inlined leaf primitives/pairs under allow_mixed(). */
             bool end = current < args.leaf_bound;
 #ifdef HK_AGX3_PLAN_PAIRS
-            end = end || (leaf && is_pair(current));
+            end = end || is_pair(current);
 #endif
             end = end || (!leaf && current != id &&
                           (s_job[current] & HK_AGX3_FUSED_NO_JOB) !=
@@ -923,7 +995,8 @@ emit_fused(uint id)
             } else {
                slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
                                   ? 2u * count
-                                  : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                                  : (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+                                     args.records_first != 0u)
                                      ? count : count + (count + 3u) / 4u) : count;
                active_emit = true;
             }
@@ -948,6 +1021,48 @@ emit_fused(uint id)
    DEREF(job).intermediate_bvh = args.intermediate_bvh;
    DEREF(job).output_bvh = args.output_bvh;
    DEREF(job).child_slot = first;
+   if (!leaf && allow_mixed()) {
+      uint inner_sel[8], leaf_sel[8];
+      uint inner_count = 0u, leaf_count_mixed = 0u;
+      for (uint c = 0u; c < count; ++c) {
+         uint child = selected[c];
+         if ((s_job[child] & HK_AGX3_FUSED_NO_JOB) != HK_AGX3_FUSED_NO_JOB)
+            inner_sel[inner_count++] = child;
+         else
+            leaf_sel[leaf_count_mixed++] = child;
+      }
+      if (leaf_count_mixed == 0u) {
+         DEREF(job).child_count = count;
+         DEREF(job).node_kind = HK_AGX3_NODE_INNER;
+      } else if (inner_count == 0u) {
+         DEREF(job).child_count = count;
+         DEREF(job).node_kind = HK_AGX3_NODE_LEAF;
+      } else {
+         DEREF(job).child_count =
+            HK_AGX3_MIXED_COUNTS(inner_count, leaf_count_mixed);
+         DEREF(job).node_kind = HK_AGX3_NODE_MIXED;
+      }
+      for (uint i = 0u; i < inner_count; ++i) {
+         DEREF(job).triangle_offsets[i] = source_offset(inner_sel[i]);
+         uint child_job = s_job[inner_sel[i]] & HK_AGX3_FUSED_NO_JOB;
+         if (child_job >= s_job_count) {
+            fail(HK_AGX3_PLAN_SHAPE);
+            return;
+         }
+         s_root_slot[child_job] = first + i;
+      }
+      for (uint k = 0u; k < leaf_count_mixed; ++k) {
+         uint lnode = leaf_sel[k];
+#ifdef HK_AGX3_PLAN_PAIRS
+         DEREF(job).triangle_offsets[inner_count + k] =
+            source_offset(lnode) |
+            (lnode >= args.leaf_bound ? HK_AGX3_LEAF_PAIR_OFFSET : 0u);
+#else
+         DEREF(job).triangle_offsets[inner_count + k] = source_offset(lnode);
+#endif
+      }
+      return;
+   }
    DEREF(job).child_count = count;
    DEREF(job).node_kind =
       leaf
@@ -1159,17 +1274,24 @@ void
 initialize(uint id)
 {
    if (id < args.node_bound) {
+      bool track_non_opaque = allow_mixed() && args.homogeneous_opacity == 0u;
       hk_agx3_plan_node node;
       node.parent = 0xffffffffu;
       node.leaf_count = id < args.leaf_bound ? 1u : 0u;
+      if (track_non_opaque && id < args.leaf_bound &&
+          leaf_opacity(id) == HK_AGX3_LINK_NOT_OPAQUE)
+         node.leaf_count |= HK_AGX3_LEAF_NON_OPAQUE;
       node.depth = 0;
       node.job = 0xffffffffu;
       if (is_internal(id)) {
          uvec2 links = make_links(id);
          node.depth = links.x;
          node.job = links.y;
-         if ((links.x & HK_AGX3_PLAN_PAIR) != 0u)
-            node.leaf_count = 1;
+         if ((links.x & HK_AGX3_PLAN_PAIR) != 0u) {
+            node.leaf_count = 1u;
+            if (track_non_opaque && (links.x & HK_AGX3_PLAN_PAIR_OPAQUE) == 0u)
+               node.leaf_count |= HK_AGX3_LEAF_NON_OPAQUE;
+         }
       }
       DEREF(INDEX(hk_agx3_plan_node, args.nodes, id)) = node;
    }
@@ -1220,8 +1342,12 @@ count_leaves(uvec2 links)
       opacities |= links.y;
       if (count + sp + inner > 8u || opacities >= HK_AGX3_LINK_MIXED)
          return 9u;
-      if (sp + inner == 0u)
+      if (sp + inner == 0u) {
+         if ((opacities & HK_AGX3_LINK_MIXED) == HK_AGX3_LINK_NOT_OPAQUE &&
+             allow_mixed())
+            return count | HK_AGX3_LEAF_NON_OPAQUE;
          return count;
+      }
       /* Go on with an internal child and push a second one, or pop. Select
        * the stack entry by comparing every index: straight-line code. */
       uint next = links.x & HK_AGX3_LINK_INDEX;
@@ -1293,17 +1419,39 @@ classify(uint id)
       bool active_node = (id == root) || (node.parent != 0xffffffffu);
       if (!active_node && inner)
          fail(HK_AGX3_PLAN_INDEX);
-      if (active_node && plan_by_area() && load_collapse_node(id).solve) {
+      if (active_node && plan_by_area()) {
          active_node = false;
-         if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
-            fail(HK_AGX3_PLAN_CYCLE);
-         } else {
-            /* The root's forest has the depth of the tree. */
-            bool cluster;
-            uint budget = collapse_budget(id, selected, cluster);
-            bool above = budget != 0u && !(selected && cluster);
-            leaf0 = above && (links.x & HK_AGX3_LINK_INDEX) < args.leaf_bound;
-            leaf1 = above && (links.y & HK_AGX3_LINK_INDEX) < args.leaf_bound;
+         if (load_collapse_node(id).solve) {
+            if ((node.leaf_count & HK_AGX3_SOLVED) == 0u) {
+               fail(HK_AGX3_PLAN_CYCLE);
+            } else {
+               /* The root's forest has the depth of the tree. */
+               bool cluster;
+               uint budget = collapse_budget(id, selected, cluster);
+               bool above = budget != 0u && !(selected && cluster);
+               uint c0 = links.x & HK_AGX3_LINK_INDEX;
+               uint c1 = links.y & HK_AGX3_LINK_INDEX;
+               leaf0 = above && c0 < args.leaf_bound && !can_inline_leaf(c0);
+               leaf1 = above && c1 < args.leaf_bound && !can_inline_leaf(c1);
+            }
+         } else if (id == root) {
+            selected = true;
+            levels = 1u;
+         } else if (!can_inline_leaf(id)) {
+            /* Read only parent's leaf_count (immutable during classify) to
+             * avoid racing with classify(parent) overwriting parent's links. */
+            uint p_lc = DEREF(INDEX(hk_agx3_plan_node, args.nodes, node.parent))
+                           .leaf_count;
+            if ((p_lc & HK_AGX3_SOLVED) != 0u) {
+               if (!split_clusters() && !allow_mixed()) {
+                  selected = true;
+               } else {
+                  bool p_native, p_cluster;
+                  uint p_budget =
+                     collapse_budget(node.parent, p_native, p_cluster);
+                  selected = p_budget != 0u && !(p_native && p_cluster);
+               }
+            }
          }
       }
       if (active_node && id != root && !inner &&
@@ -1423,7 +1571,7 @@ collect_children(uint id, bool leaf, out uint selected[8])
       uint c0 = DEREF(box).children[0], c1 = DEREF(box).children[1];
       bool end = !internal || (!top && !leaf && job != 0xffffffffu);
 #ifdef HK_AGX3_PLAN_PAIRS
-      end = end || (leaf && (DEREF(node).depth & HK_AGX3_PLAN_PAIR) != 0u);
+      end = end || (DEREF(node).depth & HK_AGX3_PLAN_PAIR) != 0u;
 #endif
       if (end && count == 8u)
          return 9u;
@@ -1472,7 +1620,8 @@ emit(uint job_id)
       } else {
          slots = leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
                             ? 2u * count
-                            : args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+                            : (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+                               args.records_first != 0u)
                                ? count : count + (count + 3u) / 4u) : count;
          active_emit = true;
       }
@@ -1494,6 +1643,51 @@ emit(uint job_id)
    DEREF(job).intermediate_bvh = args.intermediate_bvh;
    DEREF(job).output_bvh = args.output_bvh;
    DEREF(job).child_slot = first;
+   if (!leaf && allow_mixed()) {
+      uint inner_sel[8], leaf_sel[8];
+      uint inner_jobs[8];
+      uint inner_count = 0u, leaf_count_mixed = 0u;
+      for (uint c = 0u; c < count; ++c) {
+         uint child_job = DEREF(INDEX(hk_agx3_plan_node, args.nodes,
+                                      checked_index(selected[c]))).job;
+         if (child_job != 0xffffffffu) {
+            inner_sel[inner_count] = selected[c];
+            inner_jobs[inner_count] = child_job;
+            ++inner_count;
+         } else {
+            leaf_sel[leaf_count_mixed++] = selected[c];
+         }
+      }
+      if (leaf_count_mixed == 0u) {
+         DEREF(job).child_count = count;
+         DEREF(job).node_kind = HK_AGX3_NODE_INNER;
+      } else if (inner_count == 0u) {
+         DEREF(job).child_count = count;
+         DEREF(job).node_kind = HK_AGX3_NODE_LEAF;
+      } else {
+         DEREF(job).child_count =
+            HK_AGX3_MIXED_COUNTS(inner_count, leaf_count_mixed);
+         DEREF(job).node_kind = HK_AGX3_NODE_MIXED;
+      }
+      for (uint i = 0u; i < inner_count; ++i) {
+         DEREF(job).triangle_offsets[i] = ir_id_to_offset(inner_sel[i]);
+         if (inner_jobs[i] >= job_count) {
+            fail(HK_AGX3_PLAN_SHAPE);
+            return;
+         }
+         DEREF(INDEX(hk_agx3_leaf_job, args.jobs, inner_jobs[i])).root_slot =
+            first + i;
+      }
+      for (uint k = 0u; k < leaf_count_mixed; ++k) {
+         uint offset = ir_id_to_offset(leaf_sel[k]);
+#ifdef HK_AGX3_PLAN_PAIRS
+         if (ir_id_to_type(leaf_sel[k]) == vk_ir_node_internal)
+            offset |= HK_AGX3_LEAF_PAIR_OFFSET;
+#endif
+         DEREF(job).triangle_offsets[inner_count + k] = offset;
+      }
+      return;
+   }
    DEREF(job).child_count = count;
    DEREF(job).node_kind =
       leaf ? (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR

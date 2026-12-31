@@ -41,14 +41,15 @@
 #include "util/bitset.h"
 
 enum barrier_domain_ops {
-   OPS_TEX_READ     = BITFIELD_BIT(0),
-   OPS_TEX_MUT_READ = BITFIELD_BIT(1),
-   OPS_TEX_WRITE    = BITFIELD_BIT(2),
-   OPS_DEV_WRITE    = BITFIELD_BIT(3),
-   OPS_DEV_MUT_READ = BITFIELD_BIT(4),
-   OPS_WG_MEM       = BITFIELD_BIT(5),
-   OPS_NON_WG_ANY   = BITFIELD_BIT(6),
-   OPS_WG_BARRIER   = BITFIELD_BIT(7),
+   OPS_TEX_READ       = BITFIELD_BIT(0),
+   OPS_TEX_MUT_READ   = BITFIELD_BIT(1),
+   OPS_TEX_WRITE      = BITFIELD_BIT(2),
+   OPS_DEV_WRITE      = BITFIELD_BIT(3),
+   OPS_DEV_MUT_READ   = BITFIELD_BIT(4),
+   OPS_WG_MEM         = BITFIELD_BIT(5),
+   OPS_NON_WG_ANY     = BITFIELD_BIT(6),
+   OPS_WG_BARRIER     = BITFIELD_BIT(7),
+   OPS_CROSS_WG_WRITE = BITFIELD_BIT(8),
 };
 
 enum barrier_kept_flags {
@@ -66,17 +67,52 @@ is_split_control_barrier(const nir_intrinsic_instr *intr)
 static bool
 access_is_mutable(const nir_intrinsic_instr *intr)
 {
-   if (!nir_intrinsic_has_access(intr))
-      return !nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr);
    if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
       return true;
+   if (!nir_intrinsic_has_access(intr))
+      return false;
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+      return true;
+   /* Inherently read-only intrinsics (UBO, push-constant, global constant,
+    * load_constant_agx, system values, etc.) cannot be written by any shader
+    * store and do not need ACCESS_RESTRICT. */
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (deref &&
+          nir_deref_mode_must_be(deref, nir_var_system_value |
+                                           nir_var_read_only_modes))
+         return false;
+   }
    /* Like agx_compile.c, ACCESS_CAN_REORDER alone only proves the binding
     * itself is NonWritable; without ACCESS_RESTRICT, another binding or BDA
     * pointer in the same shader may alias the same memory and write it. */
-   if (!(access & ACCESS_RESTRICT))
+   return !(access & ACCESS_RESTRICT);
+}
+
+static bool
+has_cross_wg_access(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
       return true;
-   return (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
+
+   if (intr->intrinsic == nir_intrinsic_store_deref ||
+       intr->intrinsic == nir_intrinsic_image_deref_store ||
+       intr->intrinsic == nir_intrinsic_image_deref_store_block_agx) {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      const nir_variable *var =
+         deref ? nir_deref_instr_get_variable(deref) : NULL;
+      if (var &&
+          (var->data.access &
+           (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
+         return true;
+   }
+
+   return false;
 }
 
 #define IMAGE_CASES(op)                         \
@@ -85,7 +121,7 @@ access_is_mutable(const nir_intrinsic_instr *intr)
    case nir_intrinsic_bindless_image_##op:      \
    case nir_intrinsic_image_heap_##op
 
-static uint8_t
+static uint16_t
 classify_barrier_domain_instr(nir_instr *instr)
 {
    if (instr->type == nir_instr_type_tex) {
@@ -106,16 +142,24 @@ classify_barrier_domain_instr(nir_instr *instr)
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    if (intr->intrinsic == nir_intrinsic_barrier) {
-      return nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP
-                ? OPS_WG_BARRIER
-                : 0;
+      if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+         return OPS_WG_BARRIER;
+      /* A memory-only (or subgroup-execution) release / make-available barrier
+       * at queue-family or device scope can publish earlier plain writes to
+       * other workgroups. */
+      if (nir_intrinsic_memory_scope(intr) >= SCOPE_QUEUE_FAMILY &&
+          (nir_intrinsic_memory_modes(intr) & ~nir_var_mem_shared) &&
+          (nir_intrinsic_memory_semantics(intr) &
+           (NIR_MEMORY_RELEASE | NIR_MEMORY_MAKE_AVAILABLE)))
+         return OPS_CROSS_WG_WRITE;
+      return 0;
    }
 
    switch (intr->intrinsic) {
    IMAGE_CASES(load):
    IMAGE_CASES(sparse_load):
    IMAGE_CASES(samples_identical): {
-      uint8_t ops = OPS_TEX_READ | OPS_NON_WG_ANY;
+      uint16_t ops = OPS_TEX_READ | OPS_NON_WG_ANY;
       if (access_is_mutable(intr))
          ops |= OPS_TEX_MUT_READ;
       return ops;
@@ -133,21 +177,31 @@ classify_barrier_domain_instr(nir_instr *instr)
    IMAGE_CASES(texel_address):
       return OPS_NON_WG_ANY;
 
-   IMAGE_CASES(store):
-      return OPS_TEX_WRITE | OPS_NON_WG_ANY;
+   IMAGE_CASES(store): {
+      uint16_t ops = OPS_TEX_WRITE | OPS_NON_WG_ANY;
+      if (has_cross_wg_access(intr))
+         ops |= OPS_CROSS_WG_WRITE;
+      return ops;
+   }
 
-   IMAGE_CASES(store_block_agx):
-      return OPS_WG_MEM | OPS_TEX_WRITE | OPS_NON_WG_ANY;
+   IMAGE_CASES(store_block_agx): {
+      uint16_t ops = OPS_WG_MEM | OPS_TEX_WRITE | OPS_NON_WG_ANY;
+      if (has_cross_wg_access(intr))
+         ops |= OPS_CROSS_WG_WRITE;
+      return ops;
+   }
 
    IMAGE_CASES(atomic):
    IMAGE_CASES(atomic_swap):
-      return OPS_TEX_WRITE | OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY;
+      return OPS_TEX_WRITE | OPS_DEV_WRITE | OPS_DEV_MUT_READ |
+             OPS_NON_WG_ANY | OPS_CROSS_WG_WRITE;
 
    case nir_intrinsic_fence_pbe_to_tex_agx:
    case nir_intrinsic_fence_mem_to_tex_agx:
    case nir_intrinsic_fence_pbe_to_tex_pixel_agx:
       return OPS_TEX_READ | OPS_TEX_MUT_READ | OPS_TEX_WRITE |
-             OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY;
+             OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY |
+             OPS_CROSS_WG_WRITE;
 
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_store_local_pixel_agx:
@@ -194,14 +248,20 @@ classify_barrier_domain_instr(nir_instr *instr)
       return OPS_NON_WG_ANY;
 
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
    case nir_intrinsic_store_agx:
-   case nir_intrinsic_store_ssbo:
-      return OPS_DEV_WRITE | OPS_NON_WG_ANY;
+   case nir_intrinsic_store_ssbo: {
+      uint16_t ops = OPS_DEV_WRITE | OPS_NON_WG_ANY;
+      if (has_cross_wg_access(intr))
+         ops |= OPS_CROSS_WG_WRITE;
+      return ops;
+   }
 
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_ssbo: {
-      uint8_t ops = OPS_NON_WG_ANY;
+      uint16_t ops = OPS_NON_WG_ANY;
       if (access_is_mutable(intr))
          ops |= OPS_DEV_MUT_READ;
       return ops;
@@ -214,11 +274,19 @@ classify_barrier_domain_instr(nir_instr *instr)
          return 0;
       if (deref && nir_deref_mode_is(deref, nir_var_mem_shared))
          return OPS_WG_MEM;
-      uint8_t ops = OPS_NON_WG_ANY;
+      uint16_t ops = OPS_NON_WG_ANY;
       if (deref && nir_deref_mode_may_be(deref, nir_var_mem_shared))
          ops |= OPS_WG_MEM;
-      if (intr->intrinsic == nir_intrinsic_store_deref)
-         return ops | OPS_DEV_WRITE;
+      if (intr->intrinsic == nir_intrinsic_store_deref) {
+         ops |= OPS_DEV_WRITE;
+         if (has_cross_wg_access(intr) || !deref ||
+             !nir_deref_mode_must_be(deref, nir_var_mem_ssbo |
+                                               nir_var_mem_global |
+                                               nir_var_mem_shared |
+                                               nir_var_function_temp))
+            ops |= OPS_CROSS_WG_WRITE;
+         return ops;
+      }
       if (access_is_mutable(intr))
          ops |= OPS_DEV_MUT_READ;
       return ops;
@@ -229,7 +297,8 @@ classify_barrier_domain_instr(nir_instr *instr)
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
       if (deref && nir_deref_mode_is(deref, nir_var_mem_shared))
          return OPS_WG_MEM;
-      uint8_t ops = OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY;
+      uint16_t ops = OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY |
+                     OPS_CROSS_WG_WRITE;
       if (deref && nir_deref_mode_may_be(deref, nir_var_mem_shared))
          ops |= OPS_WG_MEM;
       return ops;
@@ -239,7 +308,7 @@ classify_barrier_domain_instr(nir_instr *instr)
    case nir_intrinsic_memcpy_deref: {
       nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
       nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
-      uint8_t ops = 0;
+      uint16_t ops = 0;
       const bool dst_only_shared =
          dst && nir_deref_mode_is(dst, nir_var_mem_shared);
       const bool src_only_shared =
@@ -252,7 +321,7 @@ classify_barrier_domain_instr(nir_instr *instr)
           (src && nir_deref_mode_may_be(src, nir_var_mem_shared)))
          ops |= OPS_WG_MEM;
       if (!dst_only_shared && !dst_only_temp)
-         ops |= OPS_DEV_WRITE | OPS_NON_WG_ANY;
+         ops |= OPS_DEV_WRITE | OPS_NON_WG_ANY | OPS_CROSS_WG_WRITE;
       if (!src_only_shared && !src_only_temp)
          ops |= OPS_DEV_MUT_READ | OPS_NON_WG_ANY;
       return ops;
@@ -273,9 +342,11 @@ classify_barrier_domain_instr(nir_instr *instr)
    const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
    if (!(info->flags & NIR_INTRINSIC_CAN_ELIMINATE)) {
       /* Global/SSBO atomics, ray queries, SCS/RT/mesh or other side-effecting
-       * intrinsics conservatively act as both a device write and mutable read.
+       * intrinsics conservatively act as a device write, cross-WG write/sync,
+       * and mutable read.
        */
-      return OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY;
+      return OPS_DEV_WRITE | OPS_DEV_MUT_READ | OPS_NON_WG_ANY |
+             OPS_CROSS_WG_WRITE;
    }
 
    if (info->has_dest && access_is_mutable(intr))
@@ -307,14 +378,14 @@ prior_barrier_covers(const nir_instr *instr, const nir_intrinsic_instr *target,
 
 /* Gather all memory-domain ops reachable backward from `bar` without crossing
  * a previously kept workgroup barrier that covers `bar` for `kept_flag`. */
-static uint8_t
+static uint16_t
 gather_backward_ops(nir_function_impl *impl, nir_intrinsic_instr *bar,
-                    const uint8_t *block_ops, uint8_t kept_flag,
+                    const uint16_t *block_ops, uint8_t kept_flag,
                     BITSET_WORD *visited, nir_block **worklist)
 {
    const unsigned num_blocks = impl->num_blocks;
    nir_block *start = bar->instr.block;
-   uint8_t ops = 0;
+   uint16_t ops = 0;
 
    /* Scan instructions before `bar` in `start`. */
    for (nir_instr *instr = nir_instr_prev(&bar->instr); instr;
@@ -375,14 +446,14 @@ gather_backward_ops(nir_function_impl *impl, nir_intrinsic_instr *bar,
 }
 
 /* Gather all memory-domain ops reachable forward from `bar`. */
-static uint8_t
+static uint16_t
 gather_forward_ops(nir_function_impl *impl, nir_intrinsic_instr *bar,
-                   const uint8_t *block_ops, BITSET_WORD *visited,
+                   const uint16_t *block_ops, BITSET_WORD *visited,
                    nir_block **worklist)
 {
    const unsigned num_blocks = impl->num_blocks;
    nir_block *start = bar->instr.block;
-   uint8_t ops = 0;
+   uint16_t ops = 0;
 
    /* Scan instructions after `bar` in `start`. */
    for (nir_instr *instr = nir_instr_next(&bar->instr); instr;
@@ -443,7 +514,7 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
     * (e.g. synthetic bare-barrier tests). */
    bool has_mem_barrier = false;
    bool has_wg_non_shared_barrier = false;
-   uint8_t all_ops = 0;
+   uint16_t all_ops = 0;
    if (shader->info.shared_size != 0 ||
        shader->info.cs.image_block_size_per_thread_agx != 0)
       all_ops |= OPS_WG_MEM;
@@ -548,11 +619,11 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
       nir_metadata_require(impl, nir_metadata_block_index);
       const unsigned num_blocks = impl->num_blocks;
 
-      uint8_t stack_block_ops[256];
+      uint16_t stack_block_ops[256];
       BITSET_WORD stack_visited[BITSET_WORDS(256)];
       nir_block *stack_worklist[256];
 
-      uint8_t *block_ops =
+      uint16_t *block_ops =
          num_blocks <= ARRAY_SIZE(stack_block_ops)
             ? stack_block_ops
             : calloc(num_blocks, sizeof(*block_ops));
@@ -567,7 +638,7 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
 
       if (block_ops && visited && worklist) {
          nir_foreach_block(block, impl) {
-            uint8_t ops = 0;
+            uint16_t ops = 0;
             nir_foreach_instr(instr, block)
                ops |= classify_barrier_domain_instr(instr);
             block_ops[block->index] = ops;
@@ -590,12 +661,12 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
 
                if (modes & (nir_var_image | nir_var_mem_global |
                             nir_var_mem_ssbo)) {
-                  const uint8_t after_ops = gather_forward_ops(
+                  const uint16_t after_ops = gather_forward_ops(
                      impl, bar, block_ops, visited, worklist);
 
                   /* 2a: Evaluate nir_var_image. */
                   if (modes & nir_var_image) {
-                     const uint8_t before_tex = gather_backward_ops(
+                     const uint16_t before_tex = gather_backward_ops(
                         impl, bar, block_ops, BAR_KEPT_TEX, visited, worklist);
                      const bool tex_write_before =
                         (before_tex & OPS_TEX_WRITE) != 0;
@@ -625,7 +696,7 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
                    * backend already emits the device barrier ahead of it). */
                   if ((modes & (nir_var_mem_global | nir_var_mem_ssbo)) &&
                       !(modes & nir_var_image)) {
-                     const uint8_t before_dev = gather_backward_ops(
+                     const uint16_t before_dev = gather_backward_ops(
                         impl, bar, block_ops, BAR_KEPT_DEV, visited, worklist);
                      const bool write_before =
                         (before_dev & (OPS_DEV_WRITE | OPS_TEX_WRITE)) != 0;
@@ -637,6 +708,8 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
 
                      const bool write_after =
                         (after_ops & (OPS_DEV_WRITE | OPS_TEX_WRITE)) != 0;
+                     const bool cross_wg_write_after =
+                        (after_ops & OPS_CROSS_WG_WRITE) != 0;
                      const bool any_after =
                         (after_ops & (OPS_DEV_WRITE | OPS_DEV_MUT_READ |
                                       OPS_TEX_WRITE | OPS_TEX_READ)) != 0;
@@ -644,12 +717,17 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
                      /* Keep the requested device-scope barrier for cross-WG
                       * acquires ahead of OPS_TEX_READ (e.g.
                       * memoryBarrierBuffer() + barrier() before
-                      * texelFetch(samplerBuffer)) without dropping all memory
-                      * modes or collapsing single-subgroup workgroups to
-                      * SCOPE_SUBGROUP. */
+                      * texelFetch(samplerBuffer)) and for cross-WG WAR
+                      * barriers ordering prior texture/texelFetch reads
+                      * against subsequent cross-WG-visible writes or release
+                      * operations (atomics, coherent/volatile stores, release
+                      * fences). Plain non-coherent writes after a texture read
+                      * only need a workgroup-scope device rendezvous to drain
+                      * pending texture loads without a global cache flush. */
                      const bool needs_cross_wg =
                         mem_scope >= SCOPE_QUEUE_FAMILY &&
-                        (write_before || (mut_read_before && any_after));
+                        (write_before || (mut_read_before && any_after) ||
+                         (tex_read_before && cross_wg_write_after));
                      const bool needs_wg_dev =
                         (write_before && any_after) ||
                         ((mut_read_before || tex_read_before) && write_after);
@@ -1387,7 +1465,7 @@ other_memory_access(nir_intrinsic_instr *intr, struct phase *p)
    const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
    if (!(info->flags & NIR_INTRINSIC_CAN_ELIMINATE))
       p->writes = true;
-   else if (info->has_dest && !nir_intrinsic_can_reorder(intr))
+   else if (info->has_dest && access_is_mutable(intr))
       p->reads = true;
 }
 

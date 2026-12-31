@@ -64,11 +64,11 @@ stage_batch_g18_needs_flush(struct hk_cs **stages, unsigned count)
       struct hk_cs *cs = stages[i];
       if (!cs || !cs->stats.cmds)
          continue;
-      /* Keep every G18G side stream strictly below HK_G18_BATCH_LAUNCHES
+      /* Keep every G18G side stream strictly below HK_AGX3D_BATCH_LAUNCHES
        * and within its single root chunk so neither hk_dispatch_g17g_native()
        * nor hk_dispatch_precomp() appends a mid-stream terminate record or
        * emits a chunk link. */
-      if (cs->stats.cmds + 1 >= HK_G18_BATCH_LAUNCHES ||
+      if (cs->stats.cmds + 1 >= HK_AGX3D_BATCH_LAUNCHES ||
           (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current) <= 0x2000)
          return true;
    }
@@ -86,6 +86,9 @@ stage_batch_prepare(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
    const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
 
    stage_batch_restore(dev, stages, dropped, dropped_mem, stage);
+
+   if (cmd->state.pre_gfx_reads_ro_shadow)
+      cs->reads_ro_shadow = true;
 
    /* stage_batch_prepare() solely controls intra-stage barrier elision;
     * clear dispatch-level overlap markers so a non-overlapping launch
@@ -196,6 +199,10 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
    }
 
    for (unsigned i = 0; i < count; ++i) {
+      /* Stages are only opened once they are used. */
+      if (!stages[i])
+         continue;
+
       /* Every stage then ends in its last launch's trailing barrier, which the
        * flush below either strengthens in place or keeps (inline flags=5 on
        * G18G, 0x1ff on AGX2, or weak pure-SSBO ordering on coherent single-die
@@ -215,7 +222,7 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                (size_t)((uint8_t *)stage->current - (uint8_t *)stage->start);
             const bool need_rotate =
                !cs || cs->g18_dispatch_sealed || cs->stream_linked ||
-               cs->stats.cmds + stage->stats.cmds > HK_G18_BATCH_LAUNCHES ||
+               cs->stats.cmds + stage->stats.cmds > HK_AGX3D_BATCH_LAUNCHES ||
                !hk_cs_space_fits(
                   (size_t)((uint8_t *)cs->end - (uint8_t *)cs->current),
                   stage_bytes, AGX_CDM_STREAM_LINK_LENGTH);
@@ -238,7 +245,7 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                } else {
                   hk_cdm_note_alias_site(cmd, cs);
                }
-               if (cs->stats.cmds >= HK_G18_BATCH_LAUNCHES) {
+               if (cs->stats.cmds >= HK_AGX3D_BATCH_LAUNCHES) {
                   hk_cmd_buffer_end_compute_internal(cmd,
                                                      &cmd->current_cs.pre_gfx);
                   cs = NULL;
@@ -437,7 +444,7 @@ hk_launch_tess_batched(struct hk_cmd_buffer *cmd,
    const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_tess_batch *batch = &cmd->tess_batch;
    if (g18 && batch->draws &&
-       (batch->draws >= HK_G18_BATCH_LAUNCHES ||
+       (batch->draws >= HK_AGX3D_BATCH_LAUNCHES ||
         stage_batch_g18_needs_flush(batch->stages, HK_TESS_STAGES)))
       hk_tess_batch_flush(cmd);
    if (!hk_tess_batch_open(cmd))
@@ -555,21 +562,30 @@ hk_launch_tess_batched(struct hk_cmd_buffer *cmd,
 void
 hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                      const struct libagx_gs_setup_indirect_args *gsi,
-                     struct hk_shader *vs, struct hk_shader *main,
+                     struct hk_shader *vs, struct hk_shader *xfb,
+                     struct hk_shader *main,
                      struct agx_grid grid_vs, struct agx_grid grid_gs,
                      struct agx_workgroup wg)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    struct hk_gs_batch *batch = &cmd->gs_batch;
-   /* Pack 2-stage direct GS batches at HK_G18_BATCH_LAUNCHES / 2 draws so
+   /* Pack 2-stage direct GS batches at HK_AGX3D_BATCH_LAUNCHES / 2 draws so
     * VS + GS fit together in a single 64-launch G18G CDM stream without
     * splitting across an extra submit. */
    if (g18 && batch->draws &&
-       (batch->draws >= HK_G18_BATCH_LAUNCHES / 2 ||
+       (batch->draws >= HK_AGX3D_BATCH_LAUNCHES / 2 ||
         stage_batch_g18_needs_flush(batch->stages, HK_GS_STAGES)))
       hk_tess_batch_flush(cmd);
-   if (!stage_batch_open(cmd, batch->stages, HK_GS_STAGES))
+
+   /* A draw continues where the one before it in the same transform feedback
+    * ended, so their kernels cannot overlap. */
+   if (xfb && batch->xfb_draw)
+      hk_tess_batch_flush(cmd);
+   if (!stage_batch_open(cmd, &batch->stages[HK_GS_STAGE_SETUP], 1) ||
+       !stage_batch_open(cmd, &batch->stages[HK_GS_STAGE_VS], 1) ||
+       (xfb && !stage_batch_open(cmd, &batch->stages[HK_GS_STAGE_XFB], 1)) ||
+       !stage_batch_open(cmd, &batch->stages[HK_GS_STAGE_GS], 1))
       return;
 
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
@@ -605,11 +621,57 @@ hk_launch_gs_batched(struct hk_cmd_buffer *cmd,
                                batch->dropped_mem, batch->last_overlap,
                                batch->last_indirect, HK_GS_STAGE_VS, vs,
                                grid_vs, wg, m5);
+   if (xfb) {
+      stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
+                                  batch->dropped_mem, batch->last_overlap,
+                                  batch->last_indirect, HK_GS_STAGE_XFB, xfb,
+                                  agx_1d(1), agx_workgroup(1, 1, 1), m5);
+      batch->xfb = true;
+      batch->xfb_draw = true;
+   }
    stage_batch_dispatch_shader(cmd, batch->stages, batch->dropped,
                                batch->dropped_mem, batch->last_overlap,
                                batch->last_indirect, HK_GS_STAGE_GS, main,
                                grid_gs, wg, m5);
 
+   batch->draws++;
+}
+
+void
+hk_gs_batch_copy_xfb_counters(struct hk_cmd_buffer *cmd, enum hk_gs_stage stage,
+                              unsigned copies, uint64_t params)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_gs_batch *batch = &cmd->gs_batch;
+   assert(hk_xfb_counters_batchable(dev->dev.chip));
+   if (!stage_batch_open(cmd, &batch->stages[stage], 1))
+      return;
+
+   const bool overlap = !HK_PERF(dev, FULLCDMBARRIER);
+   struct hk_cs *pre_gfx = cmd->current_cs.pre_gfx;
+   const uint8_t saved_cls = cmd->state.pre_gfx_overlap_class;
+   const bool saved_recording = batch->recording;
+
+   batch->recording = true;
+   cmd->state.pre_gfx_overlap_class =
+      overlap ? HK_PRE_GFX_OVERLAP_VDM : HK_PRE_GFX_OVERLAP_NONE;
+   cmd->current_cs.pre_gfx =
+      stage_batch_prepare(cmd, batch->stages, batch->dropped,
+                          batch->dropped_mem, stage,
+                          overlap && batch->last_overlap[stage]);
+   libagx_copy_xfb_counters(cmd, agx_1d(copies),
+                            overlap ? (AGX_BARRIER_OVERLAP | AGX_PREGFX)
+                                    : (AGX_BARRIER_ALL | AGX_PREGFX),
+                            params);
+   batch->last_overlap[stage] = overlap;
+   batch->last_indirect[stage] = false;
+
+   cmd->current_cs.pre_gfx = pre_gfx;
+   cmd->state.pre_gfx_overlap_class = saved_cls;
+   batch->recording = saved_recording;
+
+   /* Pending work, even if no draw joins it. */
+   batch->xfb = true;
    batch->draws++;
 }
 
@@ -785,6 +847,8 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
          !gs->writes_images;
       gs->draws = 0;
       gs->writes_images = false;
+      gs->xfb = false;
+      gs->xfb_draw = false;
       const uint32_t setup_count = util_dynarray_num_elements(
          &gs->setup_jobs, struct libagx_gs_setup_indirect_job);
       if (setup_count) {

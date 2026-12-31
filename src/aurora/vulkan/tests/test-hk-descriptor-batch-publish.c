@@ -9,6 +9,7 @@
 #include "agx_nir.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
+#include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_descriptor_table.h"
@@ -3216,7 +3217,7 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    struct test_env *e = create_env(chip, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
 
-   const uint32_t mode_batches[2][4] = {
+   const uint32_t mode_batches[3][4] = {
       {
          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
          AGX_G17P_BUFFER_TEXTURE_RAW_R32,
@@ -3228,6 +3229,12 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          AGX_G17P_BUFFER_TEXTURE_RAW_R32,
          AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+      },
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT,
       },
    };
 
@@ -3299,8 +3306,8 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
          assert(meta_s.address == e->bviews[i].buffer_metadata.address);
          const uint32_t expected_storage_mode =
-            e->bviews[i].buffer_metadata.rgb32 ==
-                  AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+            AGX_G17P_BUFFER_TEXTURE_RAW_IS_RGB32(
+               e->bviews[i].buffer_metadata.rgb32)
                ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
                : e->bviews[i].buffer_metadata.rgb32;
          assert(meta_s.rgb32 == expected_storage_mode);
@@ -4885,6 +4892,523 @@ test_lazy_reset_uab_rollback_and_recycle_guards(void)
    destroy_env(e);
 }
 
+static void
+test_cs_image_bloom_tracking(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G16G, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   struct hk_image imgs[6];
+   struct hk_image_view views[6];
+   for (unsigned i = 0; i < 6; ++i) {
+      memset(&imgs[i], 0, sizeof(imgs[i]));
+      vk_object_base_init(&e->dev.vk, &imgs[i].vk.base, VK_OBJECT_TYPE_IMAGE);
+      imgs[i].vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      imgs[i].vk.usage =
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+      imgs[i].plane_count = 1;
+      imgs[i].planes[0].addr = UINT64_C(0x30000000) + i * UINT64_C(0x100000);
+
+      memset(&views[i], 0, sizeof(views[i]));
+      vk_object_base_init(&e->dev.vk, &views[i].vk.base,
+                          VK_OBJECT_TYPE_IMAGE_VIEW);
+      views[i].vk.image = &imgs[i].vk;
+      views[i].vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      views[i].vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      views[i].plane_count = 1;
+      memset(&views[i].planes[0].sampled, 0x10 + i,
+             sizeof(views[i].planes[0].sampled));
+      memset(&views[i].planes[0].storage, 0x20 + i,
+             sizeof(views[i].planes[0].storage));
+      views[i].planes[0].sampled_heap_index = i + 1;
+      views[i].planes[0].storage_heap_index = i + 11;
+   }
+   imgs[2].vk.create_flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+   imgs[3].vk.tiling = VK_IMAGE_TILING_LINEAR;
+   imgs[4].alias_fd = true;
+   imgs[5].has_va_alias = 1;
+
+   const uint64_t bloom0 = hk_sync_image_bloom(imgs[0].planes[0].addr);
+   const uint64_t bloom1 = hk_sync_image_bloom(imgs[1].planes[0].addr);
+
+   const VkDescriptorSetLayoutBinding cs_bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+       NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT,
+       NULL},
+      {2, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1,
+       VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {3, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1,
+       VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+       NULL},
+   };
+   struct hk_descriptor_set_layout *cs_layout =
+      create_layout(e, 0, cs_bindings, ARRAY_SIZE(cs_bindings), NULL);
+   assert(!cs_layout->has_uab_cs_images);
+
+   const VkDescriptorBindingFlags uab_flag =
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo uab_flags_ci = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindingFlags = &uab_flag,
+   };
+   const VkDescriptorSetLayoutBinding uab_binding = {
+      0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL,
+   };
+   struct hk_descriptor_set_layout *uab_layout = create_layout(
+      e, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      &uab_binding, 1, &uab_flags_ci);
+   assert(uab_layout->has_uab_cs_images);
+
+   const uint32_t set_size =
+      align64(cs_layout->non_variable_descriptor_buffer_size,
+              HK_MIN_UBO_ALIGNMENT);
+   uint8_t *buf_a = calloc(1, set_size);
+   uint8_t *buf_b = calloc(1, set_size);
+   uint8_t *buf_uab = calloc(1, align64(
+      uab_layout->non_variable_descriptor_buffer_size, HK_MIN_UBO_ALIGNMENT));
+   assert(buf_a && buf_b && buf_uab);
+
+   struct hk_descriptor_set set_a, set_b, set_uab;
+   init_set(&set_a, cs_layout, buf_a, set_size);
+   set_a.base.device = &e->dev.vk;
+   init_set(&set_b, cs_layout, buf_b, set_size);
+   set_b.base.device = &e->dev.vk;
+   init_set(&set_uab, uab_layout, buf_uab,
+            align64(uab_layout->non_variable_descriptor_buffer_size,
+                    HK_MIN_UBO_ALIGNMENT));
+   set_uab.base.device = &e->dev.vk;
+
+   /* 1. Graphics-only sampled image leaves cs_img_bloom untouched. */
+   const VkDescriptorImageInfo img0_info = {
+      .imageView = hk_image_view_to_handle(&views[0]),
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkDescriptorImageInfo img1_info = {
+      .imageView = hk_image_view_to_handle(&views[1]),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet w_frag = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_a),
+      .dstBinding = 4,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &img0_info,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_frag, 0, NULL);
+   assert(set_a.cs_img_bloom == 0 && set_a.cs_storage_img_bloom == 0);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+
+   /* 2. Compute sampled image sets cs_img_bloom only (not storage bloom). */
+   const VkWriteDescriptorSet w_cs_samp = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_a),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &img0_info,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_cs_samp, 0, NULL);
+   assert(set_a.cs_img_bloom == bloom0);
+   assert(set_a.cs_storage_img_bloom == 0);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+
+   /* 3. Compute storage image sets both cs_img_bloom and cs_storage_img_bloom. */
+   const VkWriteDescriptorSet w_cs_stor = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&set_a),
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = &img1_info,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_cs_stor, 0, NULL);
+   assert(set_a.cs_img_bloom == (bloom0 | bloom1));
+   assert(set_a.cs_storage_img_bloom == bloom1);
+   assert(!set_a.cs_img_unsafe && !set_a.cs_storage_img_unsafe);
+
+   /* 4. hk_CopyDescriptorSets propagates blooms cleanly across compute bindings,
+    *    and fails closed when copying from a non-compute or UAB source. */
+   const VkCopyDescriptorSet copy_ok[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&set_a),
+         .srcBinding = 0,
+         .dstSet = hk_descriptor_set_to_handle(&set_b),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = hk_descriptor_set_to_handle(&set_a),
+         .srcBinding = 1,
+         .dstSet = hk_descriptor_set_to_handle(&set_b),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+      },
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 2, copy_ok);
+   assert(set_b.cs_img_bloom == (bloom0 | bloom1));
+   assert(set_b.cs_storage_img_bloom == bloom1);
+   assert(!set_b.cs_img_unsafe && !set_b.cs_storage_img_unsafe);
+
+   /* Copy from graphics-only binding to compute binding fails closed. */
+   const VkCopyDescriptorSet copy_bad_stage = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&set_a),
+      .srcBinding = 4,
+      .dstSet = hk_descriptor_set_to_handle(&set_b),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_bad_stage);
+   assert(set_b.cs_img_unsafe);
+   assert(!set_b.cs_storage_img_unsafe);
+
+   /* Copy from UAB layout to non-UAB storage binding fails closed on both. */
+   const VkCopyDescriptorSet copy_uab = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&set_uab),
+      .srcBinding = 0,
+      .dstSet = hk_descriptor_set_to_handle(&set_b),
+      .dstBinding = 1,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy_uab);
+   assert(set_b.cs_img_unsafe && set_b.cs_storage_img_unsafe);
+
+   /* 5. Unsafe images (ALIAS_BIT, LINEAR, alias_fd, has_va_alias) mark
+    *    cs_img_unsafe + cs_storage_img_unsafe on storage writes. */
+   for (unsigned i = 2; i < 6; ++i) {
+      struct hk_descriptor_set uset;
+      init_set(&uset, cs_layout, buf_b, set_size);
+      uset.base.device = &e->dev.vk;
+      const VkDescriptorImageInfo uinfo = {
+         .imageView = hk_image_view_to_handle(&views[i]),
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet w_u = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&uset),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &uinfo,
+      };
+      hk_UpdateDescriptorSets(dev, 1, &w_u, 0, NULL);
+      assert(uset.cs_img_unsafe && uset.cs_storage_img_unsafe);
+      vk_object_base_finish(&uset.base);
+   }
+
+   /* 6. Uniform vs storage texel buffers mark cs_img_unsafe (and
+    *    cs_storage_img_unsafe for storage). */
+   const VkBufferView bv = hk_buffer_view_to_handle(&e->bviews[0]);
+   struct hk_descriptor_set tb_set;
+   init_set(&tb_set, cs_layout, buf_b, set_size);
+   const VkWriteDescriptorSet w_utb = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&tb_set),
+      .dstBinding = 2,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      .pTexelBufferView = &bv,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_utb, 0, NULL);
+   assert(tb_set.cs_img_unsafe && !tb_set.cs_storage_img_unsafe);
+
+   const VkWriteDescriptorSet w_stb = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&tb_set),
+      .dstBinding = 3,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      .pTexelBufferView = &bv,
+   };
+   hk_UpdateDescriptorSets(dev, 1, &w_stb, 0, NULL);
+   assert(tb_set.cs_img_unsafe && tb_set.cs_storage_img_unsafe);
+   vk_object_base_finish(&tb_set.base);
+
+   vk_object_base_finish(&set_uab.base);
+   vk_object_base_finish(&set_b.base);
+   vk_object_base_finish(&set_a.base);
+   free(buf_uab);
+   free(buf_b);
+   free(buf_a);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &uab_layout->vk);
+   vk_descriptor_set_layout_unref(&e->dev.vk, &cs_layout->vk);
+   for (unsigned i = 0; i < 6; ++i) {
+      vk_object_base_finish(&views[i].vk.base);
+      vk_object_base_finish(&imgs[i].vk.base);
+   }
+   destroy_env(e);
+}
+
+struct pool_zero_bo_mock {
+   uint32_t next_handle;
+   unsigned alloc_calls;
+};
+
+static struct pool_zero_bo_mock pool_zero_mock;
+
+static struct agx_bo *
+pool_zero_mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+                        enum agx_bo_flags flags, struct agx_va *va)
+{
+   (void)va;
+   pool_zero_mock.alloc_calls++;
+   const uint32_t handle = ++pool_zero_mock.next_handle;
+   simple_mtx_lock(&dev->bo_map_lock);
+   struct agx_bo *bo = agx_lookup_bo(dev, handle);
+   agx_include_bo_handle(dev, handle);
+   simple_mtx_unlock(&dev->bo_map_lock);
+
+   bo->dev = dev;
+   bo->size = size;
+   bo->align = align;
+   bo->flags = flags;
+   bo->handle = bo->uapi_handle = handle;
+   bo->prime_fd = -1;
+   bo->va = agx_va_alloc(dev, size, align > AIL_PAGESIZE ? align : AIL_PAGESIZE,
+                         0, 0);
+   assert(bo->va != NULL);
+   return bo;
+}
+
+static void
+pool_zero_mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo,
+                       void *fixed_addr, size_t length)
+{
+   (void)dev;
+   (void)fixed_addr;
+   bo->_map_size = length ?: bo->size;
+   bo->_map = calloc(1, bo->_map_size);
+   assert(bo->_map != NULL);
+}
+
+static void
+pool_zero_mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
+{
+   (void)dev;
+   free(bo->_map);
+   bo->_map = NULL;
+   bo->_map_size = 0;
+}
+
+static void
+pool_zero_mock_bo_free(struct agx_device *dev, uint32_t handle)
+{
+   (void)dev;
+   (void)handle;
+}
+
+static int
+pool_zero_mock_bo_madvise(struct agx_device *dev, uint32_t handle, bool dontneed,
+                          bool *retained)
+{
+   (void)dev;
+   (void)handle;
+   (void)dontneed;
+   if (retained)
+      *retained = true;
+   return 0;
+}
+
+static void
+test_agx3_hal300_and_g18g_pool_and_set_zeroing(void)
+{
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+      AGX_CHIP_G18G,
+      AGX_CHIP_G13G,
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool expect_zero = agx_chip_agx3_path(chip);
+
+      struct test_env *e = create_env(chip, agx_chip_g17_m5(chip));
+      struct agx_device *d = &e->dev.dev;
+      memset(&pool_zero_mock, 0, sizeof(pool_zero_mock));
+      d->fd = -1;
+      d->guard_size = AIL_PAGESIZE;
+      d->ops.bo_alloc = pool_zero_mock_bo_alloc;
+      d->ops.bo_mmap = pool_zero_mock_bo_mmap;
+      d->ops.bo_munmap = pool_zero_mock_bo_munmap;
+      d->ops.bo_free = pool_zero_mock_bo_free;
+      d->ops.bo_madvise = pool_zero_mock_bo_madvise;
+      simple_mtx_init(&d->bo_map_lock, mtx_plain);
+      simple_mtx_init(&d->bo_cache.lock, mtx_plain);
+      simple_mtx_init(&d->vma_lock, mtx_plain);
+      simple_mtx_init(&d->usc_vma_lock, mtx_plain);
+      util_sparse_array_init(&d->bo_map, sizeof(struct agx_bo), 64);
+      list_inithead(&d->bo_cache.lru);
+      for (unsigned i = 0; i < ARRAY_SIZE(d->bo_cache.buckets); ++i)
+         list_inithead(&d->bo_cache.buckets[i]);
+      util_vma_heap_init(&d->main_heap, UINT64_C(0x10000000),
+                         UINT64_C(0x40000000));
+
+      VkDevice dev = hk_device_to_handle(&e->dev);
+
+      /* 1. Recycled BO from userspace BO cache in hk_CreateDescriptorPool():
+       *    M5 (HAL300), G18G, and native AGX3 must pass AGX_BO_ZERO_ON_REUSE
+       *    and zero all stale bytes; AGX2 (G13G) does not. */
+      const enum agx_bo_flags wb =
+         hk_g17p_cached_cmd_memory(d) ? AGX_BO_WRITEBACK : 0;
+      struct agx_bo *dirty_bo = agx_bo_create(d, AIL_PAGESIZE, 0, wb, "stale");
+      assert(dirty_bo != NULL);
+      uint8_t *dirty_map = agx_bo_map(dirty_bo);
+      assert(dirty_map != NULL);
+      memset(dirty_map, 0xde, dirty_bo->size);
+      const uint32_t cached_handle = dirty_bo->handle;
+      agx_bo_unreference(d, dirty_bo);
+
+      const unsigned allocs_before = pool_zero_mock.alloc_calls;
+      const VkDescriptorPoolSize pool_sz = {
+         .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 8,
+      };
+      const VkDescriptorPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+         .maxSets = 4,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_sz,
+      };
+      VkDescriptorPool free_pool_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &pool_ci, NULL, &free_pool_h) ==
+             VK_SUCCESS);
+      struct hk_descriptor_pool *free_pool =
+         hk_descriptor_pool_from_handle(free_pool_h);
+      assert(free_pool->bo != NULL && free_pool->mapped_ptr != NULL);
+      assert(free_pool->bo->handle == cached_handle);
+      assert(pool_zero_mock.alloc_calls == allocs_before);
+      for (size_t i = 0; i < free_pool->bo->size; ++i)
+         assert(free_pool->mapped_ptr[i] == (expect_zero ? 0 : 0xde));
+
+      /* 2. Freed set zeroing on non-linear (FREE_DESCRIPTOR_SET_BIT) pool. */
+      const VkDescriptorSetLayoutBinding b_img = {
+         0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_ALL, NULL,
+      };
+      struct hk_descriptor_set_layout *layout =
+         create_layout(e, 0, &b_img, 1, NULL);
+      VkDescriptorSetLayout lh = hk_descriptor_set_layout_to_handle(layout);
+      const VkDescriptorSetAllocateInfo ai_free = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = free_pool_h,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &lh,
+      };
+      VkDescriptorSet ds = VK_NULL_HANDLE;
+      assert(hk_AllocateDescriptorSets(dev, &ai_free, &ds) == VK_SUCCESS);
+      struct hk_descriptor_set *s = hk_descriptor_set_from_handle(ds);
+      const uint64_t addr0 = s->addr;
+      const uint32_t sz0 = s->size;
+      assert(sz0 > 0);
+      memset(s->mapped_ptr, 0xaa, sz0);
+      assert(hk_FreeDescriptorSets(dev, free_pool_h, 1, &ds) == VK_SUCCESS);
+
+      assert(hk_AllocateDescriptorSets(dev, &ai_free, &ds) == VK_SUCCESS);
+      s = hk_descriptor_set_from_handle(ds);
+      assert(s->addr == addr0 && s->size == sz0);
+      for (uint32_t i = 0; i < sz0; ++i)
+         assert(((const uint8_t *)s->mapped_ptr)[i] ==
+                (expect_zero ? 0 : 0xaa));
+      if (expect_zero && s->cpu_cached)
+         assert(s->uncleaned_span == hk_desc_uncleaned_pack(0, sz0));
+      hk_DestroyDescriptorPool(dev, free_pool_h, NULL);
+
+      /* 3. Linear non-UAB pool reset + lazy re-alloc zeroing. */
+      const VkDescriptorPoolCreateInfo lin_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = 0,
+         .maxSets = 4,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_sz,
+      };
+      VkDescriptorPool lin_pool_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &lin_ci, NULL, &lin_pool_h) ==
+             VK_SUCCESS);
+      struct hk_descriptor_pool *lin_pool =
+         hk_descriptor_pool_from_handle(lin_pool_h);
+      const VkDescriptorSetAllocateInfo ai_lin = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = lin_pool_h,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &lh,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_lin, &ds) == VK_SUCCESS);
+      s = hk_descriptor_set_from_handle(ds);
+      memset(s->mapped_ptr, 0x5a, s->size);
+      assert(hk_ResetDescriptorPool(dev, lin_pool_h, 0) == VK_SUCCESS);
+      assert(lin_pool->dirty_offset == sz0);
+      assert(hk_AllocateDescriptorSets(dev, &ai_lin, &ds) == VK_SUCCESS);
+      s = hk_descriptor_set_from_handle(ds);
+      for (uint32_t i = 0; i < sz0; ++i)
+         assert(((const uint8_t *)s->mapped_ptr)[i] ==
+                (expect_zero ? 0 : 0x5a));
+      hk_DestroyDescriptorPool(dev, lin_pool_h, NULL);
+
+      /* 4. Linear UAB pool reset bulk zeroing + dc civac eviction. */
+      const VkDescriptorPoolCreateInfo uab_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+         .maxSets = 4,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_sz,
+      };
+      VkDescriptorPool uab_pool_h = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorPool(dev, &uab_ci, NULL, &uab_pool_h) ==
+             VK_SUCCESS);
+      struct hk_descriptor_pool *uab_pool =
+         hk_descriptor_pool_from_handle(uab_pool_h);
+      const VkDescriptorSetAllocateInfo ai_uab = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = uab_pool_h,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &lh,
+      };
+      assert(hk_AllocateDescriptorSets(dev, &ai_uab, &ds) == VK_SUCCESS);
+      s = hk_descriptor_set_from_handle(ds);
+      memset(s->mapped_ptr, 0xbb, sz0);
+      hk_desc_clear_unfence_flush();
+      reset_flushes();
+      assert(hk_ResetDescriptorPool(dev, uab_pool_h, 0) == VK_SUCCESS);
+      if (expect_zero) {
+         assert(uab_pool->dirty_offset == 0);
+         for (uint32_t i = 0; i < sz0; ++i)
+            assert(uab_pool->mapped_ptr[i] == 0);
+         if ((uab_pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops()) {
+            assert(flush_count == 1 && fence_count == 0 &&
+                   hk_desc_flush_fence_pending);
+            assert(flushes_cover(uab_pool->mapped_ptr, sz0));
+            hk_desc_drain_flush_fence();
+         }
+      } else {
+         assert(uab_pool->dirty_offset == sz0);
+         assert(uab_pool->mapped_ptr[0] == 0xbb);
+      }
+      hk_DestroyDescriptorPool(dev, uab_pool_h, NULL);
+
+      vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
+      agx_bo_cache_evict_all(d);
+      util_vma_heap_finish(&d->main_heap);
+      util_sparse_array_finish(&d->bo_map);
+      simple_mtx_destroy(&d->usc_vma_lock);
+      simple_mtx_destroy(&d->vma_lock);
+      simple_mtx_destroy(&d->bo_cache.lock);
+      simple_mtx_destroy(&d->bo_map_lock);
+      destroy_env(e);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4977,6 +5501,8 @@ main(int argc, char **argv)
    test_cached_descriptor_pool_dc_civac();
    test_fused_array_metadata_and_copy_batch();
    test_lazy_reset_uab_rollback_and_recycle_guards();
+   test_cs_image_bloom_tracking();
+   test_agx3_hal300_and_g18g_pool_and_set_zeroing();
    printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

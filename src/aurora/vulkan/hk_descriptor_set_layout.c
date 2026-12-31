@@ -84,6 +84,13 @@ hk_binding_is_gfx_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
       stage_flags, VK_SHADER_STAGE_ALL_GRAPHICS, type);
 }
 
+static bool
+hk_binding_is_cs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
+{
+   return hk_binding_is_image_for_stages(
+      stage_flags, VK_SHADER_STAGE_COMPUTE_BIT, type);
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -620,6 +627,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
          hk_binding_is_vs_image(binding->stageFlags, binding->descriptorType);
       const bool is_gfx_image_binding =
          hk_binding_is_gfx_image(binding->stageFlags, binding->descriptorType);
+      const bool is_cs_image_binding =
+         hk_binding_is_cs_image(binding->stageFlags, binding->descriptorType);
 
       layout->binding[b].flags = binding_flags;
       if (layout->binding[b].flags & late_binding_flags) {
@@ -628,6 +637,12 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             layout->has_uab_vs_images = true;
          if (is_gfx_image_binding)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image_binding) {
+            layout->has_uab_cs_images = true;
+            if (layout->binding[b].flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (pCreateInfo->flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
@@ -635,6 +650,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             layout->has_uab_vs_images = true;
          if (is_gfx_image_binding)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image_binding)
+            layout->has_uab_cs_images = true;
       }
 
       layout->binding[b].array_size = binding->descriptorCount;
@@ -1204,12 +1221,20 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
          hk_binding_is_vs_image(binding->stage_flags, binding->type);
       const bool is_gfx_image =
          hk_binding_is_gfx_image(binding->stage_flags, binding->type);
+      const bool is_cs_image =
+         hk_binding_is_cs_image(binding->stage_flags, binding->type);
       if (binding->flags & late_binding_flags) {
          layout->has_update_after_bind = true;
          if (is_vs_image)
             layout->has_uab_vs_images = true;
          if (is_gfx_image)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image) {
+            layout->has_uab_cs_images = true;
+            if (binding->flags &
+                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+               layout->has_uab_cs_img_update_unused = true;
+         }
       }
       if (info.flags &
           VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) {
@@ -1217,6 +1242,8 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
             layout->has_uab_vs_images = true;
          if (is_gfx_image)
             layout->has_uab_gfx_images = true;
+         if (is_cs_image)
+            layout->has_uab_cs_images = true;
       }
 
       if (!info.flags &&

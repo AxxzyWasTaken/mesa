@@ -68,7 +68,9 @@ struct hk_descriptor_table {
    struct agx_bo *chunks[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
    void *chunk_maps[HK_DESCRIPTOR_TABLE_MAX_CHUNKS];
 
-   /* Capture/replay slots are never handed to ordinary allocations. */
+   /* Capture/replay slots stay separate while table capacity remains, and are
+    * reclaimed by ordinary allocations once available is empty and the table
+    * has reached max_alloc (or cannot grow another chunk). */
    struct hk_descriptor_free_list available;
    struct hk_descriptor_free_list replay;
 };

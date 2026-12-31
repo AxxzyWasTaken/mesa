@@ -246,6 +246,10 @@ is_atomic_already_optimized(nir_shader *shader, nir_intrinsic_instr *instr)
          dims_needed |= (shader->info.workgroup_size_variable ||
                          shader->info.workgroup_size[i] > 1)
                         << i;
+      /* A component that is uniform does not tell invocations of the subgroup
+       * apart, and get_dim() may not report it. */
+      dims_needed &= ~nir_uniform_local_invocation_id_components(
+         shader, shader->options->divergence_analysis_options);
       if ((dims & dims_needed) == dims_needed)
          return true;
    }

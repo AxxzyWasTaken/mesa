@@ -56,8 +56,12 @@ agx_bo_cache_max_bo_size(size_t max_cache)
 static bool
 agx_bo_cache_eligible(const struct agx_device *dev, size_t size, uint32_t flags)
 {
+   /* Exclude AGX_BO_SHAREABLE: the kernel only accepts GEM_MADVISE(DONTNEED)
+    * on VM-private objects, so caching shareable BOs would pin unpurgeable
+    * backing pages in userspace under memory pressure. */
    const size_t max_cache = agx_bo_cache_max_size(dev);
-   return !(flags & (AGX_BO_SHARED | AGX_BO_NO_CACHE | AGX_BO_HOST_PTR)) &&
+   return !(flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_NO_CACHE |
+                     AGX_BO_HOST_PTR)) &&
           size <= agx_bo_cache_max_bo_size(max_cache);
 }
 
@@ -271,11 +275,8 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
 
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   if (!list_is_empty(&overflow)) {
-      simple_mtx_lock(&dev->bo_map_lock);
-      agx_bo_free_list(dev, &overflow);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
+   if (!list_is_empty(&overflow))
+      agx_bo_cache_free_list(dev, &overflow);
 }
 
 /* Reclaim a cached BO; returns false if the kernel purged its contents, in
@@ -350,12 +351,6 @@ agx_bo_cache_entry_better(const struct agx_bo *entry,
    return entry->size < best->size;
 }
 
-static void
-agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
-{
-   agx_bo_free_list(dev, evicted);
-}
-
 struct agx_bo *
 agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
                    uint32_t flags, const bool dontwait)
@@ -422,12 +417,8 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       break;
    }
 
-   if (!list_is_empty(&purged)) {
-      /* Match the unreference lock order: bo_map_lock, then the cache. */
-      simple_mtx_lock(&dev->bo_map_lock);
+   if (!list_is_empty(&purged))
       agx_bo_cache_free_list(dev, &purged);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
 
    return bo;
 }
@@ -546,13 +537,8 @@ agx_bo_cache_idle_trim(void *data)
       }
       simple_mtx_unlock(&dev->bo_cache.lock);
 
-      /* Match agx_bo_cache_evict_all(): release bo_cache.lock first, and only
-       * take bo_map_lock when stale BOs actually need freeing. */
-      if (!list_is_empty(&evicted)) {
-         simple_mtx_lock(&dev->bo_map_lock);
+      if (!list_is_empty(&evicted))
          agx_bo_cache_free_list(dev, &evicted);
-         simple_mtx_unlock(&dev->bo_map_lock);
-      }
 
       p_atomic_inc(&dev->bo_cache.idle_scans);
 
@@ -690,7 +676,7 @@ agx_bo_cache_wake_idle(struct agx_device *dev)
 }
 
 /* Tries to add a BO to the cache and collects evicted/aged-advise lists so
- * callers can free under bo_map_lock and issue DONTNEED outside all locks. */
+ * callers can drain both lists after releasing the cache and map locks. */
 static bool
 agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
                          struct list_head *evicted,
@@ -741,14 +727,8 @@ agx_bo_cache_evict_all(struct agx_device *dev)
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   if (!list_is_empty(&evicted)) {
-      /* Match agx_bo_unreference(), agx_bo_cache_fetch(), and
-       * agx_bo_cache_finish_advise(): release bo_cache.lock first, then hold
-       * bo_map_lock while zeroing bo_map slots and closing GEM handles. */
-      simple_mtx_lock(&dev->bo_map_lock);
+   if (!list_is_empty(&evicted))
       agx_bo_cache_free_list(dev, &evicted);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
 }
 
 void
@@ -821,8 +801,10 @@ compare_size(const void *a_, const void *b_)
 }
 
 static void
-agx_bo_dump_all(struct agx_device *dev)
+agx_bo_dump_all_locked(struct agx_device *dev)
 {
+   simple_mtx_assert_locked(&dev->bo_map_lock);
+
    struct label_stat accum = {.label = "Total"};
    struct hash_table *totals = _mesa_string_hash_table_create(NULL);
    bool verbose = dev->debug & AGX_DBG_BODUMPVERBOSE;
@@ -835,10 +817,14 @@ agx_bo_dump_all(struct agx_device *dev)
       if (!bo->size)
          continue;
 
+      const char *label = p_atomic_read(&bo->label);
+      if (!label)
+         label = "";
+
       if (verbose) {
          fprintf(stderr,
                  "%u: %s %zu KiB va=%#llx span=%#llx flags=%#x heap=%s\n",
-                 handle, bo->label, bo->size / 1024,
+                 handle, label, bo->size / 1024,
                  (unsigned long long)(bo->va ? bo->va->addr : 0),
                  (unsigned long long)(bo->va ? bo->va->size_B : 0), bo->flags,
                  bo->va && (bo->va->flags & AGX_VA_USC) ? "usc" : "main");
@@ -846,16 +832,14 @@ agx_bo_dump_all(struct agx_device *dev)
 
       account_bo(&accum, bo);
 
-      assert(bo->label != NULL && "Everything must be labeled");
-
-      struct hash_entry *ent = _mesa_hash_table_search(totals, bo->label);
+      struct hash_entry *ent = _mesa_hash_table_search(totals, label);
       struct label_stat *ls;
       if (ent != NULL) {
          ls = ent->data;
       } else {
          ls = rzalloc(totals, struct label_stat);
-         ls->label = bo->label;
-         _mesa_hash_table_insert(totals, bo->label, ls);
+         ls->label = label;
+         _mesa_hash_table_insert(totals, label, ls);
       }
 
       account_bo(ls, bo);
@@ -895,19 +879,19 @@ agx_bo_dump_all(struct agx_device *dev)
 }
 
 static void
-agx_bo_dump_all_periodic(struct agx_device *dev)
+agx_bo_dump_all_periodic_locked(struct agx_device *dev)
 {
+   simple_mtx_assert_locked(&dev->bo_map_lock);
+
    if (likely(!(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE))))
       return;
 
-   static time_t agx_last_dumped_time = 0;
-
    time_t now = time(NULL);
-   if (now == agx_last_dumped_time)
+   if (now == dev->bo_dump_last_time)
       return;
 
-   agx_bo_dump_all(dev);
-   agx_last_dumped_time = now;
+   agx_bo_dump_all_locked(dev);
+   dev->bo_dump_last_time = now;
 }
 
 void
@@ -916,61 +900,51 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
 
-   int refcnt = p_atomic_dec_return(&bo->refcnt);
-   assert(refcnt >= 0);
+   /* Sample shareability while holding a live reference so the slot cannot be
+    * freed or recycled before we decide whether to take bo_map_lock.
+    * AGX_BO_SHAREABLE is immutable after creation, and agx_bo_make_shared()
+    * only adds AGX_BO_SHARED to an already AGX_BO_SHAREABLE BO, so this
+    * predicate is invariant for the lifetime of the BO.
+    */
+   const bool shareable =
+      (p_atomic_read_relaxed(&bo->flags) &
+       (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
 
-   /* Don't return to cache if there are still references */
-   if (refcnt)
-      return;
+   if (likely(!shareable)) {
+      int refcnt = p_atomic_dec_return(&bo->refcnt);
+      assert(refcnt >= 0);
 
-   struct list_head evicted, to_advise;
-   list_inithead(&evicted);
-   list_inithead(&to_advise);
-   bool wake_idle = false;
+      /* Don't return to cache if there are still references */
+      if (refcnt)
+         return;
+   } else {
+      assert(p_atomic_read(&bo->refcnt) > 0);
 
-   /* Only shareable/shared BOs can be concurrently resurrected by
-    * agx_bo_import() or exported by agx_bo_make_shared(). Private BOs are
-    * exclusively owned once their refcount hits zero, so skip bo_map_lock on
-    * the common cache-put fast path and only take it when freeing BOs or
-    * running debug hooks. */
-   const bool shareable = (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) != 0;
+      /* Keep refcnt > 0 until bo_map_lock is held so agx_bo_import() can never
+       * observe refcnt == 0 or resurrect, free, and recycle this slot before
+       * we acquire bo_map_lock.
+       */
+      if (p_atomic_dec_not_one(&bo->refcnt))
+         return;
+   }
+
    const bool bodump =
       unlikely(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE));
-   const bool trace =
-      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
-               !(bo->flags & AGX_BO_GPU_CACHED));
 
-   if (shareable) {
+   if (unlikely(shareable)) {
       simple_mtx_lock(&dev->bo_map_lock);
 
-      /* Someone might have imported this BO while we were waiting for the
-       * lock, let's make sure it's still not referenced before freeing it.
-       */
-      if (p_atomic_read(&bo->refcnt) == 0) {
-         assert(!p_atomic_read_relaxed(&bo->writer));
-
-         if (bo->live_counted) {
-            bo->live_counted = false;
-            if (dev->live_bo_size_counter)
-               p_atomic_add(&dev->live_bo_size_counter->value,
-                            -(int64_t)bo->size);
-         }
-
-         if (trace)
-            agxdecode_track_free(dev->agxdecode, bo);
-
-         if (!agx_bo_cache_put_collect(dev, bo, &evicted, &to_advise,
-                                       &wake_idle))
-            agx_bo_free(dev, bo);
-         else if (!list_is_empty(&evicted))
-            agx_bo_cache_free_list(dev, &evicted);
+      int refcnt = p_atomic_dec_return(&bo->refcnt);
+      assert(refcnt >= 0);
+      if (refcnt != 0) {
+         simple_mtx_unlock(&dev->bo_map_lock);
+         return;
       }
 
-      if (bodump)
-         agx_bo_dump_all_periodic(dev);
+      const bool trace =
+         unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+                  !(bo->flags & AGX_BO_GPU_CACHED));
 
-      simple_mtx_unlock(&dev->bo_map_lock);
-   } else {
       assert(!p_atomic_read_relaxed(&bo->writer));
 
       if (bo->live_counted) {
@@ -980,26 +954,59 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
                          -(int64_t)bo->size);
       }
 
-      if (trace) {
-         simple_mtx_lock(&dev->bo_map_lock);
+      if (trace)
          agxdecode_track_free(dev->agxdecode, bo);
-         simple_mtx_unlock(&dev->bo_map_lock);
-      }
 
-      const bool cached = agx_bo_cache_put_collect(dev, bo, &evicted,
-                                                   &to_advise, &wake_idle);
+      /* Shareable and shared BOs are never cached: the kernel rejects
+       * GEM_MADVISE(DONTNEED) on exportable objects, and freeing immediately
+       * under bo_map_lock keeps handle reclamation race-free with
+       * agx_bo_import(). */
+      agx_bo_free(dev, bo);
 
-      if (!cached || !list_is_empty(&evicted) || bodump) {
-         simple_mtx_lock(&dev->bo_map_lock);
-         if (!cached)
-            agx_bo_free(dev, bo);
-         if (!list_is_empty(&evicted))
-            agx_bo_cache_free_list(dev, &evicted);
-         if (bodump)
-            agx_bo_dump_all_periodic(dev);
-         simple_mtx_unlock(&dev->bo_map_lock);
-      }
+      if (bodump)
+         agx_bo_dump_all_periodic_locked(dev);
+
+      simple_mtx_unlock(&dev->bo_map_lock);
+      return;
    }
+
+   struct list_head evicted, to_advise;
+   list_inithead(&evicted);
+   list_inithead(&to_advise);
+   bool wake_idle = false;
+
+   const bool trace =
+      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+               !(bo->flags & AGX_BO_GPU_CACHED));
+
+   assert(!p_atomic_read_relaxed(&bo->writer));
+
+   if (bo->live_counted) {
+      bo->live_counted = false;
+      if (dev->live_bo_size_counter)
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+   }
+
+   if (trace) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      agxdecode_track_free(dev->agxdecode, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
+   }
+
+   const bool cached = agx_bo_cache_put_collect(dev, bo, &evicted,
+                                                &to_advise, &wake_idle);
+
+   if (!cached || bodump) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      if (!cached)
+         agx_bo_free(dev, bo);
+      if (bodump)
+         agx_bo_dump_all_periodic_locked(dev);
+      simple_mtx_unlock(&dev->bo_map_lock);
+   }
+
+   if (!list_is_empty(&evicted))
+      agx_bo_cache_free_list(dev, &evicted);
 
    if (!list_is_empty(&to_advise))
       agx_bo_cache_finish_advise(dev, &to_advise, &wake_idle);
@@ -1013,7 +1020,7 @@ static struct agx_bo *
 agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
                bool count_live)
 {
-   bo->label = label;
+   p_atomic_set(&bo->label, label);
    p_atomic_set(&bo->user, 0);
    p_atomic_set(&bo->refcnt, 1);
 
@@ -1022,13 +1029,24 @@ agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
       p_atomic_add(&dev->live_bo_size_counter->value, bo->size);
    }
 
-   if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
-       !(bo->flags & AGX_BO_GPU_CACHED)) {
+   const bool trace =
+      unlikely((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+               !(bo->flags & AGX_BO_GPU_CACHED));
+   const bool bodump =
+      unlikely(dev->debug & (AGX_DBG_BODUMP | AGX_DBG_BODUMPVERBOSE));
+
+   if (trace)
       agx_bo_map(bo);
-      agxdecode_track_alloc(dev->agxdecode, bo);
+
+   if (trace || bodump) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      if (trace)
+         agxdecode_track_alloc(dev->agxdecode, bo);
+      if (bodump)
+         agx_bo_dump_all_periodic_locked(dev);
+      simple_mtx_unlock(&dev->bo_map_lock);
    }
 
-   agx_bo_dump_all_periodic(dev);
    return bo;
 }
 

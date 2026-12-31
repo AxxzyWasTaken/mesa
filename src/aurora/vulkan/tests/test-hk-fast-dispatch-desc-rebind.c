@@ -243,6 +243,7 @@ fixture_fini(struct test_fixture *f)
    list_del(&f->root_cmd_bo.link);
    util_dynarray_fini(&f->cmd.large_bos);
    free(f->cmd.retained_set);
+   hk_g17p_cs_cache_free(&f->cmd);
    hk_cmd_pending_finish(&f->dev);
    simple_mtx_destroy(&f->dev.dev.bo_map_lock);
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
@@ -265,6 +266,12 @@ assert_ioto_matches_fresh(const struct test_fixture *f,
    CHECK(agx3_cdm_direct_template_sources_compute(false, false, false,
                                                   &launch_sources));
    const struct hk_shader *s = &f->cs_api->variants[0];
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   const uint8_t *groups =
+      (!patchable &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+         ? base_groups
+         : NULL;
    const struct agx3_g17p_compute_program_desc desc = {
       .program_va = program_va,
       .shader_va = f->linked.b.bo->va->addr + f->linked.b.entry_offset,
@@ -278,6 +285,7 @@ assert_ioto_matches_fresh(const struct test_fixture *f,
       .launch_sources = launch_sources,
       .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
       .patchable = patchable,
+      .base_groups = groups,
    };
    struct agx3_g17p_compute_program *fresh = calloc(1, sizeof(*fresh));
    CHECK(fresh != NULL);
@@ -393,7 +401,7 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x400 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1, 4, fast->program_va,
-                             f.ioto_map + ioto_off1, fast->ioto_length, true);
+                             f.ioto_map + ioto_off1, fast->ioto_length, false);
 
    /* 1b. Push-only update AFTER descriptor rebind must preserve sets_va1 and
     *     the rebound set-0 DMA address while uploading only 16 B push slice. */
@@ -419,7 +427,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x400 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1b, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1b, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1b, fast->ioto_length,
+                             false);
 
    /* 1c. Simultaneous descriptor rebind + push update + 2D grid change:
     *     single contiguous 40 B upload (24 B sets + 16 B push). */
@@ -448,7 +457,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x800 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1c, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1c, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1c, fast->ioto_length,
+                             false);
 
    /* 1d. Unbound (NULL) set 0 patches set-DMA to AGX_ZERO_PAGE_ADDRESS. */
    desc->root.sets[0] = 0;
@@ -468,7 +478,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = AGX_ZERO_PAGE_ADDRESS},
    };
    assert_ioto_matches_fresh(&f, expect_r1d, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1d, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1d, fast->ioto_length,
+                             false);
 
    /* 1e. Misaligned set address declines cleanly with zero mutation. */
    desc->root.sets[0] = UINT64_C(0x80000402);
@@ -595,8 +606,8 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
    /* Start with set 0 close to root so initial loader may share bases. */
    desc->root.sets[0] = f.root_va.addr + 0x1000;
    hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-   CHECK(cmd->g17p_cs_cache.valid);
-   CHECK(cmd->g17p_cs_cache.set_range_mask != 0);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->valid);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->set_range_mask != 0);
 
    /* Break direct fast path (simulating a CDM barrier between dispatches) and
     * rebind set 0 to a distant address. */
@@ -605,9 +616,9 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
    desc->generation++;
    desc->non_push_generation++;
    hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-   CHECK(cmd->g17p_cs_cache.valid);
-   CHECK(cmd->g17p_cs_cache.non_push_generation == desc->non_push_generation);
-   const void *promoted_loader = cmd->g17p_cs_cache.loader;
+   CHECK(hk_g17p_cs_cache_mru(cmd)->valid);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->non_push_generation == desc->non_push_generation);
+   const void *promoted_loader = hk_g17p_cs_cache_mru(cmd)->loader;
 
    /* Subsequent barriered rebinds reuse the cached independent loader directly. */
    f.cs.weak_barrier_end = NULL;
@@ -615,17 +626,17 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
    desc->generation++;
    desc->non_push_generation++;
    hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-   CHECK(cmd->g17p_cs_cache.valid);
-   CHECK(cmd->g17p_cs_cache.loader == promoted_loader);
-   CHECK(cmd->g17p_cs_cache.non_push_generation == desc->non_push_generation);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->valid);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->loader == promoted_loader);
+   CHECK(hk_g17p_cs_cache_mru(cmd)->non_push_generation == desc->non_push_generation);
    const struct agx3_ioto_uniform_range expect_r[2] = {
       {.start_halfs = 0, .size_halfs = 8, .address = desc->uploaded_root.gpu},
       {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x9a000000) + 64},
    };
    assert_ioto_matches_fresh(&f, expect_r, 2,
-                             cmd->g17p_cs_cache.launch.program_va,
-                             cmd->g17p_cs_cache.program_bytes,
-                             cmd->g17p_cs_cache.program_length, true);
+                             hk_g17p_cs_cache_mru(cmd)->launch.program_va,
+                             hk_g17p_cs_cache_mru(cmd)->program_bytes,
+                             hk_g17p_cs_cache_mru(cmd)->program_length, false);
 
    fixture_fini(&f);
    printf("PASS test_barriered_g17p_cs_cache_desc_rebind\n");
@@ -665,10 +676,10 @@ test_declines_rollback_and_zero_range(void)
          .base_addr = UINT64_C(0x88000000), .size = 256};
 
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(!cmd->g17p_cs_cache.has_non_fast_dma);
-      CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
+      CHECK(!hk_g17p_cs_cache_mru(cmd)->has_non_fast_dma);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->buffer_range_mask != 0);
       CHECK(!cmd->g17p_cs_fast.desc_rebind_ready);
-      const void *buf_loader = cmd->g17p_cs_cache.loader;
+      const void *buf_loader = hk_g17p_cs_cache_mru(cmd)->loader;
 
       desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x89000000);
       desc->generation++;
@@ -678,35 +689,38 @@ test_declines_rollback_and_zero_range(void)
       /* Dispatch through hk_g17p_build_compute_program: reuses cached loader
        * and patches buffer range inline on subsequent rebinds. */
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid && !cmd->g17p_cs_cache.has_non_fast_dma);
-      CHECK(cmd->g17p_cs_cache.buffer_range_mask != 0);
-      CHECK(cmd->g17p_cs_cache.loader == buf_loader);
-      CHECK(cmd->g17p_cs_cache.ranges[1].address == UINT64_C(0x89000000));
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid &&
+            !hk_g17p_cs_cache_mru(cmd)->has_non_fast_dma);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->buffer_range_mask != 0);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->loader == buf_loader);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->ranges[1].address == UINT64_C(0x89000000));
 
       desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x8a000000);
       desc->generation++;
       desc->non_push_generation++;
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.loader == buf_loader);
-      CHECK(cmd->g17p_cs_cache.ranges[1].address == UINT64_C(0x8a000000));
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid &&
+            hk_g17p_cs_cache_mru(cmd)->loader == buf_loader);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->ranges[1].address == UINT64_C(0x8a000000));
       const struct agx3_ioto_uniform_range expect_buf[2] = {
          {.start_halfs = 0,
-          .size_halfs = cmd->g17p_cs_cache.ranges[0].size_halfs,
+          .size_halfs = hk_g17p_cs_cache_mru(cmd)->ranges[0].size_halfs,
           .address = desc->uploaded_root.gpu},
          {.start_halfs = 16, .size_halfs = 8, .address = UINT64_C(0x8a000000)},
       };
       assert_ioto_matches_fresh(&f, expect_buf, 2,
-                                cmd->g17p_cs_cache.launch.program_va,
-                                cmd->g17p_cs_cache.program_bytes,
-                                cmd->g17p_cs_cache.program_length, false);
+                                hk_g17p_cs_cache_mru(cmd)->launch.program_va,
+                                hk_g17p_cs_cache_mru(cmd)->program_bytes,
+                                hk_g17p_cs_cache_mru(cmd)->program_length, false);
 
       /* Partial coverage (< 16 B) falls back cleanly to slow split path. */
       desc->root.dynamic_buffers[0].size = 8;
       desc->generation++;
       desc->non_push_generation++;
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid && cmd->g17p_cs_cache.has_non_fast_dma);
-      CHECK(cmd->g17p_cs_cache.buffer_range_mask == 0);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid &&
+            hk_g17p_cs_cache_mru(cmd)->has_non_fast_dma);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->buffer_range_mask == 0);
       fixture_fini(&f);
    }
 
@@ -893,7 +907,7 @@ test_declines_rollback_and_zero_range(void)
       };
       desc->root.sets[0] = UINT64_C(0x83000000);
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_fast.valid && cmd->g17p_cs_cache.valid);
+      CHECK(cmd->g17p_cs_fast.valid && hk_g17p_cs_cache_mru(cmd)->valid);
       /* Force the cached-range root_patch_ready path. */
       cmd->g17p_cs_fast.root_inline_ioto = false;
       cmd->g17p_cs_fast.push_bypass_ready = false;
@@ -949,44 +963,44 @@ test_declines_rollback_and_zero_range(void)
          .halfs = 8,
       };
 
-      /* Bind the exact same descriptor memory to both set 0 and set 1. */
+      /* Bind the exact same descriptor memory to both set 0 and set 1: with
+       * per-set base_groups and relocation range_index tagging, set 0 and set 1
+       * stay in distinct base groups and never alias even at identical Draw-1
+       * addresses, so fast set rebinding is immediately armed and patches only
+       * the rebound set. */
       desc->root.sets[0] = UINT64_C(0x83000000);
       desc->root.sets[1] = UINT64_C(0x83000000);
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid);
-      const void *aliased_loader = cmd->g17p_cs_cache.loader;
-      CHECK(aliased_loader != NULL);
-      /* Must not populate an independent set-rebind cache from aliased sets. */
-      CHECK(!cmd->g17p_cs_fast.desc_rebind_ready ||
-            cmd->g17p_cs_fast.root_patch_ready);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid);
+      const void *initial_loader = hk_g17p_cs_cache_mru(cmd)->loader;
+      CHECK(initial_loader != NULL);
+      CHECK(cmd->g17p_cs_fast.desc_rebind_ready);
 
-      /* Rebind only set 1: fast path must decline and slow-path cached-loader
-       * reuse must miss the aliased loader and compose distinct addresses. */
+      /* Rebind only set 1: fast path succeeds directly, keeping set 0 at
+       * 0x83000010 and patching set 1 to 0x84000010 byte-identically. */
       desc->root.sets[1] = UINT64_C(0x84000000);
       desc->generation++;
       desc->non_push_generation++;
-      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
-      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid);
-      const void *ind_loader = cmd->g17p_cs_cache.loader;
-      CHECK(ind_loader != NULL && ind_loader != aliased_loader);
-      const uint16_t root_halfs = cmd->g17p_cs_cache.ranges[0].size_halfs;
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      const uint16_t root_halfs = hk_g17p_cs_cache_mru(cmd)->ranges[0].size_halfs;
+      const uint32_t fast_off0 =
+         (uint32_t)(cmd->g17p_cs_fast.program_va - f.arena_va.addr);
       const struct agx3_ioto_uniform_range expect_unaliased[3] = {
          {.start_halfs = 0, .size_halfs = root_halfs, .address = desc->uploaded_root.gpu},
          {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x83000000) + 16},
          {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x84000000) + 16},
       };
       assert_ioto_matches_fresh(&f, expect_unaliased, 3,
-                                cmd->g17p_cs_cache.launch.program_va,
-                                cmd->g17p_cs_cache.program_bytes,
-                                cmd->g17p_cs_cache.program_length, true);
+                                cmd->g17p_cs_fast.program_va,
+                                f.ioto_map + fast_off0,
+                                cmd->g17p_cs_fast.ioto_length, false);
 
-      /* Now that sets are distinct and the loader is independent, rebinding
-       * set 1 again succeeds via the fast path with distinct patched ranges. */
+      /* Rebinding set 1 again continues reusing the exact same loader. */
       desc->root.sets[1] = UINT64_C(0x85000000);
       desc->generation++;
       desc->non_push_generation++;
       CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      CHECK(hk_g17p_cs_cache_mru(cmd)->loader == initial_loader);
       const uint32_t fast_off =
          (uint32_t)(cmd->g17p_cs_fast.program_va - f.arena_va.addr);
       const struct agx3_ioto_uniform_range expect_rebound[3] = {
@@ -997,7 +1011,7 @@ test_declines_rollback_and_zero_range(void)
       assert_ioto_matches_fresh(&f, expect_rebound, 3,
                                 cmd->g17p_cs_fast.program_va,
                                 f.ioto_map + fast_off,
-                                cmd->g17p_cs_fast.ioto_length, true);
+                                cmd->g17p_cs_fast.ioto_length, false);
       fixture_fini(&f);
    }
 
@@ -1255,6 +1269,226 @@ test_empty_dispatch_roots(void)
    printf("PASS test_empty_dispatch_roots\n");
 }
 
+static void
+test_g17p_cs_cache_history_safety(void)
+{
+   /* 5a. hk_agx3_fast_direct_dispatch_repatch_root() must never resurrect a
+    *     stale or wrong-kind g17p_cs_history[] entry when g17p_cs_cache was
+    *     invalidated, and must reject a mismatched kind/non_push_generation
+    *     in g17p_cs_cache itself without mutating root/ioto/cs state. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+      struct hk_shader *s = &f.cs_api->variants[0];
+
+      s->info.agx3_uses_root = true;
+      s->info.agx3_root_uniform = 0;
+      s->info.set_count = 1;
+      s->root_descriptor_size = hk_root_descriptor_offset(push);
+      s->b.info.agx3_root_uniform_usage_valid = true;
+      s->b.info.agx3_main_uses_root_uniform = true;
+      s->b.info.agx3_uniform_dma_count = 1;
+      s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = 4, /* set 0 */
+         .offset_B = 16,
+         .dest = 32,
+         .halfs = 8,
+      };
+      desc->root.sets[0] = UINT64_C(0x83000000);
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_fast.valid && hk_g17p_cs_cache_mru(cmd)->valid);
+
+      /* Save an older cache snapshot (different set address + older generation)
+       * in history slot 1, then advance to a new descriptor set. */
+      struct hk_g17p_compute_launch_cache stale = *hk_g17p_cs_cache_mru(cmd);
+      desc->root.sets[0] = UINT64_C(0x85000000);
+      desc->generation++;
+      desc->non_push_generation++;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_fast.valid && hk_g17p_cs_cache_mru(cmd)->valid);
+      CHECK(cmd->g17p_cs_fast.non_push_generation == desc->non_push_generation);
+
+      /* Force the root_patch_ready path with MRU g17p_cs_cache invalidated while
+       * the stale older-generation entry sits in history slot 1. A
+       * push-only update (non_push_changed == false) must decline rather than
+       * promoting stale (which still holds set 0 = 0x83000000). */
+      cmd->g17p_cs_fast.root_inline_ioto = false;
+      cmd->g17p_cs_fast.push_bypass_ready = false;
+      cmd->g17p_cs_fast.sets_slice_bypass = false;
+      cmd->g17p_cs_fast.set_reloc_count = 0;
+      cmd->g17p_cs_fast.root_patch_ready = true;
+      cmd->g17p_cs_fast.desc_rebind_ready = true;
+      hk_g17p_cs_cache_ensure_order(cmd);
+      cmd->g17p_cs_cache_extra =
+         calloc(HK_G17P_CS_CACHE_SLOTS - 1u, sizeof(*cmd->g17p_cs_cache_extra));
+      CHECK(cmd->g17p_cs_cache_extra != NULL);
+      hk_g17p_cs_cache_mru(cmd)->valid = false;
+      *hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1]) = stale;
+      desc->generation++; /* push-only change -> non_push_changed == false */
+
+      const uint32_t root_before = cmd->uploader.root.offset;
+      const uint32_t ioto_before = cmd->ioto.cursor;
+      const uint8_t *cs_before = f.cs.current;
+      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      CHECK(!hk_g17p_cs_cache_mru(cmd)->valid);
+      CHECK(cmd->uploader.root.offset == root_before);
+      CHECK(cmd->ioto.cursor == ioto_before);
+      CHECK(f.cs.current == cs_before);
+
+      /* Also reject a mismatched non_push_generation or wrong kind directly in
+       * MRU g17p_cs_cache. */
+      *hk_g17p_cs_cache_mru(cmd) = stale;
+      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      CHECK(cmd->uploader.root.offset == root_before);
+      CHECK(cmd->ioto.cursor == ioto_before);
+      CHECK(f.cs.current == cs_before);
+
+      hk_g17p_cs_cache_mru(cmd)->non_push_generation = cmd->g17p_cs_fast.non_push_generation;
+      hk_g17p_cs_cache_mru(cmd)->kind = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_INDIRECT_ADD3;
+      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      CHECK(cmd->uploader.root.offset == root_before);
+      CHECK(cmd->ioto.cursor == ioto_before);
+      CHECK(f.cs.current == cs_before);
+
+      fixture_fini(&f);
+   }
+
+   /* 5b. Alternating shaders A -> B -> A promote A from g17p_cs_history[] in
+    *     hk_g17p_build_compute_program(), repatching updated descriptor sets
+    *     identically to a fresh IOTO build. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+      struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+      struct hk_shader *sA = &f.cs_api->variants[0];
+
+      sA->info.agx3_uses_root = true;
+      sA->info.agx3_root_uniform = 0;
+      sA->info.set_count = 1;
+      sA->root_descriptor_size = hk_root_descriptor_offset(push);
+      sA->b.info.agx3_root_uniform_usage_valid = true;
+      sA->b.info.agx3_main_uses_root_uniform = true;
+      sA->b.info.agx3_uniform_dma_count = 1;
+      sA->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = 4, /* set 0 */
+         .offset_B = 64,
+         .dest = 24,
+         .halfs = 8,
+      };
+
+      /* Second shader B using the same fixture device/BO. */
+      const size_t api_sz = sizeof(*f.cs_api) + sizeof(f.cs_api->variants[0]);
+      struct hk_api_shader *apiB = calloc(1, api_sz);
+      CHECK(apiB != NULL);
+      memcpy(apiB, f.cs_api, api_sz);
+      struct hk_linked_shader linkedB = f.linked;
+      linkedB.g17p_compute_templates = NULL;
+      struct hk_shader *sB = &apiB->variants[0];
+      sB->only_linked = &linkedB;
+      sB->b.info.agx3_uniform_dma_count = 0;
+
+      /* Dispatch A with set 0 close to root, then rebind to a distant address
+       * to promote an independent loader. */
+      desc->root.sets[0] = f.root_va.addr + 0x1000;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      f.cs.weak_barrier_end = NULL;
+      desc->root.sets[0] = UINT64_C(0x98000000);
+      desc->generation++;
+      desc->non_push_generation++;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      const void *loaderA = hk_g17p_cs_cache_mru(cmd)->loader;
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid && hk_g17p_cs_cache_mru(cmd)->s == sA);
+      /* Single-shader compute CB must not allocate extra history slots. */
+      CHECK(cmd->g17p_cs_cache_extra == NULL);
+
+      /* Dispatch B -> lazily allocates extra slots and demotes A into slot 1. */
+      cmd->state.cs.shader = apiB;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(cmd->g17p_cs_cache_extra != NULL);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid && hk_g17p_cs_cache_mru(cmd)->s == sB);
+      CHECK(hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1])->valid &&
+            hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1])->s == sA);
+
+      /* Rebind set 0 and dispatch A again -> promotes A from history and
+       * repatches set 0 to 0x9b000000 using the cached loader. */
+      cmd->state.cs.shader = f.cs_api;
+      desc->root.sets[0] = UINT64_C(0x9b000000);
+      desc->generation++;
+      desc->non_push_generation++;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->valid && hk_g17p_cs_cache_mru(cmd)->s == sA);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->loader == loaderA);
+      CHECK(hk_g17p_cs_cache_mru(cmd)->non_push_generation == desc->non_push_generation);
+      const struct agx3_ioto_uniform_range expect_r[2] = {
+         {.start_halfs = 0, .size_halfs = 8, .address = desc->uploaded_root.gpu},
+         {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x9b000000) + 64},
+      };
+      assert_ioto_matches_fresh(&f, expect_r, 2,
+                                hk_g17p_cs_cache_mru(cmd)->launch.program_va,
+                                hk_g17p_cs_cache_mru(cmd)->program_bytes,
+                                hk_g17p_cs_cache_mru(cmd)->program_length, false);
+
+      /* 5c. Post-ExecuteCommands compute state invalidation: simulate a
+       * secondary replay that populated both A (non_push_generation == 1, set X)
+       * and B in g17p_cs_cache, followed by hk_cmd_invalidate_compute_state()
+       * resetting non_push_generation to 0. A primary dispatch of A with set Y
+       * (advancing non_push_generation back to 1) must NOT reuse stale set X. */
+      cmd->used_cs = true;
+      hk_cmd_invalidate_compute_state(cmd);
+      CHECK(desc->non_push_generation == 0);
+      CHECK(!hk_g17p_cs_cache_mru(cmd)->valid);
+      for (unsigned pos = 0; pos < HK_G17P_CS_CACHE_SLOTS; ++pos)
+         CHECK(!hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[pos])->valid);
+
+      /* Re-populate A (set X, gen 1) then B, invalidate again, then bind A with
+       * set Y (gen 1) and verify set Y is emitted byte-identically. */
+      cmd->state.cs.shader = f.cs_api;
+      desc->root.sets[0] = UINT64_C(0x98000000);
+      desc->generation = 1;
+      desc->non_push_generation = 1;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      cmd->state.cs.shader = apiB;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      CHECK(hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1])->valid &&
+            hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1])->s == sA &&
+            hk_g17p_cs_cache_slot(cmd, cmd->g17p_cs_order[1])->non_push_generation == 1);
+
+      hk_cmd_invalidate_compute_state(cmd);
+      cmd->state.cs.shader = f.cs_api;
+      desc->root.sets[0] = UINT64_C(0x9c000000);
+      desc->generation = 1;
+      desc->non_push_generation = 1;
+      f.cs.weak_barrier_end = NULL;
+      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
+      const struct agx3_ioto_uniform_range expect_y[2] = {
+         {.start_halfs = 0, .size_halfs = 8, .address = desc->uploaded_root.gpu},
+         {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x9c000000) + 64},
+      };
+      assert_ioto_matches_fresh(&f, expect_y, 2,
+                                hk_g17p_cs_cache_mru(cmd)->launch.program_va,
+                                hk_g17p_cs_cache_mru(cmd)->program_bytes,
+                                hk_g17p_cs_cache_mru(cmd)->program_length, false);
+
+      hk_g17p_linked_compute_cache_finish(&linkedB);
+      free(apiB);
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_g17p_cs_cache_history_safety\n");
+}
+
 int
 main(void)
 {
@@ -1263,5 +1497,6 @@ main(void)
    test_barriered_g17p_cs_cache_desc_rebind();
    test_declines_rollback_and_zero_range();
    test_empty_dispatch_roots();
+   test_g17p_cs_cache_history_safety();
    return 0;
 }

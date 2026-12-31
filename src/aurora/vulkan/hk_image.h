@@ -49,8 +49,12 @@ struct hk_physical_device;
 
 struct hk_linear_alias_image_node {
    struct list_head link;
+   struct uinterval_node node;
+   uint64_t lo;
+   uint64_t hi;
    struct hk_image *image;
    uint8_t slot;
+   bool bounded;
 };
 
 static VkFormatFeatureFlags2
@@ -116,6 +120,9 @@ struct hk_image_plane {
     * pinning HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
    struct hk_sparse_va_table sparse_va_table;
+   /* Exact page-range direct binding record in dev->sparse_alias when bound
+    * directly to a VkDeviceMemory (!plane->va). */
+   struct hk_sparse_direct_bind sparse_direct_bind;
 };
 
 /* VK_EXT_descriptor_buffer capture/replay data of an image: the VAs of a
@@ -150,6 +157,24 @@ struct hk_image {
     * internally for meta operations). */
    bool app_attachment;
 
+   /* Atomic 0/1: 1 while this sparse image is tracked as read-only for
+    * shader/attachment/host writes. Starts at 1 when the application's image
+    * and stencil usages are a non-empty subset of
+    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (before hk_image_init() augments
+    * vk.usage with internal meta bits), OR when sparse_lazy_storage_ro is true
+    * (single-VA sparse image adding only STORAGE_BIT, until the first
+    * application VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor is written).
+    * While 1, TRANSFER_DST commands explicitly flush to memory
+    * (hk_cmd_finish_sparse_ro_xfer_write()). */
+   uint32_t sparse_ro_only;
+
+   /* True when this single-VA sparse image requested STORAGE_BIT alongside
+    * TRANSFER_SRC | TRANSFER_DST | SAMPLED (no attachment or host-transfer
+    * usage) and starts in sparse_ro_only == 1 until the first application
+    * VK_DESCRIPTOR_TYPE_STORAGE_IMAGE descriptor promotes its bound tiles via
+    * hk_sparse_alias_promote_image_rw(). */
+   bool sparse_lazy_storage_ro;
+
    /* True if this image is a linear shader image (VK_IMAGE_TILING_LINEAR or
     * linear DRM modifier with SAMPLED or STORAGE usage). */
    bool is_linear_shader_image;
@@ -157,6 +182,10 @@ struct hk_image {
     * dev->live_linear_image_buffer_aliases (sparse, external, or untracked
     * memory). */
    bool linear_alias_untracked;
+   /* True while this image holds +1 on dev->live_3d_image_2d_view_compat or
+    * dev->live_untracked_non2d_images. */
+   bool tracked_3d_2d_compat;
+   bool tracked_untracked_non2d;
    /* Per-plane (disjoint) or slot-0 (non-disjoint) private memory bindings for
     * linear-image/buffer alias tracking, guarded by hk_device::linear_alias_lock. */
    struct hk_device_memory *linear_alias_mems[3];
@@ -171,8 +200,17 @@ struct hk_image {
     * passes and sampled reads stay compressed; storage descriptors pack
     * uncompressed and decompress lazily on barrier/storage-shader use. */
    bool g17p_storage_decomp;
-   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   /* The vk_zero_vram option is on. */
+   bool zero_vram;
+   /* vk_zero_vram: a transition of a private color attachment out of
+    * VK_IMAGE_LAYOUT_UNDEFINED is one out of
+    * VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, which writes nothing on Gen10. Not
+    * for g17p_storage_decomp, whose reset keeps the old body. */
+   bool undefined_reads_zero;
+   /* Atomic count of live per-memory g17p_storage_mem_binds entries for this
+    * image (up to 3 planes), guarded by dev->g17p_storage_decomp.lock. */
    uint32_t g17p_storage_mem_bind_count;
+   struct hk_g17p_storage_mem_bind g17p_storage_mem_binds[3];
    uint32_t g17p_storage_dev_dirty;
    /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);
@@ -195,6 +233,18 @@ struct hk_image {
     * guaranteed tile_uncompressed and not re-compressed since, enabling
     * per-layer tracking on layered 2D arrays / cubemaps (array_layers <= 64). */
    uint64_t g17p_storage_uncomp_layers_m0;
+   /* Atomic bitmasks of mip levels (0..31) where a non-demoted skipped-barrier
+    * guard had to emit a submit-time prep, split by guard kind (full decompress
+    * vs UNDEFINED reset-only) so a missed GENERAL decompress guard never
+    * disables UNDEFINED reset elision on the same mip. Each (mip, kind) bit is
+    * allowed at most one recovery on a clean inline transition (tracked in the
+    * paired *_skip_recovered_*_mips masks), so one-off misses recover while
+    * repeating multi-CB or multi-layer patterns converge within <= 2 preps
+    * per (mip, kind) with zero oscillation. */
+   uint32_t g17p_storage_skip_miss_decomp_mips;
+   uint32_t g17p_storage_skip_miss_reset_mips;
+   uint32_t g17p_storage_skip_recovered_decomp_mips;
+   uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 
@@ -209,14 +259,22 @@ struct hk_image {
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
-    * atomic (0 -> 1 on any overlapping or untracked image bind on the same
-    * VkDeviceMemory). */
+    * atomic (0 -> 1 on any overlapping or untracked image/buffer bind on the
+    * same VkDeviceMemory), and has_buf_va_alias is monotonic atomic (0 -> 1
+    * only when a VkBuffer overlaps this image's backing range or the memory
+    * falls back to memory-wide buffer aliasing). */
    struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
+   /* True once hk_sync_note_image_bind() has run for this image. */
+   bool va_bind_checked;
+   /* True if this image was already aliased or ineligible during its own
+    * hk_sync_note_image_bind() (immutable after bind, race-free to read). */
+   bool bound_va_aliased;
    uint8_t has_va_alias;
+   uint8_t has_buf_va_alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -242,6 +300,14 @@ hk_image_single_va_sparse(const struct hk_device *dev,
                           const struct hk_image *image)
 {
    return hk_image_flags_single_va_sparse(dev, image->vk.create_flags);
+}
+
+static inline bool
+hk_image_is_sparse_ro_only(const struct hk_image *image)
+{
+   return image &&
+          __atomic_load_n(&image->sparse_ro_only, __ATOMIC_ACQUIRE) != 0 &&
+          (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
 }
 
 void hk_image_promote_alias_fd(struct hk_device *dev,
@@ -555,9 +621,38 @@ bool hk_ax03_barrier_acquires(const struct hk_cmd_buffer *cmd,
                               const VkImageMemoryBarrier2 *bar);
 void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 
+/* Pack a Vulkan depth clear value into D16_UNORM using exact double-precision
+ * scaling to avoid single-precision double-rounding.
+ *
+ * For example, (float)0.3f = 0.300000011920928955078125; its exact product
+ * with 65535 is 19660.500781238..., which rounds to 19661 (0x4ccd) on Apple
+ * GPU rasterizers and under Vulkan fixed-point conversion. Single-precision
+ * (0.3f * 65535.0f) rounds the intermediate product down to 19660.5f, which
+ * round-to-nearest-even then ties down to 19660 (0x4ccc).
+ *
+ * Every binary32 float in [0, 1] has at most 24 significand bits and 65535 has
+ * 16 bits (40 <= 53 double significand bits), so (double)depth * 65535.0 is
+ * exact. Because 65535 is odd, the only exact half-integer in (0, 1) is
+ * depth == 0.5f (32767.5 -> 32768 = 0x8000), so truncating + 0.5 matches exact
+ * rational round-to-nearest-even across every binary32 float in [0, 1].
+ */
+static inline uint16_t
+hk_pack_z16_unorm(float depth)
+{
+   if (!(depth > 0.0f))
+      return 0;
+   if (depth >= 1.0f)
+      return 0xffffu;
+   return (uint16_t)((double)depth * 65535.0 + 0.5);
+}
+
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+bool hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                         VkImageAspectFlags aspect, uint32_t level,
+                         uint32_t layer, const VkRect2D *rect,
+                         const uint32_t *clear_value);
 void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        enum pipe_format view_format,
                        const uint32_t *clear_value,
@@ -575,3 +670,5 @@ void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);
 enum pipe_format hk_canonical_copy_format_pipe(enum pipe_format fmt);
+bool hk_image_is_wsi_private_swapchain(const struct hk_image *image,
+                                       const VkImageCreateInfo *pCreateInfo);

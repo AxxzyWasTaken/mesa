@@ -691,3 +691,257 @@ TEST(GuardAlu, FastOutsSkipMetadataWhenInapplicable)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardAlu, SqrtThresholdCmpToSquared)
+{
+   /* 1. Positive: 1.0 < bcsel(x == 0, 0, x * frsq(x)) with preserve:inf,nan
+    * on the compare folds cleanly to 1.0 < x and preserves fp_math_ctrl. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_guarded_rsq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *rsq = nir_frsq(&b, x);
+      nir_def *prod = nir_fmul(&b, x, rsq);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *sq = nir_bcsel(&b, nir_feq(&b, x, zero), zero, prod);
+
+      b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *cmp = nir_flt(&b, nir_imm_float(&b, 1.0f), sq);
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def *out =
+         nir_bcsel(&b, cmp, nir_imm_float(&b, 2.0f), nir_imm_float(&b, 3.0f));
+      nir_store_global(&b, out, addr, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "sqrt_cmp_guarded_rsq");
+
+      unsigned n_rsq = 0, n_flt = 0;
+      uint32_t cmp_ctrl = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(in, blk) {
+            if (in->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *a = nir_instr_as_alu(in);
+            if (a->op == nir_op_frsq)
+               n_rsq++;
+            if (a->op == nir_op_flt) {
+               n_flt++;
+               cmp_ctrl = a->fp_math_ctrl;
+            }
+         }
+      }
+      EXPECT_EQ(n_rsq, 0u);
+      EXPECT_EQ(n_flt, 1u);
+      EXPECT_EQ(cmp_ctrl,
+                (uint32_t)(nir_fp_preserve_inf | nir_fp_preserve_nan));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: sqrt(x) < 2.0 on unconstrained (possibly negative) x must
+    * NOT fold to x < 4.0 (for x = -1, sqrt(-1) = NaN -> false, -1 < 4 -> true). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_neg_unsafe");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_flt(&b, sq, nir_imm_float(&b, 2.0f));
+      nir_def *out =
+         nir_bcsel(&b, cmp, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
+      nir_store_global(&b, out, addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_neg_unsafe");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative: exact fsqrt must NOT fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_exact");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *sq = nir_fsqrt(&b, x);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *cmp = nir_flt(&b, nir_imm_float(&b, 2.0f), sq);
+      nir_def *out =
+         nir_bcsel(&b, cmp, nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
+      nir_store_global(&b, out, addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_exact");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, MultiSelectDivergentGuards)
+{
+   /* 1. Positive: divergent RGB 3-select group where BOTH arms hold SFU work
+    * and substantial private ALU (>= 12 ops each, >= 48 ops combined) must fold
+    * all 3 selects into a single nir_if. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multi_select_2arm_div");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *lane_addr =
+         nir_iadd(&b, addr, nir_u2u64(&b, nir_imul_imm(&b, id, 16)));
+      nir_def *x = nir_load_global(&b, 1, 32, lane_addr, .align_mul = 4);
+      nir_def *y = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, lane_addr, 4),
+                                   .align_mul = 4);
+      nir_def *z = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, lane_addr, 8),
+                                   .align_mul = 4);
+      nir_def *cond = nir_flt(&b, nir_u2f32(&b, id), x);
+
+      nir_def *inv_t = nir_frcp(&b, nir_fadd(&b, nir_fmul(&b, x, x), y));
+      nir_def *rt = x, *gt = y, *bt = z;
+      for (unsigned i = 0; i < 8; ++i) {
+         rt = nir_ffma(&b, rt, inv_t, y);
+         gt = nir_ffma(&b, gt, inv_t, z);
+         bt = nir_ffma(&b, bt, inv_t, x);
+      }
+
+      nir_def *inv_f = nir_frsq(&b, nir_fadd(&b, nir_fmul(&b, y, y), z));
+      nir_def *rf = y, *gf = z, *bf = x;
+      for (unsigned i = 0; i < 8; ++i) {
+         rf = nir_ffma(&b, rf, inv_f, z);
+         gf = nir_ffma(&b, gf, inv_f, x);
+         bf = nir_ffma(&b, bf, inv_f, y);
+      }
+
+      nir_def *sr = nir_bcsel(&b, cond, rt, rf);
+      nir_def *sg = nir_bcsel(&b, cond, gt, gf);
+      nir_def *sb = nir_bcsel(&b, cond, bt, bf);
+      nir_store_global(&b, nir_fadd(&b, sr, nir_fadd(&b, sg, sb)), lane_addr,
+                       .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "multi_select_2arm_div");
+
+      unsigned n_if = 0, n_bcsel = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if)
+            n_if++;
+      }
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(in, blk) {
+            if (in->type == nir_instr_type_alu &&
+                nir_instr_as_alu(in)->op == nir_op_bcsel)
+               n_bcsel++;
+         }
+      }
+      EXPECT_EQ(n_if, 1u);
+      EXPECT_EQ(n_bcsel, 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: divergent 1-arm multi-select (empty else arm) must NOT be
+    * guarded (avoids live-range spill regressions across empty merge blocks). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multi_select_1arm_div_reject");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *lane_addr =
+         nir_iadd(&b, addr, nir_u2u64(&b, nir_imul_imm(&b, id, 16)));
+      nir_def *x = nir_load_global(&b, 1, 32, lane_addr, .align_mul = 4);
+      nir_def *y = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, lane_addr, 4),
+                                   .align_mul = 4);
+      nir_def *z = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, lane_addr, 8),
+                                   .align_mul = 4);
+      nir_def *cond = nir_flt(&b, nir_u2f32(&b, id), x);
+
+      nir_def *inv =
+         nir_frsq(&b, nir_fadd(&b, nir_fmul(&b, x, x), nir_fmul(&b, y, y)));
+      nir_def *r = x, *g = y, *bl = z;
+      for (unsigned i = 0; i < 8; ++i) {
+         r = nir_ffma(&b, r, inv, y);
+         g = nir_ffma(&b, g, inv, z);
+         bl = nir_ffma(&b, bl, inv, x);
+      }
+
+      nir_def *sr = nir_bcsel(&b, cond, r, x);
+      nir_def *sg = nir_bcsel(&b, cond, g, y);
+      nir_def *sb = nir_bcsel(&b, cond, bl, z);
+      nir_store_global(&b, nir_fadd(&b, sr, nir_fadd(&b, sg, sb)), lane_addr,
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "multi_select_1arm_div_reject");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, SqrtThresholdCmpRejectsSubnormalSquare)
+{
+   /* FP32: c = 2^-64 is normal, but c^2 = 2^-128 is subnormal and flushes to
+    * 0.0 under DenormFlushToZero, flipping sqrt(0.0) >= c from false to true. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fp32_subnormal_sq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_fge(&b, sq, nir_imm_float(&b, 0x1p-64f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fp32_subnormal_sq");
+      ralloc_free(b.shader);
+   }
+
+   /* FP16: c = 2^-8 is normal, but c^2 = 2^-16 is subnormal in fp16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fp16_subnormal_sq");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 16, addr, .align_mul = 2);
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_fge(&b, sq, nir_imm_float16(&b, 0x1p-8f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fp16_subnormal_sq");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardAlu, SqrtThresholdCmpRejectsFmaxWithPossiblyNaNNonnegAndNegative)
+{
+   /* Under IEEE maxNum, fmax(fabs(NaN), -1.0f) evaluates to -1.0f, so
+    * sqrt(x) < 2.0f is false while x < 4.0f would be true. Must NOT fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fmax_nan_reject");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *y = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, y), nir_imm_float(&b, -1.0f));
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_flt(&b, sq, nir_imm_float(&b, 2.0f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fmax_nan_reject");
+      ralloc_free(b.shader);
+   }
+
+   /* fmax(y, 0.0f) has a proven non-NaN non-negative operand, so it MUST fold. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sqrt_cmp_fmax_const0_fold");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *y = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *x = nir_fmax(&b, y, nir_imm_float(&b, 0.0f));
+      nir_def *sq = nir_fsqrt(&b, x);
+      nir_def *cmp = nir_flt(&b, sq, nir_imm_float(&b, 2.0f));
+      nir_store_global(&b, nir_b2i32(&b, cmp), addr, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_guard_alu(b.shader));
+      nir_validate_shader(b.shader, "sqrt_cmp_fmax_const0_fold");
+      ralloc_free(b.shader);
+   }
+}

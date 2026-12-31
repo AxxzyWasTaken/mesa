@@ -283,6 +283,42 @@ hk_drm_render_command_g18_pack_priors(
 }
 
 bool
+hk_drm_render_command_g18_pack_staged(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
+   const struct drm_asahi_g18_render_resources *resources,
+   const struct drm_asahi_render_stage_prefixes *stage_prefixes,
+   struct agx_drm_cmd_render_g18_staged *out, uint16_t *size_out)
+{
+   if (!stage_prefixes || !out || !size_out ||
+       hk_drm_ranges_overlap(out, sizeof(*out), size_out, sizeof(*size_out)))
+      return false;
+
+   if (!(kernel_features & DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS) ||
+       !(kernel_features & (DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
+                            DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2)))
+      return false;
+
+   if (stage_prefixes->reserved0 || stage_prefixes->reserved1 ||
+       stage_prefixes->reserved2 || stage_prefixes->reserved3)
+      return false;
+
+   struct agx_drm_cmd_render_g18_staged staged;
+   memset(&staged, 0, sizeof(staged));
+   uint16_t base_size = 0;
+   if (!hk_drm_render_command_g18_pack_priors(kernel_features, base, prior_vdm,
+                                              prior_cdm, resources, &staged.g18,
+                                              &base_size))
+      return false;
+
+   staged.g18.legacy.legacy.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
+   staged.stage_prefixes = *stage_prefixes;
+   *out = staged;
+   *size_out = sizeof(*out);
+   return true;
+}
+
+bool
 hk_drm_render_command_g18_pack(
    uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
    const struct drm_asahi_g18_render_resources *resources,
@@ -300,6 +336,7 @@ hk_drm_attachment_set_init(struct hk_drm_attachment_set *set)
 
    set->count = 0;
    set->complete = true;
+   set->overflowed = false;
 }
 
 bool
@@ -312,11 +349,13 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    if (set->count > HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
       set->count = HK_DRM_MAX_FRAGMENT_ATTACHMENTS;
       set->complete = false;
+      set->overflowed = true;
       return false;
    }
 
    if (!hk_drm_attachment_span_valid(pointer, size)) {
       set->complete = false;
+      set->overflowed = true;
       return false;
    }
 
@@ -333,6 +372,7 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       const uint64_t current_size = set->list[i].size;
       if (!hk_drm_attachment_span_valid(current_start, current_size)) {
          set->complete = false;
+         set->overflowed = true;
          return false;
       }
 
@@ -347,6 +387,7 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
    if (first_hit == count) {
       if (count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
          set->complete = false;
+         set->overflowed = true;
          return false;
       }
 
@@ -453,6 +494,7 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
    struct hk_drm_attachment_set trial;
    trial.count = set->count;
    trial.complete = set->complete;
+   trial.overflowed = set->overflowed;
    if (trial.count)
       memcpy(trial.list, set->list, (size_t)trial.count * sizeof(trial.list[0]));
    for (uint32_t i = 0; i < trial.count; ++i) {

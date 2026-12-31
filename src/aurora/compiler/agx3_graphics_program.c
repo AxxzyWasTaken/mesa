@@ -262,6 +262,8 @@ graphics_program_write_unpublished(
          .preloaded_base_address = 0,
          .patchable = desc->patchable,
          .patchable_mask = desc->patchable_mask,
+         .long_ldimm = desc->long_ldimm,
+         .base_groups = desc->base_groups,
       };
       const struct agx3_ioto_uniform_program_workspace workspace = {
          .body = body,
@@ -516,6 +518,10 @@ graphics_program_shape_equal(
        a->preloaded_root != b->preloaded_root ||
        a->patchable != b->patchable ||
        a->patchable_mask != b->patchable_mask ||
+       a->long_ldimm != b->long_ldimm ||
+       (a->base_groups != NULL) != (b->base_groups != NULL) ||
+       (a->base_groups != NULL && a->uniform_range_count &&
+        memcmp(a->base_groups, b->base_groups, a->uniform_range_count) != 0) ||
        a->writes_sample_mask != b->writes_sample_mask ||
        a->colour_classes != b->colour_classes ||
        a->imageblock.sample_size_B != b->imageblock.sample_size_B ||
@@ -924,6 +930,10 @@ g18g_graphics_program_generate(
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
       .patchable_mask = desc->patchable_mask,
+      .inline_imm_mask = desc->inline_imm_mask,
+      .inline_imm_va_mask = desc->inline_imm_va_mask,
+      .long_ldimm = desc->long_ldimm,
+      .base_groups = desc->base_groups,
    };
    const struct agx3_ioto_uniform_program_workspace workspace = {
       .body = body, .body_capacity = sizeof(body),

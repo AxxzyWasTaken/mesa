@@ -271,8 +271,10 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       struct agx_batch *batch = ctx->batch;
       const bool discard = ctx->rast->base.rasterizer_discard;
       hw_draws++;
-      lost_draws += !batch || (!batch->draws && !discard) ||
-                    batch->draws_refused || batch->native_rejected;
+      /* A draw that only the CPU counts does not need a batch for discard. */
+      lost_draws += batch ? (!batch->draws && !discard) ||
+                               batch->draws_refused || batch->native_rejected
+                          : !discard;
       if (batch) {
          kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
                                                struct agx_cdm_dispatch);
@@ -414,12 +416,13 @@ test_stream(struct pipe_context *pctx, struct pipe_screen *screen)
 }
 
 /*
- * Draws whose vertex shader runs on the GPU
+ * Draws whose vertex shader runs on the GPU. The CPU counts the input assembly
+ * statistics of all but those with a primitive restart, where a kernel does.
  */
 static void
 test_gpu_stages(struct pipe_context *pctx, const char *name,
                 const struct pipe_draw_info *info, unsigned count,
-                unsigned passes)
+                unsigned passes, unsigned vertices, unsigned primitives)
 {
    static const unsigned counters[] = {
       PIPE_STAT_QUERY_IA_VERTICES,    PIPE_STAT_QUERY_IA_PRIMITIVES,
@@ -427,6 +430,7 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
       PIPE_STAT_QUERY_C_PRIMITIVES,
    };
    const bool tess = info->mode == MESA_PRIM_PATCHES;
+   const bool kernel = info->primitive_restart;
 
    /* The CPU counts the patches, so this shows the kernels that tessellate. */
    query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
@@ -435,16 +439,22 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
    expect(name, "whether kernels tessellate", tess_kernels != 0, tess);
 
    for (unsigned i = 0; i < ARRAY_SIZE(counters); ++i) {
-      query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, counters[i], info,
-                 count);
+      const uint64_t value =
+         query_draw(pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, counters[i],
+                    info, count);
       expect(name, "number of draws on the GPU", hw_draws, passes);
       expect(name, "number of lost draws", lost_draws, 0);
 
       /* One of the kernels that tessellate counts for the clipper. */
       const bool clipper = counters[i] == PIPE_STAT_QUERY_C_INVOCATIONS ||
                            counters[i] == PIPE_STAT_QUERY_C_PRIMITIVES;
-      expect(name, "number of kernels", kernels,
-             tess_kernels + !(tess && clipper));
+      expect(name, "number of kernels", kernels, tess_kernels + kernel);
+
+      /* Nothing runs the kernels here, so what they count stays 0. */
+      const bool vertex = counters[i] == PIPE_STAT_QUERY_IA_VERTICES ||
+                          counters[i] == PIPE_STAT_QUERY_VS_INVOCATIONS;
+      expect(name, statistics[counters[i]], value,
+             kernel || (tess && clipper) ? 0 : vertex ? vertices : primitives);
       expect(name, "number of draws whose tessellation counts",
              tess_counted_draws, tess && clipper);
    }
@@ -464,7 +474,8 @@ test_gpu_stages(struct pipe_context *pctx, const char *name,
 }
 
 /* One query for more draws than the compute stream of a batch has room for: it
- * has 512 KiB, and a kernel takes 48 bytes of it. */
+ * has 512 KiB, and a kernel takes 48 bytes of it. Without a restart there is no
+ * kernel, and the CPU has the sum. */
 static void
 test_many_draws(struct pipe_context *pctx, const char *name,
                 const struct pipe_draw_info *info, unsigned count,
@@ -483,6 +494,12 @@ test_many_draws(struct pipe_context *pctx, const char *name,
    expect(name, "number of lost draws", lost_draws, 0);
 
    CHECK(pctx->end_query(pctx, query));
+   union pipe_query_result result = {0};
+   CHECK(pctx->get_query_result(pctx, query, true, &result));
+   expect(name, "input vertices", result.u64,
+          info->primitive_restart
+             ? 0
+             : (uint64_t)num_draws * count * info->instance_count);
    pctx->destroy_query(pctx, query);
    pctx->flush(pctx, NULL, 0);
 }
@@ -515,12 +532,35 @@ test_buffers(struct pipe_context *pctx, struct pipe_screen *screen,
    expect("query buffer", "input vertices", value, vertices);
 
    /* 16 bytes at a time, then 4 */
+   struct agx_context *ctx = agx_context(pctx);
    const uint32_t clear[] = {0x01020304, 0x05060708};
-   pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
-   pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
-   pipe_buffer_read(pctx, buf, 0, sizeof(data), data);
-   for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
-      expect("clear of a buffer", "word", data[i], clear[i == 1 || i == 2]);
+   if (agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4) &&
+       agx_precomp_launchable(ctx, LIBAGX_FILL)) {
+      pctx->flush(pctx, NULL, 0);
+      pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
+      pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
+      struct agx_batch *b = ctx->batch;
+      expect("clear of a buffer", "batch accepted",
+             b && agx_batch_is_compute(b) && !b->native_rejected, 1);
+      expect("clear of a buffer", "gpu dispatches",
+             b ? util_dynarray_num_elements(&b->cdm_dispatch,
+                                            struct agx_cdm_dispatch)
+               : 0,
+             2);
+      /* Unaligned clears still fall back cleanly to the CPU path. */
+      const uint8_t byte_clear = 0x5a;
+      pctx->clear_buffer(pctx, buf, 1, 2, &byte_clear, 1);
+      uint8_t bytes[4] = {0};
+      pipe_buffer_read(pctx, buf, 0, sizeof(bytes), bytes);
+      expect("unaligned clear of a buffer", "byte 1", bytes[1], byte_clear);
+      expect("unaligned clear of a buffer", "byte 2", bytes[2], byte_clear);
+   } else {
+      pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
+      pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
+      pipe_buffer_read(pctx, buf, 0, sizeof(data), data);
+      for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
+         expect("clear of a buffer", "word", data[i], clear[i == 1 || i == 2]);
+   }
 
    pipe_resource_reference(&buf, NULL);
 }
@@ -674,33 +714,38 @@ main(void)
       .instance_count = 3,
    };
 
-   test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1);
-   test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1);
-   test_gpu_stages(pctx, "vertex shader, restart", &restart, 7, 1);
+   test_gpu_stages(pctx, "vertex shader", &triangles, 6, 1, 12, 4);
+   test_gpu_stages(pctx, "vertex shader, indices", &indexed, 6, 1, 12, 4);
+   test_gpu_stages(pctx, "vertex shader, restart", &restart, 7, 1, 0, 0);
    test_many_draws(pctx, "many draws", &triangles, 6, 1);
+   test_many_draws(pctx, "many draws, restart", &restart, 7, 1);
 
    /* M5 draws this framebuffer an attachment at a time. */
    bind_targets(pctx, ms, 2);
-   test_gpu_stages(pctx, "vertex shader, two attachments", &triangles, 6, 2);
+   test_gpu_stages(pctx, "vertex shader, two attachments", &triangles, 6, 2,
+                   12, 4);
    test_many_draws(pctx, "many draws, two attachments", &triangles, 6, 2);
+   test_many_draws(pctx, "many draws, two attachments, restart", &restart, 7,
+                   2);
 
    /* Nothing is drawn, so once for both attachments. */
    pctx->bind_rasterizer_state(pctx, cso_discard);
-   test_gpu_stages(pctx, "discard, two attachments", &triangles, 6, 1);
+   test_gpu_stages(pctx, "discard, two attachments", &triangles, 6, 1, 12, 4);
    bind_targets(pctx, &rt, 1);
-   test_gpu_stages(pctx, "discard", &triangles, 6, 1);
-   test_gpu_stages(pctx, "discard, indices", &indexed, 6, 1);
-   test_gpu_stages(pctx, "discard, restart", &restart, 7, 1);
+   test_gpu_stages(pctx, "discard", &triangles, 6, 1, 12, 4);
+   test_gpu_stages(pctx, "discard, indices", &indexed, 6, 1, 12, 4);
+   test_gpu_stages(pctx, "discard, restart", &restart, 7, 1, 0, 0);
    test_many_draws(pctx, "many draws, discard", &triangles, 6, 1);
+   test_many_draws(pctx, "many draws, discard, restart", &restart, 7, 1);
    pctx->bind_rasterizer_state(pctx, cso_rast);
 
    if (!cpu_tess) {
       /* The driver adds the control shader. */
       pctx->bind_tes_state(pctx, tes);
-      test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1);
+      test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1, 16, 4);
       bind_targets(pctx, ms, 2);
       test_gpu_stages(pctx, "tessellation on the GPU, two attachments",
-                      &patches_3x, 8, 2);
+                      &patches_3x, 8, 2, 24, 6);
       bind_targets(pctx, &rt, 1);
       pctx->bind_tes_state(pctx, NULL);
    }

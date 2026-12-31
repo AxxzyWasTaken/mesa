@@ -12,8 +12,9 @@
  * - A layered image store into any mip level bounds every layer of the view.
  *   Parts without a layer operand describe it as 3D, whose depth is that of
  *   level zero, so the described depth has to grow with the level.
- * - Buffer clears and query buffer results take the CPU path, as M5 refuses
- *   the kernels other chips use for them. */
+ * - Aligned buffer clears dispatch libagx_fill{_uint4} on the GPU when
+ *   launchable (each ending in the memory-scoped flush); unaligned clears and
+ *   query buffer results take the CPU path. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -202,10 +203,24 @@ check_buffer_writes(struct pipe_screen *screen, struct pipe_context *pctx)
    uint32_t got[1024], want[1024];
    const uint8_t value[16] = {1, 2,  3,  4,  5,  6,  7,  8,
                               9, 10, 11, 12, 13, 14, 15, 16};
+   const bool gpu_fill_uint4 = agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4);
+   const bool gpu_fill = agx_precomp_launchable(ctx, LIBAGX_FILL);
+
+   /* CPU-fallback clears write directly and leave recorded GPU work alone. */
    memset(want, 0, sizeof(want));
+   pipe_buffer_write(pctx, bufs[1], 0, sizeof(want), want);
    for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
       for (unsigned value_B = 1; value_B <= 16; value_B *= 2) {
          const unsigned offset = ranges[r].offset, size = ranges[r].size;
+         const bool aligned_16 =
+            util_is_aligned(offset, 16) && util_is_aligned(size, 16);
+         const bool aligned_4 =
+            util_is_aligned(offset, 4) && util_is_aligned(size, 4);
+         const bool gpu_clear =
+            (aligned_16 && gpu_fill_uint4) ||
+            (aligned_4 && value_B <= 4 && gpu_fill);
+         if (gpu_clear)
+            continue;
          pctx->clear_buffer(pctx, bufs[1], offset, size, value, value_B);
          for (unsigned i = 0; i < size; ++i)
             ((uint8_t *)want)[offset + i] = value[i % value_B];
@@ -214,6 +229,27 @@ check_buffer_writes(struct pipe_screen *screen, struct pipe_context *pctx)
       }
    }
    CHECK(check_launch_tails(ctx) == 1);
+
+   /* GPU-dispatched clears append to the compute batch with memory-scoped
+    * flush tails. */
+   unsigned expected_launches = 1;
+   for (unsigned r = 0; r < ARRAY_SIZE(ranges); ++r) {
+      for (unsigned value_B = 1; value_B <= 16; value_B *= 2) {
+         const unsigned offset = ranges[r].offset, size = ranges[r].size;
+         const bool aligned_16 =
+            util_is_aligned(offset, 16) && util_is_aligned(size, 16);
+         const bool aligned_4 =
+            util_is_aligned(offset, 4) && util_is_aligned(size, 4);
+         const bool gpu_clear =
+            (aligned_16 && gpu_fill_uint4) ||
+            (aligned_4 && value_B <= 4 && gpu_fill);
+         if (!gpu_clear)
+            continue;
+         pctx->clear_buffer(pctx, bufs[1], offset, size, value, value_B);
+         expected_launches++;
+         CHECK(check_launch_tails(ctx) == expected_launches);
+      }
+   }
 
    /* A query that counted nothing has the result zero. */
    struct pipe_query *query =

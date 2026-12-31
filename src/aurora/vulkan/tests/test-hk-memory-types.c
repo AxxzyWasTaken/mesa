@@ -726,5 +726,63 @@ main(void)
       driDestroyOptionInfo(&instance.drirc.available_options);
       vk_object_base_finish(&dev.vk.base);
    }
+
+   /* M6 & M7: verify maxEmbeddedImmutableSamplers matches usable sampler heap
+    * capacity per generation, and extendedDynamicState3SampleLocationsEnable
+    * stays gated on EXT_sample_locations (e.g. G18G without kernel support). */
+   {
+      struct hk_instance instance = {0};
+      const driConfigFileParseParams params = {
+         .driverName = "hk",
+         .applicationName = "test",
+      };
+      hk_parse_dri_options(&instance.drirc, &params);
+
+      const struct {
+         enum agx_chip chip;
+         uint64_t kernel_features;
+         uint32_t expect_embedded_samplers;
+         bool expect_sample_locations;
+      } cases[] = {
+         {AGX_CHIP_G13G, 0, 2032u, true},
+         {AGX_CHIP_G14G, 0, 2032u, true},
+         {AGX_CHIP_G15G, 0, 4095u, true},
+         {AGX_CHIP_G16G, 0, 4095u, true},
+         {AGX_CHIP_G17P, 0, 4095u, true},
+         {AGX_CHIP_G17G, 0, 2047u, true},
+         {AGX_CHIP_G17S, 0, 2047u, true},
+         {AGX_CHIP_G17D, 0, 2047u, true},
+         {AGX_CHIP_G18G, 0, 2047u, false},
+         {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS, 2047u, true},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct hk_physical_device pdev = {0};
+         pdev.vk.instance = &instance.vk;
+         pdev.dev.chip = cases[i].chip;
+         pdev.dev.params.features = cases[i].kernel_features;
+         strcpy(pdev.dev.name, "test");
+
+         struct vk_device_extension_table ext = {0};
+         struct vk_features feats = {0};
+         struct vk_properties props = {0};
+         hk_get_device_extensions(&pdev.dev, &instance, &ext);
+         hk_get_device_features(&pdev.dev, &instance, &ext, &feats);
+         hk_get_device_properties(&pdev.dev, &instance, &feats, &props);
+
+         assert(props.maxEmbeddedImmutableSamplers ==
+                cases[i].expect_embedded_samplers);
+         assert(props.maxEmbeddedImmutableSamplers >= 2032u);
+         assert(props.maxEmbeddedImmutableSamplers ==
+                MAX2(2032u, hk_sampler_heap_capacity(cases[i].chip) -
+                               hk_sampler_heap_reserved_slots(cases[i].chip)));
+         assert(ext.EXT_sample_locations == cases[i].expect_sample_locations);
+         assert(feats.extendedDynamicState3SampleLocationsEnable ==
+                ext.EXT_sample_locations);
+      }
+
+      driDestroyOptionCache(&instance.drirc.options);
+      driDestroyOptionInfo(&instance.drirc.available_options);
+   }
    return 0;
 }

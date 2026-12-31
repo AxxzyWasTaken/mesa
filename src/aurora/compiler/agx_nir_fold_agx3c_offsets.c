@@ -271,6 +271,296 @@ ends_invocation(nir_instr *instr)
    }
 }
 
+/* Match iadd(rest, #c) with 1 <= c <= INT16_MAX and non-constant rest.
+ * Skip `iadd(ishl(x, 1..4), #c)` for small c <= 255 when the shift has a
+ * single use: AGX3 already fuses that into one `iadd #c, x, shift=k`, so
+ * peeling #c saves zero instructions while widening the load encoding. */
+static bool
+match_pos_iadd_const(nir_scalar s, nir_scalar *rest_out, int32_t *c_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || !agx_lin_is_op(s, nir_op_iadd))
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar k = nir_scalar_chase_alu_src(s, i);
+      nir_scalar rest = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+      if (!nir_scalar_is_const(k) || nir_scalar_is_const(rest))
+         continue;
+      const int64_t c = nir_scalar_as_int(k);
+      if (c < 1 || c > INT16_MAX)
+         return false;
+      if (c <= 255 && agx_lin_is_op(rest, nir_op_ishl) &&
+          list_is_singular(&rest.def->uses)) {
+         nir_scalar sh = nir_scalar_chase_alu_src(rest, 1);
+         if (nir_scalar_is_const(sh)) {
+            const unsigned amt = nir_scalar_as_uint(sh) & 31;
+            if (amt >= 1 && amt <= 4)
+               return false;
+         }
+      }
+      *rest_out = rest;
+      *c_out = (int32_t)c;
+      return true;
+   }
+   return false;
+}
+
+static bool
+collect_u2u64_accesses(nir_def *u64_def, struct access *acc, const bool *done,
+                       unsigned n, unsigned *out_acc, unsigned *nout,
+                       unsigned cap)
+{
+   bool any = false;
+   nir_foreach_use_including_if(u_use, u64_def) {
+      if (nir_src_is_if(u_use))
+         return false;
+      nir_instr *addr_instr = nir_src_use_instr(u_use);
+      if (addr_instr->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *addr_alu = nir_instr_as_alu(addr_instr);
+      if (addr_alu->op != nir_op_iadd || addr_alu->def.bit_size != 64 ||
+          addr_alu->def.num_components != 1)
+         return false;
+
+      bool addr_used = false;
+      nir_foreach_use_including_if(a_use, &addr_alu->def) {
+         if (nir_src_is_if(a_use))
+            return false;
+         nir_instr *mem_instr = nir_src_use_instr(a_use);
+         int match_j = -1;
+         for (unsigned j = 0; j < n; ++j) {
+            if (!done[j] && &acc[j].intr->instr == mem_instr &&
+                a_use == address_src(acc[j].intr)) {
+               match_j = (int)j;
+               break;
+            }
+         }
+         if (match_j < 0)
+            return false;
+
+         struct access *aj = &acc[match_j];
+         if (!aj->is_binding_base || aj->array ||
+             !(nir_intrinsic_access(aj->intr) & ACCESS_IN_BOUNDS))
+            return false;
+
+         bool live_binding = false;
+         if (!split_address(address_src(aj->intr)->ssa, &aj->base, &aj->offset,
+                            &live_binding) ||
+             !live_binding)
+            return false;
+
+         bool dup = false;
+         for (unsigned k = 0; k < *nout; ++k) {
+            if (out_acc[k] == (unsigned)match_j) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup) {
+            if (*nout >= cap)
+               return false;
+            out_acc[(*nout)++] = (unsigned)match_j;
+         }
+         addr_used = true;
+         any = true;
+      }
+      if (!addr_used)
+         return false;
+   }
+   return any;
+}
+
+/* Fold a lone (or identically-offset) ACCESS_IN_BOUNDS byte-indexed access
+ * `base + u2u64(X + c)` (or `base + u2u64((X + c) + Y)` when every use of
+ * `X + c` is folded in the same block) into a native signed-index access with
+ * byte offset `c` (`1 <= c <= INT16_MAX`) on 2 GiB M5/G18G bindings.
+ *
+ * Soundness on !full_u32_range (INT32_MAX bindings): ACCESS_IN_BOUNDS ensures
+ * `0 <= (uint32_t)(idx + c) < 2^31`, which implies either
+ * `0 <= idx <= 2^31 - 1 - c` or `2^32 - c <= idx <= 2^32 - 1`. In both cases
+ * `sext(idx) + c == zext((uint32_t)(idx + c))` identically for all 32-bit idx. */
+static bool
+fold_in_bounds_byte_addend(nir_builder *b, struct access *acc, bool *done,
+                           unsigned n, unsigned idx)
+{
+   struct access *a = &acc[idx];
+   if (!a->is_binding_base || a->array ||
+       !(nir_intrinsic_access(a->intr) & ACCESS_IN_BOUNDS))
+      return false;
+
+   bool live_binding = false;
+   if (!split_address(address_src(a->intr)->ssa, &a->base, &a->offset,
+                      &live_binding) ||
+       !live_binding)
+      return false;
+
+   nir_scalar off = nir_scalar_chase_movs(nir_get_scalar(a->offset, 0));
+   nir_scalar rest;
+   int32_t c = 0;
+
+   /* Case A: offset = iadd(rest, #c). Zero new instructions emitted. */
+   if (match_pos_iadd_const(off, &rest, &c)) {
+      b->cursor = nir_before_instr(&a->intr->instr);
+      emit_native(b, a->intr, a->base, nir_channel(b, rest.def, rest.comp),
+                  access_bit_size(a->intr) == 8 ? 0 : AGX_NIR_MEMORY_INDEX_BYTES,
+                  c, true);
+      done[idx] = true;
+      return true;
+   }
+
+   /* Case B: offset = iadd(inner, y) where inner = iadd(x, #c) and every use
+    * of inner in the shader feeds only foldable ACCESS_IN_BOUNDS accesses in
+    * this block (directly via u2u64 or through iadd(inner, y_k) -> u2u64), so
+    * rewriting all of them eliminates `inner = iadd(x, #c)` (net -1 iadd). */
+   if (off.def->bit_size != 32 || !agx_lin_is_op(off, nir_op_iadd))
+      return false;
+
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(off, side));
+      nir_scalar x;
+      if (inner.def->num_components != 1 || !match_pos_iadd_const(inner, &x, &c))
+         continue;
+
+      struct inner_group {
+         nir_instr *parent_iadd; /* NULL for direct u2u64(inner) */
+         unsigned other_src;
+         unsigned start;
+         unsigned count;
+      } groups[64];
+      unsigned ngroups = 0;
+      unsigned matched_acc[64];
+      unsigned nmatched = 0;
+      bool all_covered = true;
+
+      nir_foreach_use_including_if(use, inner.def) {
+         if (nir_src_is_if(use) || ngroups >= ARRAY_SIZE(groups)) {
+            all_covered = false;
+            break;
+         }
+         nir_instr *u_instr = nir_src_use_instr(use);
+         if (u_instr->type != nir_instr_type_alu) {
+            all_covered = false;
+            break;
+         }
+         nir_alu_instr *ualu = nir_instr_as_alu(u_instr);
+         unsigned start = nmatched;
+
+         if (ualu->op == nir_op_u2u64 && ualu->def.num_components == 1) {
+            if (!collect_u2u64_accesses(&ualu->def, acc, done, n, matched_acc,
+                                        &nmatched, ARRAY_SIZE(matched_acc))) {
+               all_covered = false;
+               break;
+            }
+            groups[ngroups++] = (struct inner_group){
+               .parent_iadd = NULL,
+               .start = start,
+               .count = nmatched - start,
+            };
+         } else if (ualu->op == nir_op_iadd && ualu->def.bit_size == 32 &&
+                    ualu->def.num_components == 1) {
+            nir_scalar u_sc = nir_get_scalar(&ualu->def, 0);
+            nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(u_sc, 0));
+            nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(u_sc, 1));
+            unsigned other_src;
+            if (s0.def == inner.def && s1.def != inner.def)
+               other_src = 1;
+            else if (s1.def == inner.def && s0.def != inner.def)
+               other_src = 0;
+            else {
+               all_covered = false;
+               break;
+            }
+
+            bool ok = false;
+            nir_foreach_use_including_if(p_use, &ualu->def) {
+               if (nir_src_is_if(p_use)) {
+                  ok = false;
+                  break;
+               }
+               nir_instr *u64_instr = nir_src_use_instr(p_use);
+               if (u64_instr->type != nir_instr_type_alu) {
+                  ok = false;
+                  break;
+               }
+               nir_alu_instr *u64_alu = nir_instr_as_alu(u64_instr);
+               if (u64_alu->op != nir_op_u2u64 ||
+                   u64_alu->def.num_components != 1 ||
+                   !collect_u2u64_accesses(&u64_alu->def, acc, done, n,
+                                           matched_acc, &nmatched,
+                                           ARRAY_SIZE(matched_acc))) {
+                  ok = false;
+                  break;
+               }
+               ok = true;
+            }
+            if (!ok) {
+               all_covered = false;
+               break;
+            }
+            groups[ngroups++] = (struct inner_group){
+               .parent_iadd = u_instr,
+               .other_src = other_src,
+               .start = start,
+               .count = nmatched - start,
+            };
+         } else {
+            all_covered = false;
+            break;
+         }
+      }
+
+      if (!all_covered || nmatched == 0)
+         continue;
+
+      /* Re-read live SSA operands from parent_iadd and address_src right before
+       * emitting: an earlier group's emit_native() calls nir_def_replace() and
+       * removes the old load, which may have fed a later group's `other` addend
+       * or address base in the same block. */
+      for (unsigned g = 0; g < ngroups; ++g) {
+         nir_def *base_idx = NULL;
+         if (groups[g].parent_iadd) {
+            nir_scalar u_sc =
+               nir_get_scalar(&nir_instr_as_alu(groups[g].parent_iadd)->def, 0);
+            nir_scalar live_other = nir_scalar_chase_movs(
+               nir_scalar_chase_alu_src(u_sc, groups[g].other_src));
+            b->cursor = nir_before_instr(groups[g].parent_iadd);
+            base_idx = nir_iadd(b, nir_channel(b, x.def, x.comp),
+                                nir_channel(b, live_other.def, live_other.comp));
+         }
+         for (unsigned k = 0; k < groups[g].count; ++k) {
+            unsigned j = matched_acc[groups[g].start + k];
+            struct access *ak = &acc[j];
+            nir_def *live_base = ak->base;
+            nir_scalar addr_s = nir_scalar_resolved(address_src(ak->intr)->ssa, 0);
+            if (agx_lin_is_op(addr_s, nir_op_iadd)) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  nir_scalar u = nir_scalar_chase_alu_src(addr_s, s);
+                  nir_scalar other = nir_scalar_chase_alu_src(addr_s, 1 - s);
+                  if (agx_lin_is_op(u, nir_op_u2u64) &&
+                      !agx_lin_is_op(other, nir_op_u2u64)) {
+                     live_base = other.def;
+                     break;
+                  }
+               }
+            }
+            b->cursor = nir_before_instr(&ak->intr->instr);
+            nir_def *idx_val =
+               base_idx ? base_idx : nir_channel(b, x.def, x.comp);
+            emit_native(b, ak->intr, live_base, idx_val,
+                        access_bit_size(ak->intr) == 8
+                           ? 0
+                           : AGX_NIR_MEMORY_INDEX_BYTES,
+                        c, true);
+            done[j] = true;
+         }
+      }
+      return true;
+   }
+
+   return false;
+}
+
 static bool
 fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
            struct hash_table *ranges, bool soft_fault, bool full_u32_range,
@@ -378,9 +668,6 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
          if ((int32_t)(acc[j].lin.constant - cmin) < 0)
             cmin = acc[j].lin.constant;
       }
-      for (unsigned k = 0; k < m; ++k)
-         done[members[k]] = true;
-
       /* Replacing an earlier access of the block also replaced its result,
        * which may be what indexes this group (idx = a[i + 1]; b[idx] + b[idx + 3])
        * or a binding descriptor load that produced its base. Re-read the live
@@ -389,18 +676,41 @@ fold_block(nir_builder *b, nir_block *block, struct util_dynarray *list,
       if (!split_address(address_src(acc[i].intr)->ssa, &acc[i].base,
                          &acc[i].offset, &live_binding) ||
           live_binding != acc[i].is_binding_base ||
-          (acc[i].array && !match_array(&acc[i])))
+          (acc[i].array && !match_array(&acc[i]))) {
+         for (unsigned k = 0; k < m; ++k)
+            done[members[k]] = true;
          continue;
+      }
 
       bool distinct = false;
       for (unsigned k = 1; k < m; ++k)
          distinct |= acc[members[k]].lin.constant != acc[members[0]].lin.constant;
       if (m < 2 || !distinct) {
-         /* A lone array element still folds its own constant addend. */
-         if (acc[i].array && fold_array_element(b, &acc[i], full_u32_range))
-            progress = true;
+         /* A lone array element still folds its own constant addend, and on
+          * 2 GiB bindings an ACCESS_IN_BOUNDS byte-indexed access folds a
+          * positive constant addend `X + c` into the native byte offset. */
+         if (acc[i].array) {
+            if (fold_array_element(b, &acc[i], full_u32_range))
+               progress = true;
+            for (unsigned k = 0; k < m; ++k)
+               done[members[k]] = true;
+         } else if (!full_u32_range) {
+            for (unsigned k = 0; k < m; ++k) {
+               if (done[members[k]])
+                  continue;
+               if (fold_in_bounds_byte_addend(b, acc, done, n, members[k]))
+                  progress = true;
+               done[members[k]] = true;
+            }
+         } else {
+            for (unsigned k = 0; k < m; ++k)
+               done[members[k]] = true;
+         }
          continue;
       }
+
+      for (unsigned k = 0; k < m; ++k)
+         done[members[k]] = true;
 
       if (acc[i].array) {
          /* Array elements X + c of one array, as unrolled iterations read

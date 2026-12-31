@@ -209,7 +209,7 @@ draw(struct pipe_context *pctx, const struct draw_case *c,
 static bool
 test(struct pipe_screen *screen, const struct draw_case *c, unsigned allowed,
      struct pipe_resource *rt, struct pipe_resource *args,
-     struct pipe_resource *indices)
+     struct pipe_resource *indices, bool *saw_unknown_reset)
 {
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
@@ -267,6 +267,18 @@ test(struct pipe_screen *screen, const struct draw_case *c, unsigned allowed,
    grants = ~0u;
    const bool wanted_more = refused;
 
+   /* Dropping an OOM batch reports PIPE_UNKNOWN_CONTEXT_RESET while leaving
+    * ctx->any_faults clear so non-robust contexts stay usable. */
+   CHECK(!p_atomic_read(&agx_context(pctx)->any_faults));
+   const enum pipe_reset_status status = pctx->get_device_reset_status(pctx);
+   if (!wanted_more) {
+      CHECK(status == PIPE_NO_RESET);
+   } else {
+      CHECK(status == PIPE_NO_RESET || status == PIPE_UNKNOWN_CONTEXT_RESET);
+      if (status == PIPE_UNKNOWN_CONTEXT_RESET)
+         *saw_unknown_reset = true;
+   }
+
    /* With memory again, the context draws. */
    const unsigned before = submits;
    const uint64_t skipped = agx_context(pctx)->skipped_no_program;
@@ -276,7 +288,8 @@ test(struct pipe_screen *screen, const struct draw_case *c, unsigned allowed,
    CHECK(agx_context(pctx)->skipped_no_program == skipped);
    pctx->flush(pctx, NULL, 0);
    CHECK(submits > before);
-   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(!p_atomic_read(&agx_context(pctx)->any_faults));
+   CHECK(pctx->get_device_reset_status(pctx) == status);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_tes_state(pctx, NULL);
@@ -345,13 +358,16 @@ main(int argc, char **argv)
           sizeof(index_data));
 
    unsigned allowed = 0;
+   bool saw_unknown_reset = false;
    do {
       printf("%s: %u allocations\n", c->name, allowed);
       CHECK(allowed < 100);
-   } while (test(screen, c, allowed++, rt, args, indices));
+   } while (test(screen, c, allowed++, rt, args, indices, &saw_unknown_reset));
 
-   /* The draw has to have allocated something for this to test anything. */
+   /* The draw has to have allocated something for this to test anything, and
+    * at least one OOM point must drop the batch with PIPE_UNKNOWN_CONTEXT_RESET. */
    CHECK(allowed > 2);
+   CHECK(saw_unknown_reset);
 
    pipe_resource_reference(&rt, NULL);
    pipe_resource_reference(&args, NULL);

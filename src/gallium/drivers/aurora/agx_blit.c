@@ -1532,10 +1532,10 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
                                   &src_addr))
       return;
 
-   struct agx_batch *batch = agx_get_compute_batch(agx_context(pctx));
+   struct agx_batch *batch =
+      agx_get_compute_batch_with_cdm_space(agx_context(pctx), 3);
    if (unlikely(!batch))
       return;
-   agx_batch_init_state(batch);
 
    agx_batch_reads(batch, agx_resource(src));
    agx_batch_writes_range(batch, agx_resource(dst), dst_offset, size);
@@ -1582,14 +1582,19 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    agx_finish_late_resolve(agx_context(pctx));
 
+   const bool m5_gpu_buf_copy =
+      dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
+      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
+      agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR);
+
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       util_res_sample_count(src) <= 1) {
-      /* M5 copies buffers and single-sample images through transfer maps,
-       * which synchronize with the GPU. The kernels that copy buffers on the
-       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
-       * multisampled image: its map is a resolved image with one sample per
-       * pixel, so all samples of a pixel would come out equal. The blit below
-       * copies each sample. */
+       !m5_gpu_buf_copy && util_res_sample_count(src) <= 1) {
+      /* M5 copies single-sample images through transfer maps, which
+       * synchronize with the GPU. Buffer copies run on the GPU via
+       * libagx_copy_{uint4,uchar} when precompiled kernels are available.
+       * Maps cannot copy a multisampled image: its map is a resolved image
+       * with one sample per pixel, so all samples of a pixel would come out
+       * equal. The blit below copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;

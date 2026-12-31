@@ -117,7 +117,8 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
-         } else if ((enc == AGX_ISA_ENCODING_AGX3B &&
+         } else if (((enc == AGX_ISA_ENCODING_AGX3B ||
+                      enc == AGX_ISA_ENCODING_AGX3C) &&
                      I->op == AGX_OPCODE_ST_VARY && s == 1) ||
                     ((enc == AGX_ISA_ENCODING_AGX3B ||
                       enc == AGX_ISA_ENCODING_AGX3C) &&
@@ -128,17 +129,34 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                         (I->agx3_split_write_coords &&
                          (s == 1 || s == 8 ||
                           (s == 9 && I->dim == AGX_DIM_3D))))) ||
-                      (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                      ((I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                        I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                        I->op == AGX_OPCODE_IMAGE_LOAD) &&
                        ((I->agx3_split_coords &&
                          (s == 0 || s == 6 ||
                           (s == 7 && I->dim == AGX_DIM_3D &&
                            src.size == AGX_SIZE_32))) ||
-                        (s == 1 && agx3b_has_level_word(I))))))) {
+                        (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+                         ((s == 1 && agx3b_has_level_word(I)) ||
+                          (I->agx3_split_coords && I->shadow &&
+                           I->dim != AGX_DIM_3D &&
+                           (!I->offset || I->offset_xyz > 0) &&
+                           s == 5)))))))) {
             /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
                                 agx_channels(src) == 1);
+         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
+                    ((I->op == AGX_OPCODE_LOCAL_LOAD && s == 0) ||
+                     (I->op == AGX_OPCODE_LOCAL_STORE && s == 1))) {
+            /* AGX3B fixed 14-byte ldtg/sttg carries a 16-bit byte offset in
+             * the immediate base operand (capped at 32767 for 32 KiB shared
+             * memory). */
+            agx_validate_assert(src.size == AGX_SIZE_16 && !src.abs &&
+                                !src.neg && !src.memory &&
+                                agx_channels(src) == 1 &&
+                                src.value <= 32767u);
          } else {
             agx_validate_assert(src.size ==
                                 (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));

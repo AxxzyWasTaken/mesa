@@ -66,7 +66,8 @@ capture(struct pipe_context *pipe, nir_shader *nir, unsigned nr_outputs,
    util_queue_fence_init(&so->ready);
    agx_xfb_cpu_create_vs(ctx, so, &cso, nir);
    ralloc_free(nir);
-   CHECK(so->xfb_cpu_vs);
+   CHECK(so->xfb_cpu_eligible);
+   CHECK(agx_xfb_cpu_lookup_vs(ctx, so));
 
    struct pipe_resource *buf = pipe_buffer_create(
       pipe->screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, size);
@@ -397,7 +398,8 @@ expect_xfb_refused(struct pipe_context *pipe, const char *src)
       rzalloc(NULL, struct agx_uncompiled_shader);
    so->type = MESA_SHADER_VERTEX;
    agx_xfb_cpu_create_vs(agx_context(pipe), so, &cso, nir);
-   CHECK(!so->xfb_cpu_vs);
+   CHECK(!so->xfb_cpu_eligible);
+   CHECK(!agx_xfb_cpu_lookup_vs(agx_context(pipe), so));
    ralloc_free(so);
    ralloc_free(nir);
 }

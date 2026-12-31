@@ -540,6 +540,32 @@ agx_compile_background_shader(const struct agx_device *dev,
          continue;
       }
 
+      if (key->clear_rect) {
+         /* Both values are converted to the tile format by the same store, so
+          * each pixel gets what a load or a clear alone would leave there. */
+         assert(rt == 0 && key->op[rt] == AGX_BG_LOAD && !msaa && !layered &&
+                !key->tib.spilled[rt]);
+         nir_def *texel =
+            build_background_op(&b, AGX_BG_LOAD, rt, nr, false, false, true,
+                                clear_base, nir_type_uint32);
+         nir_def *clear =
+            nir_load_preamble(&b, nr, 32, AGX_BG_CLEAR_RECT_COLOR_HALF);
+         nir_def *rect = nir_load_preamble(&b, 4, 32, AGX_BG_CLEAR_RECT_HALF);
+         nir_def *pos = nir_u2u32(&b, nir_load_pixel_coord(&b));
+         /* Unsigned: a pixel before the rectangle wraps to a large offset. */
+         nir_def *inside = nir_ball(
+            &b, nir_ult(&b, nir_isub(&b, pos, nir_channels(&b, rect, 0x3)),
+                        nir_channels(&b, rect, 0xc)));
+         nir_store_output(&b, nir_bcsel(&b, inside, clear, texel),
+                          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
+                          .src_type = nir_type_uint32,
+                          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                          .io_semantics.num_slots = 1);
+         b.shader->info.outputs_written |=
+            BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+         continue;
+      }
+
       enum pipe_format phys = agx_tilebuffer_physical_format(&key->tib, rt);
       /* Bit-exact raw reload of uncompressed F16 targets: fetch through a
        * matching R16*_UINT texture descriptor into 32-bit integer registers and
@@ -846,7 +872,8 @@ agx_compile_end_of_tile_part(const struct agx_device *dev,
    const bool native_eot = g17p || agx_chip_g17_m5(dev->chip);
    if (key->store_and_resolve) {
       /* This bounded path has two memory outputs from one physical tile. */
-      assert(g17p && key->multisample_store && key->tib.nr_samples > 1 &&
+      assert((g17p || agx_chip_is_agx2(dev->chip)) &&
+             key->multisample_store && key->tib.nr_samples > 1 &&
              !key->tib.layered && !key->tib.spilled[0] &&
              key->op[0] == AGX_EOT_STORE);
       for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt)
@@ -1151,7 +1178,7 @@ void
 agx_bg_eot_init(struct agx_bg_eot_cache *cache, struct agx_device *dev)
 {
    agx_pool_init(&cache->pool, dev, "Internal programs",
-                 AGX_BO_EXEC | AGX_BO_LOW_VA, true);
+                 AGX_BO_EXEC | AGX_BO_LOW_VA, false);
    simple_mtx_init(&cache->lock, mtx_plain);
    cache->ht = NULL;
    cache->dev = dev;

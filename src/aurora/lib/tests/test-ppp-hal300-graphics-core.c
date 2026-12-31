@@ -667,13 +667,29 @@ main(void)
       const uint8_t *r3 = g_out.bytes + g_out.offsets[3];
       const uint32_t osel = r3[4] | ((uint32_t)r3[5] << 8) |
                             ((uint32_t)r3[6] << 16) | ((uint32_t)r3[7] << 24);
-      const uint32_t vp_count = r3[12] | ((uint32_t)r3[13] << 8) |
-                                ((uint32_t)r3[14] << 16) | ((uint32_t)r3[15] << 24);
+      const uint32_t output_word3 = r3[12] | ((uint32_t)r3[13] << 8) |
+                                    ((uint32_t)r3[14] << 16) |
+                                    ((uint32_t)r3[15] << 24);
       const uint32_t uvs = r3[16] | ((uint32_t)r3[17] << 8) |
                            ((uint32_t)r3[18] << 16) | ((uint32_t)r3[19] << 24);
       CHECK(osel == (0x180000u | 0x7u));
-      CHECK(vp_count == 3u);
+      CHECK(output_word3 == 0u);
       CHECK(uvs == 8u);
+
+      /* OUTPUT word 3 (primitive repeat count) must stay zero across all
+       * valid viewport_count values on G18G, matching M5. */
+      const uint32_t vp_counts[] = {1u, 2u, 4u, 16u};
+      for (unsigned vi = 0; vi < sizeof(vp_counts) / sizeof(vp_counts[0]); ++vi) {
+         struct agx_ppp_hal300_graphics_fields vp_g = g;
+         struct agx_ppp_hal300_graphics_core vp_out;
+         vp_g.viewport_count = vp_counts[vi];
+         CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &vp_g, &vp_out));
+         const uint8_t *vr3 = vp_out.bytes + vp_out.offsets[3];
+         const uint32_t w3 = vr3[12] | ((uint32_t)vr3[13] << 8) |
+                             ((uint32_t)vr3[14] << 16) |
+                             ((uint32_t)vr3[15] << 24);
+         CHECK(w3 == 0u);
+      }
 
       const uint8_t *r4 = g_out.bytes + g_out.offsets[4];
       const uint32_t face = r4[8] | ((uint32_t)r4[9] << 8) |

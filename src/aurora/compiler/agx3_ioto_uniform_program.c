@@ -98,6 +98,29 @@ agx3_ioto_uniform_program_desc_body_bound(
        !agx3_ioto_uniform_program_body_bound(chip, desc->ranges,
                                              desc->range_count, &bound, &count))
       return false;
+   if (desc->inline_imm_mask || desc->inline_imm_va_mask) {
+      if ((desc->inline_imm_va_mask & ~desc->inline_imm_mask) != 0 ||
+          agx_ioto_load_target_encoding(chip) != AGX_IOTO_LOAD_ENCODING_GPU1 ||
+          desc->cprog_inputs != NULL)
+         return false;
+      const uint64_t valid_mask =
+         desc->range_count >= 64
+            ? ~UINT64_C(0)
+            : (desc->range_count ? ((UINT64_C(1) << desc->range_count) - 1u)
+                                 : UINT64_C(0));
+      if ((desc->inline_imm_mask & ~valid_mask) != 0)
+         return false;
+      for (size_t i = 0; i < desc->range_count && i < 64; ++i) {
+         const uint64_t bit = UINT64_C(1) << i;
+         if (!(desc->inline_imm_mask & bit))
+            continue;
+         const uint16_t sz = desc->ranges[i].size_halfs;
+         if (sz < 2 || sz > 8 || (sz & 1u) != 0)
+            return false;
+         if ((desc->inline_imm_va_mask & bit) && sz != 4 && sz != 8)
+            return false;
+      }
+   }
    if (desc->cprog_inputs) {
       struct agx3_cprog_inputs checked;
       const struct agx3_cprog_inputs *inputs = desc->cprog_inputs;
@@ -292,7 +315,8 @@ agx3_ioto_uniform_program_body_generate(
 
    core.relocations = workspace.relocations;
    core.relocation_capacity = workspace.relocation_capacity;
-   core.long_ldimm = desc->patchable;
+   core.long_ldimm = desc->long_ldimm;
+   core.long_ldimm_lo = desc->patchable;
    if (desc->preloaded_base_valid &&
        !agx_ioto_load_core_set_fixed_base(
           &core, desc->preloaded_base_address,
@@ -311,6 +335,8 @@ agx3_ioto_uniform_program_body_generate(
    uint32_t cprog_dest_half = 0;
 
    for (size_t i = 0; i < desc->range_count; ++i) {
+      if (i < 64 && (desc->inline_imm_mask & (UINT64_C(1) << i)) != 0)
+         continue;
       const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
       const size_t reloc_start = core.relocation_count;
       const bool range_patchable =
@@ -320,7 +346,7 @@ agx3_ioto_uniform_program_body_generate(
       size_t saved_cache_count = 0;
       size_t saved_cache_capacity = 0;
       bool saved_fixed_base_valid = false;
-      bool saved_long_ldimm = false;
+      bool saved_long_ldimm_lo = false;
       uint32_t saved_rounds = 0;
       if (range_patchable) {
          if (desc->patchable) {
@@ -335,13 +361,13 @@ agx3_ioto_uniform_program_body_generate(
             saved_cache_count = core.cache_count;
             saved_cache_capacity = core.cache_capacity;
             saved_fixed_base_valid = core.fixed_base_valid;
-            saved_long_ldimm = core.long_ldimm;
+            saved_long_ldimm_lo = core.long_ldimm_lo;
             saved_rounds = core.completed_rounds;
             core.cache = range_cache;
             core.cache_count = 0;
             core.cache_capacity = saved_cache_capacity ? 1 : 0;
             core.fixed_base_valid = false;
-            core.long_ldimm = true;
+            core.long_ldimm_lo = true;
          }
       }
       uint32_t dword = 0;
@@ -359,6 +385,9 @@ agx3_ioto_uniform_program_body_generate(
             .address = range->address + (uint64_t)dword * 4,
             .lane_mask = lane_mask,
             .cprog_dest_half = (uint16_t)cprog_dest_half,
+            .base_group = (!range_patchable && desc->base_groups)
+                             ? desc->base_groups[i]
+                             : 0,
          };
          if (desc->cprog_inputs) {
             for (unsigned h = 0; h < 2u * count; ++h) {
@@ -382,7 +411,7 @@ agx3_ioto_uniform_program_body_generate(
          core.cache = saved_cache;
          core.cache_capacity = saved_cache_capacity;
          core.fixed_base_valid = saved_fixed_base_valid;
-         core.long_ldimm = saved_long_ldimm;
+         core.long_ldimm_lo = saved_long_ldimm_lo;
          if (core.completed_rounds == saved_rounds) {
             core.cache_count = saved_cache_count;
          } else if (core.fixed_base_valid && core.cache_capacity > 0) {
@@ -398,6 +427,28 @@ agx3_ioto_uniform_program_body_generate(
       if (core.relocations) {
          for (size_t r = reloc_start; r < core.relocation_count; ++r)
             core.relocations[r].range_index = (uint16_t)i;
+      }
+   }
+
+   /* Emit inline-immediate ranges after LDDEV ranges so memory loads issue
+    * first and temp GPRs naturally sit above the profile loader's scratch. */
+   if (desc->inline_imm_mask) {
+      for (size_t i = 0; i < desc->range_count && i < 64; ++i) {
+         const uint64_t bit = UINT64_C(1) << i;
+         if (!(desc->inline_imm_mask & bit))
+            continue;
+         const struct agx3_ioto_uniform_range *range = &desc->ranges[i];
+         const struct agx_ioto_load_inline_imm imm_load = {
+            .native_slot = range->start_halfs / 2u,
+            .count_dwords = (uint8_t)(range->size_halfs / 2u),
+            .is_va_pairs = (desc->inline_imm_va_mask & bit) != 0,
+            .range_index = (uint16_t)i,
+            .base_address = range->address,
+         };
+         struct agx_ioto_load_allocation allocation;
+         if (!agx_ioto_load_inline_imm(&core, &imm_load, &ops, sort,
+                                       &allocation))
+            return false;
       }
    }
 

@@ -317,4 +317,120 @@ TEST(RunLengthThreshold, NegativeMultiUseMaxAndShortChain)
    }
 }
 
+TEST(RunLengthThreshold, ExactMaxRunLen32SucceedsBitExact)
+{
+   /* Exact MAX_RUN_LEN (32) with valid base at step 0 must still optimize and
+    * produce bit-exact results. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "run_32_k9_exact");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *c[32];
+   for (unsigned i = 0; i < 32; ++i) {
+      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                   .align_mul = 4);
+      c[i] = nir_ine_imm(&b, v, 0);
+   }
+
+   nir_def *run = nir_b2i32(&b, c[0]);
+   nir_def *mx = run;
+   for (unsigned i = 1; i < 32; ++i) {
+      run = nir_bcsel(&b, c[i], nir_iadd_imm(&b, run, 1), nir_imm_int(&b, 0));
+      mx = nir_imax(&b, mx, run);
+   }
+
+   nir_def *hit = nir_ige_imm(&b, mx, 9);
+   nir_store_global(&b, nir_b2i32(&b, hit), base, .write_mask = 1, .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_run_length_threshold(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after run_32_k9_exact");
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_imax), 0u);
+
+   const nir_def *stored = NULL;
+   nir_foreach_instr(instr, nir_start_block(b.impl)) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_global)
+         stored = nir_instr_as_intrinsic(instr)->src[0].ssa;
+   }
+   ASSERT_NE(stored, nullptr);
+
+   std::vector<uint32_t> patterns = {0u, 0xffffffffu};
+   for (unsigned start = 0; start <= 23; ++start) {
+      patterns.push_back(((1u << 8) - 1u) << start);
+      patterns.push_back(((1u << 9) - 1u) << start);
+   }
+   uint32_t rng = 0x2468ace1u;
+   for (unsigned i = 0; i < 128; ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      patterns.push_back(rng);
+   }
+
+   for (uint32_t pat : patterns) {
+      std::unordered_map<const nir_def *, uint64_t> vals;
+      for (unsigned i = 0; i < 32; ++i)
+         vals[c[i]] = (pat >> i) & 1u;
+      EXPECT_EQ(eval_nir_def(stored, vals), ref_has_run(pat, 32, 9) ? 1u : 0u)
+         << "pat=0x" << std::hex << pat;
+   }
+
+   ralloc_free(b.shader);
+}
+
+TEST(RunLengthThreshold, RejectsOverlongChainsAndDynamicInitialState)
+{
+   /* Chains exceeding MAX_RUN_LEN (32) must be rejected rather than silently
+    * truncating the earliest steps. */
+   for (unsigned len : {33u, 36u}) {
+      SCOPED_TRACE(len);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "neg_overlong");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *c0 = nir_ine_imm(
+         &b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 0);
+      nir_def *run = nir_b2i32(&b, c0);
+      nir_def *mx = run;
+      for (unsigned i = 1; i < len; ++i) {
+         nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                                      .align_mul = 4);
+         nir_def *ci = nir_ine_imm(&b, v, 0);
+         run = nir_bcsel(&b, ci, nir_iadd_imm(&b, run, 1), nir_imm_int(&b, 0));
+         mx = nir_imax(&b, mx, run);
+      }
+      nir_def *hit = nir_ige_imm(&b, mx, 9);
+      nir_store_global(&b, nir_b2i32(&b, hit), base, .write_mask = 1,
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_run_length_threshold(b.shader));
+      nir_validate_shader(b.shader, "after neg_overlong");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imax), len - 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* A 32-step suffix starting from dynamic initial run/max state (hitting
+    * MAX_RUN_LEN without matching the required base) must also be rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "neg_dynamic_init");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *run = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_def *mx =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4), .align_mul = 4);
+      for (unsigned i = 0; i < 32; ++i) {
+         nir_def *v = nir_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, base, (i + 2) * 4), .align_mul = 4);
+         nir_def *ci = nir_ine_imm(&b, v, 0);
+         run = nir_bcsel(&b, ci, nir_iadd_imm(&b, run, 1), nir_imm_int(&b, 0));
+         mx = nir_imax(&b, mx, run);
+      }
+      nir_def *hit = nir_ige_imm(&b, mx, 9);
+      nir_store_global(&b, nir_b2i32(&b, hit), base, .write_mask = 1,
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_run_length_threshold(b.shader));
+      nir_validate_shader(b.shader, "after neg_dynamic_init");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_imax), 32u);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

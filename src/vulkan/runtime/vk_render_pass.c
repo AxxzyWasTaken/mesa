@@ -2582,7 +2582,8 @@ begin_subpass(struct vk_command_buffer *cmd_buffer,
 
 static void
 end_subpass(struct vk_command_buffer *cmd_buffer,
-            const VkSubpassEndInfo *end_info)
+            const VkSubpassEndInfo *end_info,
+            bool is_final_end)
 {
    const struct vk_render_pass *pass = cmd_buffer->render_pass;
    const uint32_t subpass_idx = cmd_buffer->subpass_idx;
@@ -2667,12 +2668,45 @@ end_subpass(struct vk_command_buffer *cmd_buffer,
       }
    }
 
-   if (mem_barrier_count > 0) {
+   uint32_t max_image_barrier_count = 0;
+   if (is_final_end) {
+      const uint32_t view_count =
+         likely(!pass->is_multiview) ? 1u : util_bitcount(pass->view_mask);
+      for (uint32_t a = 0; a < pass->attachment_count; a++) {
+         const struct vk_render_pass_attachment *rp_att = &pass->attachments[a];
+
+         max_image_barrier_count += view_count * util_bitcount(rp_att->aspects);
+      }
+   }
+   STACK_ARRAY(VkImageMemoryBarrier2, image_barriers, max_image_barrier_count);
+   uint32_t image_barrier_count = 0;
+
+   if (is_final_end) {
+      /* Make sure all our attachments end up in their finalLayout. Collected
+       * after the implicit-dependency check above (which inspects pre-transition
+       * layouts) so external memory barriers and finalLayout image transitions
+       * are emitted in a single CmdPipelineBarrier2 call. */
+      for (uint32_t a = 0; a < pass->attachment_count; a++) {
+         const struct vk_render_pass_attachment *rp_att = &pass->attachments[a];
+
+         transition_attachment(cmd_buffer, a, pass->view_mask,
+                               rp_att->final_layout,
+                               rp_att->final_stencil_layout,
+                               &image_barrier_count,
+                               max_image_barrier_count,
+                               image_barriers);
+      }
+      assert(image_barrier_count <= max_image_barrier_count);
+   }
+
+   if (mem_barrier_count > 0 || image_barrier_count > 0) {
       const VkDependencyInfo dependency_info = {
          .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
          .dependencyFlags = 0,
          .memoryBarrierCount = mem_barrier_count,
-         .pMemoryBarriers = mem_barriers,
+         .pMemoryBarriers = mem_barrier_count > 0 ? mem_barriers : NULL,
+         .imageMemoryBarrierCount = image_barrier_count,
+         .pImageMemoryBarriers = image_barrier_count > 0 ? image_barriers : NULL,
       };
       cmd_buffer->runtime_rp_barrier = true;
       disp->CmdPipelineBarrier2(vk_command_buffer_to_handle(cmd_buffer),
@@ -2680,6 +2714,7 @@ end_subpass(struct vk_command_buffer *cmd_buffer,
       cmd_buffer->runtime_rp_barrier = false;
    }
 
+   STACK_ARRAY_FINISH(image_barriers);
    STACK_ARRAY_FINISH(mem_barriers);
 }
 
@@ -2804,20 +2839,30 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
       if (!(image_view->usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
          assert(util_last_bit(pass_att->view_mask) <= image_view->layer_count);
 
-      *att_state = (struct vk_attachment_state) {
-         .image_view = image_view,
-         .views_loaded = 0,
-      };
+      att_state->image_view = image_view;
+      att_state->views_loaded = 0;
 
-      for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++) {
-         att_state->views[v] = (struct vk_attachment_view_state) {
+      if (likely(!pass->is_multiview)) {
+         att_state->views[0] = (struct vk_attachment_view_state) {
             .layout = pass_att->initial_layout,
             .stencil_layout = pass_att->initial_stencil_layout,
          };
+      } else {
+         /* Include view 0 for 3D image attachments, which transition_view_mask()
+          * tracks in views[0] even when bit 0 is clear in pass->view_mask. */
+         uint32_t init_mask = pass->view_mask | 1u;
+         u_foreach_bit(v, init_mask) {
+            att_state->views[v] = (struct vk_attachment_view_state) {
+               .layout = pass_att->initial_layout,
+               .stencil_layout = pass_att->initial_stencil_layout,
+            };
+         }
       }
 
       if (a < pRenderPassBeginInfo->clearValueCount)
          att_state->clear_value = pRenderPassBeginInfo->pClearValues[a];
+      else
+         memset(&att_state->clear_value, 0, sizeof(att_state->clear_value));
    }
 
    const VkRenderPassSampleLocationsBeginInfoEXT *rp_sl_info =
@@ -2841,9 +2886,15 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
          if (vk_format_is_depth_or_stencil(att_state->image_view->format) &&
              (att_state->image_view->image->create_flags &
               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)) {
-            for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++)
-               att_state->views[v].sample_locations =
-                  &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
+            const VkSampleLocationsInfoEXT *sl_info =
+               &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
+            if (likely(!pass->is_multiview)) {
+               att_state->views[0].sample_locations = sl_info;
+            } else {
+               uint32_t init_mask = pass->view_mask | 1u;
+               u_foreach_bit(v, init_mask)
+                  att_state->views[v].sample_locations = sl_info;
+            }
          }
       }
    }
@@ -2872,7 +2923,7 @@ vk_common_CmdNextSubpass2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
 
-   end_subpass(cmd_buffer, pSubpassEndInfo);
+   end_subpass(cmd_buffer, pSubpassEndInfo, false);
    cmd_buffer->subpass_idx++;
    begin_subpass(cmd_buffer, pSubpassBeginInfo);
 }
@@ -2882,50 +2933,8 @@ vk_common_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
                             const VkSubpassEndInfo *pSubpassEndInfo)
 {
    VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
-   const struct vk_render_pass *pass = cmd_buffer->render_pass;
-   struct vk_device_dispatch_table *disp =
-      &cmd_buffer->base.device->dispatch_table;
 
-   end_subpass(cmd_buffer, pSubpassEndInfo);
-
-   /* Make sure all our attachments end up in their finalLayout */
-
-   uint32_t max_image_barrier_count = 0;
-   for (uint32_t a = 0; a < pass->attachment_count; a++) {
-      const struct vk_render_pass_attachment *rp_att = &pass->attachments[a];
-
-      max_image_barrier_count += util_bitcount(pass->view_mask) *
-                                 util_bitcount(rp_att->aspects);
-   }
-   STACK_ARRAY(VkImageMemoryBarrier2, image_barriers, max_image_barrier_count);
-   uint32_t image_barrier_count = 0;
-
-   for (uint32_t a = 0; a < pass->attachment_count; a++) {
-      const struct vk_render_pass_attachment *rp_att = &pass->attachments[a];
-
-      transition_attachment(cmd_buffer, a, pass->view_mask,
-                            rp_att->final_layout,
-                            rp_att->final_stencil_layout,
-                            &image_barrier_count,
-                            max_image_barrier_count,
-                            image_barriers);
-   }
-   assert(image_barrier_count <= max_image_barrier_count);
-
-   if (image_barrier_count > 0) {
-      const VkDependencyInfo dependency_info = {
-         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-         .dependencyFlags = 0,
-         .imageMemoryBarrierCount = image_barrier_count,
-         .pImageMemoryBarriers = image_barriers,
-      };
-      cmd_buffer->runtime_rp_barrier = true;
-      disp->CmdPipelineBarrier2(vk_command_buffer_to_handle(cmd_buffer),
-                                &dependency_info);
-      cmd_buffer->runtime_rp_barrier = false;
-   }
-
-   STACK_ARRAY_FINISH(image_barriers);
+   end_subpass(cmd_buffer, pSubpassEndInfo, true);
 
    vk_command_buffer_reset_render_pass(cmd_buffer);
 }

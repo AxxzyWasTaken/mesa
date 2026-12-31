@@ -20,12 +20,12 @@
 /* Every chunk a control stream links on to when it outgrows its root. */
 #define HK_CS_CHUNK_SIZE         65536u
 
-/* M5 roots stay small, so the few streams a command buffer opens share its
- * first command BO and a stream that outgrows its root links on. */
+/* Linkable AGX3 compute streams share a command BO and link to another
+ * chunk when they outgrow the root. */
 #define HK_M5_CDM_ROOT_SIZE   16384u
 
 /* G18G has no grounded CDM stream link (AGX_RECORD_CDM_STREAM_LINK is unset),
- * so a single CDM root must fit a full HK_G18_BATCH_LAUNCHES (256) batch of
+ * so a single CDM root must fit a full HK_AGX3D_BATCH_LAUNCHES (256) batch of
  * 44-48 B launches plus the 0x2000 dispatch reservation, link margin, and
  * HK_CS_SPACE_PADDING (~22.5 KiB total) without attempting a chunk link.
  * 32 KiB halves G18G CDM root allocation from 64 KiB (packing two roots per
@@ -49,14 +49,14 @@ hk_cs_root_size(enum agx_chip chip, bool compute)
    if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2)
       return HK_AGX2_CS_ROOT_SIZE;
 
-   if (agx_chip_g17_m5(chip))
-      return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
+   if (agx_chip_agx3_path(chip)) {
+      if (!compute)
+         return HK_G17P_VDM_ROOT_SIZE;
 
-   if (agx_chip_hal300_path(chip))
-      return compute ? HK_G18_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
-
-   if (agx_chip_native_agx3(chip))
-      return compute ? HK_M5_CDM_ROOT_SIZE : HK_G17P_VDM_ROOT_SIZE;
+      return agx_chip_has_record(chip, AGX_RECORD_CDM_STREAM_LINK)
+                ? HK_M5_CDM_ROOT_SIZE
+                : HK_G18_CDM_ROOT_SIZE;
+   }
 
    return HK_CS_ROOT_SIZE;
 }

@@ -217,6 +217,39 @@ run_case(struct pipe_context *pipe, const char *label, nir_shader *vs_nir,
    pipe->delete_fs_state(pipe, fs);
 }
 
+/* Sixteen smooth vec4s need seventeen bindings including position W. */
+static void
+run_smooth_case(struct pipe_context *pipe, unsigned count)
+{
+   nir_shader *vs = build_vs("vs_smooth", 0, 0, 0);
+   nir_builder v =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(vs)));
+   nir_builder f = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_smooth");
+   nir_def *vid = nir_u2f32(&v, nir_load_vertex_id(&v));
+   nir_def *bary =
+      nir_load_barycentric_pixel(&f, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *sum = nir_imm_vec4(&f, 0, 0, 0, 0);
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *value = nir_replicate(&v, nir_fadd_imm(&v, vid, i), 4);
+      nir_store_output(&v, value, nir_imm_int(&v, 0), .base = i + 1,
+                       .write_mask = 0xf,
+                       .io_semantics.location = VARYING_SLOT_VAR0 + i,
+                       .io_semantics.num_slots = 1);
+      nir_def *in = nir_load_interpolated_input(
+         &f, 4, 32, bary, nir_imm_int(&f, 0), .base = i,
+         .io_semantics.location = VARYING_SLOT_VAR0 + i,
+         .io_semantics.num_slots = 1);
+      sum = nir_fadd(&f, sum, in);
+   }
+   nir_store_output(&f, sum, nir_imm_int(&f, 0), .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   nir_shader_gather_info(f.shader, nir_shader_get_entrypoint(f.shader));
+   run_case(pipe, "smooth-vec4s", vs, f.shader, count * 4);
+}
+
 int
 main(void)
 {
@@ -320,6 +353,9 @@ main(void)
             build_vs("vs_3comp_flat", 1, 1, 1),
             build_fs_flat_three("fs_flat_three"),
             3u << 8);
+
+   run_smooth_case(pipe, 15);
+   run_smooth_case(pipe, 16);
 
    /* Case 6: a render without colour. Only flat inputs, at most eight
     * components: once with depth and stencil attached, once with nothing. */

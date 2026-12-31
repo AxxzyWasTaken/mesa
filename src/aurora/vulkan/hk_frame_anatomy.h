@@ -120,7 +120,7 @@ void hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
  * next. In "all" mode this claims the command's free timestamp slots (never
  * one a query already owns). */
 struct hk_cover_detail {
-   char text[192];
+   char text[256];
 };
 
 void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,

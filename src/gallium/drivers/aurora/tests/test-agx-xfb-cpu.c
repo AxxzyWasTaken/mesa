@@ -623,8 +623,10 @@ check_dangling_vs_and_vb_ref(void)
 
    /* Also verify agx_xfb_cpu_delete_vs() clears draw->vs.vertex_shader if still bound. */
    struct agx_uncompiled_shader *so = e.vs;
-   draw_bind_vertex_shader(e.ctx->xfb_draw, so->xfb_cpu_vs);
-   CHECK(e.ctx->xfb_draw->vs.vertex_shader == so->xfb_cpu_vs);
+   struct draw_vertex_shader *dvs = agx_xfb_cpu_lookup_vs(e.ctx, so);
+   CHECK(dvs != NULL);
+   draw_bind_vertex_shader(e.ctx->xfb_draw, dvs);
+   CHECK(e.ctx->xfb_draw->vs.vertex_shader == dvs);
    e.pipe->bind_vs_state(e.pipe, NULL);
    e.pipe->delete_vs_state(e.pipe, e.vs);
    e.vs = NULL;
@@ -744,7 +746,8 @@ check_bounds_and_zero_alloc(void)
          .stream_output = {.num_outputs = 1, .stride = {4, 0, 0, 0}},
       };
       agx_xfb_cpu_create_vs(e.ctx, &dummy_so, &st, b.shader);
-      CHECK(dummy_so.xfb_cpu_vs == NULL);
+      CHECK(!dummy_so.xfb_cpu_eligible);
+      CHECK(agx_xfb_cpu_lookup_vs(e.ctx, &dummy_so) == NULL);
       ralloc_free(b.shader);
    }
 

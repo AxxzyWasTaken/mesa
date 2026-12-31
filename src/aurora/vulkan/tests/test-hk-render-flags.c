@@ -106,8 +106,11 @@ test_chip_flags(enum agx_chip chip)
    assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES));
 
-   /* 3. DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires fragment_attachments.complete
-    *    and count <= max_attachments. */
+   /* 3. DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires fragment_attachments.complete,
+    *    count <= max_attachments, cr.whole_attachments, and an unsplit pass
+    *    (g17p_pass_begins && g17p_pass_ends). Merged and cross-CB-packed
+    *    whole-attachment unsplit passes (m5_continued_pass == true) emit it
+    *    too, while partial-area or split continued passes fail closed. */
    init_dev(chip, both_feats, 16);
 
    /* Incomplete attachment set must clear WHOLE_ATTACHMENTS. */
@@ -124,6 +127,80 @@ test_chip_flags(enum agx_chip chip)
    init_whole_render_cs(&cs, 17, true);
    assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* Merged / cross-CB-packed whole-attachment unsplit pass emits WHOLE_ATTACHMENTS. */
+   init_whole_render_cs(&cs, 2, true);
+   cs.m5_continued_pass = true;
+   cs.render_pack_members = 4;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
+
+   /* Continued pass with DRS partial render area must fail closed. */
+   init_whole_render_cs(&cs, 2, true);
+   cs.m5_continued_pass = true;
+   cs.cr.whole_attachments = false;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* Split continued pass (!g17p_pass_begins or !g17p_pass_ends) must fail closed. */
+   init_whole_render_cs(&cs, 2, true);
+   cs.m5_continued_pass = true;
+   cs.g17p_pass_begins = false;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   init_whole_render_cs(&cs, 2, true);
+   cs.m5_continued_pass = true;
+   cs.g17p_pass_ends = false;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* Continued pass with incomplete or truncated attachments must fail closed. */
+   init_whole_render_cs(&cs, 2, false);
+   cs.m5_continued_pass = true;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   init_whole_render_cs(&cs, 17, true);
+   cs.m5_continued_pass = true;
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* Single-subresource fast path stays disabled for continued/packed passes so
+    * full merged attachment lists are always emitted whenever fragment
+    * attachments are enabled for the device. */
+   if (agx_uses_fragment_attachments(&dev.dev)) {
+      init_whole_render_cs(&cs, 1, true);
+      cs.stats.cmds = 1;
+      cs.target_start = 0x900000ULL;
+      cs.target_size = 0x10000ULL;
+      cs.fragment_attachments.list[0] = (struct drm_asahi_attachment){
+         .pointer = 0x400000ULL, .size = 0x20000ULL,
+      };
+      {
+         struct util_dynarray payload = UTIL_DYNARRAY_INIT;
+         asahi_append_fragment_attachments_ex(&dev, &payload, &cs, NULL);
+         assert(payload.size ==
+                sizeof(struct drm_asahi_cmd_header) + sizeof(struct drm_asahi_attachment));
+         const struct drm_asahi_attachment *emitted =
+            (const struct drm_asahi_attachment *)((const uint8_t *)payload.data +
+                                                  sizeof(struct drm_asahi_cmd_header));
+         assert(emitted->pointer == 0x900000ULL && emitted->size == 0x10000ULL);
+         util_dynarray_fini(&payload);
+      }
+      cs.m5_continued_pass = true;
+      {
+         struct util_dynarray payload = UTIL_DYNARRAY_INIT;
+         asahi_append_fragment_attachments_ex(&dev, &payload, &cs, NULL);
+         assert(payload.size ==
+                sizeof(struct drm_asahi_cmd_header) + sizeof(struct drm_asahi_attachment));
+         const struct drm_asahi_attachment *emitted =
+            (const struct drm_asahi_attachment *)((const uint8_t *)payload.data +
+                                                  sizeof(struct drm_asahi_cmd_header));
+         assert(emitted->pointer == 0x400000ULL && emitted->size == 0x20000ULL);
+         util_dynarray_fini(&payload);
+      }
+   }
 
    /* max_attachments == 0 with non-zero attachments must clear WHOLE_ATTACHMENTS. */
    init_dev(chip, both_feats, 0);

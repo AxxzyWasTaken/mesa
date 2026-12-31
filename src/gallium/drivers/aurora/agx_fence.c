@@ -49,9 +49,7 @@ agx_syncobj_wait_eintr(int fd, uint32_t *handles, unsigned count,
 static void
 agx_fence_mark_context_fault(struct agx_context *ctx)
 {
-   const bool first_fault = !p_atomic_xchg(&ctx->any_faults, true);
-   if (first_fault && ctx->reset.reset)
-      ctx->reset.reset(ctx->reset.data, PIPE_GUILTY_CONTEXT_RESET);
+   agx_context_mark_reset(ctx, PIPE_GUILTY_CONTEXT_RESET);
 }
 
 int
@@ -149,6 +147,14 @@ agx_fence_wait_ready(struct pipe_context *ctx, struct pipe_fence_handle *fence,
    return util_queue_fence_wait_timeout(&fence->ready, abs_timeout);
 }
 
+static void
+agx_fence_reap_if_idle(struct pipe_screen *pscreen, struct pipe_context *ctx)
+{
+   struct pipe_context *raw = threaded_context_unwrap_if_idle(ctx);
+   if (agx_is_pipe_context(raw) && raw->screen == pscreen)
+      agx_reap_completed_batches(agx_context(raw));
+}
+
 bool
 agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                  struct pipe_fence_handle *fence, uint64_t timeout)
@@ -170,8 +176,10 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
    if (fence->faulted || !fence->syncobj)
       return true;
 
-   if (p_atomic_read(&fence->signaled))
+   if (p_atomic_read(&fence->signaled)) {
+      agx_fence_reap_if_idle(pscreen, ctx);
       return true;
+   }
 
    /* When about to block in the kernel waiting for an older fence while the
     * threaded_context driver thread is idle with buffered draws, kick that
@@ -183,6 +191,7 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
       if (ret == 0) {
          p_atomic_set(&fence->signaled, true);
+         agx_fence_reap_if_idle(pscreen, ctx);
          return true;
       }
 
@@ -209,6 +218,7 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
    }
 
    p_atomic_set(&fence->signaled, true);
+   agx_fence_reap_if_idle(pscreen, ctx);
    return true;
 }
 
@@ -433,10 +443,7 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 
    /* Ensure ctx->syncobj reflects any queued work before snapshotting it. */
    agx_submit_pending(ctx);
-   if (ctx->async_submit) {
-      while (agx_cleanup_batches(ctx) >= 0)
-         ;
-   }
+   agx_reap_completed_batches(ctx);
    if (p_atomic_read(&ctx->any_faults))
       return false;
 

@@ -8,9 +8,12 @@
  * DenormFlushToZero(32), flush fp32 denormals to zero (preserving sign,
  * ±0, normals, ±inf, and NaNs bit-for-bit) in software:
  *
- * - Flush fp32 inputs to float-consuming ALU instructions (including
- *   fmin_agx/fmax_agx, whose NIR opcode types are untyped uint32), preserving
- *   raw bits for loads, stores, selects, and bitcasts.
+ * - Early (before nir_lower_frexp): flush fp32 inputs to frexp_sig/frexp_exp,
+ *   which lower to raw integer bit extraction and untyped bcsel.
+ * - Late (after nir_opt_algebraic_late): flush fp32 inputs to float-consuming
+ *   ALU instructions (including fmin_agx/fmax_agx, whose NIR opcode types are
+ *   untyped uint32) and native fp32 fmin/fmax subgroup reductions/scans,
+ *   preserving raw bits for loads, stores, selects, and bitcasts.
  * - Flush fp32 results of float-producing ALU instructions and non-texelFetch
  *   texture instructions (preserving the integer residency channel on sparse
  *   samples).
@@ -207,6 +210,56 @@ op_output_cannot_be_denorm_with_flushed_inputs(nir_alu_instr *alu)
 }
 
 static bool
+def_already_flushed(struct set *flushed, nir_def *def)
+{
+   if (already_flushed(flushed, def))
+      return true;
+
+   for (unsigned c = 0; c < def->num_components; ++c) {
+      nir_scalar s = nir_scalar_resolved(def, c);
+      if (!scalar_already_flushed(flushed, s))
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_lower_g18_ftz_early_instr(nir_builder *b, nir_instr *instr,
+                              UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if ((alu->op != nir_op_frexp_sig && alu->op != nir_op_frexp_exp) ||
+       nir_src_bit_size(alu->src[0].src) != 32)
+      return false;
+
+   unsigned num_comp = nir_ssa_alu_instr_src_components(alu, 0);
+   if (alu_src_already_flushed(NULL, &alu->src[0], num_comp))
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *src = nir_mov_alu(b, alu->src[0], num_comp);
+   nir_def *flushed = flush_fp32(b, src);
+   nir_src_rewrite(&alu->src[0].src, flushed);
+   for (unsigned c = 0; c < num_comp; ++c)
+      alu->src[0].swizzle[c] = c;
+   return true;
+}
+
+bool
+agx_nir_lower_g18_ftz_early(nir_shader *nir)
+{
+   if (!nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 32))
+      return false;
+
+   return nir_shader_instructions_pass(
+      nir, agx_lower_g18_ftz_early_instr,
+      nir_metadata_block_index | nir_metadata_dominance, NULL);
+}
+
+static bool
 agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
 {
    struct set **flushed = data;
@@ -310,6 +363,32 @@ agx_lower_g18_ftz_instr(nir_builder *b, nir_instr *instr, void *data)
          mark_flushed(flushed, res);
          nir_def_rewrite_uses_after(&tex->def, res);
          return true;
+      }
+      return false;
+   }
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if ((intr->intrinsic == nir_intrinsic_reduce ||
+           intr->intrinsic == nir_intrinsic_inclusive_scan ||
+           intr->intrinsic == nir_intrinsic_exclusive_scan) &&
+          intr->def.bit_size == 32) {
+         const nir_op red_op = nir_intrinsic_reduction_op(intr);
+         if (red_op == nir_op_fmin || red_op == nir_op_fmax) {
+            bool changed = false;
+            if (!def_already_flushed(*flushed, intr->src[0].ssa)) {
+               b->cursor = nir_before_instr(&intr->instr);
+               nir_def *f = flush_fp32(b, intr->src[0].ssa);
+               mark_flushed(flushed, f);
+               nir_src_rewrite(&intr->src[0], f);
+               changed = true;
+            }
+            /* Hardware fp32 fmin/fmax subgroup reductions and scans return one
+             * of their lane inputs (or canonical NaN / ±inf identity), so with
+             * flushed inputs the result cannot be a denormal. */
+            mark_flushed(flushed, &intr->def);
+            return changed;
+         }
       }
       return false;
    }

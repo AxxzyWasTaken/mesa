@@ -2361,13 +2361,69 @@ zp_slow_src_cb(nir_src *src, void *data)
    return zp_mark_before_def(c, src->ssa);
 }
 
+struct zp_live_set {
+   unsigned count;
+   uint32_t ids[];
+};
+
 struct zp_pressure_state {
    nir_function_impl *impl;
    void *mem_ctx;
    nir_def **defs;
+   unsigned *canonical;
+   unsigned cap;
    unsigned ssa_alloc;
+   struct hash_table *live_out_overrides;
    bool valid;
 };
+
+static inline unsigned
+zp_canon(const struct zp_pressure_state *ps, unsigned idx)
+{
+   return idx < ps->cap ? ps->canonical[idx] : idx;
+}
+
+static bool
+zp_grow_pressure_state(struct zp_pressure_state *ps, unsigned need_idx)
+{
+   if (need_idx < ps->cap) {
+      if (need_idx + 1u > ps->ssa_alloc)
+         ps->ssa_alloc = need_idx + 1u;
+      return true;
+   }
+
+   const unsigned old_cap = ps->cap;
+   const unsigned new_cap = MAX2(old_cap ? old_cap * 2u : 64u, need_idx + 1u);
+   nir_def **new_defs = reralloc(ps->mem_ctx, ps->defs, nir_def *, new_cap);
+   if (!new_defs)
+      return false;
+   ps->defs = new_defs;
+   unsigned *new_canon =
+      reralloc(ps->mem_ctx, ps->canonical, unsigned, new_cap);
+   if (!new_canon)
+      return false;
+   ps->canonical = new_canon;
+
+   memset(&ps->defs[old_cap], 0, (new_cap - old_cap) * sizeof(nir_def *));
+   for (unsigned i = old_cap; i < new_cap; ++i)
+      ps->canonical[i] = i;
+   ps->cap = new_cap;
+   if (need_idx + 1u > ps->ssa_alloc)
+      ps->ssa_alloc = need_idx + 1u;
+   return true;
+}
+
+static bool
+zp_register_def(struct zp_pressure_state *ps, nir_def *def, unsigned canon_idx)
+{
+   if (!def)
+      return true;
+   if (!zp_grow_pressure_state(ps, def->index))
+      return false;
+   ps->defs[def->index] = def;
+   ps->canonical[def->index] = canon_idx;
+   return true;
+}
 
 static unsigned
 zp_def_halves(const nir_def *def)
@@ -2385,6 +2441,7 @@ zp_def_halves(const nir_def *def)
 }
 
 struct zp_live_walk {
+   const struct zp_pressure_state *ps;
    BITSET_WORD *live;
    const BITSET_WORD *skip_defs;
    unsigned ssa_alloc;
@@ -2395,7 +2452,7 @@ static bool
 zp_walk_src(nir_src *src, void *data)
 {
    struct zp_live_walk *walk = data;
-   const unsigned idx = src->ssa->index;
+   const unsigned idx = zp_canon(walk->ps, src->ssa->index);
    if (idx >= walk->ssa_alloc)
       return true;
    if (walk->skip_defs && BITSET_TEST(walk->skip_defs, idx))
@@ -2405,6 +2462,100 @@ zp_walk_src(nir_src *src, void *data)
       walk->halves += zp_def_halves(src->ssa);
    }
    return true;
+}
+
+static bool
+zp_walk_src_bits_only(nir_src *src, void *data)
+{
+   struct zp_live_walk *walk = data;
+   const unsigned idx = zp_canon(walk->ps, src->ssa->index);
+   if (idx < walk->ssa_alloc)
+      BITSET_SET(walk->live, idx);
+   return true;
+}
+
+static void
+zp_seed_block_live_out(const struct zp_pressure_state *ps, nir_block *block,
+                       BITSET_WORD *live, const BITSET_WORD *skip_defs,
+                       unsigned *halves_out)
+{
+   const unsigned ssa_alloc = ps->ssa_alloc;
+   struct hash_entry *e =
+      ps->live_out_overrides
+         ? _mesa_hash_table_search(ps->live_out_overrides, block)
+         : NULL;
+   if (e) {
+      const struct zp_live_set *ls = e->data;
+      for (unsigned k = 0; k < ls->count; ++k) {
+         const unsigned i = zp_canon(ps, ls->ids[k]);
+         if (i < ssa_alloc && ps->defs[i] &&
+             (!skip_defs || !BITSET_TEST(skip_defs, i)) &&
+             !BITSET_TEST(live, i)) {
+            BITSET_SET(live, i);
+            if (halves_out)
+               *halves_out += zp_def_halves(ps->defs[i]);
+         }
+      }
+      return;
+   }
+
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, raw_i) {
+      const unsigned i = zp_canon(ps, raw_i);
+      if (i < ssa_alloc && ps->defs[i] &&
+          (!skip_defs || !BITSET_TEST(skip_defs, i)) &&
+          !BITSET_TEST(live, i)) {
+         BITSET_SET(live, i);
+         if (halves_out)
+            *halves_out += zp_def_halves(ps->defs[i]);
+      }
+   }
+}
+
+static bool
+zp_store_live_out_override(struct zp_pressure_state *ps, nir_block *block,
+                           const BITSET_WORD *live, unsigned words)
+{
+   unsigned cnt = 0;
+   for (unsigned w = 0; w < words; ++w)
+      cnt += util_bitcount(live[w]);
+
+   struct zp_live_set *ls =
+      ralloc_size(ps->mem_ctx, sizeof(*ls) + (size_t)cnt * sizeof(uint32_t));
+   if (!ls)
+      return false;
+   ls->count = cnt;
+   unsigned pos = 0;
+   unsigned i;
+   BITSET_FOREACH_SET(i, live, words * BITSET_WORDBITS)
+      ls->ids[pos++] = i;
+   assert(pos == cnt);
+   _mesa_hash_table_insert(ps->live_out_overrides, block, ls);
+   return true;
+}
+
+static void
+zp_walk_block_rev_bits(const struct zp_pressure_state *ps, nir_block *block,
+                       BITSET_WORD *live)
+{
+   struct zp_live_walk walk = {
+      .ps = ps,
+      .live = live,
+      .ssa_alloc = ps->ssa_alloc,
+   };
+   nir_if *nif = nir_block_get_following_if(block);
+   if (nif)
+      zp_walk_src_bits_only(&nif->condition, &walk);
+
+   nir_foreach_instr_reverse(instr, block) {
+      const nir_def *def = nir_instr_def(instr);
+      if (def) {
+         const unsigned di = zp_canon(ps, def->index);
+         if (di < ps->ssa_alloc)
+            BITSET_CLEAR(live, di);
+      }
+      if (instr->type != nir_instr_type_phi)
+         nir_foreach_src(instr, zp_walk_src_bits_only, &walk);
+   }
 }
 
 static bool
@@ -2427,12 +2578,22 @@ zp_ensure_pressure_state(struct zp_pressure_state *ps)
       return false;
 
    ralloc_free(ps->defs);
+   ralloc_free(ps->canonical);
    ps->defs = rzalloc_array(ps->mem_ctx, nir_def *, ssa_alloc);
-   if (!ps->defs) {
+   ps->canonical = ralloc_array(ps->mem_ctx, unsigned, ssa_alloc);
+   if (!ps->defs || !ps->canonical) {
       ps->ssa_alloc = 0;
+      ps->cap = 0;
       return false;
    }
+   for (unsigned i = 0; i < ssa_alloc; ++i)
+      ps->canonical[i] = i;
+   ps->cap = ssa_alloc;
    ps->ssa_alloc = ssa_alloc;
+   if (!ps->live_out_overrides)
+      ps->live_out_overrides = _mesa_pointer_hash_table_create(ps->mem_ctx);
+   else
+      _mesa_hash_table_clear(ps->live_out_overrides, NULL);
 
    nir_foreach_block(block, ps->impl) {
       nir_foreach_instr(instr, block) {
@@ -2482,32 +2643,32 @@ zp_cluster_pressure_ok(struct zp_pressure_state *ps, nir_block *block,
       phi_halves += scalar_h;
       if (vec_h > scalar_h)
          max_vec_pad = MAX2(max_vec_pad, vec_h - scalar_h);
-      if (ldef->index < ssa_alloc) {
-         BITSET_SET(load_defs, ldef->index);
-         BITSET_SET(cluster_defs, ldef->index);
+      const unsigned ci = zp_canon(ps, ldef->index);
+      if (ci < ssa_alloc) {
+         BITSET_SET(load_defs, ci);
+         BITSET_SET(cluster_defs, ci);
       }
    }
    for (uint32_t p = 0; p < n_instrs; ++p) {
       if (!in_slow[p])
          continue;
       const nir_def *def = nir_instr_def(instrs[p]);
-      if (def && def->index < ssa_alloc)
-         BITSET_SET(cluster_defs, def->index);
+      if (def) {
+         const unsigned ci = zp_canon(ps, def->index);
+         if (ci < ssa_alloc)
+            BITSET_SET(cluster_defs, ci);
+      }
    }
 
    /* Walk 1: original live register-half peak across [min_span, max_span]. */
    struct zp_live_walk walk = {
+      .ps = ps,
       .live = live,
       .skip_defs = NULL,
       .ssa_alloc = ssa_alloc,
       .halves = 0,
    };
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
-      if (i < ssa_alloc && ps->defs[i]) {
-         BITSET_SET(live, i);
-         walk.halves += zp_def_halves(ps->defs[i]);
-      }
-   }
+   zp_seed_block_live_out(ps, block, live, NULL, &walk.halves);
    nir_if *nif = nir_block_get_following_if(block);
    if (nif)
       zp_walk_src(&nif->condition, &walk);
@@ -2520,9 +2681,12 @@ zp_cluster_pressure_ok(struct zp_pressure_state *ps, nir_block *block,
          orig_span_peak = MAX2(orig_span_peak, walk.halves);
 
       const nir_def *def = nir_instr_def(instrs[p]);
-      if (def && def->index < ssa_alloc && BITSET_TEST(live, def->index)) {
-         BITSET_CLEAR(live, def->index);
-         walk.halves -= zp_def_halves(def);
+      if (def) {
+         const unsigned ci = zp_canon(ps, def->index);
+         if (ci < ssa_alloc && BITSET_TEST(live, ci)) {
+            BITSET_CLEAR(live, ci);
+            walk.halves -= zp_def_halves(def);
+         }
       }
    }
 
@@ -2531,12 +2695,7 @@ zp_cluster_pressure_ok(struct zp_pressure_state *ps, nir_block *block,
    memset(live, 0, words * sizeof(BITSET_WORD));
    walk.halves = 0;
    walk.skip_defs = load_defs;
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
-      if (i < ssa_alloc && ps->defs[i] && !BITSET_TEST(load_defs, i)) {
-         BITSET_SET(live, i);
-         walk.halves += zp_def_halves(ps->defs[i]);
-      }
-   }
+   zp_seed_block_live_out(ps, block, live, load_defs, &walk.halves);
    if (nif)
       zp_walk_src(&nif->condition, &walk);
 
@@ -2547,9 +2706,12 @@ zp_cluster_pressure_ok(struct zp_pressure_state *ps, nir_block *block,
          nir_foreach_src(instrs[p], zp_walk_src, &walk);
 
       const nir_def *def = nir_instr_def(instrs[p]);
-      if (def && def->index < ssa_alloc && BITSET_TEST(live, def->index)) {
-         BITSET_CLEAR(live, def->index);
-         walk.halves -= zp_def_halves(def);
+      if (def) {
+         const unsigned ci = zp_canon(ps, def->index);
+         if (ci < ssa_alloc && BITSET_TEST(live, ci)) {
+            BITSET_CLEAR(live, ci);
+            walk.halves -= zp_def_halves(def);
+         }
       }
    }
    const unsigned live_into_post = walk.halves;
@@ -2863,6 +3025,16 @@ zp_try_collapse_group(nir_shader *shader, struct zp_pressure_state *pstate,
                                ordered_loads, total_loads, mem_ctx))
       return false;
 
+   /* Capture block's exact canonical live-out before splitting so we can update
+    * liveness locally for {before, then, else, post} instead of recomputing
+    * global nir_live_defs_impl() on every collapsed cluster. */
+   const unsigned orig_words =
+      pstate->valid ? BITSET_WORDS(pstate->ssa_alloc) : 0;
+   BITSET_WORD *orig_live_out =
+      orig_words ? rzalloc_array(mem_ctx, BITSET_WORD, orig_words) : NULL;
+   if (orig_live_out)
+      zp_seed_block_live_out(pstate, block, orig_live_out, NULL, NULL);
+
    /* 1. Move any `in_hoist` instructions at/after `anchor_pos` to right before
     *    `anchor_instr` in original relative order. */
    nir_instr *anchor_instr = (anchor_pos < n_instrs) ? instrs[anchor_pos] : NULL;
@@ -2951,6 +3123,8 @@ zp_try_collapse_group(nir_shader *shader, struct zp_pressure_state *pstate,
    }
 
    /* 6. Join fast and slow load results via phis in `post_block`. */
+   nir_phi_instr **phis =
+      rzalloc_array(mem_ctx, nir_phi_instr *, total_loads);
    for (uint32_t i = 0; i < total_loads; ++i) {
       nir_intrinsic_instr *orig_load = ordered_loads[i]->load;
       nir_phi_instr *phi = nir_phi_instr_create(shader);
@@ -2960,10 +3134,86 @@ zp_try_collapse_group(nir_shader *shader, struct zp_pressure_state *pstate,
       nir_phi_instr_add_src(phi, then_block, fast_defs[i]);
       nir_phi_instr_add_src(phi, else_block, &orig_load->def);
       nir_instr_insert(nir_before_block(post_block), &phi->instr);
+      if (phis)
+         phis[i] = phi;
    }
 
-   nir_progress(true, pstate->impl, nir_metadata_none);
-   pstate->valid = false;
+   /* Update pressure-state liveness locally for the four split blocks. Every
+    * other block's live-out is unchanged up to replacing orig_load->def with
+    * phi->def (which share the same canonical index and register width). */
+   bool local_live_ok = orig_live_out && phis && pstate->valid;
+   if (local_live_ok) {
+      nir_foreach_instr(instr, before_block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && (def->index >= pstate->cap || !pstate->defs[def->index])) {
+            if (!zp_register_def(pstate, def, def->index)) {
+               local_live_ok = false;
+               break;
+            }
+         }
+      }
+   }
+   if (local_live_ok) {
+      nir_foreach_instr(instr, then_block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && !zp_register_def(pstate, def, def->index)) {
+            local_live_ok = false;
+            break;
+         }
+      }
+   }
+   if (local_live_ok) {
+      for (uint32_t i = 0; i < total_loads; ++i) {
+         const unsigned canon =
+            zp_canon(pstate, ordered_loads[i]->load->def.index);
+         if (!zp_register_def(pstate, &phis[i]->def, canon)) {
+            local_live_ok = false;
+            break;
+         }
+      }
+   }
+   if (local_live_ok) {
+      const unsigned new_words = BITSET_WORDS(pstate->ssa_alloc);
+      BITSET_WORD *post_live = rzalloc_array(mem_ctx, BITSET_WORD, new_words);
+      BITSET_WORD *then_live = rzalloc_array(mem_ctx, BITSET_WORD, new_words);
+      BITSET_WORD *else_live = rzalloc_array(mem_ctx, BITSET_WORD, new_words);
+      if (!post_live || !then_live || !else_live) {
+         local_live_ok = false;
+      } else {
+         memcpy(post_live, orig_live_out, orig_words * sizeof(BITSET_WORD));
+         local_live_ok &=
+            zp_store_live_out_override(pstate, post_block, post_live, new_words);
+         zp_walk_block_rev_bits(pstate, post_block, post_live);
+
+         memcpy(then_live, post_live, new_words * sizeof(BITSET_WORD));
+         memcpy(else_live, post_live, new_words * sizeof(BITSET_WORD));
+         for (uint32_t i = 0; i < total_loads; ++i) {
+            const unsigned fidx = zp_canon(pstate, fast_defs[i]->index);
+            if (fidx < pstate->ssa_alloc)
+               BITSET_SET(then_live, fidx);
+            const unsigned sidx =
+               zp_canon(pstate, ordered_loads[i]->load->def.index);
+            if (sidx < pstate->ssa_alloc)
+               BITSET_SET(else_live, sidx);
+         }
+         local_live_ok &=
+            zp_store_live_out_override(pstate, then_block, then_live, new_words);
+         local_live_ok &=
+            zp_store_live_out_override(pstate, else_block, else_live, new_words);
+         zp_walk_block_rev_bits(pstate, then_block, then_live);
+         zp_walk_block_rev_bits(pstate, else_block, else_live);
+
+         for (unsigned w = 0; w < new_words; ++w)
+            then_live[w] |= else_live[w];
+         local_live_ok &=
+            zp_store_live_out_override(pstate, before_block, then_live, new_words);
+      }
+   }
+
+   if (!local_live_ok) {
+      nir_progress(true, pstate->impl, nir_metadata_none);
+      pstate->valid = false;
+   }
    *before_out = before_block;
    return true;
 }

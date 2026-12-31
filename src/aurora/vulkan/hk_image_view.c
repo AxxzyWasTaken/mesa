@@ -496,10 +496,46 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
 
-         cfg.mode = AGX_IMAGE_MODE_SPARSE;
-         cfg.address = plane->sparse_map_addr +
-                       ail_page_to_sparse_index_el(layout, layer, page) *
-                          (uint64_t)AIL_SPARSE_ELSIZE_B;
+         if ((page % AIL_PAGES_PER_FOLIO) == 0) {
+            cfg.mode = AGX_IMAGE_MODE_SPARSE;
+            cfg.address = plane->sparse_map_addr +
+                          ail_page_to_sparse_index_el(layout, layer, page) *
+                             (uint64_t)AIL_SPARSE_ELSIZE_B;
+         } else {
+            /* A hardware sparse table address must start on a folio boundary
+             * (2048 B); sub-folio offsets are misaligned for Gen10 (64 B) and
+             * even AGX2/Gen9 (16 B), and would walk into the folio counter
+             * half. When the uncompressed block-grid layout matches the
+             * compressed image at `level`, address from level 0 with a
+             * folio-aligned sparse table base and first_level = level;
+             * otherwise keep the page-aligned direct VA in normal mode. */
+            const unsigned w_el = DIV_ROUND_UP(layout->width_px, denom.x);
+            const unsigned h_el = DIV_ROUND_UP(layout->height_px, denom.y);
+            const struct ail_tile tile =
+               ail_get_max_tile_size(ail_get_blocksize_B(layout));
+            const unsigned stx_tiles = DIV_ROUND_UP(w_el, tile.width_el);
+            const unsigned sty_tiles = DIV_ROUND_UP(h_el, tile.height_el);
+            if (layout->tiling == AIL_TILING_GPU && !layout->compressed &&
+                !packed_ycbcr && !layout->mipmapped_z &&
+                (cfg.dimension == AGX_TEXTURE_DIMENSION_2D ||
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY) &&
+                level > 0 && level < 32 &&
+                (stx_tiles & BITFIELD_MASK(level)) == 0 &&
+                (sty_tiles & BITFIELD_MASK(level)) == 0 &&
+                u_minify(w_el, level) >= tile.width_el &&
+                u_minify(h_el, level) >= tile.height_el &&
+                u_minify(w_el, level) == cfg.width &&
+                u_minify(h_el, level) == cfg.height) {
+               cfg.width = w_el;
+               cfg.height = h_el;
+               cfg.first_level = level;
+               cfg.last_level = level;
+               cfg.mode = AGX_IMAGE_MODE_SPARSE;
+               cfg.address = plane->sparse_map_addr +
+                             ail_page_to_sparse_index_el(layout, layer, 0) *
+                                (uint64_t)AIL_SPARSE_ELSIZE_B;
+            }
+         }
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
@@ -671,6 +707,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       layers = 1;
 
    struct AGX_PBE cfg = {AGX_PBE_header};
+   uint32_t store_window_bit = 0;
    if (atomic_sw_out)
       *atomic_sw_out = 0;
    {
@@ -681,24 +718,29 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       /* M5 parts without a native layer operand (G17G/G17D) write a layered
        * image as 3D, with the layer in the z coordinate (agx3_pack_binary.c);
        * G17S and G17C take a layer operand (agx_chip_m5_layer_operand()).
-       * Describe those stores as 3D, as Gallium does: a slice of a 3D image
-       * is a layer of the 2D array.
+       * Describe tiled stores as 3D, as Gallium does: a slice of a 3D image
+       * is a layer of the 2D array. Linear images have no 3D PBE descriptor,
+       * so one-layer linear array storage views take the 2D redirect below
+       * and multi-layer linear modifier views take a linear store window.
        * End-of-tile stores use block access and keep their own dimension.
        */
-      const bool layers_as_3d =
+      const bool m5_no_layer_array =
          generation == 10 && agx_chip_g17_m5(dev->dev.chip) &&
          !agx_chip_m5_layer_operand(dev->dev.chip) && !eot &&
-         layout->tiling != AIL_TILING_LINEAR &&
          cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      const bool layers_as_3d =
+         m5_no_layer_array && layout->tiling != AIL_TILING_LINEAR;
 
-      /* A one-layer array storage view of a compressed image gets the image's
-       * 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D), which works
-       * across mip chains as well. Multi-layer single-level compressed views
-       * take the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
+      /* A one-layer array storage view of a compressed or linear image gets
+       * the image's 2D PBE (with HK_M5_STORE_2D so layered stores store in 2D):
+       * compressed views work across mip chains as well, and linear views have
+       * no 3D PBE descriptor. Multi-layer single-level compressed views take
+       * the Gen10 compressed 3D PBE below (agx_pbe_agx3_core.c).
        */
       const bool store_2d =
-         layers_as_3d && store_window_out &&
-         usage == HK_DESC_USAGE_STORAGE && layout->compressed &&
+         m5_no_layer_array && store_window_out &&
+         usage == HK_DESC_USAGE_STORAGE &&
+         (layout->compressed || layout->tiling == AIL_TILING_LINEAR) &&
          layers == 1 && !msaa && denom.x == 1 && denom.y == 1 &&
          hk_pack_m5_store_2d(u_minify(layout->width_px, level),
                              u_minify(layout->height_px, level),
@@ -714,9 +756,12 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
        * that is more, describe a linear window over the level instead, which
        * hk_nir_lower_descriptors() stores through at the texel's tiled
        * element index (hk_native_descriptor.h), with the tiled arithmetic of
-       * image atomics. Arrays of a 3D image and compressed (one-layer views:
-       * the 2D description above), block-compressed or interchange layouts
-       * keep their description.
+       * image atomics. Multi-layer linear modifier storage views likewise
+       * take a linear window (HK_M5_STORE_LINEAR) because G17G/G17D lack a
+       * native array layer operand and have no linear 3D PBE descriptor.
+       * Arrays of a 3D image and compressed (one-layer views: the 2D
+       * description above), block-compressed or interchange layouts keep their
+       * description.
        */
       const unsigned window_element_B = util_format_get_blocksize(p_format);
       uint32_t window_rows = 0;
@@ -735,7 +780,20 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             u_minify(layout->height_px, level),
             layout->tilesize_el[level].width_el,
             layout->tilesize_el[level].height_el, layers, store_window_out);
+      } else if (m5_no_layer_array && !store_2d && store_window_out &&
+                 usage == HK_DESC_USAGE_STORAGE && !msaa &&
+                 layout->tiling == AIL_TILING_LINEAR &&
+                 denom.x == 1 && denom.y == 1 &&
+                 window_element_B == util_format_get_blocksize(layout->format)) {
+         window_rows = hk_pack_m5_store_linear_window(
+            layout->layer_stride_B, ail_get_linear_stride_B(layout, level),
+            window_element_B, u_minify(layout->width_px, level),
+            u_minify(layout->height_px, level), layers, store_window_out);
       }
+      if (window_rows)
+         store_window_bit = HK_STORE_WINDOW_TILED;
+      else if (store_2d)
+         store_window_bit = HK_STORE_WINDOW_2D;
 
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
@@ -826,10 +884,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          /* A single-layer BG/EOT descriptor is 2D even when the API view
           * is an array. It does not need the linear array-stride extension.
           * A spilled render target is an array even when the API view is 2D,
-          * and Gen9 has linear arrays only with the extension. */
+          * and Gen9/Gen10 have linear arrays only with the extension. */
          if (layout->tiling == AIL_TILING_LINEAR &&
              cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
-             (generation == AGX_DESCRIPTOR_GENERATION_9 ||
+             (agx_descriptor_generation_is_agx3(generation) ||
               hk_image_view_type_is_array(view->vk.view_type))) {
 
             cfg.depth_linear = layers;
@@ -973,8 +1031,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 
    /* A window record must never describe a PBE that did not pack. */
    const bool packed = hk_pack_native_pbe(generation, out, &cfg);
-   if (!packed && store_window_out)
+   if (!packed && store_window_out) {
       memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
+   } else if (packed && unlikely(store_window_bit)) {
+      hk_note_store_window(hk_device_physical(dev), store_window_bit);
+   }
    return packed;
 }
 
@@ -1666,6 +1727,16 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
          VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       hk_g17p_storage_note_storage_view(dev, image);
+   }
+   if (unlikely(!(view->vk.create_flags &
+                  VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                (view->vk.create_flags &
+                 VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                image->sparse_lazy_storage_ro &&
+                __atomic_load_n(&image->sparse_ro_only,
+                                __ATOMIC_ACQUIRE) != 0)) {
+      hk_sparse_alias_promote_image_rw(dev, image);
    }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(

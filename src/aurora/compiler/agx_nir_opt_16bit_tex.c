@@ -113,14 +113,15 @@ agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
    if (!agx3b && !m5)
       return false;
 
-   /* Leave shaders with explicit FP16 float-control rounding or denorm
-    * requirements on the 32-bit + explicit ALU conversion path. */
+   /* Leave shaders with explicit FP16 float-control rounding or FTZ
+    * requirements on the 32-bit + explicit ALU conversion path. AGX3
+    * hardware W16 preserves FP16 denorms natively, so DENORM_PRESERVE_FP16
+    * is safe. */
    const uint32_t mode = nir->info.float_controls_execution_mode;
    if (nir_get_rounding_mode_from_float_controls(mode, nir_type_float16) !=
        nir_rounding_mode_undef)
       return false;
-   if (nir_is_denorm_preserve(mode, 16) ||
-       nir_is_denorm_flush_to_zero(mode, 16))
+   if (nir_is_denorm_flush_to_zero(mode, 16))
       return false;
 
    bool progress = false;

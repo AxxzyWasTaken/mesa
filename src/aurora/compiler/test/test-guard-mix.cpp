@@ -898,3 +898,82 @@ TEST(GuardMix, EndToEndCompileAllChips)
       ralloc_free(b.shader);
    }
 }
+
+TEST(GuardMix, RespectsAliasStoreAndBarrierHazardsWhilePreservingSafeGuards)
+{
+   /* Test matrix with a uniform unclamped t so a single load_agx or txl arm is
+    * profitable to guard when no hazard blocks sinking it to the blend:
+    *  0: aliased RO load_agx (no RESTRICT) + intervening store_agx -> blocked
+    *  1: restrict RO load_agx + intervening barrier -> blocked
+    *  2: txl + intervening store_agx -> blocked
+    *  3: txl + intervening bindless_image_store -> blocked
+    *  4: restrict RO load_agx + intervening store_agx -> allowed (perf control)
+    *  5: aliased RO load_agx (no RESTRICT) + intervening store_shared -> allowed
+    *  6: aliased RO load_agx (no RESTRICT), no store -> allowed (perf control)
+    *  7: txl + intervening store_shared -> allowed (perf control) */
+   for (unsigned mode = 0; mode < 8; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard_mix_hazards");
+      b.shader->info.shared_size = 64;
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *t = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_def *arm_b = NULL;
+      if (mode == 2 || mode == 3 || mode == 7) {
+         nir_def *uv = nir_vec2(&b, nir_u2f32(&b, tid), nir_imm_float(&b, 0.5f));
+         arm_b = emit_tex_explicit(&b, nir_texop_txl, uv,
+                                   nir_imm_float(&b, 0.0f), NULL, 0);
+      } else {
+         gl_access_qualifier acc =
+            (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         if (mode == 1 || mode == 4)
+            acc = (gl_access_qualifier)(acc | ACCESS_RESTRICT);
+         nir_def *l0 = nir_load_agx(&b, 4, 32, base, tid, .access = acc,
+                                    .format = PIPE_FORMAT_R32_UINT);
+         nir_def *l1 =
+            nir_load_agx(&b, 4, 32, base, nir_iadd_imm(&b, tid, 64),
+                         .access = acc, .format = PIPE_FORMAT_R32_UINT);
+         arm_b = nir_fadd(&b, l0, l1);
+      }
+
+      if (mode == 0 || mode == 2 || mode == 4) {
+         nir_store_agx(&b, nir_imm_int(&b, 1), out_base, tid,
+                       .format = PIPE_FORMAT_R32_UINT);
+      } else if (mode == 1) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_global);
+      } else if (mode == 3) {
+         nir_bindless_image_store(
+            &b, nir_imm_int(&b, 0),
+            nir_vec4(&b, tid, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0)),
+            nir_imm_int(&b, 0), nir_imm_vec4(&b, 0, 0, 0, 0),
+            nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .src_type = nir_type_float32);
+      } else if (mode == 5 || mode == 7) {
+         nir_store_shared(&b, tid, nir_ishl_imm(&b, tid, 2), .align_mul = 4);
+      }
+
+      nir_def *a = nir_u2f32(&b, tid);
+      nir_def *res[4];
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *bv = nir_channel(&b, arm_b, c);
+         res[c] = nir_ffma(&b, t, nir_fadd(&b, bv, nir_fneg(&b, a)), a);
+      }
+      nir_store_agx(&b, nir_vec(&b, res, 4), out_base,
+                    nir_iadd_imm(&b, tid, 16), .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      const bool expected = mode >= 4;
+      EXPECT_EQ(agx_nir_opt_guard_mix(b.shader), expected);
+      nir_validate_shader(b.shader, "after guard_mix_hazards");
+      EXPECT_EQ(count_ifs(b.shader), expected ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}

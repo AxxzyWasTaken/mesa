@@ -439,29 +439,35 @@ map_vs_part_uniform(nir_intrinsic_instr *intr, unsigned nr_attribs,
 }
 
 static int
+map_fs_blend_const_channel(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_blend_const_color_r_float:
+      return 0;
+
+   case nir_intrinsic_load_blend_const_color_g_float:
+      return 1;
+
+   case nir_intrinsic_load_blend_const_color_b_float:
+      return 2;
+
+   case nir_intrinsic_load_blend_const_color_a_float:
+      return 3;
+
+   default:
+      return -1;
+   }
+}
+
+static int
 map_fs_part_uniform(nir_intrinsic_instr *intr,
                     const struct agx_fs_epilog_key *key)
 {
    const unsigned blend_base = key && key->blend_constant_base
                                   ? key->blend_constant_base
                                   : AGX_ABI_FUNI_BLEND_R;
-
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_blend_const_color_r_float:
-      return blend_base;
-
-   case nir_intrinsic_load_blend_const_color_g_float:
-      return blend_base + 2;
-
-   case nir_intrinsic_load_blend_const_color_b_float:
-      return blend_base + 4;
-
-   case nir_intrinsic_load_blend_const_color_a_float:
-      return blend_base + 6;
-
-   default:
-      return -1;
-   }
+   const int ch = map_fs_blend_const_channel(intr);
+   return ch >= 0 ? (int)(blend_base + 2u * (unsigned)ch) : -1;
 }
 
 static bool
@@ -550,7 +556,30 @@ lower_non_monolithic_uniforms(nir_builder *b, nir_intrinsic_instr *intr,
                                               4),
                                  layout->uniform_base);
    } else {
-      unif = map_fs_part_uniform(intr, data);
+      const struct agx_fs_epilog_key *key = data;
+      if (key && key->blend_const_from_root) {
+         const int ch = map_fs_blend_const_channel(intr);
+         if (ch >= 0 ||
+             intr->intrinsic == nir_intrinsic_load_blend_const_color_rgba) {
+            b->cursor = nir_instr_remove(&intr->instr);
+            nir_def *root =
+               nir_load_preamble(b, 1, 64, .base = AGX_ABI_FUNI_ROOT);
+            const unsigned off =
+               key->blend_const_root_B + (ch >= 0 ? 4u * (unsigned)ch : 0u);
+            /* Root-backed blend constants are chosen only when no uniform
+             * slots remain; use a plain read-only global load rather than
+             * load_global_constant so uniform DMA / preamble hoisting does not
+             * try to promote the load back into uniforms and break the
+             * monolithic uniform layout match. */
+            nir_def *load = nir_load_global(
+               b, intr->def.num_components, intr->def.bit_size,
+               nir_iadd_imm(b, root, off), .align_mul = 4,
+               .access = ACCESS_NON_WRITEABLE);
+            nir_def_rewrite_uses(&intr->def, load);
+            return true;
+         }
+      }
+      unif = map_fs_part_uniform(intr, key);
    }
 
    if (unif >= 0) {
@@ -1550,8 +1579,26 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    const bool m5_zs_mask = key->m5_coverage && zs_carries_write_samples &&
                            !key->link.sample_shading;
 
-   if ((manual_msaa_mask || m5_zs_mask) && key->blend.alpha_to_coverage &&
-       !key->a2c_in_main) {
+   /* A pixel-rate AGX3B memory writer passes its mask and depth to the
+    * epilog. A partial alpha kill tests the surviving samples before the
+    * depth write tests them again, so LESS loses them. Intersect alpha with
+    * the exported mask for both depth and colour. The deferred epilog will
+    * be unrolled per sample and handles its own coverage updates. */
+   const bool agx3b_zs_mask = agx3b_sample_mask && zs_carries_write_samples &&
+                              !key->link.sample_shading &&
+                              !key->defer_monolithic_msaa;
+
+   /* A single-sample epilog that spills an attachment emits spilled stores
+    * ahead of RT0's store_output (rt_order above), while
+    * nir_lower_alpha_to_coverage inserts its demote_samples right before
+    * RT0's store_output. Fold 1x alpha-to-coverage into write_samples before
+    * first_store so both the spilled store_memory() predicates and the 1x
+    * hardware kill emitted below execute ahead of every store. */
+   const bool spill_1x_a2c =
+      key->nr_samples == 1 && agx_tilebuffer_spills(&tib);
+
+   if ((manual_msaa_mask || m5_zs_mask || agx3b_zs_mask || spill_1x_a2c) &&
+       key->blend.alpha_to_coverage && !key->a2c_in_main) {
       nir_block *start = nir_start_block(b->impl);
       nir_instr *first_store = NULL;
       nir_foreach_instr(instr, start) {
@@ -1736,6 +1783,12 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             preserve_zero_mask, key->lower_srgb, key->lower_r11g11b10,
             key->ms_whole_sample, key->g17p_tile_formats, key->native_epilog,
             runs_per_pixel, &tib_info);
+   if (single_sample_coverage_applied && agx_tilebuffer_spills(&tib)) {
+      /* Resident 1x tile stores already observe the hardware kill above, so
+       * keep their immediate whole-pixel sample mask while spilled image
+       * stores retain their explicit write_samples predicate. */
+      NIR_PASS(_, b->shader, agx_nir_lower_g17p_1x_tile_samples);
+   }
    non_unwritten_translucent |= tib_info.translucent_other;
    const bool native_spills = key->native_spills && agx_tilebuffer_spills(&tib);
    const unsigned spill_generation = native_spills
@@ -1894,6 +1947,14 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       /* The main shader ran Z/S tests before this epilog kill (for instance a
        * forced-early shader with alpha-to-coverage and no main-shader discard).
        * Keep the draw ordered so HSR cannot drop pixels behind killed samples. */
+      force_translucent = true;
+      non_unwritten_translucent = true;
+   }
+
+   if (key->attachmentless_sidefx) {
+      /* An attachmentless side-effecting draw with elided late Z/S feedback
+       * still needs TRANSLUCENT pass type so ISP HSR never drops overlapping
+       * fragments that write storage images or buffers. */
       force_translucent = true;
       non_unwritten_translucent = true;
    }

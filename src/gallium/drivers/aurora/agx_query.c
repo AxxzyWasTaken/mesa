@@ -217,6 +217,11 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
        (query_type == PIPE_QUERY_TIME_ELAPSED && !ctx->screen->caps.query_time_elapsed))
       return NULL;
 
+   if ((query_type == PIPE_QUERY_TIMESTAMP ||
+        query_type == PIPE_QUERY_TIME_ELAPSED) &&
+       !agx_ensure_timestamps(agx))
+      return NULL;
+
    switch (query_type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
@@ -297,7 +302,7 @@ agx_create_query(struct pipe_context *ctx, unsigned query_type, unsigned index)
       ptr[1] = query_type == PIPE_QUERY_TIME_ELAPSED ? UINT64_MAX : 0;
 
    if (query_type == PIPE_QUERY_TIMESTAMP)
-      agx->uses_timestamp_queries = true;
+      p_atomic_set(&agx->uses_timestamp_queries, true);
 
    return (struct pipe_query *)query;
 }
@@ -489,6 +494,7 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       break;
 
    case PIPE_QUERY_TIME_ELAPSED:
+      agx_flush_kept_compute_batches(ctx, "Time elapsed query after barrier");
       ctx->time_elapsed = query;
       break;
 
@@ -515,6 +521,7 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
 
    uint64_t *ptr = query->ptr.cpu;
    ptr[0] = 0;
+   query->cpu_value = 0;
 
    if (query->type == PIPE_QUERY_TIME_ELAPSED) {
       /* Timestamp begin in second record, the timestamp end in the first */
@@ -591,12 +598,17 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
       return true;
    case PIPE_QUERY_TIMESTAMP: {
       ctx->dirty |= AGX_DIRTY_QUERY;
-      ctx->uses_timestamp_queries = true;
+      p_atomic_set(&ctx->uses_timestamp_queries, true);
       /* Sync any prior unretired writers/readers of this query before
        * overwriting the CPU timestamp and attaching current batches (matching
        * agx_begin_query()). */
       sync_query_writers(ctx, query, "Timestamp query overwritten");
       sync_query_readers(ctx, query, "Timestamp query overwritten");
+
+      /* Flush any compute batch kept open across a memory barrier so this
+       * timestamp captures only pre-barrier work and subsequent dispatches
+       * start in a fresh batch. */
+      agx_flush_kept_compute_batches(ctx, "Timestamp query after barrier");
 
       /* Retire any already-completed batches before sampling the current GPU
        * clock so we only attach to still-in-flight submitted batches. */
@@ -696,7 +708,7 @@ agx_get_query_result_inner(struct pipe_context *pctx, struct pipe_query *pquery,
       return false;
 
    uint64_t *ptr = query->ptr.cpu;
-   agx_query_format_result(dev, query->type, ptr[0],
+   agx_query_format_result(dev, query->type, ptr[0] + query->cpu_value,
                            is_timer(query) ? ptr[1] : 0, vresult);
    return true;
 }
@@ -767,8 +779,9 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
           * already know another writer is busy and will force a re-scan.
           */
          if (is_timer(query) && !pending_count) {
-            struct agx_timestamps *ts_map =
-               ctx->timestamps ? agx_bo_map(ctx->timestamps) : NULL;
+            struct agx_bo *ts_bo =
+               __atomic_load_n(&ctx->timestamps, __ATOMIC_ACQUIRE);
+            struct agx_timestamps *ts_map = ts_bo ? agx_bo_map(ts_bo) : NULL;
             struct agx_timestamps *ts = ts_map ? ts_map + i : NULL;
             bool missing_end_ts = false;
 
@@ -803,7 +816,7 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
 
       if (!pending_count) {
          uint64_t *ptr = query->ptr.cpu;
-         uint64_t value = ptr[0];
+         uint64_t value = ptr[0] + query->cpu_value;
          uint64_t begin_val = is_timer(query) ? ptr[1] : 0;
 
          if (is_timer(query)) {
@@ -960,6 +973,10 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
       return false;
 
    if (is_occlusion(query) && (!ctx->oq || !ctx->oq->bo))
+      return false;
+
+   /* The kernel sees only what the GPU counted. */
+   if (query->cpu_value)
       return false;
 
    /* M5 does not launch this kernel: refusing it would drop the batch */

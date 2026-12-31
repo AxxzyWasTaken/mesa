@@ -314,6 +314,8 @@ struct agx_device {
    simple_mtx_t bo_mmap_lock;
    /* Exclusive upper bound for every loop over bo_map. */
    uint32_t max_handle;
+   /* Timestamp of last periodic BO dump, protected by bo_map_lock. */
+   time_t bo_dump_last_time;
 
    struct {
       simple_mtx_t lock;
@@ -491,8 +493,10 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
    if (bo->flags & AGX_BO_HOST_PTR)
       return fixed_addr && fixed_addr != bo->_map ? NULL : bo->_map;
 
+   const size_t wanted_size = (fixed_addr && length) ? length : bo->size;
    void *map = p_atomic_read(&bo->_map);
-   if (map && (!fixed_addr || map == fixed_addr))
+   if (map && (!fixed_addr || map == fixed_addr) &&
+       agx_bo_map_size(bo) == wanted_size)
       return map;
 
    /* Threads that share a BO can map it for the first time at once (two
@@ -505,7 +509,8 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
     * to map the BO itself, so it maps the BO in place under the lock. */
    simple_mtx_lock(&bo->dev->bo_mmap_lock);
    map = bo->_map;
-   if (!map || (fixed_addr && map != fixed_addr)) {
+   if (!map || (fixed_addr && map != fixed_addr) ||
+       agx_bo_map_size(bo) != wanted_size) {
       /* The BO cache deliberately preserves CPU mappings.  A Vulkan
        * allocation may therefore inherit a mapping from an earlier allocation
        * even though the new VkDeviceMemory object has never been mapped.  A
@@ -592,7 +597,7 @@ agx_bo_map_owned(struct agx_bo *bo, void *fixed_addr, size_t length,
       }
       simple_mtx_unlock(&bo->dev->bo_mmap_lock);
    }
-   *size = agx_bo_map_size(&copy);
+   *size = copy._map ? agx_bo_map_size(&copy) : 0;
    return copy._map;
 }
 

@@ -289,6 +289,59 @@ check_blend(struct hk_device *dev, bool blend)
       cnd_destroy(&gate.cond);
       mtx_destroy(&gate.lock);
    }
+
+   /* With the unified background compile budget active and the single active
+    * slot held by another pool, an fs_mono compile parks until released and
+    * hk_fs_mono_drain() cancels a parked job immediately without waiting for
+    * the held slot. */
+   if (!blend && dev->bg_compile.initialized) {
+      __atomic_store_n(&dev->bg_compile.last_submit_ns,
+                       (uint64_t)os_time_get_nano(), __ATOMIC_RELAXED);
+      CHECK(hk_device_bg_compile_acquire(dev, HK_BG_COMPILE_PRIO_NORMAL, NULL,
+                                         NULL));
+
+      api = compile_fs(dev);
+      fs = hk_fs_variant(api, 1);
+      prelink(dev, api, false);
+      split = only_variant(fs);
+      CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+      CHECK(!split->mono_on_draw && split->mono_job);
+
+      /* Wait for the fs_mono worker to park on bg_compile.cnd. */
+      const int64_t wait_park = os_time_get_nano() + 5 * INT64_C(1000000000);
+      while (__atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+                0 &&
+             os_time_get_nano() < wait_park)
+         os_time_sleep(1000);
+      CHECK(__atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+            1);
+
+      /* Destroying the shader while the single slot is still held must wake
+       * and drain the parked fs_mono job promptly without deadlocking. */
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      CHECK(__atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+            0);
+
+      /* A second shader completes cleanly once the held slot is released. */
+      api = compile_fs(dev);
+      fs = hk_fs_variant(api, 1);
+      prelink(dev, api, false);
+      split = only_variant(fs);
+      CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+      while (__atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+                0 &&
+             os_time_get_nano() < wait_park)
+         os_time_sleep(1000);
+      CHECK(__atomic_load_n(&dev->bg_compile.high_waiters, __ATOMIC_RELAXED) ==
+            1);
+      hk_device_bg_compile_release(dev);
+
+      util_queue_finish(&dev->fs_mono_queue);
+      struct hk_linked_shader *done = hk_get_fast_linked(dev, fs, &key);
+      CHECK(done != split && done == only_variant(fs));
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      __atomic_store_n(&dev->bg_compile.last_submit_ns, 0, __ATOMIC_RELAXED);
+   }
 }
 
 static void
@@ -310,6 +363,7 @@ check_chip(enum agx_chip chip)
    dev->vk.alloc = *vk_default_allocator();
    dev->dev = pdev->dev;
    CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+   hk_device_bg_compile_init(dev);
    dev->fs_mono_queue_ok =
       util_queue_init(&dev->fs_mono_queue, "fs_mono", 8, 1, 0, NULL);
    CHECK(dev->fs_mono_queue_ok);
@@ -317,7 +371,9 @@ check_chip(enum agx_chip chip)
    check_blend(dev, false);
    check_blend(dev, true);
 
+   hk_device_bg_compile_stop(dev);
    util_queue_destroy(&dev->fs_mono_queue);
+   hk_device_bg_compile_finish(dev);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    for (unsigned i = 0; i < fake_code_next; ++i)
       free(fake_code_storage[i].data);

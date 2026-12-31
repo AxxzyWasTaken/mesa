@@ -348,8 +348,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_binding = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       !(d->three_d && (d->array || d->cube || d->shadow)) &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      (d->shadow ? d->mask == 1 : d->cube ? d->mask == 15
-                                          : (d->mask == 1 || d->mask == 15)) &&
+      (d->shadow ? d->mask == 1 : mask_witnessed(d->mask)) &&
       (!d->offset || (!d->cube && !d->offset_register && !d->offset_staged)) &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&
@@ -366,7 +365,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
    const bool g18g_cube_vector = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       d->cube && !d->three_d && !d->array && !d->shadow &&
       (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
-      d->mask == 15 && (d->coord == 0 || d->coord == 4) &&
+      mask_witnessed(d->mask) && (d->coord == 0 || d->coord == 4) &&
       !d->offset && !d->offset_register && !d->offset_staged &&
       !d->query_lod && !d->min_lod && !d->sparse &&
       d->gather == AGX3_TEX_GATHER_NONE &&
@@ -1063,8 +1062,7 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
 
    const unsigned slots = agx_encoding_is_g17_class(enc) ? 8 : 6;
    const uint16_t waits = enc == AGX_ISA_ENCODING_AGX3C ? 0xff : 0x3f;
-   if (slot < 1 || slot > slots || (wait_mask & ~waits) ||
-       !one_or_zero(wait_mask))
+   if (slot < 1 || slot > slots || (wait_mask & ~waits))
       return false;
 
    struct agx3_field_kv base[8];
@@ -1078,14 +1076,14 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
       base[nb++] = (struct agx3_field_kv)KV(29, 35);
    }
 
-   struct agx3_field_kv ov[12];
+   struct agx3_field_kv ov[16];
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(5, dest);
    ov[n++] = (struct agx3_field_kv)KV(16, src);
    ov[n++] = (struct agx3_field_kv)KV(25, src_cache);
    ov[n++] = (struct agx3_field_kv)KV(27, src_discard);
    ov[n++] = (struct agx3_field_kv)KV(12, slot);
-   for (unsigned i = 0; i < 8; ++i)
+   for (unsigned i = 0; i < slots; ++i)
       if (wait_mask & (1u << i))
          ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
 

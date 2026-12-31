@@ -798,6 +798,87 @@ test_agx2_ring_and_growth(void)
    }
 }
 
+/* The queues of G13 and G14 on legacy drm/asahi never overlap work, so live
+ * command buffers share one slot instead of pinning one each. */
+static void
+test_serialized_queue_shares_slot(bool resize_oom)
+{
+   const uint32_t grown_B = 256u << 20;
+   static struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G14G, true);
+   f.dev.heap_queue_serialized = true;
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 512u << 20;
+   uint32_t status[HK_HEAP_SLOTS] = {0};
+   f.dev.rodata.heap_overflow = status;
+
+   struct hk_cmd_buffer *cbs = cmd_alloc_array(&f, 4);
+   for (unsigned i = 0; i < 3; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[i]));
+      CHECK(cbs[i].heap_slot == 0 && cbs[i].heap_leased == BITFIELD_BIT(0));
+   }
+   CHECK(fake_bo_create_calls == 1 && f.dev.heap_leases[0] == 3);
+
+   /* After an overflow the held slot is too small to share. */
+   status[0] = 128;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == grown_B);
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[3]));
+   CHECK(cbs[3].heap_slot == 1 && f.dev.heap_slot_bytes[1] == grown_B);
+   CHECK(fake_bo_create_calls == 2);
+
+   /* While slot 0 is held, the others share the larger slot. */
+   cmd_reset(&cbs[0]);
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[0]));
+   CHECK(cbs[0].heap_slot == 1 && fake_bo_create_calls == 2);
+
+   /* Slot 0 drains. The next lease grows it, or shares slot 1 when that
+    * allocation fails; it never gets the small slot. */
+   cmd_reset(&cbs[1]);
+   cmd_reset(&cbs[2]);
+   CHECK(f.dev.heap_leases[0] == 0 && f.dev.heap_leases[1] == 2);
+   if (resize_oom)
+      fail_create_on_call = fake_bo_create_calls + 1;
+   CHECK(hk_cmd_ensure_geometry_heap(&cbs[1]));
+   CHECK(cbs[1].heap_slot == (resize_oom ? 1 : 0));
+   CHECK(f.dev.heap_slot_bytes[cbs[1].heap_slot] == grown_B);
+   fail_create_on_call = 0;
+
+   if (!resize_oom) {
+      /* From then on slot 0 takes every lease, idle slot 1 or not, and slot 1
+       * is trimmed. */
+      cmd_reset(&cbs[0]);
+      cmd_reset(&cbs[3]);
+      CHECK(hk_cmd_ensure_geometry_heap(&cbs[0]) && cbs[0].heap_slot == 0);
+      now_ns += ONE_SECOND_NS + 1;
+      cmd_reset(&cbs[0]);
+      CHECK(f.dev.heap_slots[0] && !f.dev.heap_slots[1]);
+   }
+
+   for (unsigned i = 0; i < 4; ++i)
+      cmd_reset(&cbs[i]);
+   check_no_leases(&f.dev);
+   free(cbs);
+   fixture_fini(&f);
+}
+
+static void
+test_queue_serialized(void)
+{
+   static struct test_fixture f;
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G, AGX_CHIP_G15S};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      fixture_init(&f, chips[c], true);
+      CHECK(hk_queue_serialized(&f.dev) == (chips[c] != AGX_CHIP_G15S));
+
+      /* drm/aurora overlaps work on every chip. */
+      f.dev.dev.aurora_v2 = (void *)&f;
+      CHECK(!hk_queue_serialized(&f.dev));
+      f.dev.dev.aurora_v2 = NULL;
+      fixture_fini(&f);
+   }
+}
+
 static void *
 stress_worker(void *ptr)
 {
@@ -847,8 +928,8 @@ test_multithreaded_stress(void)
 /* A pass overflows a slot (each slot reports into its own word): lease-mode
  * devices double the slot size (up to heap_slot_max_B). Held slots keep their
  * size and may report again; new and idle slots come back at the new size. At
- * the cap, and on a round-robin ring, the size stays. Each kind of report is
- * logged. */
+ * the cap, and on a round-robin ring once all slots are allocated, the size
+ * stays. Each kind of report is logged. */
 static void
 test_overflow_grows_slots(void)
 {
@@ -1012,16 +1093,132 @@ test_overflow_grows_slots(void)
    free(held);
    fixture_fini(&f);
 
-   /* Round-robin ring (several backing graphics queues): never grows. */
+   /* Round-robin ring (several backing graphics queues): grows up to
+    * heap_slot_max_B while unallocated slots remain, allocates fresh slots at
+    * the grown size, prefers unallocated or largest slots (never regressing to
+    * an undersized slot), and caps once all slots are allocated. */
+   fixture_init(&f, AGX_CHIP_G17P, false);
+   f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
+   f.dev.heap_slot_max_B = 1024 * MIB;
+   f.dev.rodata.heap_overflow = status;
+   struct hk_cmd_buffer *mq = cmd_alloc_array(&f, HK_HEAP_SLOTS + 4);
+   CHECK(hk_cmd_ensure_geometry_heap(&mq[0]));
+   CHECK(mq[0].heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
+
+   /* Overflow on slot 0 grows heap_slot_size_B from 128 -> 256 MiB. */
+   status[0] = 128;
+   messages = 0;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[0] == 0);
+   CHECK(one_message("get 256 MiB"));
+
+   /* Allocate slots 1..6 at 256 MiB, leaving slot 7 unallocated. */
+   for (unsigned i = 1; i < HK_HEAP_SLOTS - 1; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&mq[i]));
+      CHECK(mq[i].heap_slot == i && f.dev.heap_slot_bytes[i] == 256 * MIB);
+   }
+   CHECK(f.dev.heap_slots[HK_HEAP_SLOTS - 1] == NULL);
+
+   /* Overflow on 256 MiB slot 1 while slot 7 is still unallocated grows to
+    * 512 MiB. */
+   status[1] = 256;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[1] == 0);
+   CHECK(one_message("get 512 MiB"));
+
+   /* OOM trying to allocate slot 7 at 512 MiB from start == 0 falls back to a
+    * 256 MiB slot (slot 1), never regressing to 128 MiB slot 0. */
+   f.dev.heap_next_slot = 0;
+   fail_create_on_call = -1;
+   CHECK(hk_cmd_ensure_geometry_heap(&mq[HK_HEAP_SLOTS - 1]));
+   CHECK(mq[HK_HEAP_SLOTS - 1].heap_slot == 1 &&
+         f.dev.heap_slot_bytes[1] == 256 * MIB);
+   CHECK(f.dev.heap_slots[HK_HEAP_SLOTS - 1] == NULL);
+   fail_create_on_call = 0;
+
+   /* Once allocation succeeds, the next CB allocates unallocated slot 7 at
+    * 512 MiB; wrapping around keeps picking 512 MiB slot 7. */
+   CHECK(hk_cmd_ensure_geometry_heap(&mq[HK_HEAP_SLOTS]));
+   CHECK(mq[HK_HEAP_SLOTS].heap_slot == HK_HEAP_SLOTS - 1 &&
+         f.dev.heap_slot_bytes[HK_HEAP_SLOTS - 1] == 512 * MIB);
+   CHECK(hk_cmd_ensure_geometry_heap(&mq[HK_HEAP_SLOTS + 1]));
+   CHECK(mq[HK_HEAP_SLOTS + 1].heap_slot == HK_HEAP_SLOTS - 1 &&
+         f.dev.heap_slot_bytes[HK_HEAP_SLOTS - 1] == 512 * MIB);
+
+   /* Repeated overflow on old 128 MiB slot 0 logs stale once, no extra grow. */
+   status[0] = 128;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB && status[0] == 0);
+   CHECK(one_message("until it is recorded again"));
+
+   /* All 8 slots are now allocated (0=128, 1..6=256, 7=512). Even though
+    * heap_slot_max_B is 1024 MiB, further overflow on 512 MiB slot 7 caps at
+    * 512 MiB, logs dropped honestly once, and does not mislabel later 512 MiB
+    * overflows as stale. */
+   status[HK_HEAP_SLOTS - 1] = 512;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB &&
+         status[HK_HEAP_SLOTS - 1] == 0);
+   CHECK(one_message("the largest on this device"));
+   status[HK_HEAP_SLOTS - 1] = 512;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 512 * MIB &&
+         status[HK_HEAP_SLOTS - 1] == 0);
+   CHECK(messages == 0);
+
+   free(mq);
+   fixture_fini(&f);
+
+   /* Multi-queue with all 8 slots already allocated below heap_slot_max_B:
+    * growth caps at heap_slot_size_B instead of claiming further growth, and
+    * fallback selection when no slot reaches heap_slot_size_B picks the largest
+    * allocated slot round-robin from start rather than regressing to slot 0. */
    fixture_init(&f, AGX_CHIP_G17P, false);
    f.dev.heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    f.dev.heap_slot_max_B = 512 * MIB;
    f.dev.rodata.heap_overflow = status;
+   struct hk_cmd_buffer *mq_full = cmd_alloc_array(&f, HK_HEAP_SLOTS + 4);
+   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[0]));
+   CHECK(mq_full[0].heap_slot == 0 && f.dev.heap_slot_bytes[0] == 128 * MIB);
+
    status[0] = 128;
    messages = 0;
    hk_device_grow_geometry_heap(&f.dev);
-   CHECK(f.dev.heap_slot_size_B == HK_GEOMETRY_HEAP_SIZE_B && status[0] == 0);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[0] == 0);
+   CHECK(one_message("get 256 MiB"));
+
+   for (unsigned i = 1; i < HK_HEAP_SLOTS; ++i) {
+      CHECK(hk_cmd_ensure_geometry_heap(&mq_full[i]));
+      CHECK(mq_full[i].heap_slot == i && f.dev.heap_slot_bytes[i] == 256 * MIB);
+   }
+   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS]));
+   CHECK(mq_full[HK_HEAP_SLOTS].heap_slot == 1 &&
+         f.dev.heap_slot_bytes[1] == 256 * MIB);
+
+   /* All 8 slots allocated (slot 0 = 128 MiB, slots 1..7 = 256 MiB): overflow
+    * on a 256 MiB slot must cap at 256 MiB and log dropped, not grow to 512. */
+   status[1] = 256;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[1] == 0);
    CHECK(one_message("the largest on this device"));
+   status[2] = 256;
+   hk_device_grow_geometry_heap(&f.dev);
+   CHECK(f.dev.heap_slot_size_B == 256 * MIB && status[2] == 0);
+   CHECK(messages == 0);
+
+   /* Even if heap_slot_size_B exceeds every allocated slot, round-robin
+    * fallback from start == 0 picks the largest allocated slots (1, 2, ...)
+    * instead of falling back to undersized 128 MiB slot 0. */
+   f.dev.heap_slot_size_B = 512 * MIB;
+   f.dev.heap_next_slot = 0;
+   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS + 1]));
+   CHECK(mq_full[HK_HEAP_SLOTS + 1].heap_slot == 1 &&
+         f.dev.heap_slot_bytes[1] == 256 * MIB);
+   CHECK(hk_cmd_ensure_geometry_heap(&mq_full[HK_HEAP_SLOTS + 2]));
+   CHECK(mq_full[HK_HEAP_SLOTS + 2].heap_slot == 2 &&
+         f.dev.heap_slot_bytes[2] == 256 * MIB);
+
+   free(mq_full);
    fixture_fini(&f);
 
    /* The cap scales with memory: 1/32, power of two, 128 MiB..2 GiB. */
@@ -1333,6 +1530,9 @@ main(void)
    test_oom_and_map_failure_cleanup();
    test_oom_rotates_across_allocated_slots();
    test_agx2_ring_and_growth();
+   test_serialized_queue_shares_slot(false);
+   test_serialized_queue_shares_slot(true);
+   test_queue_serialized();
    test_multithreaded_stress();
    test_overflow_keeps_device();
    test_overflow_grows_slots();

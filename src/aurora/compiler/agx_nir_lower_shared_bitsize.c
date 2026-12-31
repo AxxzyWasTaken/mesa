@@ -565,7 +565,8 @@ term_upper_bound(nir_shader *shader, struct hash_table **ranges, nir_scalar s,
             return UINT32_MAX;
          return MIN2(x * y + (z << k), UINT32_MAX);
       }
-      case nir_op_ior: {
+      case nir_op_ior:
+      case nir_op_ixor: {
          const uint64_t a =
             term_upper_bound(shader, ranges, nir_scalar_chase_alu_src(s, 0), depth - 1);
          const uint64_t b =
@@ -658,7 +659,7 @@ compare_scaled_terms(const void *a, const void *b)
  * such as (row + C) + col can then share the same narrowed register base.
  * Moving C across u2u16 is valid only if the original sum cannot wrap. */
 static bool
-fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
+fold_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
                           struct hash_table **ranges)
 {
    if ((intr->intrinsic != nir_intrinsic_load_shared &&
@@ -693,7 +694,7 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
    unsigned count = 0;
    uint64_t add = 0;
    if (!can_fold || !gather_sum(sum, 3, terms, &count, &add, true) || !add ||
-       add % G13X_I32_SHARED_INDEX_UNIT_B) {
+       add % AGX_I32_SHARED_INDEX_UNIT_B) {
       if (!widen_16x2)
          return false;
       b->cursor = nir_before_instr(&intr->instr);
@@ -742,7 +743,7 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
+agx_nir_opt_shared_offsets(nir_shader *shader)
 {
    bool any = false;
 
@@ -755,7 +756,7 @@ agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
-            progress |= fold_g13x_shared_offset(
+            progress |= fold_shared_offset(
                &b, nir_instr_as_intrinsic(instr), &ranges);
          }
       }
@@ -920,7 +921,7 @@ expr_matches_canonical(nir_scalar sum, const struct scaled_term *terms,
 static bool
 analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
                        nir_block *block, unsigned segment,
-                       nir_intrinsic_instr *intr,
+                       nir_intrinsic_instr *intr, unsigned max_byte_offset,
                        struct elem_candidate *out)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
@@ -945,7 +946,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
    const unsigned base = nir_intrinsic_base(intr);
    const bool small_shared =
       shader->info.shared_size > 0 && shader->info.shared_size <= 32768;
-   if (base > 255 || s.def->bit_size != 32)
+   if (base > max_byte_offset || s.def->bit_size != 32)
       return false;
 
    const bool is_affine =
@@ -965,7 +966,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
    if (!gather_affine_sum(s, 1, 5, out->terms, &count, &elements) || !count)
       return false;
 
-   const unsigned max_lo = (255u - base) >> shift;
+   const unsigned max_lo = (max_byte_offset - base) >> shift;
    uint64_t e_hi = 0;
    unsigned e_lo = 0;
    bool bounded = false;
@@ -974,7 +975,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
       if (elements <= max_lo) {
          e_lo = elements;
       } else {
-         const unsigned chunk = 256u >> shift;
+         const unsigned chunk = (max_byte_offset + 1u) >> shift;
          e_hi = (elements / chunk) * chunk;
          e_lo = elements - e_hi;
          if (e_lo > max_lo)
@@ -1029,7 +1030,7 @@ analyze_elem_candidate(nir_shader *shader, struct hash_table **ranges,
  * either wrap would change the accessed address. */
 static bool
 fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
-                         struct hash_table **ranges)
+                         unsigned max_byte_offset, struct hash_table **ranges)
 {
    if (intr->intrinsic != nir_intrinsic_load_shared &&
        intr->intrinsic != nir_intrinsic_store_shared)
@@ -1049,7 +1050,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
    nir_instr *u2u16_instr = nir_def_instr(s.def);
    s = nir_scalar_chase_alu_src(s, 0);
    const unsigned base = nir_intrinsic_base(intr);
-   if (base > 255)
+   if (base > max_byte_offset)
       return false;
 
    if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ushr)
@@ -1067,7 +1068,7 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
       if (!nir_scalar_is_const(constant))
          continue;
       const uint32_t add = nir_scalar_as_uint(constant);
-      if (!add || add > 255 - base || (add & ((1u << shift) - 1)))
+      if (!add || add > max_byte_offset - base || (add & ((1u << shift) - 1)))
          continue;
       nir_scalar variable = nir_scalar_chase_alu_src(s, 1 - c);
       const uint32_t limit = ((UINT32_C(1) << (16 + shift)) - 1) - add;
@@ -1091,7 +1092,8 @@ fold_shifted_byte_offset(nir_builder *b, nir_intrinsic_instr *intr,
  * elements = e_hi + e_lo into a shared chunk base (V + e_hi) plus immediate
  * byte offset (e_lo << shift) so up to 256 / elem_size taps share one add. */
 static bool
-fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
+fold_elem_offsets_impl(nir_function_impl *impl, unsigned max_byte_offset,
+                       struct hash_table **ranges)
 {
    struct util_dynarray cands;
    util_dynarray_init(&cands, NULL);
@@ -1115,7 +1117,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
          }
          struct elem_candidate cand;
          if (analyze_elem_candidate(shader, ranges, block, segment, intr,
-                                    &cand))
+                                    max_byte_offset, &cand))
             util_dynarray_append(&cands, cand);
       }
    }
@@ -1175,8 +1177,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                const struct elem_candidate *cand = &arr[members[end]];
                const uint64_t delta = cand->elements - anchor_el;
-               if (delta > 255u ||
-                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+               if (delta > ((uint64_t)(max_byte_offset - cand->base) >>
+                            cand->shift))
                   break;
                end++;
             }
@@ -1220,7 +1222,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 
          const uint64_t min_el = arr[members[0]].elements;
          const uint64_t max_el = arr[members[m - 1]].elements;
-         const unsigned chunk_elems = 256u >> arr[i].shift;
+         const unsigned chunk_elems = (max_byte_offset + 1u) >> arr[i].shift;
          bool any_nonzero_base = false;
          for (unsigned k = 0; k < m; ++k)
             any_nonzero_base |= arr[members[k]].base != 0;
@@ -1249,8 +1251,8 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                const struct elem_candidate *cand = &arr[members[end]];
                const uint64_t delta = cand->elements - anchor_el;
-               if (delta > 255u ||
-                   cand->base + ((unsigned)delta << cand->shift) > 255u)
+               if (delta > ((uint64_t)(max_byte_offset - cand->base) >>
+                            cand->shift))
                   break;
                end++;
             }
@@ -1310,6 +1312,40 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
          if (m < 2)
             continue;
 
+         /* If every member in this same-block cluster is already proven
+          * non-wrapping with e_hi == 0 (its full constant offset fits in
+          * max_byte_offset), let the zero-anchor pass below fold the entire
+          * constant into LDTG/STTG.base instead of inventing a per-block
+          * non-zero anchor addend that fragments register liveness across
+          * blocks. Preserve the cluster when every access with these terms
+          * already shares a single canonical scaled-add (imad) offset. */
+         bool all_zero_hi = true;
+         bool single_free_imad = (arr[members[0]].count == 1 &&
+                                  arr[members[0]].terms[0].scale > 1);
+         for (unsigned k = 0; k < m; ++k) {
+            const struct elem_candidate *cand = &arr[members[k]];
+            if (!cand->bounded || !cand->split_ok || cand->e_hi != 0) {
+               all_zero_hi = false;
+               break;
+            }
+            if (single_free_imad &&
+                (rel[k] != 0 ||
+                 !expr_matches_canonical(cand->sum, cand->terms, cand->count,
+                                         (uint16_t)cand->elements)))
+               single_free_imad = false;
+         }
+         if (all_zero_hi && single_free_imad) {
+            for (unsigned j = 0; j < num_cands; ++j) {
+               if (same_terms(&arr[i], &arr[j]) &&
+                   arr[j].elements != arr[i].elements) {
+                  single_free_imad = false;
+                  break;
+               }
+            }
+         }
+         if (all_zero_hi && !single_free_imad)
+            continue;
+
          /* Insertion sort by relative offset ascending. */
          for (unsigned a = 1; a < m; ++a) {
             int r = rel[a];
@@ -1336,7 +1372,7 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
             while (end < m) {
                struct elem_candidate *cand = &arr[members[end]];
                const unsigned delta = (unsigned)(rel[end] - anchor_rel);
-               if (cand->base + (delta << cand->shift) > 255u)
+               if (delta > ((max_byte_offset - cand->base) >> cand->shift))
                   break;
                end++;
             }
@@ -1417,13 +1453,14 @@ fold_elem_offsets_impl(nir_function_impl *impl, struct hash_table **ranges)
 }
 
 bool
-agx_nir_opt_shared_byte_offsets(nir_shader *shader)
+agx_nir_opt_shared_byte_offsets_limit(nir_shader *shader,
+                                      unsigned max_byte_offset)
 {
    bool any = false;
 
    nir_foreach_function_impl(impl, shader) {
       struct hash_table *ranges = NULL;
-      bool p1 = fold_elem_offsets_impl(impl, &ranges);
+      bool p1 = fold_elem_offsets_impl(impl, max_byte_offset, &ranges);
       if (p1 && ranges)
          _mesa_hash_table_clear(ranges, NULL);
 
@@ -1434,7 +1471,7 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             p2 |= fold_shifted_byte_offset(&b, nir_instr_as_intrinsic(instr),
-                                           &ranges);
+                                           max_byte_offset, &ranges);
          }
       }
 
@@ -1445,6 +1482,12 @@ agx_nir_opt_shared_byte_offsets(nir_shader *shader)
    }
 
    return any;
+}
+
+bool
+agx_nir_opt_shared_byte_offsets(nir_shader *shader)
+{
+   return agx_nir_opt_shared_byte_offsets_limit(shader, 255u);
 }
 
 static uint32_t known_zero_bits_u32(nir_scalar s, unsigned depth);
@@ -1532,11 +1575,14 @@ known_zero_bits_u32(nir_scalar s, unsigned depth)
       return (known_zero_bits_u32(nir_scalar_chase_alu_src(s, 0), depth - 1) >> k) |
              high;
    }
+   case nir_op_ubfe:
    case nir_op_ubitfield_extract: {
       nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
       if (!nir_scalar_is_const(bits))
          return 0;
       uint32_t n = (uint32_t)nir_scalar_as_uint(bits);
+      if (nir_scalar_alu_op(s) == nir_op_ubfe)
+         n &= 31u;
       return n < 32u ? ~((1u << n) - 1u) : 0;
    }
    case nir_op_imul:
@@ -2282,11 +2328,14 @@ u32_upper_bound(nir_scalar s, unsigned depth)
       uint64_t shi = b2 << k;
       return phi <= maxv - shi ? phi + shi : maxv;
    }
+   case nir_op_ubfe:
    case nir_op_ubitfield_extract: {
       nir_scalar w = nir_scalar_chase_alu_src(s, 2);
       if (!nir_scalar_is_const(w))
          return maxv;
       unsigned nbits = (unsigned)nir_scalar_as_uint(w);
+      if (nir_scalar_alu_op(s) == nir_op_ubfe)
+         nbits &= 31u;
       if (nbits == 0)
          return 0;
       return nbits < bits ? ((1ull << nbits) - 1ull) : maxv;
@@ -2661,24 +2710,61 @@ opt_disjoint_ior_instr(nir_builder *b, nir_alu_instr *alu, void *data)
             continue;
          if ((~known_zero_bits_u32(other, 5) & mask) != 0)
             continue;
-         if (!nir_scalar_is_alu(inner) ||
-             nir_scalar_alu_op(inner) != nir_op_ushr ||
-             inner.def->num_components != 1 ||
+         if (!nir_scalar_is_alu(inner) || inner.def->num_components != 1 ||
              !list_is_singular(&inner.def->uses))
             continue;
-         nir_scalar x = nir_scalar_chase_alu_src(inner, 0);
-         nir_scalar shift_s = nir_scalar_chase_alu_src(inner, 1);
+         nir_scalar shift_expr = inner;
+         unsigned pre_sh = 0;
+         if (nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar ks = nir_scalar_chase_alu_src(inner, 1);
+            if (!nir_scalar_is_const(ks))
+               continue;
+            pre_sh = (unsigned)(nir_scalar_as_uint(ks) & 31u);
+            shift_expr = nir_scalar_chase_alu_src(inner, 0);
+         } else {
+            nir_scalar ma, mb;
+            unsigned msh = 0;
+            if (is_imadshl_add_shift(inner, &ma, &mb, &msh) &&
+                nir_scalar_is_const(ma) && nir_scalar_as_uint(ma) == 0) {
+               pre_sh = msh;
+               shift_expr = mb;
+            }
+         }
+         if (pre_sh > tz || !nir_scalar_is_alu(shift_expr) ||
+             nir_scalar_alu_op(shift_expr) != nir_op_ushr ||
+             shift_expr.def->num_components != 1 ||
+             !list_is_singular(&shift_expr.def->uses))
+            continue;
+         const unsigned off_add = tz - pre_sh;
+         nir_scalar x = nir_scalar_chase_alu_src(shift_expr, 0);
+         nir_scalar shift_s = nir_scalar_chase_alu_src(shift_expr, 1);
          uint64_t s_hi = u32_upper_bound(shift_s, 8);
-         if (s_hi > 32u - (tz + w)) {
+         if (s_hi > 32u - (off_add + w)) {
             s_hi = MIN2(
                s_hi,
                (uint64_t)nir_unsigned_upper_bound(
                   b->shader, bitfield_slice_ranges(data, b->impl), shift_s));
          }
-         if (s_hi > 32u - (tz + w))
+         if (s_hi > 32u - (off_add + w))
             continue;
-         nir_def *off =
-            nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)tz);
+         nir_def *off;
+         if (off_add == 0) {
+            off = nir_mov_scalar(b, shift_s);
+         } else if (nir_scalar_is_alu(shift_s) &&
+                    nir_scalar_alu_op(shift_s) == nir_op_iadd) {
+            nir_scalar s0 = nir_scalar_chase_alu_src(shift_s, 0);
+            nir_scalar s1 = nir_scalar_chase_alu_src(shift_s, 1);
+            if (nir_scalar_is_const(s1) && !nir_scalar_is_const(s0))
+               off = nir_iadd_imm(b, nir_mov_scalar(b, s0),
+                                  (int)((uint32_t)nir_scalar_as_uint(s1) + off_add));
+            else if (nir_scalar_is_const(s0) && !nir_scalar_is_const(s1))
+               off = nir_iadd_imm(b, nir_mov_scalar(b, s1),
+                                  (int)((uint32_t)nir_scalar_as_uint(s0) + off_add));
+            else
+               off = nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)off_add);
+         } else {
+            off = nir_iadd_imm(b, nir_mov_scalar(b, shift_s), (int)off_add);
+         }
          nir_def *ext = nir_ubitfield_extract(
             b, nir_mov_scalar(b, x), off, nir_imm_int(b, w));
          nir_def *rep = nir_imadshl_agx(

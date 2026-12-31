@@ -90,7 +90,8 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        * size, viewport/layer (viewport is bit 19; layer requires bits 19+20),
        * fragcoord Z (bit 21), and clipped barycentric coordinates (bit 22,
        * hardware-verified on G18G and G17G). */
-      if (!agx_chip_is_agx3d(chip) || fields->cf_binding_count > 0x7f ||
+      if (!agx_chip_is_agx3d(chip) ||
+          fields->cf_binding_count > AGX_PPP_HAL300_MAX_CF_BINDINGS ||
           ((fields->varying_counts_32 | fields->varying_counts_16) >> 24) ||
           (fields->output_select & ~UINT32_C(0x007d00ff)) ||
           ((fields->output_select & UINT32_C(0x00180000)) ==
@@ -259,8 +260,9 @@ agx_ppp_hal300_graphics_core_pack_g18g(
        (uint32_t)fields->varying_table, 0, 0, 0, 0},
       {0x00000001, 0x000007aa, 0xe2e00000, 0xf0c00000,
        0x00023020, 0x0001ffff},
-      {0x0c280000, output_select, 0,
-       fields->viewport_count ? fields->viewport_count - 1 : 0, uvs_words},
+      /* The viewport payload carries the count. Leave this OUTPUT word zero,
+       * as on M5 and in the single-viewport case. */
+      {0x0c280000, output_select, 0, 0, uvs_words},
       {0x020000e0, control,
        face | fields->front_stencil_reference,
        face | fields->back_stencil_reference,
@@ -359,7 +361,8 @@ agx_ppp_hal300_graphics_core_pack(
              fields->point_size_output + fields->layer_output +
              fields->clip_distance_words ||
           (fields->output_select & ~UINT32_C(0x00400000)) != expected_output_select ||
-          !fields->cf_binding_count || fields->cf_binding_count > 127 ||
+          !fields->cf_binding_count ||
+          fields->cf_binding_count > AGX_PPP_HAL300_MAX_CF_BINDINGS ||
           fields->cf_register_count < fields->cf_binding_count ||
           fields->cf_register_count > 127 ||
           !fields->varying_table || (fields->varying_table & 63) ||

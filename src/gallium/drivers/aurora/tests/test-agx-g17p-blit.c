@@ -5692,7 +5692,8 @@ main(void)
       status = 1;
    }
 
-   const bool vs_ok = ctx->vs != NULL && ctx->vs->bo != NULL;
+   const bool blit_bound_vs = ctx->vs != NULL;
+   const bool vs_ok = blit_bound_vs && ctx->vs->bo != NULL;
    const bool fs_ok = ctx->fs != NULL && ctx->fs->bo != NULL;
    const bool linked_ok = ctx->linked.vs != NULL && ctx->linked.fs != NULL;
 
@@ -5783,8 +5784,8 @@ main(void)
 
    /* AGX3-encoding parts must not take Gallium's AGX2 compute blitter.
     * The render blitter binds a vertex stage; the compute one never does, so
-    * a null ctx->vs here means asahi_compute_blit() ran. */
-   if (!agx2 && ctx->vs == NULL) {
+    * a null ctx->vs after the blit means asahi_compute_blit() ran. */
+   if (!agx2 && !blit_bound_vs) {
       fprintf(stderr, "blit took the compute path on a non-AGX2 chip\n");
       status = 1;
    }

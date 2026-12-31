@@ -159,7 +159,7 @@ hk_nir_lower_small_readonly_temp_arrays(nir_shader *shader,
    nir_foreach_function_temp_variable(var, impl) {
       if (var->data.mode != nir_var_function_temp ||
           var->data.ray_query || var->data.hit_object ||
-          glsl_type_is_cmat(var->type))
+          glsl_type_contains_cmat(var->type))
          continue;
       unsigned size = 0, align = 0;
       glsl_get_natural_size_align_bytes(var->type, &size, &align);
@@ -2703,11 +2703,11 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
 
          if (nir_src_is_const(*off_src)) {
             const uint64_t const_off = nir_src_as_uint(*off_src);
-            const bool clean32 =
-               (const_off % 4 == 0) &&
-               (bit_size == 32 || bit_size == 64) &&
+            const bool clean_promotable =
+               (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+                (bit_size == 16 && (const_off % 2 == 0))) &&
                (const_off + access_bytes <= shader->scratch_size);
-            if (!clean32)
+            if (!clean_promotable)
                taint_byte_range(const_non32_tainted, num_words, const_off,
                                 const_off + access_bytes);
          } else if (is_store) {
@@ -2825,11 +2825,13 @@ expand_small_readonly_scratch_loads(nir_shader *shader, nir_function_impl *impl,
             util_dynarray_foreach(&candidates, struct small_scratch_load_exp, e) {
                if (e->dropped)
                   continue;
-               bool promotable = (e->bit_size == 32 || e->bit_size == 64);
+               bool promotable =
+                  (e->bit_size == 16 || e->bit_size == 32 || e->bit_size == 64);
+               const uint64_t req_align = e->bit_size == 16 ? 2 : 4;
                for (unsigned i = 0; promotable && i < e->count; ++i) {
                   const uint64_t off_k = e->offsets[i];
                   const uint64_t end_k = off_k + e->access_bytes;
-                  if ((off_k % 4) != 0 ||
+                  if ((off_k % req_align) != 0 ||
                       byte_range_overlaps_bitset(unexpanded_tainted, num_words,
                                                  off_k, end_k) ||
                       byte_range_overlaps_bitset(const_non32_tainted, num_words,
@@ -3054,8 +3056,8 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
                pre_c_ld++;
             const uint64_t const_off = nir_src_as_uint(*off_src);
             const bool clean_aligned =
-               (const_off % 4 == 0) &&
-               (bit_size == 32 || bit_size == 64) &&
+               (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+                (bit_size == 16 && (const_off % 2 == 0))) &&
                (const_off + access_bytes <= shader->scratch_size);
             if (!clean_aligned) {
                taint_byte_range(tainted, num_words, const_off,
@@ -3068,7 +3070,9 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
                for (unsigned c = 0; c < num_comps; ++c) {
                   if (!(wmask & (1u << c)))
                      continue;
-                  if (bit_size == 32) {
+                  if (bit_size == 16) {
+                     BITSET_SET(static_used, (uint32_t)((const_off + 2 * c) / 4));
+                  } else if (bit_size == 32) {
                      BITSET_SET(static_used, base_w + c);
                   } else {
                      BITSET_SET(static_used, base_w + 2 * c);
@@ -3160,9 +3164,11 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
             is_store ? intr->src[0].ssa->num_components : intr->def.num_components;
          const uint64_t const_off = nir_src_as_uint(*off_src);
          const uint64_t access_bytes = (uint64_t)(bit_size / 8) * num_comps;
-         if ((const_off % 4 != 0) ||
-             (bit_size != 32 && bit_size != 64) ||
-             (const_off + access_bytes > shader->scratch_size))
+         const bool clean_aligned =
+            (((bit_size == 32 || bit_size == 64) && (const_off % 4 == 0)) ||
+             (bit_size == 16 && (const_off % 2 == 0))) &&
+            (const_off + access_bytes <= shader->scratch_size);
+         if (!clean_aligned)
             continue;
 
          const unsigned wmask =
@@ -3173,7 +3179,12 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
          for (unsigned c = 0; c < num_comps; ++c) {
             if (!(wmask & (1u << c)))
                continue;
-            if (bit_size == 32) {
+            if (bit_size == 16) {
+               if (slot_vars[(uint32_t)((const_off + 2 * c) / 4)]) {
+                  touches_promoted = true;
+                  break;
+               }
+            } else if (bit_size == 32) {
                if (slot_vars[base_w + c]) {
                   touches_promoted = true;
                   break;
@@ -3191,8 +3202,25 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
          b.cursor = nir_before_instr(instr);
          if (!is_store) {
             nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            uint32_t cached_w = UINT32_MAX;
+            nir_def *cached_val = NULL;
             for (unsigned c = 0; c < num_comps; ++c) {
-               if (bit_size == 32) {
+               if (bit_size == 16) {
+                  const uint32_t byte_off = (uint32_t)const_off + 2 * c;
+                  const uint32_t w = byte_off / 4;
+                  const bool hi = (byte_off & 2) != 0;
+                  if (slot_vars[w]) {
+                     if (w != cached_w) {
+                        cached_val = nir_load_var(&b, slot_vars[w]);
+                        cached_w = w;
+                     }
+                     comps[c] = hi ? nir_unpack_32_2x16_split_y(&b, cached_val)
+                                   : nir_unpack_32_2x16_split_x(&b, cached_val);
+                  } else {
+                     comps[c] = nir_load_scratch(
+                        &b, 1, 16, nir_imm_int(&b, byte_off), .align_mul = 2);
+                  }
+               } else if (bit_size == 32) {
                   uint32_t w = base_w + c;
                   comps[c] = slot_vars[w]
                      ? nir_load_var(&b, slot_vars[w])
@@ -3217,6 +3245,33 @@ hk_nir_promote_scratch_except(nir_shader *shader, uint32_t keep_start,
             for (unsigned c = 0; c < num_comps; ++c) {
                if (!(wmask & (1u << c)))
                   continue;
+               if (bit_size == 16) {
+                  const uint32_t byte_off = (uint32_t)const_off + 2 * c;
+                  const uint32_t w = byte_off / 4;
+                  const bool hi = (byte_off & 2) != 0;
+                  if (!slot_vars[w]) {
+                     nir_store_scratch(&b, nir_channel(&b, val, c),
+                                       nir_imm_int(&b, byte_off),
+                                       .align_mul = 2, .write_mask = 0x1);
+                     continue;
+                  }
+                  if (!hi && c + 1 < num_comps && (wmask & (1u << (c + 1)))) {
+                     nir_def *packed = nir_pack_32_2x16_split(
+                        &b, nir_channel(&b, val, c),
+                        nir_channel(&b, val, c + 1));
+                     nir_store_var(&b, slot_vars[w], packed, 0x1);
+                     c++;
+                     continue;
+                  }
+                  nir_def *old = nir_load_var(&b, slot_vars[w]);
+                  nir_def *lo = hi ? nir_unpack_32_2x16_split_x(&b, old)
+                                   : nir_channel(&b, val, c);
+                  nir_def *hi_v = hi ? nir_channel(&b, val, c)
+                                     : nir_unpack_32_2x16_split_y(&b, old);
+                  nir_store_var(&b, slot_vars[w],
+                                nir_pack_32_2x16_split(&b, lo, hi_v), 0x1);
+                  continue;
+               }
                nir_def *cv = nir_channel(&b, val, c);
                if (bit_size == 32) {
                   uint32_t w = base_w + c;

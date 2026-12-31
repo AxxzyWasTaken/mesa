@@ -61,8 +61,16 @@ agx_opt_compact_constants(agx_context *ctx)
    }
 
    /* An AGX3 f32 add takes at most one half register, so a constant added to
-    * a half in an f32 add must stay 32-bit. */
+    * a half in an f32 add must stay 32-bit. On AGX3C/AGX3D, unfused FCMP
+    * widens half comparands back to f32; on AGX3D, mixed-width CF float
+    * compares and non-bool-select 32-bit (or untied 16-bit) FCMPSEL also widen
+    * half comparands back to f32, turning a compacted constant into a 16-bit
+    * uniform/immediate load plus split plus fadd(-0.0) instead of a direct
+    * 32-bit uniform or immediate read. */
    const bool agx3 = ctx->key && agx_encoding_is_agx3(ctx->key->dev.encoding);
+   const bool agx3c =
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool agx3d = agx3c && ctx->key->dev.emit_agx3d;
 
    /* Analyze the types that we read constants as */
    agx_foreach_instr_global(ctx, I) {
@@ -79,6 +87,20 @@ agx_opt_compact_constants(agx_context *ctx)
                   I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3 ||
                   (I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
                    (I->src[0].abs || I->src[0].neg)));
+      const bool agx3c_wide_fcmp =
+         agx3c && I->op == AGX_OPCODE_FCMP && I->nr_srcs == 2;
+      const bool agx3d_cf_fcmp =
+         agx3d && I->nr_srcs == 2 &&
+         (I->op == AGX_OPCODE_IF_FCMP || I->op == AGX_OPCODE_WHILE_FCMP ||
+          I->op == AGX_OPCODE_BREAK_IF_FCMP);
+      const bool agx3d_fcmpsel =
+         agx3d && I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
+         I->nr_dests == 1;
+      const bool agx3d_fcmpsel_bool32 =
+         agx3d_fcmpsel && I->dest[0].size == AGX_SIZE_32 &&
+         I->src[2].type == AGX_INDEX_IMMEDIATE &&
+         I->src[3].type == AGX_INDEX_IMMEDIATE &&
+         I->src[2].value + I->src[3].value == 1;
 
       agx_foreach_ssa_src(I, s) {
          const bool half_pair =
@@ -86,10 +108,19 @@ agx_opt_compact_constants(agx_context *ctx)
             I->dest[0].size == AGX_SIZE_32 && s < 2 &&
             I->src[1 - s].type == AGX_INDEX_NORMAL &&
             I->src[1 - s].size == AGX_SIZE_16;
+         const bool wide_cmp_src =
+            s < 2 &&
+            (agx3c_wide_fcmp ||
+             (agx3d_cf_fcmp && I->src[s ^ 1].size == AGX_SIZE_32) ||
+             (agx3d_fcmpsel &&
+              ((I->dest[0].size == AGX_SIZE_32 &&
+                (!agx3d_fcmpsel_bool32 ||
+                 I->src[s ^ 1].size == AGX_SIZE_16)) ||
+               I->dest[0].size == AGX_SIZE_16)));
 
          if (agx_is_float_src(I, s) && !half_pair) {
             BITSET_SET(src_float, I->src[s].value);
-            if (wide_float_op)
+            if (wide_float_op || wide_cmp_src)
                BITSET_SET(src_wide, I->src[s].value);
          } else
             BITSET_SET(src_other, I->src[s].value);
@@ -259,7 +290,7 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
    if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
 
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    if (is_g18g && ctx->out && ctx->out->uses_ray_traversal)
       return false;
 

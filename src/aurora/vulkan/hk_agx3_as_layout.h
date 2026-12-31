@@ -19,8 +19,8 @@ struct hk_agx3_as_layout {
 };
 
 static inline bool
-hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
-                              struct hk_agx3_as_layout *out)
+hk_agx3_as_layout_init_format_ex(enum hk_agx3_as_format format, uint32_t leaves,
+                                 bool no_qtb, struct hk_agx3_as_layout *out)
 {
    if (!out)
       return false;
@@ -34,11 +34,14 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
       return true;
    }
    const uint64_t nodes = (uint64_t)leaves + (leaves > 1 ? leaves : 2) - 1;
-   /* A tree has jobs-1 child-root slots. Each leaf cluster contributes its
-    * triangles plus ceil(triangles/4) QTB headers. With at most leaves leaf
-    * jobs and leaves-1 inner jobs, end_slot <= 4*leaves+1 (including slots0..2).
-    */
-   const uint64_t slots = (uint64_t)leaves * 4 + 1;
+   /* A tree has jobs-1 child-root slots. With QTB headers (or 2-slot instance
+    * records), each leaf cluster contributes at most 2*count slots, giving
+    * end_slot <= 4*leaves+1 (including slots 0..2). G15 (records_first)
+    * non-instance leaves omit QTB headers and contribute only `count` slots,
+    * tightening end_slot <= max(3*leaves+1, 5). */
+   const uint64_t slots =
+      no_qtb ? ((uint64_t)leaves * 3 + 1 < 5 ? 5 : (uint64_t)leaves * 3 + 1)
+             : (uint64_t)leaves * 4 + 1;
    const uint64_t jobs = nodes * 16;
    const uint64_t envelope = jobs + nodes * 64;
    const uint64_t state = envelope + 48;
@@ -62,6 +65,13 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
    };
    return true;
 }
+static inline bool
+hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
+                              struct hk_agx3_as_layout *out)
+{
+   return hk_agx3_as_layout_init_format_ex(format, leaves, false, out);
+}
+
 /* The nonempty envelope publishes readiness at native AS byte0xa0. Empty
  * metadata clears that word and publishes NaN bounds so parent builders
  * discard references to empty BLAS. This is not a hardware empty-node ABI.
@@ -74,9 +84,17 @@ hk_agx3_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 }
 
 static inline bool
+hk_gen1_as_layout_init_no_qtb(uint32_t leaves, bool no_qtb,
+                              struct hk_agx3_as_layout *out)
+{
+   return hk_agx3_as_layout_init_format_ex(HK_AGX3_AS_FORMAT_GEN1, leaves,
+                                           no_qtb, out);
+}
+
+static inline bool
 hk_gen1_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 {
-   return hk_agx3_as_layout_init_format(HK_AGX3_AS_FORMAT_GEN1, leaves, out);
+   return hk_gen1_as_layout_init_no_qtb(leaves, false, out);
 }
 
 /* The empty image's header and the zeroed driver metadata that follows it. */
@@ -198,35 +216,25 @@ hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
           leaf_node_count > 0u && total_primitives == leaf_node_count;
 }
 
-/* Prepare clears the arrival counters and writes the launch geometries of the
- * levels an unfused update encodes by level, and locates (or copies) the
- * retained jobs for the encoders that take them from its refit state. */
+/* Direct in-place triangle updates (agx3_direct_refit.comp) encode leaves,
+ * climb all inner levels via retained self-resetting arrival counters, and
+ * write the envelope in one dispatch, so they never need prepare, propagate,
+ * inner, or refit_top. Non-direct updates still run prepare. */
 static inline bool
 hk_agx3_refit_needs_prepare(bool direct_leaf, uint32_t leaf_node_count)
 {
-   return !direct_leaf || !hk_agx3_refit_fused_all(leaf_node_count);
+   (void)leaf_node_count;
+   return !direct_leaf;
 }
 
-/* Use the batched direct triangle encoder whenever multiple direct updates are
- * present or a single direct update cannot use the single-geometry fast path
- * (e.g. multiple raw geometries, even if only one is non-empty). */
+/* Size every multi-BLAS or multi-workgroup direct-refit batch exactly on the
+ * GPU from retained leaf_jobs, avoiding up to 8x over-dispatch from worst-case
+ * leaf_node_count bounds. A single tiny BLAS (<= 4 triangles, 1 workgroup)
+ * dispatches directly with zero grid pass and zero barrier. */
 static inline bool
-hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
-                                bool any_non_single_direct)
+hk_agx3_refit_uses_direct_grid(uint32_t direct_count, uint64_t total_groups)
 {
-   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
-}
-
-/* Size a batch of several fused direct updates exactly, with a pass over their
- * retained jobs that the encoder waits for. An unfused update launches beside
- * prepare instead, one job per triangle at most; the workgroups past the leaf
- * jobs return at once. The two never share a batch, so that a large update does
- * not cost the small ones of its call their exact size (see
- * hk_agx3_direct_refit_batch()). */
-static inline bool
-hk_agx3_refit_uses_direct_grid(uint32_t direct_count, bool fused_all)
-{
-   return fused_all && direct_count > 1u;
+   return direct_count > 1u || (direct_count == 1u && total_groups > 1u);
 }
 
 /* Fused small-build planning dispatches node encoding directly with a host

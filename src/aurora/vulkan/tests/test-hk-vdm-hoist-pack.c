@@ -1489,6 +1489,114 @@ test_refusals_and_sync_invariants(void)
    }
 }
 
+static void
+test_lazy_twin_remap_and_bda_propagation(void)
+{
+   struct img_bundle *scene =
+      make_image(VK_FORMAT_R8G8B8A8_UNORM, UINT64_C(0x2800100000), 0);
+   struct img_bundle *aux =
+      make_image(VK_FORMAT_R8G8B8A8_UNORM, UINT64_C(0x2801100000), 0);
+
+   struct vdm_spec sp_a = {
+      .color = scene,
+      .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 2,
+   };
+   struct vdm_spec sp_b = {
+      .color = aux,
+      .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 1,
+   };
+   struct vdm_spec sp_c = {
+      .color = scene,
+      .color_load = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 2,
+   };
+
+   /* 1. Multi-step merge (A -> B -> C -> D) remaps lazy_twin_sites pointing to
+    * recycled streams C and D onto A, leaves sites on A and hoisted B intact,
+    * clears stale render_pack edge pointers, and merges BDA metadata. */
+   {
+      reset_ops();
+      struct hk_cmd_buffer *cmd = new_cmd();
+      cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
+
+      struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
+      struct hk_cs *b = add_vdm(cmd, &sp_b, NULL, NULL);
+      struct hk_cs *c = add_vdm(cmd, &sp_c, NULL, NULL);
+      struct hk_cs *d = add_vdm(cmd, &sp_c, NULL, NULL);
+
+      c->uses_bda = true;
+      c->bda_mem_barrier_gen = 3;
+      d->uses_bda = true;
+      d->writes_bda = true;
+      d->bda_mem_barrier_gen = 7;
+      d->bda_exec_barrier_gen = 5;
+
+      struct hk_lazy_twin_site sites[5] = {
+         {.kind = HK_LAZY_TWIN_SITE_AGX3_VDM_VS, .cs = a},
+         {.kind = HK_LAZY_TWIN_SITE_HAL300_PPP_FS, .cs = b},
+         {.kind = HK_LAZY_TWIN_SITE_AGX3_VDM_VS, .cs = c},
+         {.kind = HK_LAZY_TWIN_SITE_HAL300_PPP_FS, .cs = c},
+         {.kind = HK_LAZY_TWIN_SITE_HAL200_PPP_FS, .cs = d},
+      };
+      struct hk_lazy_twin_site *chunk_ptrs[1] = {sites};
+      cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){
+         .chunks = chunk_ptrs,
+         .chunk_count = 1,
+         .chunk_cap = 1,
+         .count = ARRAY_SIZE(sites),
+      };
+
+      cmd->render_pack.head = false;
+      cmd->render_pack.head_stream = c;
+      cmd->render_pack.tail_open = true;
+      cmd->render_pack.tail_stream = d;
+
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      struct hk_lazy_twin_site *out =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, 0);
+      T("Hoist/merge collapses C and D into A with lazy_twin_sites present",
+        merged == 2 && g_ops.recycle_calls == 2 && g_ops.recycled[0] == c &&
+           g_ops.recycled[1] == d);
+      T("lazy_twin_sites on recycled C and D remap to A while A and B stay intact",
+        out[0].cs == a && out[1].cs == b && out[2].cs == a && out[3].cs == a &&
+           out[4].cs == a);
+      T("Merged stream A inherits BDA flags and max barrier generations",
+        a->uses_bda && a->writes_bda && a->bda_mem_barrier_gen == 7 &&
+           a->bda_exec_barrier_gen == 5);
+      T("Stale render_pack head_stream/tail_stream cleared on recycle",
+        cmd->render_pack.head_stream == NULL && !cmd->render_pack.tail_open &&
+           cmd->render_pack.tail_stream == NULL);
+   }
+
+   /* 2. MAX2 preservation when A already carries higher BDA barrier gens. */
+   {
+      reset_ops();
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
+      add_vdm(cmd, &sp_b, NULL, NULL);
+      struct hk_cs *c = add_vdm(cmd, &sp_c, NULL, NULL);
+
+      a->uses_bda = true;
+      a->writes_bda = true;
+      a->bda_mem_barrier_gen = 9;
+      a->bda_exec_barrier_gen = 6;
+      c->uses_bda = true;
+      c->writes_bda = false;
+      c->bda_mem_barrier_gen = 2;
+      c->bda_exec_barrier_gen = 1;
+
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      T("Higher BDA barrier generations on A survive merge with lower C",
+        merged == 1 && a->uses_bda && a->writes_bda &&
+           a->bda_mem_barrier_gen == 9 && a->bda_exec_barrier_gen == 6);
+   }
+}
+
 int
 main(void)
 {
@@ -1508,6 +1616,7 @@ main(void)
       test_empty_clear_hoist();
       test_scissor_dbias_rebase_and_prefix();
       test_refusals_and_sync_invariants();
+      test_lazy_twin_remap_and_bda_propagation();
 
       ralloc_free(test_ctx);
       test_ctx = NULL;

@@ -1046,9 +1046,10 @@ TEST(OptLicm, PackSamplerLodRespectsConstrainedSamplerBank)
    ASSERT_NO_FATAL_FAILURE(run_case(62, false));
 }
 
-/* On G18G, a 64-half-constrained coordinate value also occupies the enclosing
- * 128-half bank shared with uniform copies. Extending it across a block whose
- * 128-half bank is full must be rejected even when the 64-half bank fits. */
+/* On G18G, a 64-half-constrained unsplit TEXTURE_SAMPLE coordinate also
+ * occupies the enclosing 128-half bank shared with TEXTURE_LOAD coordinates.
+ * Extending it across a block whose 128-half bank is full must be rejected
+ * even when the 64-half bank fits. */
 TEST(OptLicm, G18GDomCseChecksEnclosing128HalfBank)
 {
    void *mem = ralloc_context(NULL);
@@ -1064,40 +1065,53 @@ TEST(OptLicm, G18GDomCseChecksEnclosing128HalfBank)
    agx_block_add_successor(b0, b1);
    agx_block_add_successor(b1, b2);
 
-   /* b0 defines a uniform copy used as a 64-half-constrained G18G texture
-    * coordinate, plus 60 live 32-bit uniform copies (120 halves in [8, 128)). */
+   /* b0 defines a uniform copy used as a 64-half-constrained G18G unsplit
+    * TEXTURE_SAMPLE coordinate, plus 60 live 32-bit TEXTURE_LOAD coordinates
+    * (120 halves in [8, 128)). */
    b->cursor = agx_after_block(b0);
    agx_index c0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t0, c0, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t0, c0, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp0 = agx_split(b, 4, t0);
    sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)
       sp0->dest[c] = agx_null();
    agx_unit_test(b, sp0->dest[0]);
 
-   agx_index u[60];
-   for (unsigned i = 0; i < 60; ++i)
+   agx_index u[64];
+   for (unsigned i = 0; i < 64; ++i)
       u[i] = agx_mov(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
 
-   /* b1 carries all 60 32-bit uniform copies live-in (8 + 120 = 128 halves in
-    * the 128-half bank), then consumes them. Total demand <= 130 << 160. */
+   /* b1 carries all 64 32-bit TEXTURE_LOAD coordinates live-in (128 halves in
+    * the 128-half bank), then consumes them. Total demand <= 136 << 160. */
    b->cursor = agx_after_block(b1);
-   agx_index sum = u[0];
-   for (unsigned i = 1; i < 60; ++i)
-      sum = agx_iadd(b, sum, u[i], 0);
+   agx_index sum = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 64; ++i) {
+      agx_index tl = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, tl, u[i], agx_immediate(0), agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_null(),
+                          AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_instr *spl = agx_split(b, 4, tl);
+      spl->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      for (unsigned c = 1; c < 4; ++c)
+         spl->dest[c] = agx_null();
+      sum = agx_iadd(b, sum, spl->dest[0], 0);
+   }
    agx_unit_test(b, sum);
 
-   /* b2 repeats mov u0 for another texture load; merging into c0 would keep c0
-    * live across b1 and overflow the enclosing 128-half bank (130 > 128). */
+   /* b2 repeats mov u0 for another unsplit texture sample; merging into c0
+    * would keep c0 live across b1 and overflow the enclosing 128-half bank
+    * (130 > 128). */
    b->cursor = agx_after_block(b2);
    agx_index c2 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp2 = agx_split(b, 4, t2);
    sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)
@@ -1639,14 +1653,17 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
       coords[i] = agx_mov(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
 
    /* b_sib uses c0 as plain ALU (so c0 is already live across b_sib) and uses
-    * all 31 64-half coords as G18G texture loads (filling the 64-half bank). */
+    * all 31 64-half coords as G18G unsplit texture samples (filling the
+    * 64-half bank). */
    b->cursor = agx_after_block(b_sib);
    agx_index sib_acc = agx_iadd(b, c0, safe0, 0);
    for (unsigned i = 0; i < 31; ++i) {
       agx_index t = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-      agx_texture_load_to(b, t, coords[i], agx_immediate(0), agx_immediate(0),
-                          agx_immediate(0), agx_immediate(0), agx_null(),
-                          AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_texture_sample_to(b, t, coords[i], agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0),
+                            agx_immediate(0), agx_null(), AGX_DIM_1D,
+                            AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
       agx_instr *sp = agx_split(b, 4, t);
       sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
       for (unsigned c = 1; c < 4; ++c)
@@ -1655,15 +1672,17 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
    }
    agx_unit_test(b, sib_acc);
 
-   /* b_use repeats mov u0 as a 64-half-constrained texture coord (merging into
-    * c0 would tighten c0's limit from 128 to 64 and overflow b_sib's 64-half
-    * bank!) AND repeats mov u2 as plain ALU (must still merge via greedy). */
+   /* b_use repeats mov u0 as a 64-half-constrained unsplit texture sample
+    * coord (merging into c0 would tighten c0's limit to 64 and overflow
+    * b_sib's 64-half bank!) AND repeats mov u2 as plain ALU (must still merge
+    * via greedy). */
    b->cursor = agx_after_block(b_use);
    agx_index c2 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp2 = agx_split(b, 4, t2);
    sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)

@@ -17,6 +17,7 @@
 #include "agx_debug.h"
 #include "agx3_fltnorm_core.h"
 #include "agx3_pixel_core.h"
+#include "agx3_transcode.h"
 #include "agx3_vary_core.h"
 #include "agx_device.h"
 #include "agx_pack.h"
@@ -670,6 +671,67 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
             }
          }
       }
+      /* When a split interlock main shader waited on pair 0 alone (0xc) and
+       * its linked epilog runs late Z/S or coverage tests (compiled assuming
+       * main holds class 1 alongside pair 0), upgrade main's wait in place to
+       * 0xd so class 1 is acquired atomically with pair 0 instead of behind
+       * it. */
+      if (part == main && epilog &&
+          epilog->info.agx3_colour_link.interlock_class1_from_main &&
+          !(main->info.agx3_pixel_held & 1)) {
+         const struct agx3_colour_link_info *link = &part->info.agx3_colour_link;
+         if (!link->interlock_wait_emitted)
+            goto invalid_start_marker;
+         uint32_t at = link->interlock_wait_offset;
+         if (drop_entry[i] && at > link->entry_offset)
+            at -= AGX3_PIXEL_MAX_LENGTH;
+         const enum agx_isa_encoding enc = agx_chip_native_agx3(dev->chip)
+                                              ? AGX_ISA_ENCODING_AGX3B
+                                              : AGX_ISA_ENCODING_AGX3C;
+         uint8_t before[AGX3_PIXEL_MAX_LENGTH], after[AGX3_PIXEL_MAX_LENGTH];
+         uint8_t before_len, after_len;
+         if (at > sz || sz - at < AGX3_PIXEL_MAX_LENGTH ||
+             !agx3_pixel_wait(enc, 12, link->interlock_wait_mask,
+                              before, &before_len) ||
+             !agx3_pixel_wait(enc, 13, link->interlock_wait_mask,
+                              after, &after_len) ||
+             before_len != AGX3_PIXEL_MAX_LENGTH ||
+             after_len != AGX3_PIXEL_MAX_LENGTH)
+            goto invalid_start_marker;
+         if (agx_chip_is_agx3d(dev->chip)) {
+            struct util_dynarray tmp;
+            const char *why;
+            unsigned bad_at;
+            util_dynarray_init(&tmp, NULL);
+            void *dst = util_dynarray_grow_bytes(&tmp, before_len, 1);
+            bool ok = dst != NULL;
+            if (ok) {
+               memcpy(dst, before, before_len);
+               ok = agx3_transcode_agx3d(&tmp, 0, &why, &bad_at) &&
+                    tmp.size == AGX3_PIXEL_MAX_LENGTH;
+               if (ok)
+                  memcpy(before, tmp.data, AGX3_PIXEL_MAX_LENGTH);
+            }
+            if (ok) {
+               util_dynarray_clear(&tmp);
+               dst = util_dynarray_grow_bytes(&tmp, after_len, 1);
+               ok = dst != NULL;
+               if (ok) {
+                  memcpy(dst, after, after_len);
+                  ok = agx3_transcode_agx3d(&tmp, 0, &why, &bad_at) &&
+                       tmp.size == AGX3_PIXEL_MAX_LENGTH;
+                  if (ok)
+                     memcpy(after, tmp.data, AGX3_PIXEL_MAX_LENGTH);
+               }
+            }
+            util_dynarray_fini(&tmp);
+            if (!ok)
+               goto invalid_start_marker;
+         }
+         if (memcmp(staged_code + offset + at, before, before_len))
+            goto invalid_start_marker;
+         memcpy(staged_code + offset + at, after, after_len);
+      }
       /* agx3b/agx3c bytes; G18G (agx3d) keeps the epilog's own wait. */
       if (i == 2 && main && !agx_chip_is_agx3d(dev->chip) &&
           main->info.agx3_colour_link.rt_query_write_acquired) {
@@ -743,7 +805,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
     * entry gate and drop that release. If either instruction is not the plain
     * one recorded, keep both. */
    if (agx_chip_g17_m5(dev->chip) && fragment && kept_entry >= 0 &&
-       !colour_fused) {
+       !colour_fused && !interlock) {
       const struct agx_shader_part *kept = parts[kept_entry];
       for (unsigned i = 0; i < ARRAY_SIZE(parts); ++i) {
          const struct agx_shader_part *part = parts[i];

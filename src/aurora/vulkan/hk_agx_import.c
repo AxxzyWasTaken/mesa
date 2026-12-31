@@ -166,6 +166,16 @@ import_stage(struct hk_device *dev, struct hk_shader *s,
    s->info.reads_ubo = true;
    s->info.reads_global_memory = true;
    s->info.reads_images = p->textures != 0;
+   s->info.reads_img_dims = p->textures != 0 ? HK_IMG_DIM_ALL : 0;
+   s->info.img_read_sets_mask =
+      p->textures != 0 ? (uint16_t)BITFIELD_MASK(HK_MAX_SETS) : 0;
+   s->info.buf_sets_mask = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   s->info.ubo_sets_mask = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   s->info.ssbo_read_sets_mask = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   s->info.ssbo_write_sets_mask = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+   s->info.ssbo_read_set0_bindings_mask = UINT64_MAX;
+   s->info.ssbo_write_set0_bindings_mask = UINT64_MAX;
+   s->info.buf_sets_valid = true;
    struct agx_shader_info *i = &s->b.info;
    *i = (struct agx_shader_info){
       .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,

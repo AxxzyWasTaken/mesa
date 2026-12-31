@@ -47,7 +47,7 @@
 
 /* GPU-built AGX3+ graphics DGC VDM batches queued on pre_gfx. */
 #define HK_DGC_VDM_BATCH_DESCS    512u
-#define HK_DGC_VDM_WGS_PER_LAUNCH 4096u
+#define HK_DGC_VDM_WGS_PER_LAUNCH 8192u
 
 static_assert(HK_DGC_ROOTS_PER_LAUNCH * sizeof(struct libagx_dgc_root) <=
                  HK_CMD_BO_SIZE,
@@ -180,7 +180,8 @@ hk_CmdPreprocessGeneratedCommandsEXT(
 static bool
 hk_generated_can_overlap(const struct hk_device *dev)
 {
-   return agx_chip_elide_app_dispatch_barrier(dev->dev.chip) &&
+   return (agx_chip_is_agx2(dev->dev.chip) ||
+           agx_chip_elide_app_dispatch_barrier(dev->dev.chip)) &&
           hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER);
 }
 
@@ -297,9 +298,9 @@ bool
 hk_queue_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t desc_gpu,
                  uint32_t max_count, bool recycled_ioto_block)
 {
-   assert(desc_gpu != 0);
+   assert(desc_gpu != 0 && max_count > 0);
    const uint32_t total_wgs =
-      DIV_ROUND_UP(max_count + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      DIV_ROUND_UP(max_count, LIBAGX_DGC_VDM_SEQS_PER_WG);
    uint32_t wg_done = 0;
 
    while (wg_done < total_wgs) {
@@ -618,10 +619,10 @@ hk_generated_begin_gfx_tokens(struct hk_cmd_buffer *cmd,
    if (push_dwords) {
       /* On native AGX3 chips without graphics preambles (G16G), fragment
        * linking may have host-evaluated uniforms from CPU push constants
-       * (linked_fs->g16_host.n_out > 0). Only invalidate linked FS when the
-       * bound linked program actually uses g16_host. */
+       * (linked_fs->host_unif.n_out > 0). Only invalidate linked FS when the
+       * bound linked program actually uses host_unif. */
       if (gfx->linked[MESA_SHADER_FRAGMENT] &&
-          gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out) {
+          gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out) {
          gfx->fast_link_fs.valid = false;
          gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
       }
@@ -658,8 +659,7 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
 
       /* No later draw may take a table the GPU changed for the one uploaded, or
        * a program linked for unknown vertex buffers and push constants. */
-      gfx->descriptors.uploaded_root = (struct agx_ptr){0};
-      gfx->descriptors.uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(&gfx->descriptors);
       hk_gfx_invalidate_fs_root(gfx);
       hk_cmd_buffer_dirty_all(cmd);
       return;
@@ -668,8 +668,7 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
    /* On the CPU-expanded path, no later draw may take a GPU-patched root table
     * for the CPU state. GPU-built AGX3+ DGC leaves the base root immutable. */
    if (!keep_uploaded_root) {
-      gfx->descriptors.uploaded_root = (struct agx_ptr){0};
-      gfx->descriptors.uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(&gfx->descriptors);
       hk_root_mark_dirty(&gfx->descriptors);
    }
    hk_agx3_direct_draw_fast_drop(gfx);
@@ -833,8 +832,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
             hk_cs_note_bda_access(cmd, cmd->current_cs.pre_gfx, false);
       }
    } else {
-      descriptors->uploaded_root = (struct agx_ptr){0};
-      descriptors->uploaded_root_size = 0;
+      hk_descriptor_state_invalidate_uploaded_root(descriptors);
       hk_root_mark_dirty(descriptors);
    }
 }
@@ -865,10 +863,18 @@ hk_CmdExecuteGeneratedCommandsEXT(
    uint32_t args_stride_B = layout->stride;
    const uint64_t args_size_B =
       (uint64_t)(count - 1) * args_stride_B + action.words * 4;
+   const uint64_t avail_size_B =
+      info->indirectAddressSize >= action.offset_B
+         ? info->indirectAddressSize - action.offset_B
+         : 0;
+   const uint64_t seq_size_B =
+      layout->stride ? MIN2(info->indirectAddressSize,
+                            MAX2((uint64_t)count * layout->stride,
+                                 action.offset_B + args_size_B))
+                     : info->indirectAddressSize;
 
    if (graphics) {
-      hk_cmd_begin_generated_draws(cmd, info->indirectAddress,
-                                   action.offset_B + args_size_B,
+      hk_cmd_begin_generated_draws(cmd, info->indirectAddress, seq_size_B,
                                    info->sequenceCountAddress);
    } else {
       hk_copy_pending_drain(cmd);
@@ -878,7 +884,7 @@ hk_CmdExecuteGeneratedCommandsEXT(
    if (action.only && (action.action == HK_GENERATED_DRAW ||
                        action.action == HK_GENERATED_DRAW_INDEXED) &&
        hk_cmd_multi_draw_generated(
-          cmd, args, args_size_B, args_stride_B, count,
+          cmd, args, avail_size_B, args_stride_B, count,
           info->sequenceCountAddress,
           action.action == HK_GENERATED_DRAW_INDEXED))
       return;
@@ -899,8 +905,7 @@ hk_CmdExecuteGeneratedCommandsEXT(
        (action.action == HK_GENERATED_DRAW ||
         action.action == HK_GENERATED_DRAW_INDEXED) &&
        !(layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB)) &&
-       info->indirectAddressSize >= action.offset_B) {
-      const uint64_t avail_size_B = info->indirectAddressSize - action.offset_B;
+       avail_size_B > 0) {
       hk_cmd_dgc_vdm_truncate_begin(
          cmd, &trunc, args, args_size_B, avail_size_B, args_stride_B,
          action.words, count, action.action == HK_GENERATED_DRAW_INDEXED);
@@ -909,8 +914,16 @@ hk_CmdExecuteGeneratedCommandsEXT(
    }
 
    if (info->sequenceCountAddress && !trunc.active) {
+      uint64_t selected_size_B;
+      if (__builtin_mul_overflow((uint64_t)action.words * 4u, count,
+                                 &selected_size_B) ||
+          selected_size_B > UINT32_MAX) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_POOL_MEMORY);
+         return;
+      }
+
       const uint64_t selected =
-         hk_pool_alloc(cmd, count * action.words * 4, 4).gpu;
+         hk_pool_alloc(cmd, (uint32_t)selected_size_B, 4).gpu;
       if (!selected)
          return;
 

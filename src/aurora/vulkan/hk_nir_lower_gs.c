@@ -40,8 +40,9 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
     * acceleration_structure_khr.*.geom: 30 cases).
     */
    if (sw_ray_queries != HK_GS_RAY_QUERY_NONE) {
-      nir_shader *variants[] = {gs, *count, *rast, rast_sw ? *rast_sw : NULL,
-                                *pre_gs};
+      nir_shader *variants[] = {gs, count ? *count : NULL, *rast,
+                                rast_sw ? *rast_sw : NULL,
+                                pre_gs ? *pre_gs : NULL};
       for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
          nir_shader *nir = variants[i];
          if (!nir)
@@ -79,7 +80,8 @@ hk_nir_lower_gs_ex(nir_shader *gs, nir_shader **count, nir_shader **rast,
     */
    struct agx_gen1_ray_query_layout cdm_layout = *rq_layout;
    cdm_layout.graphics_stage = false;
-   nir_shader *variants[] = {gs, *count, *rast, rast_sw ? *rast_sw : NULL};
+   nir_shader *variants[] = {gs, count ? *count : NULL, *rast,
+                             rast_sw ? *rast_sw : NULL};
    for (unsigned i = 0; i < ARRAY_SIZE(variants); ++i) {
       nir_shader *nir = variants[i];
       if (!nir)

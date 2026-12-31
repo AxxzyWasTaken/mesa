@@ -170,6 +170,10 @@ struct agx3_slot_instr {
    /* A threadgroup store: it first retires every before_local_store
     * generation still in flight. */
    bool local_store;
+   /* This asynchronous instruction leaves an unwaited completion generation
+    * (with no architectural GPR destination) that must be retired before any
+    * subsequent asynchronous instruction reuses its scoreboard slot. */
+   bool retire_before_reuse;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs, so a later write of one waits for this
     * instruction. Native SMP uses this for its staging group, and AGX3C for

@@ -1572,6 +1572,75 @@ TEST(AgxOptSqrtThresholdGuards, RejectsSideEffectsAndNonSpeculatableLoadsInIfB)
    }
 }
 
+TEST(AgxOptSqrtThresholdGuards, RejectsNonSpeculatableUniformTexInGuards)
+{
+   /* Uniform bindless explicit-LOD texture ops with can_speculate == false must
+    * NOT be speculated in either if_a or if_b, whereas can_speculate == true
+    * (e.g. Borealis soft-fault shaders) continues to optimize. */
+   for (bool in_if_a : {true, false}) {
+      for (bool can_speculate : {false, true}) {
+         SCOPED_TRACE(in_if_a ? "in_if_a" : "in_if_b");
+         SCOPED_TRACE(can_speculate ? "can_speculate" : "no_speculate");
+
+         nir_shader *s = make_frag_shader("case2_uniform_bindless_txl");
+         nir_function_impl *impl = nir_shader_get_entrypoint(s);
+         nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+         nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+         nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+         nir_def *vx = nir_channel(&b, v, 0);
+         nir_def *vy = nir_channel(&b, v, 1);
+         nir_def *x = nir_fmul(&b, vx, vx);
+         nir_def *t = nir_fsat(
+            &b, nir_fadd(&b, nir_fsqrt(&b, x), nir_imm_float(&b, -1.0f)));
+         nir_def *tex_h = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *samp_h = nir_load_preamble(&b, 1, 32, .base = 2);
+
+         auto emit_bindless_txl = [&]() -> nir_def * {
+            nir_tex_instr *tex = nir_tex_instr_create(s, 4);
+            tex->op = nir_texop_txl;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_non_uniform = false;
+            tex->sampler_non_uniform = false;
+            tex->can_speculate = can_speculate;
+            tex->src[0] =
+               nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vx, vy));
+            tex->src[1] =
+               nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+            tex->src[2] =
+               nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+            tex->src[3] =
+               nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            return nir_channel(&b, &tex->def, 0);
+         };
+
+         nir_def *zero_a = nir_imm_float(&b, 0.0f);
+         nir_if *if_a = nir_push_if(&b, nir_fneu_imm(&b, t, 1.0f));
+         nir_def *a_val =
+            in_if_a ? emit_bindless_txl() : nir_fadd_imm(&b, vx, 1.0f);
+         nir_pop_if(&b, if_a);
+         nir_def *a_phi = nir_if_phi(&b, a_val, zero_a);
+
+         nir_if *if_b = nir_push_if(&b, nir_fneu_imm(&b, t, 0.0f));
+         nir_def *b_val = in_if_a ? vy : emit_bindless_txl();
+         nir_def *diff = nir_fadd(&b, b_val, nir_fneg(&b, a_phi));
+         nir_def *blended = nir_ffma(&b, t, diff, a_phi);
+         nir_pop_if(&b, if_b);
+         emit_export(&b, nir_if_phi(&b, blended, a_phi), 8);
+
+         nir_divergence_analysis(s);
+         EXPECT_EQ(agx_nir_opt_sqrt_threshold_guards(s, false, 0, nullptr),
+                   can_speculate);
+         nir_validate_shader(s, "after uniform bindless txl guard");
+         ralloc_free(s);
+      }
+   }
+}
+
 TEST(AgxOptSqrtThresholdGuards, NonIdentityBlendTailGuardedAtEndpoints)
 {
    /* Pure blend_tail `res = b_val + t * a_phi` does NOT reduce to a_phi at

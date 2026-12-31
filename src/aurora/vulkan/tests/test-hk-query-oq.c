@@ -76,6 +76,17 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    abort();
 }
 
+VkResult
+__vk_errorf(const void *obj, VkResult error, const char *file, int line,
+            const char *format, ...)
+{
+   (void)obj;
+   (void)file;
+   (void)line;
+   (void)format;
+   return error;
+}
+
 void
 hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
 {
@@ -478,6 +489,15 @@ hk_cdm_note_alias_site(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;
+}
+
+void
+hk_cdm_note_alias_site_flags(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint32_t flags)
+{
+   (void)cmd;
+   (void)cs;
+   (void)flags;
 }
 
 /* Nothing here defers an attachment dependency. */
@@ -3338,6 +3358,134 @@ test_sync_get_cs_for_scope(void)
    test_chip = AGX_CHIP_G17P;
 }
 
+static void
+test_range_barrier_lowering_and_oom(void)
+{
+   /* 1. Absent pNext, unrelated pNext, and empty range-barrier list return
+    *    VK_SUCCESS with *barriers_out == NULL (fast path, no allocation). */
+   {
+      VkDependencyInfo in = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      VkDependencyInfo out = {0};
+      VkBufferMemoryBarrier2 *b = (VkBufferMemoryBarrier2 *)(uintptr_t)0x1234;
+      T("range barriers absent (pNext == NULL)",
+        hk_lower_range_barriers(&in, &out, &b) == VK_SUCCESS && b == NULL);
+
+      VkBaseInStructure unrelated = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO};
+      in.pNext = &unrelated;
+      b = (VkBufferMemoryBarrier2 *)(uintptr_t)0x1234;
+      T("range barriers absent (unrelated pNext)",
+        hk_lower_range_barriers(&in, &out, &b) == VK_SUCCESS && b == NULL);
+
+      VkMemoryRangeBarriersInfoKHR empty_ranges = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO_KHR,
+         .memoryRangeBarrierCount = 0,
+      };
+      in.pNext = &empty_ranges;
+      b = (VkBufferMemoryBarrier2 *)(uintptr_t)0x1234;
+      T("range barriers absent (count == 0)",
+        hk_lower_range_barriers(&in, &out, &b) == VK_SUCCESS && b == NULL);
+   }
+
+   /* 2. Valid range barrier folds with existing buffer barriers. */
+   {
+      VkBufferMemoryBarrier2 existing = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .size = VK_WHOLE_SIZE,
+      };
+      VkMemoryRangeBarrierKHR range = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIER_KHR,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         .srcQueueFamilyIndex = 1,
+         .dstQueueFamilyIndex = 2,
+      };
+      VkMemoryRangeBarriersInfoKHR ranges = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO_KHR,
+         .memoryRangeBarrierCount = 1,
+         .pMemoryRangeBarriers = &range,
+      };
+      VkDependencyInfo in = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .pNext = &ranges,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &existing,
+      };
+      VkDependencyInfo out = {0};
+      VkBufferMemoryBarrier2 *b = NULL;
+      VkResult res = hk_lower_range_barriers(&in, &out, &b);
+      T("range barriers fold with existing buffer barrier",
+        res == VK_SUCCESS && b != NULL && out.pNext == NULL &&
+           out.bufferMemoryBarrierCount == 2 &&
+           out.pBufferMemoryBarriers == b &&
+           b[0].srcStageMask == existing.srcStageMask &&
+           b[1].srcStageMask == range.srcStageMask &&
+           b[1].dstAccessMask == range.dstAccessMask &&
+           b[1].srcQueueFamilyIndex == 1 && b[1].dstQueueFamilyIndex == 2 &&
+           b[1].buffer == VK_NULL_HANDLE && b[1].size == VK_WHOLE_SIZE);
+      free(b);
+   }
+
+   /* 3. Overflowing combined count reports VK_ERROR_OUT_OF_HOST_MEMORY and
+    *    records the error on cmd in both hk_CmdSetEvent2 and hk_CmdWaitEvents2
+    *    without silently dropping the range barriers. */
+   {
+      VkMemoryRangeBarrierKHR range = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIER_KHR,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      VkMemoryRangeBarriersInfoKHR ranges = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_RANGE_BARRIERS_INFO_KHR,
+         .memoryRangeBarrierCount = 1,
+         .pMemoryRangeBarriers = &range,
+      };
+      VkDependencyInfo overflow_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .pNext = &ranges,
+         .bufferMemoryBarrierCount = UINT32_MAX,
+      };
+      VkDependencyInfo out = {0};
+      VkBufferMemoryBarrier2 *b = (VkBufferMemoryBarrier2 *)(uintptr_t)0x1234;
+      T("range barrier count overflow returns VK_ERROR_OUT_OF_HOST_MEMORY",
+        hk_lower_range_barriers(&overflow_dep, &out, &b) ==
+           VK_ERROR_OUT_OF_HOST_MEMORY && b == NULL);
+
+      uint64_t status[2] = {0};
+      struct agx_va va = {.addr = 0xd2000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event e0 = test_event(&status[0], &bo, 0, 0);
+      struct hk_event e1 = test_event(&status[1], &bo, 8, 0);
+
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_CmdSetEvent2(hk_cmd_buffer_to_handle(cmd), hk_event_to_handle(&e0),
+                      &overflow_dep);
+      T("hk_CmdSetEvent2 records OOM on range barrier failure",
+        vk_command_buffer_get_record_result(&cmd->vk) ==
+           VK_ERROR_OUT_OF_HOST_MEMORY && !cmd->state.uses_events);
+
+      /* Multi-event wait where event 0 lowers cleanly and event 1 fails:
+       * event 0's lowered allocation must be freed and OOM recorded. */
+      cmd = new_cmd();
+      VkEvent evs[2] = {hk_event_to_handle(&e0), hk_event_to_handle(&e1)};
+      VkDependencyInfo deps[2] = {
+         {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .pNext = &ranges},
+         overflow_dep,
+      };
+      hk_CmdWaitEvents2(hk_cmd_buffer_to_handle(cmd), 2, evs, deps);
+      T("hk_CmdWaitEvents2 records OOM on range barrier failure",
+        vk_command_buffer_get_record_result(&cmd->vk) ==
+           VK_ERROR_OUT_OF_HOST_MEMORY && !cmd->state.uses_events);
+   }
+}
+
 int
 main(void)
 {
@@ -3376,6 +3524,7 @@ main(void)
    test_undo_merge_rendering_restores_sync();
    test_wait_events_host_flush();
    test_sync_get_cs_for_scope();
+   test_range_barrier_lowering_and_oom();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

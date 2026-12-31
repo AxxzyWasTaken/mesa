@@ -61,6 +61,7 @@ static unsigned timeline_waits, timeline_interruptions;
 static unsigned total_syncobj_waits, export_sync_file_calls;
 static enum mode mode;
 static bool split, wait_error, use_libdrm_errno;
+static int split_refusal;
 static struct agx_device *device;
 static struct agx_bo *probe, *during_wait;
 static uint32_t compute_fence, private_fence, aggregate_batch;
@@ -253,7 +254,7 @@ submit(struct agx_device *dev, struct drm_asahi_submit *s,
    if (mode == ANCHOR_RESET_EINTR)
       return drm_err(524); /* ENOTSUPP refusal with active sibling anchor */
    if (mode == SPLIT_REFUSED && split && calls == 2)
-      return -524; /* ENOTSUPP after split compute was accepted */
+      return -split_refusal; /* after split compute was accepted */
    if (mode == FIRST_FAILURE || mode == PREPUBLICATION ||
        mode == STALE_GENERATION || (split && calls == 2))
       return drm_err(EINVAL); /* no output published by this ioctl */
@@ -384,12 +385,15 @@ run(struct pipe_screen *screen, enum mode scenario)
 }
 
 static void
-check_split_refused(struct pipe_screen *screen)
+check_split_refused(struct pipe_screen *screen, int error)
 {
    /* Split compute succeeds (PENDING), then render is refused with ENOTSUPP
-    * (524). agx_retire_failed_submit() must still wait for the earlier
-    * accepted compute fence before destroying it or releasing batch BOs. */
+    * (524) or, for a render beyond the GPU's limits, E2BIG.
+    * agx_retire_failed_submit() must still wait for the earlier accepted
+    * compute fence before destroying it or releasing batch BOs, and keeps the
+    * context usable. */
    mode = SPLIT_REFUSED;
+   split_refusal = error;
    fence_count = calls = blocking_waits = resets = interruptions = 0;
    compute_fence = private_fence = aggregate_batch = 0;
    during_wait = NULL;
@@ -542,15 +546,18 @@ check_null_ts(struct pipe_screen *screen)
    CHECK(pctx);
    struct agx_context *ctx = agx_context(pctx);
 
-   /* Simulate failed/absent timestamp BO while a batch recorded a query. */
+   /* Create the timer query first (which lazily allocates ctx->timestamps),
+    * then drop ctx->timestamps to simulate a failed/absent timestamp BO while
+    * a batch recorded a query. */
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+   CHECK(pq);
    if (ctx->timestamps) {
+      device->ops.bo_unbind_object(device, ctx->timestamp_handle);
       agx_bo_unreference(device, ctx->timestamps);
       ctx->timestamps = NULL;
    }
 
-   struct pipe_query *pq =
-      pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
-   CHECK(pq);
    struct agx_batch *batch = agx_get_batch(ctx);
    agx_batch_add_timestamp_query(batch, (struct agx_query *)pq);
    CHECK(batch->timestamps.size > 0);
@@ -1154,7 +1161,8 @@ check_coalesced_group_retirement(struct pipe_screen *screen)
 static void
 run_batch_hardening_checks(struct pipe_screen *screen)
 {
-   check_split_refused(screen);
+   check_split_refused(screen, 524);
+   check_split_refused(screen, E2BIG);
    check_sampler_heap_leak(screen);
    check_range_overflow(screen);
    check_null_ts(screen);
@@ -1190,7 +1198,9 @@ main(int argc, char **argv)
 
    if (argv[1][0] == '-') {
       if (strcmp(argv[1], "--check-split-refused") == 0)
-         check_split_refused(screen);
+         check_split_refused(screen, 524);
+      else if (strcmp(argv[1], "--check-split-too-big") == 0)
+         check_split_refused(screen, E2BIG);
       else if (strcmp(argv[1], "--check-sampler-heap-leak") == 0)
          check_sampler_heap_leak(screen);
       else if (strcmp(argv[1], "--check-range-overflow") == 0)

@@ -1110,6 +1110,48 @@ libagx_draw_robust_index_vdm_size(enum agx_chip chip,
    return size_B;
 }
 
+/* Reserved VDM bytes for libagx_dgc_draw_indexed(): HAL200 already includes
+ * its 8-byte VDM_STATE_RESTART_INDEX pair inside
+ * libagx_draw_robust_index_vdm_size(); AGX2 and HAL300 consume persistent
+ * restart state, so reserve 8 bytes when primitive restart is enabled and the
+ * index width is chosen on the GPU from the DGC index-buffer token. */
+static inline unsigned
+libagx_dgc_draw_indexed_vdm_size(enum agx_chip chip, bool render_state_emitted,
+                                 bool restart)
+{
+   unsigned size_B =
+      libagx_draw_robust_index_vdm_size(chip, render_state_emitted);
+   if (restart && !agx_chip_native_hal200(chip))
+      size_B += 8;
+   return size_B;
+}
+
+/* Emit the VDM record for libagx_dgc_draw_indexed(), shared with host tests. */
+static inline GLOBAL uint32_t *
+agx_vdm_draw_dgc_indexed(GLOBAL uint32_t *out, enum agx_chip chip,
+                         struct agx_draw draw, enum agx_primitive topology,
+                         uint32_t restart_index,
+                         uint32_t draw_state_context_offset,
+                         bool render_state_emitted, uint64_t empty_draw_jump,
+                         bool restart_slot)
+{
+   const bool empty = draw.b.count[0] == 0 || draw.b.count[1] == 0;
+   const bool links = agx_chip_native_hal200(chip) ||
+                      agx_vdm_index_list_direct_is_hal300_inline(chip);
+
+   /* On HAL300, an empty draw links straight past the whole reserved slot.
+    * On AGX2, VDM executes the whole slot linearly, so emit the restart-state
+    * prefix even for count == 0. */
+   if (restart_slot && !agx_chip_native_hal200(chip) && !(empty && links)) {
+      *out++ = 0x40000001u;
+      *out++ = restart_index;
+   }
+
+   return agx_vdm_draw_robust_index(out, chip, draw, topology, restart_index,
+                                    draw_state_context_offset,
+                                    render_state_emitted, empty_draw_jump);
+}
+
 /* A batch shares its index binding, topology and heap. Every record keeps its
  * own source arguments, VDM destination and native state/empty-draw link. */
 #define LIBAGX_ROBUST_INDEX_COALESCE_BLOCK 1024u

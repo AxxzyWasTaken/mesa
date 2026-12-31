@@ -2741,6 +2741,14 @@ intrinsic("unpack_local_pixel_agx", src_comp=[1], dest_comp=0,
 intrinsic("unpack_format_agx", src_comp=[1], dest_comp=0, bit_sizes=[32],
           indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# Encode normalized or packed float channels into one raw 32-bit word using
+# AGX3's native `fltnorm` (U8NORM, S8NORM, SRGBA8) or `pack` (RGB10A2,
+# RG11B10F) conversion.
+#
+# src[] = { channels }
+intrinsic("pack_format_agx", src_comp=[0], dest_comp=1, bit_sizes=[32],
+          indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
 # which to write (1 = depth, 2 = stencil, 3 = both).
 #

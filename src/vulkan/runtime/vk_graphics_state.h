@@ -1312,6 +1312,25 @@ void
 vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
                                const struct vk_dynamic_graphics_state *src);
 
+/** Copies all set state from src to dst when dst->set already covers src->set,
+ * recording every dynamic state bit that differed (plus any count-dependent
+ * array bits whose count changed) into diff_out.
+ */
+void
+vk_dynamic_graphics_state_copy_record_diff(
+   struct vk_dynamic_graphics_state *dst,
+   const struct vk_dynamic_graphics_state *src,
+   BITSET_WORD *diff_out);
+
+/** Copies only the subset of state indicated by src_mask from src to dst when
+ * dst->set already covers src->set and every omitted bit already matches.
+ */
+void
+vk_dynamic_graphics_state_copy_masked(
+   struct vk_dynamic_graphics_state *dst,
+   const struct vk_dynamic_graphics_state *src,
+   const BITSET_WORD *src_mask);
+
 /** Set all of the state in src on a command buffer
  *
  * Anything not set, as indicated by src->set, is ignored and those states in

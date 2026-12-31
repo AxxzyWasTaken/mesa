@@ -4,6 +4,7 @@ struct agx_gen1_ray_query_layout {
    unsigned payload_uniform, bvh_uniform, status_uniform;
    uint32_t launch_header;
    unsigned context_uniform, as_table_uniform;
+   unsigned savebase_uniform, request_uniform, intersect_context_uniform;
    unsigned dispatch_group_count_offset;
    bool candidates;
    bool fragment_shader;

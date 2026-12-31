@@ -970,12 +970,13 @@ check_swtnl_dangling_draw_state(struct pipe_context *pipe, void *orig_vs)
    pipe->bind_vs_state(pipe, tmp_vs);
    agx_swtnl_draw(ctx, &info, &range);
    struct agx_uncompiled_shader *tmp_so = tmp_vs;
-   CHECK(tmp_so->swtnl_shader != NULL);
-   draw_bind_vertex_shader(ctx->swtnl_draw, tmp_so->swtnl_shader);
-   CHECK(ctx->swtnl_draw->vs.vertex_shader == tmp_so->swtnl_shader);
+   void *tmp_draw_vs = agx_swtnl_lookup_shader(ctx, tmp_so);
+   CHECK(tmp_draw_vs != NULL);
+   draw_bind_vertex_shader(ctx->swtnl_draw, tmp_draw_vs);
+   CHECK(ctx->swtnl_draw->vs.vertex_shader == tmp_draw_vs);
    agx_swtnl_delete_shader(ctx, tmp_so);
    CHECK(ctx->swtnl_draw->vs.vertex_shader == NULL);
-   CHECK(tmp_so->swtnl_shader == NULL);
+   CHECK(agx_swtnl_lookup_shader(ctx, tmp_so) == NULL);
 
    pipe->bind_vs_state(pipe, orig_vs);
    pipe->delete_vs_state(pipe, tmp_vs);
@@ -1750,6 +1751,402 @@ check_swtnl_tgsi_null_guards(struct pipe_screen *screen)
    unsetenv("DRAW_USE_LLVM");
 }
 
+/* Run a vertex shader without inputs on the interpreter, one point per vertex,
+ * and read back its position output, which it captures. */
+static void
+run_tgsi_capture(struct pipe_context *tpipe, void *vs, unsigned count,
+                 float *out)
+{
+   struct agx_context *tctx = agx_context(tpipe);
+   const unsigned size = count * 4 * sizeof(float);
+   void *fs = create_fs_const(tpipe);
+   struct pipe_vertex_element ve = {0};
+   void *velems = tpipe->create_vertex_elements_state(tpipe, 0, &ve);
+   struct pipe_rasterizer_state rast = {
+      .rasterizer_discard = true,
+      .depth_clip_near = true,
+      .depth_clip_far = true,
+      .clip_halfz = true,
+   };
+   void *rast_state = tpipe->create_rasterizer_state(tpipe, &rast);
+   CHECK(velems && rast_state);
+   tpipe->bind_vs_state(tpipe, vs);
+   tpipe->bind_fs_state(tpipe, fs);
+   tpipe->bind_vertex_elements_state(tpipe, velems);
+   tpipe->bind_rasterizer_state(tpipe, rast_state);
+
+   struct pipe_resource *xfb = pipe_buffer_create(
+      tpipe->screen, PIPE_BIND_STREAM_OUTPUT, PIPE_USAGE_DEFAULT, size);
+   CHECK(xfb);
+   memset(out, 0, size);
+   pipe_buffer_write(tpipe, xfb, 0, size, out);
+   struct pipe_stream_output_target *so =
+      tpipe->create_stream_output_target(tpipe, xfb, 0, size);
+   CHECK(so);
+   uint32_t off = 0;
+   tpipe->set_stream_output_targets(tpipe, 1, &so, &off, MESA_PRIM_POINTS);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_POINTS,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.start = 0, .count = count};
+   agx_swtnl_draw(tctx, &info, &range);
+   CHECK(tctx->swtnl_draw != NULL && tctx->swtnl_draw->llvm == NULL);
+   tpipe->flush(tpipe, NULL, 0);
+   pipe_buffer_read(tpipe, xfb, 0, size, out);
+
+   tpipe->set_stream_output_targets(tpipe, 0, NULL, NULL, MESA_PRIM_POINTS);
+   pipe_so_target_reference(&so, NULL);
+   pipe_resource_reference(&xfb, NULL);
+   tpipe->bind_vertex_elements_state(tpipe, NULL);
+   tpipe->bind_rasterizer_state(tpipe, NULL);
+   tpipe->bind_vs_state(tpipe, NULL);
+   tpipe->bind_fs_state(tpipe, NULL);
+   tpipe->delete_vertex_elements_state(tpipe, velems);
+   tpipe->delete_rasterizer_state(tpipe, rast_state);
+   tpipe->delete_fs_state(tpipe, fs);
+}
+
+/* Finish a vertex shader that captures value as its position. */
+static void *
+create_vs_capture(struct pipe_context *pipe, nir_builder *b, nir_def *value)
+{
+   nir_variable *out_pos = nir_variable_create(
+      b->shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   out_pos->data.explicit_xfb_buffer = 1;
+   out_pos->data.xfb.stride = 16;
+   out_pos->data.explicit_offset = 1;
+   nir_store_var(b, out_pos, value, 0xf);
+
+   nir_shader_gather_info(b->shader, nir_shader_get_entrypoint(b->shader));
+   nir_shader_gather_xfb_info(b->shader);
+   b->shader->info.has_transform_feedback_varyings = true;
+   b->shader->info.xfb_stride[0] = 4;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b->shader,
+      .stream_output = {
+         .num_outputs = 1,
+         .stride = {4, 0, 0, 0},
+         .output = {{.num_components = 4}},
+      },
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static nir_def *
+load_ubo_word(nir_builder *b, nir_def *buffer, unsigned offset)
+{
+   return nir_load_ubo(b, 1, 32, buffer, nir_imm_int(b, offset),
+                       .align_mul = 16, .align_offset = offset & 15,
+                       .range = offset + 4);
+}
+
+/* The interpreter must read the uniform block that the shader names, by a
+ * constant or by an index of its own, not always block 0. */
+static void
+check_swtnl_tgsi_uniform_blocks(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl uniform blocks VS");
+   b.shader->info.num_ubos = 4;
+   nir_def *selected = load_ubo_word(&b, nir_imm_int(&b, 1), 0);
+   nir_def *value = nir_vec4(
+      &b, load_ubo_word(&b, nir_imm_int(&b, 0), 4),
+      load_ubo_word(&b, nir_imm_int(&b, 1), 4),
+      load_ubo_word(&b, nir_imm_int(&b, 3), 20), load_ubo_word(&b, selected, 4));
+   void *vs = create_vs_capture(tpipe, &b, value);
+
+   /* Word 0 of each block: the block that the last component selects */
+   float blocks[4][8];
+   for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned w = 0; w < 8; ++w)
+         blocks[i][w] = 10.0f * i + w;
+      const uint32_t select = 2;
+      memcpy(&blocks[i][0], &select, sizeof(select));
+      struct pipe_resource *buf = pipe_buffer_create(
+         screen, PIPE_BIND_CONSTANT_BUFFER, PIPE_USAGE_DEFAULT,
+         sizeof(blocks[i]));
+      CHECK(buf);
+      pipe_buffer_write(tpipe, buf, 0, sizeof(blocks[i]), blocks[i]);
+      const struct pipe_constant_buffer cb = {
+         .buffer = buf,
+         .buffer_size = sizeof(blocks[i]),
+      };
+      tpipe->set_constant_buffer(tpipe, MESA_SHADER_VERTEX, i, &cb);
+      pipe_resource_reference(&buf, NULL);
+   }
+
+   float out[5][4];
+   run_tgsi_capture(tpipe, vs, ARRAY_SIZE(out), &out[0][0]);
+   for (unsigned v = 0; v < ARRAY_SIZE(out); ++v) {
+      CHECK(out[v][0] == 1.0f);
+      CHECK(out[v][1] == 11.0f);
+      CHECK(out[v][2] == 35.0f);
+      CHECK(out[v][3] == 21.0f);
+   }
+
+   for (unsigned i = 0; i < 4; ++i)
+      tpipe->set_constant_buffer(tpipe, MESA_SHADER_VERTEX, i, NULL);
+   tpipe->delete_vs_state(tpipe, vs);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
+/* The interpreter must find a texel of a compressed texture inside its block,
+ * and read nothing (not crash) if the format has no decoder. */
+static void
+check_swtnl_tgsi_compressed(struct pipe_screen *screen)
+{
+   setenv("DRAW_USE_LLVM", "0", 1);
+   struct pipe_context *tpipe = screen->context_create(screen, NULL, 0);
+   CHECK(tpipe);
+
+   /* Every texel of an 8x8 texture, one per vertex */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl compressed texel VS");
+   nir_def *id = nir_load_vertex_id(&b);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_coord,
+      nir_vec2(&b, nir_iand_imm(&b, id, 7), nir_ushr_imm(&b, id, 3)));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   b.shader->info.num_textures = 1;
+   BITSET_SET(b.shader->info.textures_used, 0);
+   void *vs = create_vs_capture(tpipe, &b, &tex->def);
+
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_RGTC1_UNORM,
+      PIPE_FORMAT_ETC2_RGB8,
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = formats[f],
+         .width0 = 8,
+         .height0 = 8,
+         .depth0 = 1,
+         .array_size = 1,
+         .bind = PIPE_BIND_SAMPLER_VIEW,
+      };
+      CHECK(screen->is_format_supported(screen, templ.format, templ.target, 0,
+                                        0, templ.bind));
+      struct pipe_resource *rsrc = screen->resource_create(screen, &templ);
+      CHECK(rsrc);
+
+      /* RGTC1: two end points, then 3 bits per texel that choose between them.
+       * Block n is n * 40, but for one texel of 200 at (n, 3 - n). */
+      uint8_t blocks[4][8] = {0};
+      for (unsigned n = 0; n < 4; ++n) {
+         blocks[n][0] = n * 40;
+         blocks[n][1] = 200;
+         const uint64_t bits = 1ull << (3 * (4 * (3 - n) + n));
+         for (unsigned i = 0; i < 6; ++i)
+            blocks[n][2 + i] = bits >> (8 * i);
+      }
+      struct pipe_box box = {.width = 8, .height = 8, .depth = 1};
+      tpipe->texture_subdata(tpipe, rsrc, 0, PIPE_MAP_WRITE, &box, blocks,
+                             2 * sizeof(blocks[0]), sizeof(blocks));
+
+      struct pipe_sampler_view sv_tmpl;
+      u_sampler_view_default_template(&sv_tmpl, rsrc, rsrc->format);
+      struct pipe_sampler_view *sv =
+         tpipe->create_sampler_view(tpipe, rsrc, &sv_tmpl);
+      CHECK(sv);
+      tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 1, 0, &sv);
+
+      float out[64][4];
+      run_tgsi_capture(tpipe, vs, ARRAY_SIZE(out), &out[0][0]);
+      for (unsigned i = 0; i < 64; ++i) {
+         const unsigned x = i & 7, y = i >> 3, n = (y / 4) * 2 + x / 4;
+         const bool odd = x % 4 == n && y % 4 == 3 - n;
+         const float expect =
+            formats[f] == PIPE_FORMAT_RGTC1_UNORM
+               ? (odd ? 200 : n * 40) / 255.0f : 0.0f;
+         CHECK(fabsf(out[i][0] - expect) < 0.001f);
+      }
+
+      tpipe->set_sampler_views(tpipe, MESA_SHADER_VERTEX, 0, 0, 1, NULL);
+      pipe_sampler_view_reference(&sv, NULL);
+      pipe_resource_reference(&rsrc, NULL);
+   }
+
+   tpipe->delete_vs_state(tpipe, vs);
+   tpipe->destroy(tpipe);
+   unsetenv("DRAW_USE_LLVM");
+}
+
+/* A vertex shader with nr_clip clip distances, and nr_cull cull distances
+ * behind them in the same slots */
+static void *
+create_vs_clip_cull(struct pipe_context *pipe, unsigned nr_clip,
+                    unsigned nr_cull)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl clip + cull VS");
+
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "g_position");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   nir_def *pos = nir_load_var(&b, in_pos);
+   nir_store_var(&b, out_pos, pos, 0xf);
+
+   for (unsigned slot = 0; slot * 4 < nr_clip + nr_cull; ++slot) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "distances");
+      out->data.location = VARYING_SLOT_CLIP_DIST0 + slot;
+      out->data.driver_location = 1 + slot;
+      nir_store_var(&b, out, pos, 0xf);
+   }
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   b.shader->info.clip_distance_array_size = nr_clip;
+   b.shader->info.cull_distance_array_size = nr_cull;
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pipe->create_vs_state(pipe, &state);
+   CHECK(vs);
+   return vs;
+}
+
+/* The clip distances that a shader writes as a constant 0 */
+static unsigned
+zero_clip_distances(nir_shader *nir)
+{
+   unsigned zero = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            unsigned slot, first = 0;
+            nir_def *value;
+            if (store->intrinsic == nir_intrinsic_store_deref) {
+               slot = nir_intrinsic_get_var(store, 0)->data.location;
+               value = store->src[1].ssa;
+            } else if (store->intrinsic == nir_intrinsic_store_output) {
+               slot = nir_intrinsic_io_semantics(store).location;
+               first = nir_intrinsic_component(store);
+               value = store->src[0].ssa;
+            } else {
+               continue;
+            }
+            if (slot != VARYING_SLOT_CLIP_DIST0 &&
+                slot != VARYING_SLOT_CLIP_DIST1)
+               continue;
+            for (unsigned c = 0; c < value->num_components; ++c) {
+               nir_scalar s = nir_scalar_resolved(value, c);
+               if (nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0)
+                  zero |= 1u
+                          << ((slot - VARYING_SLOT_CLIP_DIST0) * 4 + first + c);
+            }
+         }
+      }
+   }
+   return zero;
+}
+
+/* The GPU clips what the CPU stages output, although the fragment shader reads
+ * no clip distance. It clips with every distance that its vertex shader
+ * declares, so that one must declare no cull distance, and nothing for a
+ * disabled plane but 0: the stage may have left it unwritten. */
+static void
+check_swtnl_clip_distances(struct pipe_context *pipe, void *orig_vs,
+                           void *orig_fs)
+{
+   static const struct {
+      unsigned clip, cull, enabled, declared, zero;
+   } cases[] = {
+      {2, 1, 0x03, 2, 0}, {3, 0, 0xff, 3, 0},    {0, 2, 0xff, 0, 0},
+      {4, 4, 0xff, 4, 0}, {6, 2, 0x3f, 6, 0},    {4, 0, 0x00, 0, 0},
+      {4, 0, 0x01, 1, 0}, {4, 2, 0x0a, 4, 0x05}, {8, 0, 0x20, 6, 0x1f},
+   };
+   struct agx_context *ctx = agx_context(pipe);
+   void *fs = create_fs_const(pipe);
+   pipe->bind_fs_state(pipe, fs);
+   void *orig_rast = ctx->rast;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct pipe_rasterizer_state raster = {
+         .depth_clip_near = true,
+         .depth_clip_far = true,
+         .clip_halfz = true,
+         .clip_plane_enable = cases[i].enabled,
+      };
+      void *rast = pipe->create_rasterizer_state(pipe, &raster);
+      CHECK(rast);
+      pipe->bind_rasterizer_state(pipe, rast);
+      void *vs = create_vs_clip_cull(pipe, cases[i].clip, cases[i].cull);
+      pipe->bind_vs_state(pipe, vs);
+      if (ctx->swtnl_vs) {
+         hash_table_foreach(&ctx->swtnl_vs->table, entry)
+            pipe->delete_vs_state(pipe, entry->data);
+         _mesa_hash_table_u64_clear(ctx->swtnl_vs);
+      }
+
+      struct pipe_draw_info info = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias range = {.start = 0, .count = 3};
+      agx_swtnl_draw(ctx, &info, &range);
+      pipe->flush(pipe, NULL, 0);
+
+      unsigned found = 0;
+      hash_table_foreach(&ctx->swtnl_vs->table, entry) {
+         struct agx_uncompiled_shader *pt_vs = entry->data;
+         agx_shader_wait_ready(pt_vs);
+         struct blob_reader reader;
+         blob_reader_init(&reader, pt_vs->early_serialized_nir.data,
+                          pt_vs->early_serialized_nir.size);
+         nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+         CHECK(nir);
+         const uint64_t written =
+            nir->info.outputs_written &
+            (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1);
+         CHECK(nir->info.clip_distance_array_size == cases[i].declared);
+         CHECK(written == (cases[i].declared > 4
+                              ? VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1
+                           : cases[i].declared ? VARYING_BIT_CLIP_DIST0
+                                               : 0));
+         CHECK(zero_clip_distances(nir) == cases[i].zero);
+         ralloc_free(nir);
+         found++;
+      }
+      CHECK(found == 1);
+
+      pipe->bind_vs_state(pipe, orig_vs);
+      pipe->delete_vs_state(pipe, vs);
+      pipe->bind_rasterizer_state(pipe, orig_rast);
+      pipe->delete_rasterizer_state(pipe, rast);
+   }
+
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_fs_state(pipe, fs);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1904,6 +2301,12 @@ main(int argc, char **argv)
          check_swtnl_tgsi_null_guards(screen);
       else if (!strcmp(argv[1], "--check-swtnl-tgsi-infinite-lod"))
          check_swtnl_tgsi_infinite_lod(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-uniform-blocks"))
+         check_swtnl_tgsi_uniform_blocks(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-tgsi-compressed"))
+         check_swtnl_tgsi_compressed(screen);
+      else if (!strcmp(argv[1], "--check-swtnl-clip-distances"))
+         check_swtnl_clip_distances(pipe, vs, fs);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2019,7 +2422,7 @@ main(int argc, char **argv)
       pipe->delete_vs_state(pipe, vs_layer);
    }
 
-   /* Case 4: simple VS (no SSBO, vs->xfb_cpu_vs != NULL) writing gl_Layer +
+   /* Case 4: simple VS (no SSBO, vs->xfb_cpu_eligible) writing gl_Layer +
     * gl_ClipDistance[0] on a single-layer FB with rasterization and user clip
     * plane 0 enabled must stay on the capture-only CPU path (preserving the
     * original GPU VS with clip-distance rasterization) and capture both. */
@@ -2027,7 +2430,8 @@ main(int argc, char **argv)
       void *vs_simple = create_vs_layer_clip_simple_xfb(pipe);
       void *fs_const = create_fs_const(pipe);
       struct agx_uncompiled_shader *vs_simple_so = vs_simple;
-      CHECK(vs_simple_so->xfb_cpu_vs != NULL);
+      CHECK(vs_simple_so->xfb_cpu_eligible);
+      CHECK(agx_xfb_cpu_lookup_vs(ctx, vs_simple_so) != NULL);
       pipe->bind_vs_state(pipe, vs_simple);
       pipe->bind_fs_state(pipe, fs_const);
 
@@ -2229,6 +2633,15 @@ main(int argc, char **argv)
 
    /* Case 23: Non-LLVM TGSI sampling with an infinite LOD or max_lod. */
    check_swtnl_tgsi_infinite_lod(screen);
+
+   /* Case 24: Non-LLVM TGSI reads of uniform blocks other than the first. */
+   check_swtnl_tgsi_uniform_blocks(screen);
+
+   /* Case 25: Non-LLVM TGSI texel fetches from compressed textures. */
+   check_swtnl_tgsi_compressed(screen);
+
+   /* Case 26: The last CPU stage's clip distances reach the GPU's clipper. */
+   check_swtnl_clip_distances(pipe, vs, fs);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};

@@ -228,6 +228,16 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
 
 #define AGX_BO_SEVERAL_USERS UINT64_MAX
 
+/* Release/acquire pair with agx_bo_make_shared()'s p_atomic_set(&bo->flags, ...).
+ * Lockless readers checking AGX_BO_SHARED before accessing bo->prime_fd must
+ * acquire bo->flags so ARM64 cannot reorder the bo->prime_fd load ahead of the
+ * shared flag. */
+static inline bool
+agx_bo_is_shared(const struct agx_bo *bo)
+{
+   return (p_atomic_read(&bo->flags) & AGX_BO_SHARED) != 0;
+}
+
 /* Several contexts may do this at the same time. */
 static inline void
 agx_bo_add_user(struct agx_bo *bo, uint64_t user)
@@ -285,8 +295,9 @@ int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
 bool agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_free(struct agx_device *dev, struct agx_bo *bo);
-/* Free a list of unreferenced BOs linked via bucket_link (drains list). */
-void agx_bo_free_list(struct agx_device *dev, struct list_head *list);
+/* Drain detached cache entries linked via bucket_link, with neither the
+ * cache lock nor bo_map_lock held by the caller. */
+void agx_bo_cache_free_list(struct agx_device *dev, struct list_head *list);
 uint64_t agx_bo_get_g17p_vdm_alias(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
                                   size_t align, uint32_t flags,

@@ -20,6 +20,7 @@
 #include "hk_frame_anatomy.h"
 #include "nir.h"
 
+#include <assert.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdarg.h>
@@ -55,6 +56,8 @@
 #define HK_FA_RING_RECS      (HK_FA_TS_BO_SIZE / (HK_FA_STAMPS * sizeof(uint64_t)))
 #define HK_FA_FINISH_WAIT_NS (2 * 1000000000ll)
 
+static_assert(HK_FA_RING_RECS <= UINT16_MAX + 1, "slots fit free_slots[]");
+
 enum hk_fa_ts_mode {
    HK_FA_TS_ALL,
    HK_FA_TS_EDGES,
@@ -62,9 +65,8 @@ enum hk_fa_ts_mode {
 };
 
 struct hk_frame_anatomy_rec {
-   uint32_t syncobj;
-   uint64_t point;
-   uint32_t slot;        /* ring record index, UINT32_MAX when none was free */
+   uint64_t point;       /* on the queue's timeline, 0 if the submit failed */
+   uint32_t slot;        /* timestamp slot, UINT32_MAX when none was free */
    uint32_t header_off;  /* payload offset of the drm_asahi_cmd_header */
    uint8_t own;          /* bit i: stamp i belongs to the profiler */
    uint8_t query;        /* bit i: stamp i belongs to a query pool */
@@ -74,7 +76,7 @@ struct hk_frame_anatomy_rec {
    char kind;            /* 'R' render, 'C' compute */
    bool barriers_known;
    uint16_t vdm_barrier, cdm_barrier;
-   uint64_t prior_vdm, prior_cdm;
+   uint64_t prior_vdm, prior_cdm, prior_vdm_ta;
    char text[HK_FA_TEXT_MAX];
 };
 
@@ -84,6 +86,12 @@ struct hk_frame_anatomy_submit {
    int64_t cpu_ns;
    unsigned command_count;
    unsigned dropped;
+};
+
+/* The records of one queue that have not been written to the log. */
+struct hk_fa_queue {
+   uint32_t syncobj;
+   struct util_dynarray pending; /* struct hk_frame_anatomy_rec, FIFO */
 };
 
 struct hk_frame_anatomy {
@@ -99,9 +107,13 @@ struct hk_frame_anatomy {
    uint32_t ts_handle;
    uint64_t *ts_map;
 
-   /* Records in flight, FIFO; their slots form a contiguous ring span. */
-   uint32_t ring_head, ring_count;
-   struct util_dynarray pending; /* struct hk_frame_anatomy_rec */
+   /* The timestamp slots no record holds, the one given back longest ago
+    * first. A record without a slot has none to give back, and submissions
+    * that are filled at the same time can end in any order. */
+   uint16_t free_slots[HK_FA_RING_RECS];
+   uint32_t free_head, free_count;
+
+   struct util_dynarray queues; /* struct hk_fa_queue */
 
    /* Free-form notes written so far and dropped at the limit
     * (hk_frame_anatomy_note); the limit is HK_FRAME_ANATOMY_NOTES. */
@@ -332,6 +344,8 @@ hk_fa_emit(struct hk_frame_anatomy *fa, struct hk_device *dev,
       if (rec->prior_vdm || rec->prior_cdm)
          fprintf(fa->file, " prior=v%" PRIu64 ",c%" PRIu64, rec->prior_vdm,
                  rec->prior_cdm);
+      if (rec->kind == 'C' && rec->prior_vdm_ta)
+         fprintf(fa->file, " ta=v%" PRIu64, rec->prior_vdm_ta);
    } else {
       fputs(" bar=?", fa->file);
    }
@@ -377,68 +391,87 @@ hk_fa_emit(struct hk_frame_anatomy *fa, struct hk_device *dev,
    fputc('\n', fa->file);
 }
 
-/* Retire completed records in FIFO order. With wait (device teardown only),
- * block up to HK_FA_FINISH_WAIT_NS per queue point and then emit every
- * record, flagging those whose point never completed. */
-static void
-hk_fa_flush(struct hk_frame_anatomy *fa, struct hk_device *dev, bool wait)
+/* Retire the completed records of a queue in submission order. With wait
+ * (device teardown only), block up to HK_FA_FINISH_WAIT_NS for each point until
+ * one does not complete, and emit every record, flagging those that did not. */
+static bool
+hk_fa_flush_queue(struct hk_frame_anatomy *fa, struct hk_device *dev,
+                  struct hk_fa_queue *queue, bool wait)
 {
    const unsigned n =
-      util_dynarray_num_elements(&fa->pending, struct hk_frame_anatomy_rec);
-   struct hk_frame_anatomy_rec *recs = fa->pending.data;
-   uint32_t cached_syncobj = 0;
-   uint64_t cached_value = 0;
-   bool have_cached = false;
+      util_dynarray_num_elements(&queue->pending, struct hk_frame_anatomy_rec);
+   struct hk_frame_anatomy_rec *recs = queue->pending.data;
+   uint64_t value = 0;
+   bool ask = true;
    unsigned done = 0;
 
-   for (unsigned i = 0; i < n; ++i) {
-      const struct hk_frame_anatomy_rec *rec = &recs[i];
-      bool complete = true;
-      if (rec->point) {
-         if (!have_cached || cached_syncobj != rec->syncobj ||
-             cached_value < rec->point) {
-            uint32_t syncobj = rec->syncobj;
-            if (wait) {
-               uint64_t point = rec->point;
-               drmSyncobjTimelineWait(dev->dev.fd, &syncobj, &point, 1,
-                                      os_time_get_nano() + HK_FA_FINISH_WAIT_NS,
-                                      0, NULL);
-            }
-            uint64_t value = 0;
-            if (drmSyncobjQuery(dev->dev.fd, &syncobj, &value, 1))
-               value = 0;
-            cached_syncobj = rec->syncobj;
-            cached_value = value;
-            have_cached = true;
+   for (; done < n; ++done) {
+      const struct hk_frame_anatomy_rec *rec = &recs[done];
+      if (value < rec->point && ask) {
+         uint32_t syncobj = queue->syncobj;
+         if (wait) {
+            uint64_t point = rec->point;
+            drmSyncobjTimelineWait(dev->dev.fd, &syncobj, &point, 1,
+                                   os_time_get_nano() + HK_FA_FINISH_WAIT_NS,
+                                   0, NULL);
          }
-         if (cached_value < rec->point) {
-            if (!wait)
-               break;
-            complete = false;
-         }
+         if (drmSyncobjQuery(dev->dev.fd, &syncobj, &value, 1))
+            value = 0;
+         ask = wait && value >= rec->point;
       }
+      const bool complete = value >= rec->point;
+      if (!complete && !wait)
+         break;
+
       hk_fa_emit(fa, dev, rec, complete);
-      done++;
+      if (rec->slot != UINT32_MAX) {
+         assert(fa->free_count < HK_FA_RING_RECS);
+         fa->free_slots[(fa->free_head + fa->free_count++) % HK_FA_RING_RECS] =
+            rec->slot;
+      }
    }
 
    if (done) {
       memmove(recs, recs + done, (n - done) * sizeof(*recs));
-      fa->pending.size -= done * sizeof(*recs);
-      /* Every record holds exactly one ring slot. */
-      fa->ring_head = (fa->ring_head + done) % HK_FA_RING_RECS;
-      fa->ring_count -= done;
-      fflush(fa->file);
+      queue->pending.size -= done * sizeof(*recs);
    }
+   return done != 0;
+}
+
+/* Queues retire independently: one that is behind holds back its own records
+ * and their slots, not those of the others. */
+static void
+hk_fa_flush(struct hk_frame_anatomy *fa, struct hk_device *dev, bool wait)
+{
+   bool any = false;
+   util_dynarray_foreach(&fa->queues, struct hk_fa_queue, queue)
+      any |= hk_fa_flush_queue(fa, dev, queue, wait);
+   if (any)
+      fflush(fa->file);
+}
+
+static struct hk_fa_queue *
+hk_fa_get_queue(struct hk_frame_anatomy *fa, uint32_t syncobj)
+{
+   util_dynarray_foreach(&fa->queues, struct hk_fa_queue, queue) {
+      if (queue->syncobj == syncobj)
+         return queue;
+   }
+   struct hk_fa_queue queue = {.syncobj = syncobj};
+   util_dynarray_init(&queue.pending, NULL);
+   util_dynarray_append(&fa->queues, queue);
+   return util_dynarray_top_ptr(&fa->queues, struct hk_fa_queue);
 }
 
 /* Caller holds fa->lock. */
 static bool
 hk_fa_alloc_slot(struct hk_frame_anatomy *fa, uint32_t *slot)
 {
-   if (fa->ring_count >= HK_FA_RING_RECS)
+   if (!fa->free_count)
       return false;
-   *slot = (fa->ring_head + fa->ring_count) % HK_FA_RING_RECS;
-   fa->ring_count++;
+   *slot = fa->free_slots[fa->free_head];
+   fa->free_head = (fa->free_head + 1) % HK_FA_RING_RECS;
+   fa->free_count--;
    memset(&fa->ts_map[*slot * HK_FA_STAMPS], 0, HK_FA_STAMPS * sizeof(uint64_t));
    return true;
 }
@@ -531,9 +564,11 @@ hk_frame_anatomy_init(struct hk_device *dev)
       return;
    }
    memset(fa->ts_map, 0, HK_FA_TS_BO_SIZE);
+   for (; fa->free_count < HK_FA_RING_RECS; ++fa->free_count)
+      fa->free_slots[fa->free_count] = fa->free_count;
 
    simple_mtx_init(&fa->lock, mtx_plain);
-   util_dynarray_init(&fa->pending, NULL);
+   util_dynarray_init(&fa->queues, NULL);
    util_dynarray_init(&fa->pools, NULL);
    list_inithead(&fa->cover_rejects);
 
@@ -587,8 +622,12 @@ hk_frame_anatomy_finish(struct hk_device *dev)
 
    simple_mtx_lock(&fa->lock);
    hk_fa_flush(fa, dev, true);
-   const unsigned left =
-      util_dynarray_num_elements(&fa->pending, struct hk_frame_anatomy_rec);
+   unsigned left = 0;
+   util_dynarray_foreach(&fa->queues, struct hk_fa_queue, queue) {
+      left += util_dynarray_num_elements(&queue->pending,
+                                         struct hk_frame_anatomy_rec);
+      util_dynarray_fini(&queue->pending);
+   }
    fprintf(fa->file,
            "# end submits=%" PRIu64 " sampled=%" PRIu64
            " unretired=%u notes=%u dropped=%u\n",
@@ -599,7 +638,7 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    if (dev->dev.ops.bo_unbind_object)
       dev->dev.ops.bo_unbind_object(&dev->dev, fa->ts_handle);
    agx_bo_unreference(&dev->dev, fa->ts_bo);
-   util_dynarray_fini(&fa->pending);
+   util_dynarray_fini(&fa->queues);
    util_dynarray_fini(&fa->pools);
    list_for_each_entry_safe(struct hk_fa_cover_reject, r, &fa->cover_rejects, link) {
       list_del(&r->link);
@@ -647,8 +686,8 @@ hk_frame_anatomy_set_command_count(struct hk_frame_anatomy_submit *s,
       s->command_count = command_count;
 }
 
-/* Every record takes a ring slot (so FIFO retirement stays one slot per
- * record); only the stamps actually claimed are ever read. */
+/* A record takes a timestamp slot while there is one; only the stamps actually
+ * claimed are ever read. */
 static struct hk_frame_anatomy_rec *
 hk_fa_new_rec(struct hk_frame_anatomy_submit *s, struct hk_device *dev,
               char kind, size_t header_offset)
@@ -868,9 +907,17 @@ hk_fa_position_op(unsigned op)
 }
 
 static bool
-hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+hk_fa_first_vs_miss_key(struct hk_frame_anatomy *fa, const struct hk_shader *vs,
+                        uint64_t extra_key)
 {
-   uint32_t hash = vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   uint32_t hash =
+      vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   if (extra_key) {
+      uint32_t mix[3] = {
+         hash, (uint32_t)extra_key, (uint32_t)(extra_key >> 32),
+      };
+      hash = _mesa_hash_data(mix, sizeof(mix));
+   }
    simple_mtx_lock(&fa->lock);
    bool first = fa->vs_miss_count < ARRAY_SIZE(fa->vs_misses);
    for (unsigned i = 0; first && i < fa->vs_miss_count; ++i)
@@ -879,6 +926,12 @@ hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
       fa->vs_misses[fa->vs_miss_count++] = hash;
    simple_mtx_unlock(&fa->lock);
    return first;
+}
+
+static bool
+hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+{
+   return hk_fa_first_vs_miss_key(fa, vs, 0);
 }
 
 void
@@ -957,7 +1010,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
     * actual submit decision, including for programs above 4 GiB. */
    const bool buffered_color = main_bg == &cs->cover_draw.bg;
    const bool buffered = buffered_color || cover_elide_z_load;
-   bool load_store = z_load && zls.z_store && cs->cover_draw.depth;
+   bool load_store = cs->cr.depth.buffer && z_load && zls.z_store;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
       const uint8_t bg = main_bg->anatomy_ops[rt];
@@ -1045,11 +1098,22 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                          hk_fa_position_op(ops[3]));
          }
       } else {
+         bool bda_miss = !strcmp(cover_miss, "gpu_written(bda)");
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
-         if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
-            const struct hk_cover_draw *d = &cs->cover_draw;
-            HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
-                         detail->text, d->first_instance, d->format, d->stride);
+         if (detail && detail->text[0] && vs) {
+            /* Deduplicate no_static_copy/unmapped per (vs, cb, i) so distinct
+             * cover-clear passes sharing one VS (e.g. cb=10 i=18 and cb=12
+             * i=22) each report their exact miss details once. */
+            const uint64_t detail_key =
+               (!strcmp(cover_miss, "no_static_copy") ||
+                !strcmp(cover_miss, "unmapped"))
+                  ? (((uint64_t)cmdbuf_index << 32) | (command_index + 1u))
+                  : 0;
+            if (hk_fa_first_vs_miss_key(fa, vs, detail_key)) {
+               const struct hk_cover_draw *d = &cs->cover_draw;
+               HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
+                            detail->text, d->first_instance, d->format, d->stride);
+            }
          }
          if (!strcmp(cover_miss, "gpu_written(copy)")) {
             const struct hk_cover_draw *d = &cs->cover_draw;
@@ -1060,6 +1124,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                struct hk_cover_copy_note copy = hk_cover_copy_detail(
                   inputs[i].mem, inputs[i].offset, inputs[i].size);
                if (copy.reason) {
+                  if (!strcmp(copy.reason, "gpu_written(bda)") ||
+                      (copy.src_reason &&
+                       !strcmp(copy.src_reason, "gpu_written(bda)")))
+                     bda_miss = true;
                   HK_FA_APPEND(" copy_size=%" PRIu64 " same_cmdbuf=%u src_reject=%s",
                                copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
                   if (copy.src_copy_size)
@@ -1069,6 +1137,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                   break;
                }
             }
+         }
+         if (bda_miss) {
+            const uint32_t phys = __atomic_load_n(
+               &dev->cover_physical_writes_causes, __ATOMIC_RELAXED);
+            if (phys)
+               HK_FA_APPEND(" phys_causes=0x%x", phys);
          }
       }
    }
@@ -1154,6 +1228,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->anatomy_api_barriers)
       HK_FA_APPEND(" apibar_n=m%u:b%u:i%u", cs->anatomy_api_mem,
                    cs->anatomy_api_buf, cs->anatomy_api_img);
+
+   if (hk_cs_uses_rt(cs))
+      HK_FA_APPEND(" rt=1");
+   HK_FA_APPEND(" fs_active=%u mem_write=%u alias_att=%u exact_att=%u",
+                cs->sync.has_fs, !!(cs->sync.kind & HK_SYNC_GFX_MEM),
+                cs->sync.alias_image_render, cs->sync.atts_exact);
 
    /* The vertex (tiling) half's own requirement, resolved for this ioctl
     * like bar=/prior=, the stream's sync kinds and whether they differ. */
@@ -1310,6 +1390,11 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
              (cs->gen1_native_rq || cs->m5_native_rq) ? 1 : 0,
              cs->m5_native_rq ? 1 : 0,
              cs->m5_matrix_ops ? 1 : 0, has_helper ? 'c' : '-');
+   /* Tag every protected stream, including Classic builds without SCS. */
+   if (hk_cs_uses_rt(cs))
+      HK_FA_FMT(" rt=1");
+   if (cs->as_build)
+      HK_FA_FMT(" as_build=1");
    if (cs->anatomy_m5_rt_trace_rays)
       HK_FA_FMT(" m5_rt_trace_rays=%u", cs->anatomy_m5_rt_trace_rays);
    if (cs->anatomy_m5_rt_inline_rq)
@@ -1371,6 +1456,16 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    }
    if (cs->anatomy_precomp_other)
       HK_FA_FMT(" pre_other=%u", cs->anatomy_precomp_other);
+   /* Stage masks alone cannot tell an image-free shader from an
+    * unclassified helper or distinguish a local cut from an inherited
+    * requirement. Report evidence without exposing GPU addresses. */
+   HK_FA_FMT(" kind=0x%x images=r%u:w%u:tracked%u/%u"
+             " cut=v%u,c%u scope=v%x,c%x",
+             cs->sync.kind, cs->sync.reads_images, cs->sync.writes_images,
+             cs->sync.cdm_img_access_cmds, cs->stats.cmds,
+             cs->sync.dep[HK_SYNC_VDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_CDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_VDM].prior, cs->sync.dep[HK_SYNC_CDM].prior);
 #undef HK_FA_FMT
    return len;
 }
@@ -1465,7 +1560,7 @@ hk_frame_anatomy_note_barriers(struct hk_frame_anatomy_submit *s,
       rec->vdm_barrier = h->vdm_barrier;
       rec->cdm_barrier = h->cdm_barrier;
       rec->barriers_known = true;
-      rec->prior_vdm = rec->prior_cdm = 0;
+      rec->prior_vdm = rec->prior_cdm = rec->prior_vdm_ta = 0;
       if (rec->kind == 'R' &&
           h->size >= sizeof(struct drm_asahi_cmd_render_with_prior)) {
          const struct drm_asahi_cmd_render_with_prior *r = cmd;
@@ -1478,6 +1573,11 @@ hk_frame_anatomy_note_barriers(struct hk_frame_anatomy_submit *s,
          const struct drm_asahi_cmd_compute_with_prior *k = cmd;
          rec->prior_vdm = k->prior_vdm;
          rec->prior_cdm = k->prior_cdm;
+         if (!(k->legacy.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) &&
+             h->size == sizeof(struct drm_asahi_cmd_compute_with_ta_prior)) {
+            const struct drm_asahi_cmd_compute_with_ta_prior *kta = cmd;
+            rec->prior_vdm_ta = kta->prior_vdm_ta;
+         }
       }
    }
 }
@@ -1498,10 +1598,11 @@ hk_frame_anatomy_end_submit(struct hk_frame_anatomy_submit *s,
            s->seq, queue->drm.syncobj, queue->drm.timeline_value,
            s->command_count, n, s->dropped, s->cpu_ns, (int)result);
 
-   util_dynarray_foreach(&s->recs, struct hk_frame_anatomy_rec, rec) {
-      rec->syncobj = queue->drm.syncobj;
-      rec->point = result == VK_SUCCESS ? queue->drm.timeline_value : 0;
-      util_dynarray_append(&fa->pending, *rec);
+   if (n) {
+      struct hk_fa_queue *q = hk_fa_get_queue(fa, queue->drm.syncobj);
+      util_dynarray_foreach(&s->recs, struct hk_frame_anatomy_rec, rec)
+         rec->point = result == VK_SUCCESS ? queue->drm.timeline_value : 0;
+      util_dynarray_append_dynarray(&q->pending, &s->recs);
    }
    if (result != VK_SUCCESS)
       hk_fa_flush(fa, dev, false);

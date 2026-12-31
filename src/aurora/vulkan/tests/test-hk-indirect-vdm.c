@@ -12,7 +12,7 @@
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/libagx/libagx_dgc.h"
-#include "aurora/vulkan/hk_agx3b_patch.h"
+#include "aurora/vulkan/hk_ioto_patch.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -167,7 +167,7 @@ test_gpu_vdm_builder(enum agx_chip chip, bool indexed, bool republishes,
    const uint32_t ioto_copy_dwords = ALIGN_POT(ioto_len, 16u) / 4u;
    const uint32_t ioto_stride_B = 128u;
 
-   struct hk_g17p_patch_plan plan = {
+   struct hk_ioto_patch_plan plan = {
       .range_count = 3,
       .reloc_count = 3,
       .relocs = {
@@ -267,17 +267,17 @@ test_gpu_vdm_builder(enum agx_chip chip, bool indexed, bool republishes,
          if (uses_draw_id)
             CHECK(draw_ids[i] == draw_id_base + i);
 
-         /* Verify GPU-patched Ioto program matches CPU hk_g17p_patch_plan_apply(). */
+         /* Verify GPU-patched Ioto program matches CPU hk_ioto_patch_plan_apply(). */
          uint8_t expected_ioto[96];
          memcpy(expected_ioto, ioto_tmpl, ioto_len);
-         struct hk_g17p_patch_plan cpu_plan = plan;
+         struct hk_ioto_patch_plan cpu_plan = plan;
          cpu_plan.reloc_count = desc.reloc_count;
          struct agx3_ioto_uniform_range ranges[3] = {
             {.address = 0},
             {.address = expected_draw_va + param_off},
             {.address = (uintptr_t)draw_ids + (uint64_t)i * 4u},
          };
-         hk_g17p_patch_plan_apply(&cpu_plan, ranges, expected_ioto);
+         hk_ioto_patch_plan_apply(&cpu_plan, ranges, expected_ioto);
          CHECK(!memcmp(ioto_out + i * ioto_stride_B, expected_ioto, ioto_len));
       }
 
@@ -469,7 +469,7 @@ run_coalesce_case_ex(enum agx_chip chip, bool indexed, bool allow_merge,
    const uint32_t ioto_len = 82u;
    const uint32_t ioto_copy_dwords = ALIGN_POT(ioto_len, 16u) / 4u;
    const uint32_t ioto_stride_B = 128u;
-   struct hk_g17p_patch_plan plan = {
+   struct hk_ioto_patch_plan plan = {
       .range_count = 3,
       .reloc_count = uses_draw_id ? 2 : 1,
       .relocs = {
@@ -683,7 +683,7 @@ run_coalesce_case_ex(enum agx_chip chip, bool indexed, bool allow_merge,
                {.address = expected_draw_va + param_off},
                {.address = (uintptr_t)draw_ids + (uint64_t)global_slot * 4u},
             };
-            hk_g17p_patch_plan_apply(&plan, ranges, expected_ioto);
+            hk_ioto_patch_plan_apply(&plan, ranges, expected_ioto);
             CHECK(!memcmp(ioto_out + (size_t)global_slot * ioto_stride_B,
                           expected_ioto, ioto_len));
          }

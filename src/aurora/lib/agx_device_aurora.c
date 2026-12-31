@@ -102,6 +102,9 @@ agx_aurora_v2_close_device(struct agx_device *dev)
    simple_mtx_lock(&st->queues_lock);
    for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
       struct agx_aurora_v2_queue *q = &st->queues[i];
+      free(q->recent_renders);
+      q->recent_renders = NULL;
+      q->recent_render_valid = 0;
       if (!q->active)
          continue;
       if (q->progress)
@@ -393,6 +396,8 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
    if (info.feat_compat & DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+   if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)
+      f |= DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
    p->features = f;
 
    return sizeof(*p);
@@ -460,7 +465,6 @@ create_ok:
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, gc.handle);
    agx_include_bo_handle(dev, gc.handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 
@@ -471,6 +475,7 @@ create_ok:
    bo->handle = bo->uapi_handle = gc.handle;
    bo->prime_fd = -1;
    bo->va = va;
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* GEM_CREATE maps only the BO itself. */
    if ((gc.flags & DRM_AURORA_GEM_BIND_ON_CREATE) &&
@@ -481,7 +486,9 @@ create_ok:
       if (agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0)
          return bo;
 
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
    return bo;
@@ -550,35 +557,16 @@ agx_aurora_v2_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       };
       ret = agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &bind);
       if (ret) {
-         int saved_errno = errno;
-         /* Best-effort rollback of prior mapped chunks when a multi-chunk bind
-          * fails partway through. */
-         if (off > 0) {
-            for (uint32_t r = 0; r < off; r++) {
-               if (v2_ops[r].op != DRM_AURORA_VM_BIND_OP_UNMAP) {
-                  v2_ops[r].op = DRM_AURORA_VM_BIND_OP_UNMAP;
-                  v2_ops[r].handle = 0;
-                  v2_ops[r].bo_offset = 0;
-                  v2_ops[r].prot = 0;
-               }
-            }
-            for (uint32_t roff = 0; roff < off; roff += max_chunk) {
-               uint32_t rchunk = MIN2(off - roff, max_chunk);
-               struct drm_aurora_vm_bind undo = {
-                  .vm_id = dev->vm_id,
-                  .num_ops = rchunk,
-                  .op_stride = sizeof(*v2_ops),
-                  .ops_ptr = (uintptr_t)(v2_ops + roff),
-               };
-               (void)agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_BIND, &undo);
-            }
-         }
-         errno = saved_errno;
+         if (off > 0)
+            ret = AGX_BO_BIND_PARTIAL;
          break;
       }
    }
-   if (v2_ops != stack_ops)
+   if (v2_ops != stack_ops) {
+      int saved_errno = errno;
       free(v2_ops);
+      errno = saved_errno;
+   }
    return ret;
 }
 
@@ -729,7 +717,7 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          st->vm_status = NULL;
          st->vm_status_vm_id = 0;
       }
-      return drmIoctl(dev->fd, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
+      return agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_VM_DESTROY, &v2);
    }
 
    if (_IOC_TYPE(cmd) == DRM_IOCTL_BASE &&
@@ -804,6 +792,8 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       slot->prod_bytes = 0;
       slot->submitted_renders = 0;
       slot->submitted_computes = 0;
+      slot->recent_renders = NULL;
+      slot->recent_render_valid = 0;
       slot->ring = ring_map;
       slot->progress = prog_map;
       simple_mtx_unlock(&st->queues_lock);
@@ -839,6 +829,9 @@ fail_queue:
          q->ring = NULL;
          q->submitted_renders = 0;
          q->submitted_computes = 0;
+         free(q->recent_renders);
+         q->recent_renders = NULL;
+         q->recent_render_valid = 0;
          q->ordinals_desynced = false;
          q->active = false;
          simple_mtx_unlock(&q->lock);
@@ -1060,6 +1053,8 @@ agx_aurora_v2_render_ray(const struct agx_aurora_v2_state *st,
    memset(sub, 0, sizeof(*sub));
    memcpy(&r, cmd, MIN2(size, sizeof(r)));
    const uint32_t flags = r.legacy.legacy.flags;
+   if (flags & DRM_ASAHI_RENDER_G18_RESOURCES)
+      return 0;
    const bool carries =
       (flags & DRM_ASAHI_RENDER_STAGE_PREFIXES)
          ? size >= sizeof(struct drm_asahi_cmd_render_staged)
@@ -1288,22 +1283,12 @@ agx_aurora_v2_render_distance_exact(uint64_t q_submitted, bool ordinals_valid,
    return barrier <= renders ? (uint64_t)renders - barrier + 1 : 1;
 }
 
-/* Remember a bounded suffix of recent whole-attachment render footprints
- * within this submission. A missing or incomplete footprint, shader write,
- * overlapping span, or longer lookback keeps the conservative barrier. A
- * distance of two skips one packet. */
-#define RENDER_LOOKBACK 32
-
-struct agx_aurora_render_span {
-   uint64_t start;
-   uint64_t end;
-};
-
-struct agx_aurora_render_footprint {
-   uint8_t count;
-   struct agx_aurora_render_span ranges[DRM_AURORA_MAX_ATTACHMENTS];
-};
-
+/* Check whether every skipped render in the bounded recent-footprint ring
+ * (across earlier submissions and earlier renders in this submission) has a
+ * complete, non-overlapping whole-attachment footprint. A missing or
+ * incomplete footprint, shader write, overlapping span, or lookback past the
+ * valid history keeps the conservative barrier. A distance of two skips one
+ * packet. */
 static bool
 render_footprint_contains_addr(const struct agx_aurora_render_footprint *fp,
                                uint64_t addr)
@@ -1367,15 +1352,16 @@ render_footprints_overlap(const struct agx_aurora_render_footprint *a,
 static bool
 disjoint_render_suffix(const struct agx_aurora_render_footprint *recent,
                        const struct agx_aurora_render_footprint *cur,
-                       uint32_t renders, uint64_t back)
+                       uint64_t total_renders, uint32_t valid_avail,
+                       uint64_t back)
 {
-   if (back <= 1 || back > (uint64_t)renders + 1 ||
-       back - 1 > RENDER_LOOKBACK || !cur->count)
+   if (back <= 1 || back - 1 > valid_avail ||
+       back - 1 > AGX_AURORA_RENDER_LOOKBACK || !cur->count)
       return false;
 
    for (uint32_t i = 1; i < back; ++i) {
       const struct agx_aurora_render_footprint *prev =
-         &recent[(renders - i) % RENDER_LOOKBACK];
+         &recent[(total_renders - i) % AGX_AURORA_RENDER_LOOKBACK];
       if (!prev->count || render_footprints_overlap(prev, cur))
          return false;
    }
@@ -1469,7 +1455,20 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t renders = 0;
    uint32_t computes = 0;
    const bool narrow_render = agx_aurora_render_prior(dev);
-   struct agx_aurora_render_footprint recent[RENDER_LOOKBACK];
+   const uint64_t base_renders = q->submitted_renders;
+   uint32_t valid_prior = 0;
+   struct agx_aurora_render_footprint recent[AGX_AURORA_RENDER_LOOKBACK];
+   if (narrow_render) {
+      if (!q->ordinals_desynced && q->recent_renders &&
+          q->recent_render_valid > 0) {
+         valid_prior = (uint32_t)MIN2(
+            (uint64_t)q->recent_render_valid,
+            MIN2(base_renders, (uint64_t)AGX_AURORA_RENDER_LOOKBACK));
+         memcpy(recent, q->recent_renders, sizeof(recent));
+      } else {
+         memset(recent, 0, sizeof(recent));
+      }
+   }
    bool has_cmds = false;
    bool kick_no_query_access = true;
 
@@ -1650,7 +1649,21 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          uint64_t ta_compute = frag_compute;
 
          if (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
-            if (hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
+            if ((r.flags & DRM_ASAHI_RENDER_G18_RESOURCES) &&
+                hdr.size == sizeof(struct agx_drm_cmd_render_g18_staged)) {
+               struct drm_asahi_render_stage_prefixes sp;
+               memcpy(&sp,
+                      ptr + offsetof(struct agx_drm_cmd_render_g18_staged,
+                                     stage_prefixes),
+                      sizeof(sp));
+               ta_render_exact = agx_aurora_v2_render_distance_exact(
+                  q->submitted_renders, ordinals_valid, renders,
+                  sp.ta_vdm_barrier, sp.ta_prior_vdm);
+               ta_compute = agx_aurora_v2_prior_compute(
+                  st->info.feat_compat, q->submitted_computes, ordinals_valid,
+                  computes, sp.ta_cdm_barrier, sp.ta_prior_cdm);
+            } else if (!(r.flags & DRM_ASAHI_RENDER_G18_RESOURCES) &&
+                       hdr.size >= sizeof(struct drm_asahi_cmd_render_staged)) {
                struct drm_asahi_cmd_render_staged rs;
                memcpy(&rs, ptr, sizeof(rs));
                ta_render_exact = agx_aurora_v2_render_distance_exact(
@@ -1661,8 +1674,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                   st->info.feat_compat, q->submitted_computes, ordinals_valid,
                   computes, rs.stage_prefixes.ta_cdm_barrier,
                   rs.stage_prefixes.ta_prior_cdm);
-            } else if (hdr.size >=
-                       sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
+            } else if (!(r.flags & DRM_ASAHI_RENDER_G18_RESOURCES) &&
+                       hdr.size >=
+                          sizeof(struct drm_asahi_cmd_render_with_stage_prefixes)) {
                struct drm_asahi_cmd_render_with_stage_prefixes rs;
                memcpy(&rs, ptr, sizeof(rs));
                ta_render_exact = agx_aurora_v2_render_distance_exact(
@@ -1684,15 +1698,21 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 
          /* A split TA prefix is independent of attachment ordering. Only
           * narrow the fragment wait (and a matching TA wait) when every
-          * skipped render in this submit has a known disjoint write. */
+          * skipped render in the bounded recent-footprint ring (spanning
+          * earlier submissions and this submission) has a known disjoint
+          * write. */
          bool render_prior_narrow = false;
          if (narrow_render) {
+            const uint64_t total_renders = base_renders + renders;
+            const uint32_t valid_avail = (uint32_t)MIN2(
+               (uint64_t)valid_prior + renders,
+               (uint64_t)AGX_AURORA_RENDER_LOOKBACK);
             struct agx_aurora_render_footprint cur;
             render_footprint_from_cmd(&cur, &fatt, &r);
-            render_prior_narrow =
-               disjoint_render_suffix(recent, &cur, renders, frag_render_exact);
+            render_prior_narrow = disjoint_render_suffix(
+               recent, &cur, total_renders, valid_avail, frag_render_exact);
             struct agx_aurora_render_footprint *dst =
-               &recent[renders % RENDER_LOOKBACK];
+               &recent[total_renders % AGX_AURORA_RENDER_LOOKBACK];
             dst->count = cur.count;
             if (cur.count) {
                memcpy(dst->ranges, cur.ranges,
@@ -1705,7 +1725,9 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          const bool split_ta =
             (st->info.feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR) &&
             ta_render_exact > 1 &&
-            (frag_render_exact == 0 || ta_render_exact > frag_render_exact);
+            (frag_render_exact == 0 || ta_render_exact > frag_render_exact ||
+             ((r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) &&
+              ta_render_exact >= frag_render_exact));
          pkt.body.ta_prior_render =
             (split_ta || (render_prior_narrow && ta_render_exact == frag_render_exact))
                ? ta_render_exact
@@ -1764,10 +1786,17 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                ret = -1;
                break;
             }
+            STATIC_ASSERT(
+               offsetof(struct agx_drm_cmd_render_g18_staged, g18.resources) ==
+               offsetof(struct drm_asahi_cmd_render_g18, resources));
+            const bool g18_staged =
+               (r.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) != 0;
+            const size_t expected_g18_size =
+               g18_staged ? sizeof(struct agx_drm_cmd_render_g18_staged)
+                          : sizeof(struct drm_asahi_cmd_render_g18);
             if (rres_count ||
-                (r.flags & (DRM_ASAHI_RENDER_STAGE_PREFIXES |
-                            DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS)) ||
-                hdr.size != sizeof(struct drm_asahi_cmd_render_g18)) {
+                (r.flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) ||
+                hdr.size != expected_g18_size) {
                errno = EINVAL;
                ret = -1;
                break;
@@ -1897,7 +1926,7 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             kick_no_query_access = false;
          pkt.body.compute_flags = cflags;
 
-         uint64_t prior_vdm = 0, prior_cdm = 0;
+         uint64_t prior_vdm = 0, prior_cdm = 0, prior_vdm_ta = 0;
          if (hdr.size >=
              offsetof(struct drm_asahi_cmd_compute_with_prior, prior_cdm) +
                 sizeof(uint64_t)) {
@@ -1907,9 +1936,43 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             prior_vdm = cp.prior_vdm;
             prior_cdm = cp.prior_cdm;
          }
+         if (!(c.flags & DRM_ASAHI_COMPUTE_G18_RESOURCES) &&
+             hdr.size == sizeof(struct drm_asahi_cmd_compute_with_ta_prior)) {
+            memcpy(&prior_vdm_ta,
+                   ptr + offsetof(struct drm_asahi_cmd_compute_with_ta_prior,
+                                  prior_vdm_ta),
+                   sizeof(prior_vdm_ta));
+         }
          pkt.body.prior_render = agx_aurora_v2_prior_render(
             st->info.feat_compat, q->submitted_renders, !q->ordinals_desynced,
             renders, hdr.vdm_barrier, prior_vdm);
+         if (prior_vdm_ta != 0) {
+            if (!(st->info.feat_compat &
+                  DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)) {
+               errno = EOPNOTSUPP;
+               ret = -1;
+               break;
+            }
+            if (q->ordinals_desynced) {
+               /* Ordinal tracking lost after a partial kick failure: fall back
+                * to waiting on the latest render's full completion. */
+               pkt.body.prior_render = 1;
+               pkt.body.prior_render_ta = 0;
+            } else {
+               const uint64_t total_renders =
+                  q->submitted_renders + (uint64_t)renders;
+               if (prior_vdm_ta > total_renders) {
+                  errno = EINVAL;
+                  ret = -1;
+                  break;
+               }
+               const uint64_t ta_dist =
+                  MIN2(total_renders - prior_vdm_ta + 1, (uint64_t)UINT32_MAX);
+               if (pkt.body.prior_render == 0 ||
+                   ta_dist < pkt.body.prior_render)
+                  pkt.body.prior_render_ta = (uint32_t)ta_dist;
+            }
+         }
          if (dev->compute_placement) {
             pkt.body.compute_flags |=
                (c.flags & AGX_PLACEMENT_LIGHT) ? DRM_AURORA_COMPUTE_COST_LIGHT :
@@ -2083,6 +2146,22 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       if (!ret) {
          q->submitted_renders += renders;
          q->submitted_computes += computes;
+         if (renders > 0) {
+            if (narrow_render && !q->ordinals_desynced) {
+               if (!q->recent_renders)
+                  q->recent_renders = malloc(sizeof(recent));
+               if (q->recent_renders) {
+                  memcpy(q->recent_renders, recent, sizeof(recent));
+                  q->recent_render_valid = (uint32_t)MIN2(
+                     (uint64_t)valid_prior + renders,
+                     (uint64_t)AGX_AURORA_RENDER_LOOKBACK);
+               } else {
+                  q->recent_render_valid = 0;
+               }
+            } else {
+               q->recent_render_valid = 0;
+            }
+         }
       } else {
          int err = errno;
          /* Packets from ring_cons on were not submitted. A refusal (ENOMEM,
@@ -2092,8 +2171,10 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             __atomic_load_n(&q->progress->ring_cons, __ATOMIC_ACQUIRE);
          if ((err == ENOMEM || err == ENOSPC) && cons != saved_prod)
             err = EIO;
-         if (cons != saved_prod)
+         if (cons != saved_prod) {
             q->ordinals_desynced = true;
+            q->recent_render_valid = 0;
+         }
          q->prod_bytes = cons;
          errno = err;
       }

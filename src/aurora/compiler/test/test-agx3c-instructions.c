@@ -369,8 +369,8 @@ int main(void)
       uint8_t expected[] = {0x2f,0,0,0x1a,0x2d,0,0xa8,2,0x98,0};
       expected[8] = snorm ? 0x58 : 0x98;
       const struct agx3_normflt_desc d = {
-         .dest_hint = true, .two_lanes = true, .is_16bit = true,
-         .snorm = snorm, .wait_mask = 128,
+         .dest_hint = true, .src_discard = true, .two_lanes = true,
+         .is_16bit = true, .snorm = snorm, .wait_mask = 128,
       };
       if (!agx3_normflt_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length) ||
           length != sizeof(expected) || memcmp(bytes, expected, length)) {
@@ -660,8 +660,8 @@ int main(void)
       const unsigned char native[] = {0x27, 0, 0, 0x1a, 0x2e, 0, 0xa9, 2, 8, 0};
       unsigned char bytes[AGX3_ALU_MAX_LENGTH];
       uint8_t length;
-      if (!agx3_alu_bitrev_m5(0, 0, false, AGX3_ALU_HINT_DISCARD, true, 0,
-                              bytes, &length) ||
+      if (!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3C, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, true, 0, bytes, &length) ||
           length != sizeof(native) || memcmp(bytes, native, length))
          return 1;
       puts("M5_BIT_REVERSE_NATIVE_PASS");

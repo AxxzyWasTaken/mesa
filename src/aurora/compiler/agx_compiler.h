@@ -92,6 +92,12 @@ extern "C" {
 #define AGX_RT_HOPELESS_INSTRS    65536u
 #define AGX_RT_HOPELESS_SPILL_OPS 256u
 
+/* Each optional whole-shader retry compiles the whole function (or shader)
+ * again. Past this size one backend compile takes seconds, and a soft-fp64
+ * ray-tracing kernel of 110,805 instructions went through nine of them. Keep
+ * the first program instead; a refused first compile still retries. */
+#define AGX_MAX_TRIAL_INSTRS 65536u
+
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
@@ -638,6 +644,11 @@ typedef struct {
     * step instead of fusing into a direct-to-bf16 instruction. */
    bool no_contraction : 1;
 
+   /* NIR forbids algebraic reassociation or Inf/NaN-changing rewrites on this
+    * floating add, multiply, FMA, or comparison (nir_fp_no_reassoc,
+    * nir_fp_no_transform, nir_fp_preserve_inf, or nir_fp_preserve_nan). */
+   bool no_reassoc : 1;
+
    /* An f32-to-f16 narrowing (FADD of exact -0.0 into a 16-bit destination,
     * from nir_op_f2f16_rtz) that rounds toward zero instead of to nearest
     * even. The packer sets field 15 of the f32add for it, and no pass may
@@ -662,7 +673,7 @@ typedef struct {
     * two scalar producers and their consuming sample here; the packer assigns
     * their shared scoreboard slot after physical register allocation. */
    bool agx3_tex_coord_stage : 1;
-   uint8_t agx3_tex_coord_component : 2;
+   uint8_t agx3_tex_coord_component : 3;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
    bool agx3_inline_stage : 1;
@@ -931,6 +942,11 @@ typedef struct {
    /* Interlock waits guard memory, not the tilebuffer, so keep them. */
    bool any_interlock;
 
+   /* On AGX3, whether begin_invocation_interlock must acquire class 1
+    * alongside pair 0 (0xd) because a depth/stencil or testing sample-mask
+    * update runs after the interlock (in this part or in a linked epilog). */
+   bool agx3_interlock_needs_class1;
+
    /* Mask of pixel fences we've definitely already waited for. */
    uint16_t already_pixel_waited;
 
@@ -965,6 +981,11 @@ typedef struct {
 
    /* Enclosing ifs/loops that may diverge; see agx_block::cf_divergent. */
    unsigned divergent_nesting;
+
+   /* True if a nir_jump_halt (agx_stop) executed inside divergent control flow,
+    * so subsequent blocks may have permanently inactive lanes even after
+    * divergent_nesting returns to zero. */
+   bool has_divergent_halt;
 
    /* During instruction selection, for inserting control flow */
    agx_block *current_block;
@@ -1022,6 +1043,10 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* Pressure-aware early vertex output writeout on 192-half register-file
+    * GPUs: skip agx3_sink_vertex_outputs() and schedule ST_VARY stores early
+    * so per-output live ranges retire immediately after their producers. */
+   bool early_vertex_outputs;
    /* Set by agx_pressure_schedule() when it left a compute block above the
     * targeted occupancy tier because the block has texture reads and no buffer
     * loads. */
@@ -1047,6 +1072,13 @@ typedef struct {
  * pre-hoist RA demand already exceeds the cap rather than hoisting up to
  * orig_demand inside the peak block. */
 #define AGX_HOIST_RA_CAP_SUBPEAK_ONLY (1u << 30)
+/* Modifier bit for an explicit numeric m5_hoist_ra_cap: hoist narrow
+ * (<= 4-half) loads and texture reads before wide (> 4-half) vector loads,
+ * and strictly enforce the explicit cap on wide loads without falling back
+ * to orig_demand. */
+#define AGX_HOIST_RA_CAP_NARROW_FIRST (1u << 29)
+#define AGX_HOIST_RA_CAP_FLAGS \
+   (AGX_HOIST_RA_CAP_SUBPEAK_ONLY | AGX_HOIST_RA_CAP_NARROW_FIRST)
    unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
@@ -1060,7 +1092,14 @@ typedef struct {
 
    /* Opt-in strict RA-capped bounded texture sample schedule ceiling (in
     * register halves, e.g. current occupancy tier ceiling minus 4) for
-    * spill-free dense sampled compute non-loop blocks (0 disables the trial). */
+    * dense sampled compute and graphics non-loop blocks (0 disables the trial).
+    * AGX_DENSE_CAP_SUBPEAK enables trial-gated sub-peak overlap recovery for
+    * high-pressure and spilling AGX3 (AGX3B, AGX3C, AGX3D) fragment and compute
+    * shaders without altering trial[0] or standard unflagged dense-sample trials. */
+#define AGX_DENSE_CAP_SUBPEAK (1u << 30)
+#define AGX_DENSE_CAP_AGX3B_SUBPEAK AGX_DENSE_CAP_SUBPEAK
+#define AGX_DENSE_CAP_DRAIN (1u << 29)
+#define AGX_DENSE_CAP_FLAGS (AGX_DENSE_CAP_SUBPEAK | AGX_DENSE_CAP_DRAIN)
    unsigned m5_dense_sample_cap;
    /* A remat-only spill pass left a value in memory. The remat-only spiller
     * keeps every value it cannot rematerialize in a register, so this is a
@@ -1098,6 +1137,20 @@ typedef struct {
    bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
+   /* Folded single-slot staging bank-conflict waits inside loops: folding the
+    * wait onto a sample's first staging COPY removes the carrier instruction
+    * but still stalls the loop on an in-flight bank holder, so CF-attempt
+    * selection counts them alongside agx3_loop_carriers. */
+   unsigned agx3_loop_folded_staging_waits;
+   /* AGX3 control-flow and spill-store WAR waits folded directly onto native
+    * wait-capable instructions: folding removes the wait-carrier instruction
+    * but still stalls on in-flight slots, so CF-attempt selection counts them
+    * alongside wait carriers to avoid trading joined arms or spill reductions
+    * for extra drains or WAR stalls. */
+   unsigned agx3_folded_cf_drains;
+   unsigned agx3_loop_folded_cf_drains;
+   unsigned agx3_folded_war_waits;
+   unsigned agx3_loop_folded_war_waits;
    /* Pack with an if's arms draining at their ends instead of joining, and
     * how many arm ends of the last pack the join kept from draining
     * (agx3_pack_program()). */
@@ -1141,6 +1194,13 @@ typedef struct {
    /* Register allocation found no legal placement for a constrained value
     * (agx_register_allocate.c); the compile is refused after agx_ra(). */
    bool ra_failed;
+   /* Set by agx_ra_impl() when an early monotonic pack_gate check proves the
+    * current trial cannot be accepted and no ra_failed fallback can apply. */
+   bool ra_gate_rejected;
+   unsigned ra_gate_max_gprs;
+   unsigned ra_gate_min_threads;
+   bool ra_gate_require_zero_spills;
+   bool ra_gate_allow_192_cut;
    /* Set alongside ra_failed when RA_MEM (spill slots) itself ran out.
     * Retrying with a smaller GPR budget cannot help and only increases spill
     * pressure. */
@@ -1801,32 +1861,52 @@ bool agx_compile_shader_nir_without_select_shifted_half(
    nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
 void agx_lower_spill(agx_context *ctx);
 void agx3_schedule_static_fills(agx_context *ctx);
+bool agx3_hoist_matmad_loads(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(enum agx_isa_encoding enc,
                                     const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
-                                    bool same_op_only);
+                                    bool same_op_only,
+                                    bool allow_3d_and_reg_lod,
+                                    bool allow_inline,
+                                    bool allow_disjoint_imgw);
 const agx_instr *agx3_m5_next_array_sample(enum agx_isa_encoding enc,
                                            const agx_block *block,
                                            const agx_instr *sample,
-                                           bool allow_interleaved);
+                                           bool allow_interleaved,
+                                           bool allow_inline,
+                                           bool allow_disjoint_imgw);
+const agx_instr *agx3_m5_next_3d_sample(enum agx_isa_encoding enc,
+                                        const agx_block *block,
+                                        const agx_instr *sample,
+                                        bool allow_interleaved,
+                                        bool allow_inline,
+                                        bool allow_disjoint_imgw);
 const agx_instr *agx3_m5_next_sample_xy(enum agx_isa_encoding enc,
                                         const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level,
-                                        bool allow_unpacked_level);
+                                        bool allow_unpacked_level,
+                                        bool allow_inline,
+                                        bool allow_disjoint_imgw);
 bool agx3_m5_banked_2d_grad(const agx_instr *I);
 bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,
                                           const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
+                                          bool allow_inline,
+                                          bool allow_disjoint_imgw,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_fuse_fma_texture_publications_ex(agx_context *ctx,
+                                           bool *liveness_valid);
 bool agx3_cleanup_single_use_texture_publications(agx_context *ctx);
 bool agx3_fuse_inline_staging(agx_context *ctx);
+bool agx3_fuse_inline_staging_ex(agx_context *ctx, bool *liveness_valid);
+bool agx3_sink_inline_staging_producers(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_shrink_pixel_locks(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
@@ -1842,6 +1922,7 @@ void agx_lower_agx3_immediates(agx_context *ctx);
 bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+void agx_opt_agx3_normflt_dot_scale(agx_context *ctx);
 bool agx_opt_dedup_phis(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
@@ -1853,6 +1934,7 @@ unsigned agx_licm_demand_bound(agx_context *ctx, unsigned demand,
 bool agx_opt_sink_immediates(agx_context *ctx);
 void agx_opt_cse_bounded(agx_context *ctx);
 bool agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand);
+bool agx_opt_cse_bounded_cap_with_liveness(agx_context *ctx, unsigned max_demand);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
@@ -1891,6 +1973,8 @@ bool agx3b_compute_occ_preserves_sample_overlap(
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
+bool agx_remat_split_sibling_better(const struct agx_shader_info *base,
+                                    const struct agx_shader_info *cand);
 unsigned agx3b_occupancy_tier_cap(unsigned regs, unsigned max_regs);
 
 bool agx3_device_load_byte_range(const agx_instr *I, int64_t *start_out,
@@ -1908,6 +1992,7 @@ bool agx3_schedule_filter_taps(agx_context *ctx);
 bool agx3_order_fragment_device_loads(agx_context *ctx);
 bool agx3c_private_tex_coords(agx_context *ctx);
 void agx_ilp_schedule(agx_context *ctx);
+void agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid);
 struct agx_sample_overlap_stats {
    uint32_t nonloop_overlaps;
    uint32_t nonloop_issue_dist;
@@ -1923,11 +2008,15 @@ void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3_cs_spill_dense_sched_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 /* Highest occupancy step inside AGX3B's 192-half register file (also matching
  * the 2D_MS_ARRAY cap in RA). */
 #define AGX_ILP_AGX3B_MAX_HALVES 184
 
 unsigned agx3b_frag_dense_tier_limit(unsigned nr_gprs);
+bool agx3b_frag_subpeak_candidate(const struct agx_shader_info *base,
+                                  const struct agx_shader_info *cand);
 bool agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
                                           const struct agx_shader_info *cand,
                                           unsigned tier_limit);
@@ -1936,8 +2025,17 @@ unsigned agx3_frag_dense_tier_limit(enum agx_isa_encoding encoding,
 bool agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
                                        const struct agx_shader_info *cand,
                                        unsigned tier_limit);
+bool agx3_vertex_latency_recovery_better(const struct agx_shader_info *base,
+                                         const struct agx_shader_info *cand,
+                                         unsigned tier_limit);
+bool agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
+                                           const struct agx_shader_info *cand);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
+bool agx3_early_vertex_outputs_better(unsigned regfile,
+                                      const struct agx_shader_info *orig,
+                                      const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
@@ -2040,7 +2138,7 @@ agx_trial_coalesces_killed_split(const agx_context *ctx)
             ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
+            !ctx->key->is_helper) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
           agx_isa_is_agx3(ctx->key->dev.encoding);
 }
@@ -2053,6 +2151,7 @@ agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
 }
 
 bool agx_remat_high_pressure_chains(agx_context *ctx);
+bool agx_remat_high_pressure_chains_ex(agx_context *ctx, bool live_sets_valid);
 unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
@@ -2081,6 +2180,7 @@ unsigned agx3b_occupancy_lift_carrier_slack(bool agx3b_main, unsigned target,
                                             const struct agx_shader_info *cand,
                                             unsigned base_threads,
                                             unsigned cand_threads);
+bool agx_unroll_trial_allowed(bool compiled, const struct agx_shader_info *info);
 bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
                                      const struct agx_shader_info *cand);
 bool agx_agx3c_compact_unroll_preferred(const struct agx_shader_info *base,
@@ -2090,13 +2190,26 @@ bool agx_agx3c_preamble_480_should_rollback(const struct agx_shader_info *base,
 bool agx_coarse_ubo_should_rollback(const struct agx_shader_info *base,
                                     const struct agx_shader_info *coarse);
 
+/* Exposed for compiler tests: counts optional outer whole-shader retries
+ * entered on the current thread when installed via
+ * agx_set_outer_retry_counts(). */
+struct agx_outer_retry_counts {
+   unsigned unroll_factor4;
+   unsigned unroll_compact;
+   unsigned shifted_index;
+   unsigned preamble_480;
+};
+void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
+
 unsigned agx_spill_min_registers(const agx_context *ctx);
+unsigned agx_readonly_local_load_remat_halves(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_spill_sink_fills(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
+void agx_ra_with_liveness(agx_context *ctx, bool liveness_valid);
 bool agx_sampled_cap_spills_excessive(const agx_context *ctx);
 bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
@@ -2140,7 +2253,9 @@ bool agx_lower_agx3_widening_int(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
+unsigned agx_opt_dead_ra_stack_stores(agx_context *ctx);
 void agx_compute_register_cache(agx_context *ctx);
+unsigned agx_opt_postra_dead_copies(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
@@ -2156,6 +2271,20 @@ bool agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission);
 struct agx3_fsel32_gpu1_desc;
 bool agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
                                bool ssa, struct agx3_fsel32_gpu1_desc *d);
+bool agx3_m5_fcmpsel_stage_desc(const agx_context *ctx, const agx_instr *I,
+                                bool ssa, uint16_t staging_dest,
+                                uint8_t staging_slot,
+                                struct agx3_fsel32_gpu1_desc *d);
+bool agx3_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
+                                  bool ssa, bool allow_uniform,
+                                  uint16_t stage_dest, uint8_t stage_slot,
+                                  uint16_t wait_mask, uint8_t out[16],
+                                  uint8_t *len);
+bool agx3c_encode_inline_stage_alu(const agx_context *ctx, const agx_instr *I,
+                                   bool ssa, bool allow_uniform,
+                                   uint16_t stage_dest, uint8_t stage_slot,
+                                   uint16_t wait_mask, uint8_t out[16],
+                                   uint8_t *len);
 /* agx3_pack_binary, packed once more for a G18G vertex shader whose texture
  * reads reach past AGX3_G18G_READ_STAGING_LIMIT, with its outputs above
  * them (agx3_pack_binary.c). */
@@ -2251,7 +2380,7 @@ agx_fcmpsel_is_tied_minmax(const agx_instr *I)
 static inline bool
 agx3b_cf_uniform_minifloat(enum agx_isa_encoding enc, const agx_instr *I)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 2 ||
+   if (!agx_isa_is_agx3(enc) || I->nr_srcs != 2 ||
        (I->op != AGX_OPCODE_IF_FCMP && I->op != AGX_OPCODE_WHILE_FCMP &&
         I->op != AGX_OPCODE_BREAK_IF_FCMP))
       return false;
@@ -2403,6 +2532,10 @@ bool agx_nir_opt_preamble_capped(nir_shader *s, unsigned *sizes, bool g17p,
                                  bool agx3c, bool agx3d, bool soft_fault,
                                  unsigned max_general_uniforms,
                                  const nir_opt_peephole_select_options *flatten);
+bool agx_nir_opt_preamble_capped_ex(
+   nir_shader *s, unsigned *sizes, bool g17p, bool agx3c, bool agx3d,
+   bool soft_fault, unsigned max_general_uniforms,
+   const nir_opt_peephole_select_options *flatten, bool *exceeded_480_out);
 bool agx_nir_export_select_flags_as_halves(nir_shader *s, bool branches);
 bool agx_nir_cancel_preamble_fneg(nir_shader *s, unsigned reserved);
 bool agx_nir_remove_unused_preamble_exports(nir_shader *s, unsigned reserved);
@@ -2449,6 +2582,71 @@ agx_context *agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
 /* The part of a compile trial that ignores its load hoisting parameters, so
  * trials can share the result (agx_compile.c). Exposed for tests. */
 void agx_schedule_before_hoist(agx_context *ctx);
+
+/* Every trial parameter agx_schedule_before_hoist() reads. Trials that agree on
+ * these reach agx_hoist_loads() with the same program. All members are
+ * unsigned so that the struct has no padding and compares with memcmp().
+ */
+struct agx_sched_params {
+   unsigned ra_budget_cut;
+   unsigned sampled_cap_level;
+   unsigned rt_register_budget;
+   unsigned frag_register_budget;
+   unsigned occupancy_remat_cap;
+   unsigned split_remat;
+   unsigned sample_sched_mode;
+   unsigned load_width_budget;
+   unsigned load_width_target;
+   unsigned dense_sample_cap;
+   unsigned dense_devload_no_hoist;
+   unsigned early_vertex_outputs;
+};
+
+struct agx_sched_snapshot {
+   struct agx_sched_params params;
+   agx_context *ctx;
+   struct agx_shader_info out;
+   struct agx_shader_key key;
+};
+
+/* Keep slot 0 for the baseline schedule and rotate slots 1..N-1 so multi-trial
+ * ladders (remat, unhoist, fs_occ, frag recovery, image_write_split) reuse
+ * cached pre-hoist schedules instead of evicting each other. */
+#define AGX_SCHED_SNAPSHOTS 8
+
+struct agx_pre_ilp_snapshot {
+   agx_context *ctx;
+   struct agx_shader_info out;
+   struct agx_shader_key key;
+
+   /* Set by callers whose trials share schedules. A caller with a single retry
+    * that schedules differently has nothing to reuse, so it does not pay for
+    * the copies. */
+   bool keep_schedules;
+   unsigned sched_next_evict;
+
+   /* AGX_SCHED_SNAPSHOTS scheduled programs derived from ctx, which owns them
+    * and this array. Kept off the stack: several snapshots are live at once
+    * in agx_compile_function_core, and each slot copies the shader info and
+    * key, too much for the small stacks of some GL client threads. */
+   struct agx_sched_snapshot *sched;
+};
+
+struct agx_sched_params agx_make_sched_params(
+   mesa_shader_stage stage, unsigned ra_budget_cut, unsigned sampled_cap_level,
+   unsigned rt_register_budget, unsigned frag_register_budget,
+   unsigned occupancy_remat_cap, bool split_remat, unsigned sample_sched_mode,
+   unsigned load_width_budget, unsigned load_width_target,
+   unsigned dense_sample_cap, unsigned hoist_window,
+   bool early_vertex_outputs);
+bool agx_sched_params_equal(const struct agx_sched_params *a,
+                            const struct agx_sched_params *b);
+const struct agx_sched_snapshot *
+agx_find_sched_snapshot(const struct agx_pre_ilp_snapshot *snap,
+                        const struct agx_sched_params *params);
+void agx_save_sched_snapshot(struct agx_pre_ilp_snapshot *snap,
+                             const struct agx_sched_params *params,
+                             const agx_context *ctx, nir_shader *nir);
 bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
@@ -2458,6 +2656,8 @@ void agx_lower_agx3_fma_sources(agx_context *ctx);
 void agx_lower_agx3_half_converts(agx_context *ctx);
 bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
+void agx_opt_fold_shared_bias_scale(agx_context *ctx);
+void agx_opt_agx3_normflt_fold_sad_255(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_sign_moves(agx_context *ctx);
@@ -2506,17 +2706,17 @@ agx3c_narrow_reg_src_ok(agx_index src, bool allow_half)
 
 /*
  * True when an immediate-bearing FADD/FFMA with a scalar 16-bit destination
- * has a grounded single-instruction AGX3C narrowing encoding:
- *  - Plain f2f16 (`fadd d16, r32, #-0.0`) on both M5 and G18G
- *    (agx3_falu_narrow_f32).
- *  - On M5 (!g18g), `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and
- *    `ffma d16` with an immediate addend, one immediate multiplier, or one
- *    immediate multiplier plus an immediate addend
+ * has a grounded single-instruction AGX3C/AGX3D narrowing encoding:
+ *  - Plain f2f16 (`fadd d16, r32, #-0.0`) (agx3_falu_narrow_f32).
+ *  - `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and `ffma d16` with
+ *    an immediate addend, one immediate multiplier, or one immediate
+ *    multiplier plus an immediate addend
  *    (agx3_falu_fma_{addend,mul,two}_imm_narrow_m5).
  */
 static inline bool
 agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
 {
+   (void)emit_agx3d;
    if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
       const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
@@ -2531,10 +2731,10 @@ agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
          return false;
       if (plain_f2f16)
          return true;
-      return !emit_agx3d && !I->no_contraction;
+      return !I->no_contraction;
    }
 
-   if (!emit_agx3d && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
+   if (!I->no_contraction && I->op == AGX_OPCODE_FFMA &&
        I->nr_srcs == 3) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
       const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;

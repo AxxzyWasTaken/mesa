@@ -287,6 +287,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
 {
    struct run_cond rev[MAX_RUN_LEN];
    unsigned count = 0;
+   bool found_base = false;
 
    nir_def *cur_max = max_def;
    nir_def *expected_run = NULL;
@@ -350,6 +351,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
          if (count >= MAX_RUN_LEN)
             return false;
          rev[count++] = base_cond;
+         found_base = true;
          break;
       }
 
@@ -363,6 +365,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
          if (count >= MAX_RUN_LEN)
             return false;
          rev[count++] = base_run;
+         found_base = true;
          break;
       }
 
@@ -370,7 +373,7 @@ extract_run_chain(nir_def *max_def, struct run_cond *conds_out,
       expected_run = prev_run;
    }
 
-   if (count < MIN_RUN_LEN || count > MAX_RUN_LEN)
+   if (!found_base || count < MIN_RUN_LEN || count > MAX_RUN_LEN)
       return false;
 
    for (unsigned i = 0; i < count; ++i)

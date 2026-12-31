@@ -23,7 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
-#include "hk_g18_batch.h"
+#include "hk_agx3d_batch.h"
 
 #define CHECK(call)                                                            \
    do {                                                                        \
@@ -865,12 +865,12 @@ test_g18g_meta_loop_split(const char *log_path)
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
       VK_IMAGE_USAGE_STORAGE_BIT;
 
-   /* 0. HK_G18_BATCH_LAUNCHES + 1 disjoint layers batch via
+   /* 0. HK_AGX3D_BATCH_LAUNCHES + 1 disjoint layers batch via
     *    hk_g17p_tiled_upload_enqueue() into a single compute stream (far fewer
-    *    launches than HK_G18_BATCH_LAUNCHES) while still declaring the
+    *    launches than HK_AGX3D_BATCH_LAUNCHES) while still declaring the
     *    destination image in DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
    {
-      const uint32_t layers = HK_G18_BATCH_LAUNCHES + 1;
+      const uint32_t layers = HK_AGX3D_BATCH_LAUNCHES + 1;
       VkDeviceMemory img_mem, buf_mem;
       VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, layers,
                                     plain_usage, &img_mem);
@@ -924,14 +924,14 @@ test_g18g_meta_loop_split(const char *log_path)
       vkFreeMemory(dev, img_mem, NULL);
    }
 
-   /* 1. HK_G18_BATCH_LAUNCHES + 1 overlapping regions targeting the same slice
+   /* 1. HK_AGX3D_BATCH_LAUNCHES + 1 overlapping regions targeting the same slice
     *    flush one tiled upload launch each in hk_g17p_tiled_upload_enqueue(),
-    *    crossing HK_G18_BATCH_LAUNCHES and rotating the compute stream inside
+    *    crossing HK_AGX3D_BATCH_LAUNCHES and rotating the compute stream inside
     *    hk_g17p_copy_uncompressed_buffer_to_image()'s loop. Every emitted
     *    compute stream must carry the destination image in
     *    DRM_ASAHI_SET_COMPUTE_ATTACHMENTS. */
    {
-      const uint32_t copies = HK_G18_BATCH_LAUNCHES + 1;
+      const uint32_t copies = HK_AGX3D_BATCH_LAUNCHES + 1;
       VkDeviceMemory img_mem, buf_mem;
       VkImage img = image_create_ex(VK_FORMAT_R32_UINT, 64, 64, 1, 1,
                                     plain_usage, &img_mem);
@@ -941,7 +941,7 @@ test_g18g_meta_loop_split(const char *log_path)
                                        &buf_mem, &buf_addr);
       transition_images_to_general(&img, 1);
 
-      VkBufferImageCopy regions[HK_G18_BATCH_LAUNCHES + 1];
+      VkBufferImageCopy regions[HK_AGX3D_BATCH_LAUNCHES + 1];
       for (uint32_t i = 0; i < copies; ++i) {
          regions[i] = (VkBufferImageCopy){
             .bufferOffset = 0,
@@ -976,11 +976,11 @@ test_g18g_meta_loop_split(const char *log_path)
       vkFreeMemory(dev, img_mem, NULL);
    }
 
-   /* 2. HK_G18_BATCH_LAUNCHES overlapping tiled uploads to img_a followed by
+   /* 2. HK_AGX3D_BATCH_LAUNCHES overlapping tiled uploads to img_a followed by
     *    2 overlapping tiled uploads to img_b in the same command buffer:
-    *    img_a's first HK_G18_BATCH_LAUNCHES - 1 uploads flush as launches
+    *    img_a's first HK_AGX3D_BATCH_LAUNCHES - 1 uploads flush as launches
     *    1..255 on stream 1; img_a's final upload batches with img_b's first
-    *    upload into launch HK_G18_BATCH_LAUNCHES (sealing stream 1 with both
+    *    upload into launch HK_AGX3D_BATCH_LAUNCHES (sealing stream 1 with both
     *    img_a and img_b, 2 attachments); img_b's second upload conflicts with
     *    the first and rotates to stream 2 (carrying img_b alone, 1 attachment).
     *    Without per-dispatch recording, stream 1 only carries img_a. */
@@ -997,8 +997,8 @@ test_g18g_meta_loop_split(const char *log_path)
       const VkImage imgs[2] = {img_a, img_b};
       transition_images_to_general(imgs, 2);
 
-      VkBufferImageCopy regs_a[HK_G18_BATCH_LAUNCHES];
-      for (uint32_t i = 0; i < HK_G18_BATCH_LAUNCHES; ++i) {
+      VkBufferImageCopy regs_a[HK_AGX3D_BATCH_LAUNCHES];
+      for (uint32_t i = 0; i < HK_AGX3D_BATCH_LAUNCHES; ++i) {
          regs_a[i] = (VkBufferImageCopy){
             .bufferOffset = 0,
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -1023,7 +1023,7 @@ test_g18g_meta_loop_split(const char *log_path)
       CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
       CHECK(vkBeginCommandBuffer(cmd, &bi));
       vkCmdCopyBufferToImage(cmd, buf, img_a, VK_IMAGE_LAYOUT_GENERAL,
-                             HK_G18_BATCH_LAUNCHES, regs_a);
+                             HK_AGX3D_BATCH_LAUNCHES, regs_a);
       vkCmdCopyBufferToImage(cmd, buf, img_b, VK_IMAGE_LAYOUT_GENERAL, 2,
                              regs_b);
       CHECK(vkEndCommandBuffer(cmd));

@@ -20,6 +20,7 @@
 #include "util/u_math.h"
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
+#include "vk_android.h"
 
 #include "agx_bo.h"
 #include "hk_buffer.h"
@@ -33,6 +34,7 @@
 #include "hk_image_layout_core.h"
 #include "hk_physical_device.h"
 #include "hk_sync.h"
+#include "hk_video.h"
 
 #include "vk_format.h"
 
@@ -277,6 +279,43 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
    return features;
 }
 
+static VkFormatFeatureFlags2
+hk_video_encode_format_features(const struct hk_physical_device *pdev,
+                                VkFormat vk_format, VkImageTiling tiling)
+{
+   VkFormatFeatureFlags2 features = 0;
+
+   if (pdev->video_encode.supported) {
+      const bool has_8bit =
+         pdev->video_encode.has_nv12 || pdev->video_encode.has_nv12m;
+      const bool has_10bit =
+         pdev->video_encode.has_main10_profile &&
+         (pdev->video_encode.has_p010 || pdev->video_encode.has_p010m);
+
+      if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_8bit) ||
+          (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+           has_10bit)) {
+         features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+         if (tiling == VK_IMAGE_TILING_OPTIMAL)
+            features |= VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
+      }
+   }
+
+   if (pdev->video_decode.supported) {
+      const bool has_dec_8bit = pdev->video_decode.has_nv12;
+      const bool has_dec_10bit = pdev->video_decode.has_p010;
+      if ((vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM && has_dec_8bit) ||
+          (vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
+           has_dec_10bit)) {
+         features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR;
+         if (tiling == VK_IMAGE_TILING_OPTIMAL)
+            features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
+      }
+   }
+
+   return features;
+}
+
 VkFormatFeatureFlags2
 hk_get_image_format_features(struct hk_physical_device *pdev,
                              VkFormat vk_format, VkImageTiling tiling)
@@ -377,6 +416,8 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
+   features |= hk_video_encode_format_features(pdev, vk_format, tiling);
+
    return features;
 }
 
@@ -399,6 +440,14 @@ vk_image_usage_to_format_features(VkImageUsageFlagBits2KHR usage_flag)
       return VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
    case VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:
       return VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR;
+   case VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR:
+      return VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
    default:
       return 0;
    }
@@ -408,7 +457,8 @@ static bool
 hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
                 unsigned width, unsigned height, unsigned samples,
                 VkImageCreateFlagBits flags, VkImageUsageFlagBits usage,
-                const void *pNext, bool allow_agx3, bool srgb_pair_views)
+                const void *pNext, bool allow_agx3, bool allow_agx2_r11,
+                bool srgb_pair_views)
 {
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(format);
@@ -439,10 +489,11 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
    /* Copies must preserve the packed word, including non-canonical shared
     * exponents and NaN payloads. The R32_UINT copy view cannot decode these
-    * formats' compression classes. Apply this to modifier queries too, so
-    * imported images cannot reintroduce a compressed packed-float surface.
+    * formats' compression classes. Private single-sample 2D B10G11R11 images
+    * use the bit-exact compressed R11 transfer path (allow_agx2_r11); keep
+    * 3D, MSAA, RGB9E5, and modifier/shared queries uncompressed.
     */
-   if (hk_agx2_packed_float_copy(dev->chip, format))
+   if (hk_agx2_packed_float_copy(dev->chip, format) && !allow_agx2_r11)
       return false;
 
    /* AGX3 compresses only what its policies in hk_g17p_compression.h
@@ -497,7 +548,11 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
       allow_agx3 && agx_chip_agx3_path(dev->chip) &&
       hk_agx3b_compression_depth_stencil_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
-                 VK_IMAGE_USAGE_STORAGE_BIT)) ||
+                 VK_IMAGE_USAGE_STORAGE_BIT |
+                 VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                 VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
         !depth_feedback)) {
 
@@ -585,6 +640,79 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * ASAHI_MESA_DEBUG=nocompress to disable compression globally. */
 
 static bool
+hk_pipe_format_uses_coherent_memory_path(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R64_SINT:
+   case PIPE_FORMAT_R64_UINT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* On multi-die GPUs, coherent storage images access texels directly in device
+ * memory (hk_coherent_images_in_memory()), which requires uncompressed storage
+ * layouts for any format (or compatible view format) that can take that path.
+ * Formats that never take the coherent memory path (such as non-mutable RGBA8,
+ * B10G11R11, R8, RG8, or mutable images whose format list excludes them) keep
+ * compressed storage layouts. */
+static bool
+hk_storage_image_needs_uncompressed_for_coherency(const struct agx_device *dev,
+                                                  VkFormat format,
+                                                  VkImageCreateFlags flags,
+                                                  VkImageUsageFlags usage,
+                                                  const void *pNext)
+{
+   if (dev->params.num_dies <= 1 || !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      return false;
+
+   const enum pipe_format p_format = hk_format_to_pipe_format(format);
+   if (hk_pipe_format_uses_coherent_memory_path(p_format))
+      return true;
+
+   if (!(flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+      return false;
+
+   const struct VkImageFormatListCreateInfo *list =
+      pNext ? vk_find_struct_const(pNext, IMAGE_FORMAT_LIST_CREATE_INFO) : NULL;
+   if (list && list->viewFormatCount) {
+      for (unsigned i = 0; i < list->viewFormatCount; ++i) {
+         if (list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+            continue;
+         if (hk_pipe_format_uses_coherent_memory_path(
+                hk_format_to_pipe_format(list->pViewFormats[i])))
+            return true;
+      }
+      return false;
+   }
+
+   /* Mutable without a format list allows views of any same-blocksize format
+    * (e.g. R8G8B8A8_UNORM viewed as R32_UINT or R16G16_SFLOAT). */
+   const unsigned blocksize_B = util_format_get_blocksize(p_format);
+   return blocksize_B == 2 || blocksize_B == 4 || blocksize_B == 8 ||
+          blocksize_B == 16;
+}
+
+static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                                  const VkImageCreateInfo *info,
                                  bool float_image_atomics)
@@ -642,6 +770,10 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * descriptor is byte-identical to the end-of-tile one, so there is no
     * descriptor bit to fix this with. */
    if (agx_chip_native_agx3(dev->chip))
+      return false;
+
+   if (hk_storage_image_needs_uncompressed_for_coherency(
+          dev, info->format, info->flags, info->usage, info->pNext))
       return false;
 
    /* Chips with agx_chip_m5_layer_operand() (G17S/G17C) keep layered storage
@@ -837,6 +969,8 @@ hk_g17p_shared_compression_supported(const struct agx_device *dev,
                                      const void *pNext)
 {
    if ((dev->debug & AGX_DBG_NOCOMPRESS) ||
+       hk_storage_image_needs_uncompressed_for_coherency(
+          dev, format, flags, usage, pNext) ||
        !hk_g17p_shared_compression_shape(dev->chip, format, type, flags,
                                          usage) ||
        !hk_g17p_store_class_matches(dev, format))
@@ -881,7 +1015,7 @@ hk_can_compress_format(const struct agx_device *dev, VkFormat format)
    const bool g17p_shared = hk_g17p_shared_compression_supported(
       dev, format, VK_IMAGE_TYPE_2D, 0, 0, NULL);
    return hk_can_compress(dev, format, 0, 64, 64, 1, 0, 0, NULL, g17p_shared,
-                          false);
+                          false, false);
 }
 
 bool
@@ -1061,6 +1195,47 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   features |= hk_video_encode_format_features(pdev, pImageFormatInfo->format,
+                                               pImageFormatInfo->tiling);
+
+   if (all_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) {
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_INPUT_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_ENCODE_DPB_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if ((all_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) &&
+          !(features & VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      const VkVideoProfileListInfoKHR *profile_list =
+         vk_find_struct_const(pImageFormatInfo->pNext,
+                              VIDEO_PROFILE_LIST_INFO_KHR);
+      if (profile_list && profile_list->profileCount > 0) {
+         if (!profile_list->pProfiles)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         const VkVideoComponentBitDepthFlagsKHR fmt_depth =
+            pImageFormatInfo->format ==
+               VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+               ? VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR
+               : VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR;
+         for (uint32_t i = 0; i < profile_list->profileCount; i++) {
+            const VkVideoProfileInfoKHR *prof = &profile_list->pProfiles[i];
+            if (hk_video_validate_profile(pdev, prof) != VK_SUCCESS ||
+                prof->lumaBitDepth != fmt_depth ||
+                prof->chromaBitDepth != fmt_depth)
+               return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         }
+      }
+   }
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
@@ -1602,16 +1777,29 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
       allow_agx3 = false;
 
    const bool allow_storage_compress =
-      m5_storage || g17p_storage_rt ||
-      (g17p_shared &&
-       hk_m5_shared_storage_compression_supported(dev->chip, info->format));
+      !hk_storage_image_needs_uncompressed_for_coherency(
+         dev, info->format, info->flags, info->usage, info->pNext) &&
+      (m5_storage || g17p_storage_rt ||
+       (g17p_shared &&
+        hk_m5_shared_storage_compression_supported(dev->chip, info->format)));
+
+   const bool allow_agx2_r11 =
+      agx_chip_is_agx2(dev->chip) &&
+      plane == 0 && info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+      info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
+      info->samples == VK_SAMPLE_COUNT_1_BIT &&
+      info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !hk_image_chain_is_shared(info->pNext) &&
+      !vk_find_struct_const(info->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) &&
+      !vk_find_struct_const(info->pNext, WSI_IMAGE_CREATE_INFO_MESA);
 
    return hk_can_compress(dev, info->format, plane, info->extent.width,
                           info->extent.height, info->samples, info->flags,
                           allow_storage_compress
                              ? info->usage & ~VK_IMAGE_USAGE_STORAGE_BIT
                              : info->usage,
-                          info->pNext, allow_agx3, srgb_pair_views);
+                          info->pNext, allow_agx3, allow_agx2_r11,
+                          srgb_pair_views);
 }
 
 static enum ail_tiling
@@ -1737,25 +1925,48 @@ choose_drm_format_mod(struct hk_device *dev, uint8_t plane_count,
 }
 
 static VkResult
-hk_image_init(struct hk_device *dev, struct hk_image *image,
-              const VkImageCreateInfo *pCreateInfo)
+hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
 {
-   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
-
    /* Choose both plane layouts from the application's usage. Adding SAMPLED
     * for internal MSAA resolves below can otherwise qualify only stencil for
     * transfer compression, which M5 cannot submit alongside plain depth.
     */
    const VkImageUsageFlags stencil_usage = image->vk.stencil_usage;
+   const VkImageUsageFlags app_usage = pCreateInfo->usage | stencil_usage;
    image->app_attachment =
-      ((pCreateInfo->usage | stencil_usage) &
-       (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+      (app_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+   const bool strictly_ro =
+      app_usage != 0 &&
+      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT)) == 0;
+   const bool lazy_storage_ro =
+      !strictly_ro &&
+      hk_image_flags_single_va_sparse(dev, pCreateInfo->flags) &&
+      app_usage != 0 &&
+      (app_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_STORAGE_BIT)) == 0;
+   image->sparse_lazy_storage_ro = lazy_storage_ro;
+   __atomic_store_n(&image->sparse_ro_only,
+                    (strictly_ro || lazy_storage_ro) ? 1u : 0u,
+                    __ATOMIC_RELAXED);
 
-   image->swapchain_memory =
-      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) ||
+   const VkImageSwapchainCreateInfoKHR *swapchain_create =
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   image->swapchain_memory =
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) !=
+         NULL ||
+      (swapchain_create != NULL &&
+       swapchain_create->swapchain != VK_NULL_HANDLE) ||
+      vk_image_is_android_native_buffer(&image->vk) ||
+      vk_image_is_android_native_buffer_alias(&image->vk);
+   image->zero_vram = hk_physical_device_instance(hk_device_physical(dev))
+                         ->drirc.debug.zero_vram;
 
    if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
@@ -1789,8 +2000,31 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
    const struct VkImageDrmFormatModifierExplicitCreateInfoEXT
       *mod_explicit_info = NULL;
+   VkImageDrmFormatModifierExplicitCreateInfoEXT anb_mod_info;
+   VkSubresourceLayout anb_plane_layouts[ARRAY_SIZE(image->planes)];
+   VkImageCreateInfo anb_create_info;
 
-   if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer(&image->vk) ||
+       vk_image_is_android_native_buffer_alias(&image->vk)) {
+      VkResult result = vk_android_get_anb_layout(
+         pCreateInfo, &anb_mod_info, anb_plane_layouts,
+         ARRAY_SIZE(anb_plane_layouts));
+      if (result != VK_SUCCESS)
+         return result;
+
+      if (anb_mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID)
+         anb_mod_info.drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+
+      anb_create_info = *pCreateInfo;
+      anb_create_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+      pCreateInfo = &anb_create_info;
+      mod_explicit_info = &anb_mod_info;
+      image->vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+      image->vk.external_handle_types |=
+         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      image->vk.drm_format_mod = anb_mod_info.drmFormatModifier;
+   } else if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       assert(!image->vk.wsi_legacy_scanout);
       mod_explicit_info = vk_find_struct_const(
          pCreateInfo->pNext,
@@ -1868,6 +2102,27 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);
+   /* Use linear layout with 64-byte row stride and macroblock-padded plane
+    * size for single-layer 2D NV12/P010 video encode sources (both OPTIMAL
+    * and LINEAR tiling) so V4L2 M2M encoders (such as Apple AVE) can import
+    * them zero-copy via DMABUF while multi-layer arrays stay GPU-tiled to
+    * satisfy linear view limits. */
+   const bool video_encode_src_linear =
+      (app_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                    VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) &&
+      (pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL ||
+       pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR) &&
+      pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+      pCreateInfo->mipLevels == 1 &&
+      pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
+      pCreateInfo->arrayLayers == 1 &&
+      pCreateInfo->extent.depth == 1 &&
+      !(pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                              VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) &&
+      (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+       pCreateInfo->format ==
+          VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
    uint64_t implicit_plane_cursor_B = 0;
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -1884,7 +2139,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       const enum pipe_format p_format = hk_format_to_pipe_format(format);
       const enum pipe_format layout_format =
          agx_chip_agx3_path(dev->dev.chip) &&
-               pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL
+               pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
+               !video_encode_src_linear
             ? hk_padded_image_format(p_format)
             : p_format;
       uint32_t linear_stride_B = 0;
@@ -1900,6 +2156,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
                "invalid linear DRM plane %u row pitch 0x%" PRIx64, plane,
                mod_explicit_info->pPlaneLayouts[plane].rowPitch);
          }
+      } else if (video_encode_src_linear) {
+         const uint32_t min_stride_B = util_format_get_stride(
+            p_format, DIV_ROUND_UP(pCreateInfo->extent.width, width_scale));
+         linear_stride_B = align(min_stride_B, HK_V4L2_STRIDE_ALIGN);
       }
 
       VkImageCreateInfo plane_info = *pCreateInfo;
@@ -1908,6 +2168,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
          plane_info.usage = stencil_usage;
 
       bool compressed =
+         !video_encode_src_linear &&
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
       /* HAL300 multisample ZLS forbids storing compressed stencil alongside
        * plain depth (asahi_agx3c_submit_gate.c); if plane 0 stayed plain
@@ -1927,7 +2188,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       image->planes[plane].layout = (struct ail_layout){
          .policy = ail_layout_policy_for_descriptor_generation(
             agx_chip_descriptor_generation(dev->dev.chip)),
-         .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
+         .tiling = video_encode_src_linear
+                      ? AIL_TILING_LINEAR
+                      : hk_map_tiling(dev, pCreateInfo,
+                                      image->vk.drm_format_mod),
          .compressed = compressed,
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
          .sparse_residency =
@@ -1949,6 +2213,16 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       };
 
       ail_make_miptree(&image->planes[plane].layout);
+
+      if (video_encode_src_linear) {
+         const uint64_t mb_rows =
+            align(pCreateInfo->extent.height, HK_V4L2_CODED_ALIGN) /
+            height_scale;
+         const uint64_t min_plane_B =
+            align64((uint64_t)linear_stride_B * mb_rows, AIL_CACHELINE);
+         if (image->planes[plane].layout.size_B < min_plane_B)
+            image->planes[plane].layout.size_B = min_plane_B;
+      }
 
       uint64_t plane_end_B;
       if (mod_explicit_info) {
@@ -2001,6 +2275,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       if (!image->disjoint)
          implicit_plane_cursor_B = MAX2(implicit_plane_cursor_B, plane_end_B);
    }
+
+   image->undefined_reads_zero =
+      image->zero_vram &&
+      (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+      image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
+      !image->vk.external_handle_types && !image->swapchain_memory &&
+      image->planes[0].layout.compressed && !image->g17p_storage_decomp;
 
    return VK_SUCCESS;
 }
@@ -2132,6 +2413,7 @@ hk_image_plane_finish(struct hk_device *dev, struct hk_image_plane *plane,
                       VkImageCreateFlags create_flags,
                       const VkAllocationCallbacks *pAllocator)
 {
+   hk_sparse_alias_unbind_direct(dev, &plane->sparse_direct_bind);
    if (plane->va) {
       agx_va_free(&dev->dev, plane->va, true);
       plane->va = NULL;
@@ -2160,6 +2442,15 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    if (image->is_linear_shader_image)
       hk_device_memory_note_linear_image_destroy(dev, image);
 
+   if (image->tracked_3d_2d_compat) {
+      image->tracked_3d_2d_compat = false;
+      p_atomic_dec(&dev->live_3d_image_2d_view_compat);
+   }
+   if (image->tracked_untracked_non2d) {
+      image->tracked_untracked_non2d = false;
+      p_atomic_dec(&dev->live_untracked_non2d_images);
+   }
+
    if (image->g17p_storage_decomp ||
        p_atomic_read(&image->g17p_storage_mem_bind_count) != 0)
       hk_g17p_storage_dev_forget_image(dev, image);
@@ -2171,34 +2462,73 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    hk_sync_note_image_destroy(dev, image);
    hk_ax03_image_finish(dev, image);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (image->vk.anb_memory) {
+      dev->vk.dispatch_table.FreeMemory(hk_device_to_handle(dev),
+                                        image->vk.anb_memory, &dev->vk.alloc);
+      image->vk.anb_memory = VK_NULL_HANDLE;
+   }
+   vk_free2(&dev->vk.alloc, pAllocator,
+            image->vk.android_deferred_create_info);
+   image->vk.android_deferred_create_info = NULL;
+#endif
+
    vk_image_finish(&image->vk);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
-               const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+/* WSI-private swapchain images are backed exclusively by WSI-owned
+ * VkDeviceMemory that is never exposed to the application and cannot have a
+ * VkBuffer bound to it. Excluding them from linear-image/buffer alias tracking
+ * prevents linear direct-scanout swapchains requesting STORAGE_BIT,
+ * SAMPLED_BIT, or TRANSFER_SRC_BIT from permanently poisoning device-wide
+ * linear alias counters. */
+bool
+hk_image_is_wsi_private_swapchain(const struct hk_image *image,
+                                  const VkImageCreateInfo *pCreateInfo)
 {
-   VK_FROM_HANDLE(hk_device, dev, _device);
-   struct hk_physical_device *pdev = hk_device_physical(dev);
-   struct hk_image *image;
+   if (!image || !pCreateInfo)
+      return false;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (image->vk.android_buffer_type != ANDROID_BUFFER_NONE)
+      return false;
+#endif
+
+   if (image->vk.create_flags &
+       (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return false;
+
+   if (vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) !=
+       NULL)
+      return true;
+
+   const VkImageSwapchainCreateInfoKHR *swapchain_create =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   return swapchain_create != NULL &&
+          swapchain_create->swapchain != VK_NULL_HANDLE &&
+          image->vk.external_handle_types == 0;
+}
+
+static VkResult
+hk_image_init(struct hk_device *dev, struct hk_image *image,
+              const VkImageCreateInfo *pCreateInfo)
+{
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   return hk_image_init_layout(dev, image, pCreateInfo);
+}
+
+static VkResult
+hk_image_finish_init(struct hk_device *dev, struct hk_image *image,
+                     const VkImageCreateInfo *pCreateInfo)
+{
    VkResult result;
 
-   if (wsi_common_is_swapchain_image(pCreateInfo))
-      return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
-                                               pImage);
-
-   image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
-                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!image)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   result = hk_image_init(dev, image, pCreateInfo);
-   if (result == VK_SUCCESS && image->ax03)
+   if (image->ax03) {
       result = hk_ax03_image_create_shadow(dev, image);
-   if (result != VK_SUCCESS) {
-      hk_image_finish(dev, image, pAllocator);
-      vk_free2(&dev->vk.alloc, pAllocator, image);
-      return result;
+      if (result != VK_SUCCESS)
+         return result;
    }
 
    /* Frame anatomy profiler: the compression decision for every image large
@@ -2243,11 +2573,8 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       result = hk_image_plane_alloc_vma(dev, &image->planes[plane],
                                         image->vk.create_flags,
                                         replay_info ? &replay : NULL, plane);
-      if (result != VK_SUCCESS) {
-         hk_image_finish(dev, image, pAllocator);
-         vk_free2(&dev->vk.alloc, pAllocator, image);
+      if (result != VK_SUCCESS)
          return result;
-      }
    }
 
    if (image->g17p_storage_decomp)
@@ -2255,9 +2582,9 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
    if (((image->vk.usage | image->vk.stencil_usage) &
         (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
-       (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
-        (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
-         image->planes[0].layout.tiling == AIL_TILING_LINEAR))) {
+       (image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
+        image->planes[0].layout.tiling == AIL_TILING_LINEAR) &&
+       !hk_image_is_wsi_private_swapchain(image, pCreateInfo)) {
       const bool conservative_untracked =
          (image->vk.create_flags &
           (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
@@ -2266,6 +2593,81 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          image->vk.external_handle_types != 0;
       hk_device_memory_note_linear_image_create(dev, image,
                                                 conservative_untracked);
+   }
+
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       (image->vk.create_flags &
+        (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+         VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT))) {
+      image->tracked_3d_2d_compat = true;
+      p_atomic_inc(&dev->live_3d_image_2d_view_compat);
+   }
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D &&
+       ((image->vk.create_flags &
+         (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+          VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+          VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
+        image->vk.external_handle_types != 0 ||
+        image->vk.tiling != VK_IMAGE_TILING_OPTIMAL)) {
+      image->tracked_untracked_non2d = true;
+      p_atomic_inc(&dev->live_untracked_non2d_images);
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+{
+   VK_FROM_HANDLE(hk_device, dev, _device);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   struct hk_image *image;
+   VkResult result;
+
+   if (wsi_common_is_swapchain_image(pCreateInfo))
+      return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
+                                               pImage);
+
+   image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
+                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!image)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+      result = vk_android_init_deferred_image(&dev->vk, &image->vk,
+                                              pCreateInfo, pAllocator);
+      if (result != VK_SUCCESS) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return result;
+      }
+
+      *pImage = hk_image_to_handle(image);
+      return VK_SUCCESS;
+   }
+
+   result = hk_image_init_layout(dev, image, pCreateInfo);
+   if (result == VK_SUCCESS)
+      result = hk_image_finish_init(dev, image, pCreateInfo);
+   if (result != VK_SUCCESS) {
+      hk_image_finish(dev, image, pAllocator);
+      vk_free2(&dev->vk.alloc, pAllocator, image);
+      return result;
+   }
+
+   /* This section is removed by the optimizer for non-ANDROID builds */
+   if (vk_image_is_android_native_buffer(&image->vk)) {
+      result = vk_android_import_anb(&dev->vk, pCreateInfo, &dev->vk.alloc,
+                                     &image->vk);
+      if (result != VK_SUCCESS) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return result;
+      }
    }
 
    *pImage = hk_image_to_handle(image);
@@ -2329,7 +2731,9 @@ hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
        image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return false;
 
-   return image->app_attachment || size_B >= HK_DEDICATED_IMAGE_MIN_B;
+   return image->app_attachment ||
+          (image->vk.usage & VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR) != 0 ||
+          size_B >= HK_DEDICATED_IMAGE_MIN_B;
 }
 
 static void
@@ -2339,11 +2743,13 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
 {
    struct hk_physical_device *pdev = hk_device_physical(dev);
    uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
-   /* Host image copies map the image memory on the CPU, and external/WSI
-    * scanout images must remain uncached. Exclude non-HOST_VISIBLE
-    * (GPU-cached) memory types for both. */
+   /* Host image copies and video encode source images (CPU fallback or DMABUF
+    * export to V4L2 M2M encoders) must remain HOST_VISIBLE and uncached for
+    * device-side coherency, as must external/WSI scanout images. Exclude
+    * non-HOST_VISIBLE (GPU-cached) memory types for these. */
    if (((image->vk.usage | image->vk.stencil_usage) &
-        VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+        (VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
+         VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR)) ||
        (agx_has_gpu_cached_binds(&pdev->dev) &&
         image->vk.external_handle_types != 0)) {
       memory_types = 0;
@@ -2652,6 +3058,9 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
+      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
+                                  plane->bo_offset_B,
+                                  hk_ax03_plane_size_B(plane));
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2660,8 +3069,6 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
       }
-      if (p_atomic_read(&dev->sparse_alias.active_objects))
-         hk_sparse_alias_note_direct_bind(dev, mem);
       return true;
    }
 
@@ -2700,6 +3107,8 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
+      hk_sparse_alias_bind_direct(dev, &plane->sparse_direct_bind, mem,
+                                  bo_offset_B, plane->layout.size_B);
       if (!p_atomic_read(&mem->has_direct_image_binding)) {
          p_atomic_set(&mem->has_direct_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2715,9 +3124,6 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
           (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) &&
           unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
          hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
-      if (p_atomic_read(&dev->sparse_alias.active_objects)) {
-         hk_sparse_alias_note_direct_bind(dev, mem);
-      }
    }
 
    return true;
@@ -2731,6 +3137,40 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
    for (uint32_t i = 0; i < bindInfoCount; ++i) {
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_image, image, pBindInfos[i].image);
+      uint64_t offset_B = pBindInfos[i].memoryOffset;
+
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      const VkNativeBufferANDROID *anb_info =
+         vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+      if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+         assert(anb_info != NULL && anb_info->handle != NULL);
+         assert(mem == NULL && image->vk.android_deferred_create_info != NULL);
+
+         VkImageCreateInfo *deferred = image->vk.android_deferred_create_info;
+         VkNativeBufferANDROID local_anb = *anb_info;
+         local_anb.pNext = deferred->pNext;
+         deferred->pNext = &local_anb;
+
+         VkResult result = hk_image_init_layout(dev, image, deferred);
+         if (result == VK_SUCCESS)
+            result = hk_image_finish_init(dev, image, deferred);
+         deferred->pNext = local_anb.pNext;
+         if (result != VK_SUCCESS)
+            return result;
+
+         result = vk_android_import_anb_memory(&dev->vk, &image->vk, anb_info,
+                                               &dev->vk.alloc);
+         if (result != VK_SUCCESS)
+            return result;
+
+         mem = hk_device_memory_from_handle(image->vk.anb_memory);
+         offset_B = 0;
+      } else if (anb_info != NULL && anb_info->handle != NULL) {
+         /* The actual bind already happened at the end of hk_CreateImage(). */
+         assert(mem == NULL && image->vk.anb_memory != VK_NULL_HANDLE);
+         continue;
+      }
+#endif
 
       /* Ignore this struct on Android, we cannot access swapchain structures
        * there. */
@@ -2756,17 +3196,20 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          if (image->vk.create_flags & promote_flags)
             hk_device_memory_promote_alias_fd(dev, mem);
       }
-      const uint64_t offset_B = pBindInfos[i].memoryOffset;
+      uint8_t bound_plane = 0;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
             pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
-         uint8_t plane =
+         bound_plane =
             hk_image_aspects_to_plane(image, plane_info->planeAspect);
-         if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
+         if (!hk_image_plane_bind(dev, &image->planes[bound_plane], mem,
+                                  offset_B))
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                             "image plane %u exceeds bound memory", plane);
+                             "image plane %u exceeds bound memory",
+                             bound_plane);
          if (image->is_linear_shader_image)
-            hk_device_memory_note_linear_image_bind(dev, mem, image, plane);
+            hk_device_memory_note_linear_image_bind(dev, mem, image,
+                                                    bound_plane);
       } else {
          for (unsigned plane = 0; plane < image->plane_count; plane++) {
             if (!hk_image_plane_bind(dev, &image->planes[plane], mem, offset_B))
@@ -2803,7 +3246,10 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
       }
 
       if (dev->g17p_storage_decomp.enabled) {
-         for (unsigned plane = 0; plane < image->plane_count; plane++) {
+         const unsigned first_plane = image->disjoint ? bound_plane : 0;
+         const unsigned end_plane =
+            image->disjoint ? bound_plane + 1 : image->plane_count;
+         for (unsigned plane = first_plane; plane < end_plane; plane++) {
             const struct hk_image_plane *p = &image->planes[plane];
             if (p->mem == mem && p->layout.size_B) {
                hk_g17p_storage_note_image_bind(
@@ -3046,6 +3492,21 @@ hk_CopyImageToMemoryEXT(VkDevice _device,
    return VK_SUCCESS;
 }
 
+static inline void
+hk_copy_el_box_to_clamped_px(uint32_t x_el, uint32_t y_el,
+                             uint32_t w_el, uint32_t h_el,
+                             uint32_t bw, uint32_t bh,
+                             uint32_t mip_w_px, uint32_t mip_h_px,
+                             uint32_t *x_px, uint32_t *y_px,
+                             uint32_t *w_px, uint32_t *h_px)
+{
+   *x_px = x_el * bw;
+   *y_px = y_el * bh;
+   assert(*x_px < mip_w_px && *y_px < mip_h_px);
+   *w_px = (uint32_t)MIN2((uint64_t)w_el * bw, (uint64_t)(mip_w_px - *x_px));
+   *h_px = (uint32_t)MIN2((uint64_t)h_el * bh, (uint64_t)(mip_h_px - *y_px));
+}
+
 static VkResult
 hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                            struct hk_image *dst_image, const VkImageCopy2 *info,
@@ -3059,6 +3520,9 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    const struct ail_layout *src_layout = &src_image->planes[src_plane].layout;
    const struct ail_layout *dst_layout = &dst_image->planes[dst_plane].layout;
 
+   unsigned src_level = info->srcSubresource.mipLevel;
+   unsigned dst_level = info->dstSubresource.mipLevel;
+
    VkOffset3D src_offset = info->srcOffset;
    VkOffset3D dst_offset = info->dstOffset;
    VkExtent3D extent = info->extent;
@@ -3066,11 +3530,41 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
       info->extent.depth,
       vk_image_subresource_layer_count(&src_image->vk, &info->srcSubresource));
 
-   /* See comment above. */
-#if 0
-   copy_compressed(src_image->vk.format, &src_offset, &extent, NULL, NULL);
-   copy_compressed(dst_image->vk.format, &dst_offset, NULL, NULL, NULL);
-#endif
+   const enum pipe_format src_fmt = src_layout->format;
+   const enum pipe_format dst_fmt = dst_layout->format;
+   const uint32_t src_bw = util_format_get_blockwidth(src_fmt);
+   const uint32_t src_bh = util_format_get_blockheight(src_fmt);
+   const uint32_t dst_bw = util_format_get_blockwidth(dst_fmt);
+   const uint32_t dst_bh = util_format_get_blockheight(dst_fmt);
+   const uint32_t src_block_B = util_format_get_blocksize(src_fmt);
+   const uint32_t dst_block_B = util_format_get_blocksize(dst_fmt);
+   assert(src_block_B == dst_block_B);
+   assert(src_offset.x >= 0 && src_offset.y >= 0);
+   assert(dst_offset.x >= 0 && dst_offset.y >= 0);
+   assert((uint32_t)src_offset.x % src_bw == 0 &&
+          (uint32_t)src_offset.y % src_bh == 0);
+   assert((uint32_t)dst_offset.x % dst_bw == 0 &&
+          (uint32_t)dst_offset.y % dst_bh == 0);
+
+   /* Per the Vulkan specification, extent is expressed in source texels even
+    * when copying between compressed and uncompressed formats. Convert all
+    * copy coordinates and dimensions into element (texel-block) units and
+    * scale back to each image's own clamped mip pixel bounds for ail_tile /
+    * ail_detile. */
+   const uint32_t src_x_el = (uint32_t)src_offset.x / src_bw;
+   const uint32_t src_y_el = (uint32_t)src_offset.y / src_bh;
+   const uint32_t dst_x_el = (uint32_t)dst_offset.x / dst_bw;
+   const uint32_t dst_y_el = (uint32_t)dst_offset.y / dst_bh;
+   const uint32_t width_el = util_format_get_nblocksx(src_fmt, extent.width);
+   const uint32_t height_el = util_format_get_nblocksy(src_fmt, extent.height);
+
+   if (!copy_memcpy && (!width_el || !height_el || !layers_to_copy))
+      return VK_SUCCESS;
+
+   const uint32_t src_mip_w_px = u_minify(src_layout->width_px, src_level);
+   const uint32_t src_mip_h_px = u_minify(src_layout->height_px, src_level);
+   const uint32_t dst_mip_w_px = u_minify(dst_layout->width_px, dst_level);
+   const uint32_t dst_mip_h_px = u_minify(dst_layout->height_px, dst_level);
 
    unsigned src_start_layer = (src_image->vk.image_type == VK_IMAGE_TYPE_3D)
                                  ? src_offset.z
@@ -3082,24 +3576,17 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    uint64_t src_layer_stride = src_layout->layer_stride_B;
    uint64_t dst_layer_stride = dst_layout->layer_stride_B;
 
-   uint32_t dst_block_B = util_format_get_blocksize(dst_layout->format);
-   uint32_t src_block_B = util_format_get_blocksize(src_layout->format);
+   uint64_t src_image_offset =
+      ail_get_layer_level_B(src_layout, src_start_layer, src_level);
+   uint64_t dst_image_offset =
+      ail_get_layer_level_B(dst_layout, dst_start_layer, dst_level);
 
-   uint64_t src_image_offset = ail_get_layer_level_B(
-      src_layout, src_start_layer, info->srcSubresource.mipLevel);
-   uint64_t dst_image_offset = ail_get_layer_level_B(
-      dst_layout, dst_start_layer, info->dstSubresource.mipLevel);
-
-   bool src_tiled = ail_is_level_twiddled_uncompressed(
-      src_layout, info->srcSubresource.mipLevel);
-   bool dst_tiled = ail_is_level_twiddled_uncompressed(
-      dst_layout, info->dstSubresource.mipLevel);
+   bool src_tiled = ail_is_level_twiddled_uncompressed(src_layout, src_level);
+   bool dst_tiled = ail_is_level_twiddled_uncompressed(dst_layout, dst_level);
 
    if (copy_memcpy) {
-      uint64_t src_size =
-         ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
-      uint64_t dst_size =
-         ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
+      uint64_t src_size = ail_get_level_size_B(src_layout, src_level);
+      uint64_t dst_size = ail_get_level_size_B(dst_layout, dst_level);
       assert(src_size == dst_size);
       if (src_size != dst_size || (uint64_t)(size_t)src_size != src_size)
          return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -3110,102 +3597,120 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
    if (!src || !dst)
       return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
 
+   char *temp_tile = NULL;
+   uint32_t tile_w_el = 0;
+   uint32_t tile_h_el = 0;
+   uint64_t temp_pitch = 0;
+   if (!copy_memcpy && src_tiled && dst_tiled) {
+      tile_w_el = src_layout->tilesize_el[src_level].width_el;
+      tile_h_el = src_layout->tilesize_el[src_level].height_el;
+
+      /* Twiddled images have a single "tile" sized to the entire image, so
+       * break it up so we'll fit.
+       */
+      if (src_layout->tiling == AIL_TILING_TWIDDLED) {
+         tile_w_el = MIN2(tile_w_el, 32u);
+         tile_h_el = MIN2(tile_h_el, 32u);
+      }
+
+      temp_pitch = (uint64_t)tile_w_el * src_block_B;
+      if (temp_pitch == 0 || temp_pitch > UINT32_MAX || tile_h_el == 0 ||
+          tile_h_el > SIZE_MAX / temp_pitch)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      /* Work tile-by-tile, holding the unswizzled tile in a temporary
+       * buffer reused across all copied layers.
+       */
+      temp_tile = malloc((size_t)temp_pitch * tile_h_el);
+      if (!temp_tile)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    src += src_image_offset;
    dst += dst_image_offset;
    for (unsigned layer = 0; layer < layers_to_copy;
         layer++, src += src_layer_stride, dst += dst_layer_stride) {
 
       if (copy_memcpy) {
-         uint64_t src_size =
-            ail_get_level_size_B(src_layout, info->srcSubresource.mipLevel);
+         uint64_t src_size = ail_get_level_size_B(src_layout, src_level);
          memcpy(dst, src, (size_t)src_size);
       } else if (!src_tiled && !dst_tiled) {
-         /* TODO comp */
-         uint64_t src_pitch =
-            ail_get_linear_stride_B(src_layout, info->srcSubresource.mipLevel);
+         uint64_t src_pitch = ail_get_linear_stride_B(src_layout, src_level);
+         uint64_t dst_pitch = ail_get_linear_stride_B(dst_layout, dst_level);
+         const size_t row_bytes = (size_t)width_el * src_block_B;
 
-         uint64_t dst_pitch =
-            ail_get_linear_stride_B(dst_layout, info->dstSubresource.mipLevel);
-
-         for (unsigned y = 0; y < extent.height; y++) {
-            memcpy(dst + dst_pitch * (uint64_t)(y + dst_offset.y) +
-                      (uint64_t)dst_offset.x * dst_block_B,
-                   src + src_pitch * (uint64_t)(y + src_offset.y) +
-                      (uint64_t)src_offset.x * src_block_B,
-                   (size_t)extent.width * src_block_B);
+         for (uint32_t y_el = 0; y_el < height_el; y_el++) {
+            memcpy(dst + dst_pitch * (uint64_t)(y_el + dst_y_el) +
+                      (uint64_t)dst_x_el * dst_block_B,
+                   src + src_pitch * (uint64_t)(y_el + src_y_el) +
+                      (uint64_t)src_x_el * src_block_B,
+                   row_bytes);
          }
       } else if (!src_tiled) {
-         UNREACHABLE("todo");
-#if 0
-         fdl6_memcpy_linear_to_tiled(
-            dst_offset.x, dst_offset.y, extent.width, extent.height, dst,
-            src + src_pitch * src_offset.y + src_offset.x * src_layout->cpp,
-            dst_layout, info->dstSubresource.mipLevel, src_pitch,
-            &device->physical_device->ubwc_config);
-#endif
+         uint64_t src_pitch = ail_get_linear_stride_B(src_layout, src_level);
+         const char *src_ptr = src + src_pitch * (uint64_t)src_y_el +
+                               (uint64_t)src_x_el * src_block_B;
+         uint32_t dst_x_px, dst_y_px, dst_w_px, dst_h_px;
+         hk_copy_el_box_to_clamped_px(dst_x_el, dst_y_el, width_el, height_el,
+                                      dst_bw, dst_bh, dst_mip_w_px,
+                                      dst_mip_h_px, &dst_x_px, &dst_y_px,
+                                      &dst_w_px, &dst_h_px);
+
+         ail_tile(dst, (void *)src_ptr, dst_layout, dst_level,
+                  (size_t)src_pitch, dst_x_px, dst_y_px, dst_w_px, dst_h_px);
       } else if (!dst_tiled) {
-         UNREACHABLE("todo");
-#if 0
-         fdl6_memcpy_tiled_to_linear(
-            src_offset.x, src_offset.y, extent.width, extent.height,
-            dst + dst_pitch * dst_offset.y + dst_offset.x * dst_layout->cpp,
-            src, src_layout, info->dstSubresource.mipLevel, dst_pitch,
-            &device->physical_device->ubwc_config);
-#endif
+         uint64_t dst_pitch = ail_get_linear_stride_B(dst_layout, dst_level);
+         char *dst_ptr = dst + dst_pitch * (uint64_t)dst_y_el +
+                         (uint64_t)dst_x_el * dst_block_B;
+         uint32_t src_x_px, src_y_px, src_w_px, src_h_px;
+         hk_copy_el_box_to_clamped_px(src_x_el, src_y_el, width_el, height_el,
+                                      src_bw, src_bh, src_mip_w_px,
+                                      src_mip_h_px, &src_x_px, &src_y_px,
+                                      &src_w_px, &src_h_px);
+
+         ail_detile((void *)src, dst_ptr, src_layout, src_level,
+                    (size_t)dst_pitch, src_x_px, src_y_px, src_w_px, src_h_px);
       } else {
-         unsigned src_level = info->srcSubresource.mipLevel;
-         unsigned dst_level = info->dstSubresource.mipLevel;
-         uint32_t block_width = src_layout->tilesize_el[src_level].width_el;
-         uint32_t block_height = src_layout->tilesize_el[src_level].height_el;
+         const uint32_t src_y_end_el = src_y_el + height_el;
+         const uint32_t src_x_end_el = src_x_el + width_el;
 
-         /* Twiddled images have a single "tile" sized to the entire image, so
-          * break it up so we'll fit.
-          */
-         if (src_layout->tiling == AIL_TILING_TWIDDLED) {
-            block_width = block_height = MIN2(block_width, 32);
-         }
+         for (uint32_t sy_el = src_y_el; sy_el < src_y_end_el;) {
+            const uint32_t next_y_el =
+               MIN2((sy_el / tile_h_el + 1u) * tile_h_el, src_y_end_el);
+            const uint32_t chunk_h_el = next_y_el - sy_el;
+            const uint32_t dy_el = sy_el - src_y_el + dst_y_el;
 
-         uint64_t temp_pitch = (uint64_t)block_width * src_block_B;
-         if (temp_pitch == 0 || temp_pitch > UINT32_MAX ||
-             block_height > SIZE_MAX / temp_pitch)
-            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-         size_t temp_tile_size = (size_t)temp_pitch * block_height;
+            for (uint32_t sx_el = src_x_el; sx_el < src_x_end_el;) {
+               const uint32_t next_x_el =
+                  MIN2((sx_el / tile_w_el + 1u) * tile_w_el, src_x_end_el);
+               const uint32_t chunk_w_el = next_x_el - sx_el;
+               const uint32_t dx_el = sx_el - src_x_el + dst_x_el;
 
-         /* Work tile-by-tile, holding the unswizzled tile in a temporary
-          * buffer.
-          */
-         char *temp_tile = malloc(temp_tile_size);
-         if (!temp_tile)
-            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-         for (unsigned by = src_offset.y / block_height;
-              by * block_height < src_offset.y + extent.height; by++) {
-            uint32_t src_y_start = MAX2(src_offset.y, by * block_height);
-            uint32_t dst_y_start = src_y_start - src_offset.y + dst_offset.y;
-            uint32_t height =
-               MIN2((by + 1) * block_height, src_offset.y + extent.height) -
-               src_y_start;
-            for (unsigned bx = src_offset.x / block_width;
-                 bx * block_width < src_offset.x + extent.width; bx++) {
-               uint32_t src_x_start = MAX2(src_offset.x, bx * block_width);
-               uint32_t dst_x_start = src_x_start - src_offset.x + dst_offset.x;
-               uint32_t width =
-                  MIN2((bx + 1) * block_width, src_offset.x + extent.width) -
-                  src_x_start;
+               uint32_t sx_px, sy_px, sw_px, sh_px;
+               uint32_t dx_px, dy_px, dw_px, dh_px;
+               hk_copy_el_box_to_clamped_px(sx_el, sy_el, chunk_w_el,
+                                            chunk_h_el, src_bw, src_bh,
+                                            src_mip_w_px, src_mip_h_px,
+                                            &sx_px, &sy_px, &sw_px, &sh_px);
+               hk_copy_el_box_to_clamped_px(dx_el, dy_el, chunk_w_el,
+                                            chunk_h_el, dst_bw, dst_bh,
+                                            dst_mip_w_px, dst_mip_h_px,
+                                            &dx_px, &dy_px, &dw_px, &dh_px);
 
                ail_detile((void *)src, temp_tile, src_layout, src_level,
-                          (size_t)temp_pitch, src_x_start, src_y_start, width,
-                          height);
+                          (size_t)temp_pitch, sx_px, sy_px, sw_px, sh_px);
                ail_tile(dst, temp_tile, dst_layout, dst_level,
-                        (size_t)temp_pitch, dst_x_start, dst_y_start, width,
-                        height);
-            }
-         }
+                        (size_t)temp_pitch, dx_px, dy_px, dw_px, dh_px);
 
-         free(temp_tile);
+               sx_el = next_x_el;
+            }
+
+            sy_el = next_y_el;
+         }
       }
    }
 
+   free(temp_tile);
    return VK_SUCCESS;
 }
 

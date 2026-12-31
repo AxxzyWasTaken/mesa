@@ -1821,3 +1821,156 @@ TEST(AGX3CLateSrcRA, ThreeChannelSamplePaddingWriteDoesNotRetireCooldown)
    ralloc_free(mem);
    ralloc_free(nb.shader);
 }
+
+TEST(AGX3AsyncRA, CoalescedSplitAsyncAvoidsEvictionWhenShuffling)
+{
+   /* When a coalesced SPLIT keeps one channel of an in-flight async load live
+    * while freeing its other channels, pending_async must propagate onto the
+    * live split channel so shuffle eviction prefers a non-pending scalar in an
+    * equally-occupied 8-half region instead of stalling on the async load. */
+   nir_builder nb = make_compute_shader("agx3-split-async-evict");
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_shader_info out = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G15S;
+   b->shader->key = &key;
+   b->shader->out = &out;
+   b->shader->nir = nb.shader;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_block *entry = agx_start_block(b->shader);
+   b->cursor = agx_after_block(entry);
+
+   /* Fill r0..r7, leave r8..r15 free for the async vec4, place one non-pending
+    * scalar at r16..r17 (occ=2), and occupy 4 halves in every higher 8-half
+    * aligned block r24..r191 (occ=4). */
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index p0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index p1 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index non_async = agx_preload(b, agx_register(16, AGX_SIZE_32));
+   agx_index blocks[21];
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); ++i)
+      blocks[i] = agx_preload(b, agx_register(24 + i * 8, AGX_SIZE_64));
+
+   agx_index async_vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *ld1 = agx_device_load_to(b, async_vec, base, agx_immediate(0),
+                                       AGX_FORMAT_I32, 0xf, 0, false);
+   agx_instr *sp = agx_split(b, 4, async_vec);
+   agx_index live_ch = agx_temp(b->shader, AGX_SIZE_32);
+   sp->dest[0] = live_ch;
+   sp->dest[1] = agx_null();
+   sp->dest[2] = agx_null();
+   sp->dest[3] = agx_null();
+
+   /* Force shuffle eviction for a second aligned vec4 while live_ch is still
+    * pending. r8..r15 (pending live_ch, occ=2) must be skipped in favor of
+    * r16..r23 (non-pending non_async, occ=2). */
+   agx_index vec2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *ld2 = agx_device_load_to(b, vec2, base, agx_immediate(16),
+                                       AGX_FORMAT_I32, 0xf, 0, false);
+
+   agx_unit_test(b, live_ch);
+   agx_unit_test(b, vec2);
+   agx_unit_test(b, non_async);
+   agx_unit_test(b, p0);
+   agx_unit_test(b, p1);
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); ++i)
+      agx_unit_test(b, blocks[i]);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_ra(b->shader);
+
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_EQ(b->shader->scratch_size_B, 0u);
+   ASSERT_EQ(ld1->dest[0].type, AGX_INDEX_REGISTER);
+   ASSERT_EQ(ld2->dest[0].type, AGX_INDEX_REGISTER);
+   EXPECT_EQ(ld1->dest[0].value, 8u);
+   EXPECT_EQ(ld2->dest[0].value, 16u);
+
+   /* Verify no shuffle copy touched the pending async channel before ld2. */
+   bool saw_ld2 = false;
+   agx_foreach_instr_in_block(entry, I) {
+      if (I == ld2) {
+         saw_ld2 = true;
+         break;
+      }
+      if (I->op == AGX_OPCODE_MOV || I->op == AGX_OPCODE_BITOP) {
+         agx_foreach_src(I, s) {
+            if (I->src[s].type == AGX_INDEX_REGISTER) {
+               EXPECT_FALSE(reg_ranges_overlap(I->src[s].value, 2, 8, 8));
+            }
+         }
+      }
+   }
+   EXPECT_TRUE(saw_ld2);
+
+   ralloc_free(mem);
+   ralloc_free(nb.shader);
+}
+
+TEST(AGX3AsyncRA, ScalarPreservesEmptyVec4HoleBelowHwm)
+{
+   /* When a shader uses 8-half vectors (has_vec8) and both an empty 8-half
+    * aligned block (r8..r15) and a free slot in a partially occupied 8-half
+    * block below HWM (r16..r19 with r20..r21 live) exist, a scalar picks the
+    * partially occupied block to preserve the vec4 hole with zero growth. */
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(agx_chip_name(tc.chip));
+      nir_builder nb = make_compute_shader("agx3-preserve-vec4-hole");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_shader_info out = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->nir = nb.shader;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index p0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index p1 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_index keep_hi = agx_preload(b, agx_register(20, AGX_SIZE_32));
+
+      agx_instr *scalar =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), p0, p1);
+      agx_index vec4 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *ld = agx_device_load_to(b, vec4, base, agx_immediate(0),
+                                         AGX_FORMAT_I32, 0xf, 0, false);
+
+      agx_unit_test(b, scalar->dest[0]);
+      agx_unit_test(b, vec4);
+      agx_unit_test(b, keep_hi);
+      agx_unit_test(b, p0);
+      agx_unit_test(b, p1);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      agx_ra(b->shader);
+
+      ASSERT_FALSE(b->shader->ra_failed);
+      ASSERT_EQ(scalar->dest[0].type, AGX_INDEX_REGISTER);
+      ASSERT_EQ(ld->dest[0].type, AGX_INDEX_REGISTER);
+      EXPECT_EQ(scalar->dest[0].value, 16u);
+      EXPECT_EQ(ld->dest[0].value, 8u);
+      EXPECT_LE(b->shader->max_reg + 1u, 22u);
+
+      ralloc_free(mem);
+      ralloc_free(nb.shader);
+   }
+}

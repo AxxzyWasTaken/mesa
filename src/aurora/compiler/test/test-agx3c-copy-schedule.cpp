@@ -6,6 +6,7 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 extern "C" {
+#include "agx3_matrix_core.h"
 #include "agx_debug.h"
 }
 
@@ -5230,6 +5231,107 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
       auto bad = cand; bad.nonloop_mem_overlaps = base.nonloop_mem_overlaps - 1;
       EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
    }
+
+   /* Large non-loop sample-batching recovery may spend up to 1 non-loop wait
+    * carrier per 16 gained sample overlaps and 64 gained issue-to-use
+    * instructions (capped at 2), while rejecting loop-carrier growth,
+    * negative distance deltas, or gains below either threshold. */
+   {
+      auto big = base;
+      big.nr_gprs = 128;
+      big.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 16;
+      big.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 64;
+      big.stats.carriers = base.stats.carriers + 1;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &big));
+
+      auto too_many = big;
+      too_many.stats.carriers = base.stats.carriers + 2;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &too_many));
+
+      auto short_dist = big;
+      short_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist + 63;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &short_dist));
+
+      auto neg_dist = big;
+      neg_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist - 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &neg_dist));
+
+      auto short_ovl = big;
+      short_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 15;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &short_ovl));
+
+      auto loop_wait = big;
+      loop_wait.loop_carriers = base.loop_carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &loop_wait));
+
+      /* Even when total carriers stay neutral, adding a loop carrier rejects. */
+      auto loop_trade = big;
+      loop_trade.stats.carriers = base.stats.carriers;
+      loop_trade.loop_carriers = base.loop_carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &loop_trade));
+
+      /* Exact second-carrier cutoff: +32 overlaps and +128 issue distance. */
+      auto two = base;
+      two.nr_gprs = 128;
+      two.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 32;
+      two.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 128;
+      two.stats.carriers = base.stats.carriers + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &two));
+
+      auto two_short_ovl = two;
+      two_short_ovl.nonloop_sample_overlaps =
+         base.nonloop_sample_overlaps + 31;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &two_short_ovl));
+
+      auto two_short_dist = two;
+      two_short_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist + 127;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &two_short_dist));
+
+      /* Cap at 2 extra carriers even with larger gains. */
+      auto huge = base;
+      huge.nr_gprs = 128;
+      huge.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 48;
+      huge.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 256;
+      huge.stats.carriers = base.stats.carriers + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &huge));
+      huge.stats.carriers = base.stats.carriers + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &huge));
+
+      /* Large carrier-neutral overlap recovery (>= +32 overlaps and >= +512
+       * issue distance) permits up to 1/16 instruction/native slack and
+       * max(staging/4, ovl_gain/2) staging-copy slack, while still rejecting
+       * when extra carriers are added or gains fall below either threshold. */
+      auto burst = base;
+      burst.nr_gprs = 128;
+      burst.stats.instrs = 1600;
+      burst.stats.staging_copies = 64;
+      auto burst_cand = burst;
+      burst_cand.nonloop_sample_overlaps = burst.nonloop_sample_overlaps + 64;
+      burst_cand.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 1024;
+      burst_cand.stats.instrs = burst.stats.instrs + 64;
+      burst_cand.stats.staging_copies = burst.stats.staging_copies + 32;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&burst, &burst_cand));
+
+      auto burst_too_many_stg = burst_cand;
+      burst_too_many_stg.stats.staging_copies =
+         burst.stats.staging_copies + 33;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_too_many_stg));
+
+      auto burst_extra_car = burst_cand;
+      burst_extra_car.stats.carriers = burst.stats.carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&burst, &burst_extra_car));
+
+      auto burst_short_dist = burst_cand;
+      burst_short_dist.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 511;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_short_dist));
+   }
 }
 
 namespace {
@@ -6375,6 +6477,348 @@ TEST(M5DenseSampleSchedule, RayTraversalDenseSampleRespectsTraversalBlocks)
       } else {
          EXPECT_TRUE(s.body->no_hoist_loads);
          EXPECT_GT(ov.nonloop_overlaps, 0u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* Straight-line AGX3B and AGX3C vertex shaders with independent multi-hop
+ * pointer-chase load chains (paged VBO + instance matrix) launch independent
+ * depth-0 outer loads ahead of deeper dependent loads, interleave ready ALU
+ * into pointer-chase stalls, mark the scheduled block no_hoist_loads, and
+ * stay within the shader's occupancy register tier after RA. */
+TEST(M5CopySchedule, Agx3FlatVertexChainedLoadsOverlapAndInterleaveAlu)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_VERTEX, false);
+      s.key.dev.encoding = t.enc;
+      s.key.dev.chip = t.chip;
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+
+      agx_index vtx_id = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index inst_id = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index w = agx_preload(b, agx_register(4, AGX_SIZE_32));
+
+      /* Chain A (2-hop): depth-0 obj_idx -> depth-1 M_inst[0..3]. */
+      agx_index obj_idx = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld_obj = agx_device_load_to(
+         b, obj_idx, agx_uniform(0, AGX_SIZE_64), inst_id, AGX_FORMAT_I32, 1,
+         0, false);
+      agx_index m_off = agx_iadd(b, obj_idx, obj_idx, 2);
+      agx_index m[4];
+      agx_instr *ld_m[4];
+      for (unsigned k = 0; k < 4; ++k) {
+         m[k] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index ok = agx_iadd(b, m_off, agx_immediate(k * 4), 0);
+         ld_m[k] = agx_device_load_to(
+            b, m[k], agx_uniform(4, AGX_SIZE_64), ok, AGX_FORMAT_I32, 1, 0,
+            false);
+      }
+
+      /* Independent ready ALU on preloaded inputs that can fill memory stalls. */
+      agx_index alu0 = agx_fmul(b, w, agx_uniform(16, AGX_SIZE_32));
+      agx_index alu1 = agx_ffma(b, alu0, w, agx_uniform(18, AGX_SIZE_32));
+      agx_index alu2 = agx_ffma(b, alu1, w, agx_uniform(20, AGX_SIZE_32));
+      agx_index alu3 = agx_ffma(b, alu2, w, agx_uniform(22, AGX_SIZE_32));
+
+      /* Chain B (3-hop, later in source order): depth-0 vb_page -> depth-1
+       * vb_desc -> depth-2 vb_pos. */
+      agx_index page_idx = agx_iadd(b, vtx_id, agx_uniform(24, AGX_SIZE_32), 0);
+      agx_index vb_page = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld_page = agx_device_load_to(
+         b, vb_page, agx_uniform(8, AGX_SIZE_64), page_idx, AGX_FORMAT_I32, 1,
+         0, false);
+      agx_index vb_desc = agx_temp(b->shader, AGX_SIZE_64);
+      agx_instr *ld_desc = agx_device_load_to(
+         b, vb_desc, agx_uniform(12, AGX_SIZE_64), vb_page, AGX_FORMAT_I32, 0x3,
+         0, false);
+      agx_index vb_pos = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld_pos = agx_device_load_to(
+         b, vb_pos, vb_desc, vtx_id, AGX_FORMAT_I32, 1, 0, false);
+
+      agx_index sum = agx_fadd(b, alu3, vb_pos);
+      for (unsigned k = 0; k < 4; ++k)
+         sum = agx_ffma(b, m[k], vb_pos, sum);
+      agx_unit_test(b, sum);
+
+      agx_validate(b->shader, "before agx3 flat vertex chained");
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "after agx3 flat vertex chained");
+
+      EXPECT_TRUE(s.body->no_hoist_loads);
+
+      unsigned pos = 0;
+      unsigned pos_obj = ~0u, pos_page = ~0u, pos_desc = ~0u, pos_pos = ~0u;
+      unsigned first_d1 = ~0u;
+      unsigned alu_before_pos = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I == ld_obj)
+            pos_obj = pos;
+         else if (I == ld_page)
+            pos_page = pos;
+         else if (I == ld_desc) {
+            pos_desc = pos;
+            first_d1 = MIN2(first_d1, pos);
+         } else if (I == ld_pos)
+            pos_pos = pos;
+         else {
+            for (unsigned k = 0; k < 4; ++k) {
+               if (I == ld_m[k])
+                  first_d1 = MIN2(first_d1, pos);
+            }
+         }
+         if (pos_pos == ~0u &&
+             (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_FFMA))
+            alu_before_pos++;
+         pos++;
+      }
+
+      /* Both depth-0 loads launch before any depth-1 dependent load. */
+      EXPECT_LT(pos_obj, first_d1);
+      EXPECT_LT(pos_page, first_d1);
+      EXPECT_LT(pos_desc, pos_pos);
+      /* Ready independent ALU fills pointer-chase stall cycles ahead of the
+       * deepest load. */
+      EXPECT_GE(alu_before_pos, 2u);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      EXPECT_LE(b->shader->max_reg, 47u);
+      ralloc_free(s.mem);
+   }
+}
+
+/* Even when an AGX3B chained straight-line vertex block sits against the
+ * 48-half Dynamic Caching granule ceiling (load_growth == 0), zero-growth
+ * scheduling still overlaps independent depth-0 loads ahead of depth-1 loads
+ * without growing register demand or crossing the 48-half granule post-RA. */
+TEST(M5CopySchedule, Agx3bFlatVertexChainedZeroGrowthRespectsGranule)
+{
+   copy_shader s;
+   copy_shader_init(&s, MESA_SHADER_VERTEX, false);
+   s.key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   s.key.dev.chip = AGX_CHIP_G16G;
+   agx_builder *b = s.b;
+
+   agx_block *entry = s.body;
+   s.body = agx_test_block(b->shader);
+   agx_block_add_successor(entry, s.body);
+
+   b->cursor = agx_after_block(entry);
+   agx_index addr0 = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index addr1 = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index idx = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 13; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(s.body);
+   agx_index a0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_a0 = agx_device_load_to(
+      b, a0, addr0, idx, AGX_FORMAT_I32, 1, 0, false);
+   agx_index a1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_a1 = agx_device_load_to(
+      b, a1, addr0, a0, AGX_FORMAT_I32, 1, 0, false);
+   agx_index b0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_b0 = agx_device_load_to(
+      b, b0, addr1, idx, AGX_FORMAT_I32, 1, 0, false);
+   agx_index b1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_b1 = agx_device_load_to(
+      b, b1, addr1, b0, AGX_FORMAT_I32, 1, 0, false);
+
+   agx_index acc = agx_fadd(b, a1, b1);
+   for (agx_index h : held)
+      acc = agx_fadd(b, acc, h);
+   agx_unit_test(b, acc);
+
+   agx_validate(b->shader, "before agx3b flat vertex zero-growth");
+   const unsigned peak_before = block_peak_halves(b->shader, s.body);
+   EXPECT_EQ(peak_before, 38u);
+
+   agx_ilp_schedule(b->shader);
+   agx_validate(b->shader, "after agx3b flat vertex zero-growth");
+
+   EXPECT_TRUE(s.body->no_hoist_loads);
+   EXPECT_LE(block_peak_halves(b->shader, s.body), peak_before);
+
+   unsigned pos = 0;
+   unsigned pos_a0 = ~0u, pos_a1 = ~0u, pos_b0 = ~0u, pos_b1 = ~0u;
+   agx_foreach_instr_in_block(s.body, I) {
+      if (I == ld_a0)
+         pos_a0 = pos;
+      else if (I == ld_a1)
+         pos_a1 = pos;
+      else if (I == ld_b0)
+         pos_b0 = pos;
+      else if (I == ld_b1)
+         pos_b1 = pos;
+      pos++;
+   }
+   EXPECT_LT(pos_a0, pos_a1);
+   EXPECT_LT(pos_b0, pos_a1);
+   EXPECT_LT(pos_b0, pos_b1);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(b->shader->max_reg, 47u);
+   ralloc_free(s.mem);
+}
+
+/* M5 cooperative-matrix compute loops under m5_matmad_ra_cap must bound the
+ * ILP load-hoist window to 2 (one A/B operand pair), even when extra register
+ * headroom (e.g. uniform-promoted loop constants) would allow a 4-load window
+ * to fit under the RA cap. Bursting 4+ loads upfront pins all tile loads live
+ * simultaneously and starves matmad16 pair interleaving. */
+TEST(M5CopySchedule, MatmadLoopCapsLoadWindowToOperandPair)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "AGX3D" : "AGX3C");
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
+      s.key.dev.emit_agx3d = emit_agx3d;
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      s.b->shader->nir->info.workgroup_size[0] = 128;
+      s.b->shader->nir->info.workgroup_size[1] = 1;
+      s.b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *body = agx_test_block(ctx);
+      agx_block *latch = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(body, exit);
+      agx_block_add_successor(latch, body);
+
+      /* Carry two 64-bit bases (8 halves), 32 accumulators (64 halves), and
+       * 8 offsets (16 halves) = 88 halves into the loop so cs_ra_peak sits
+       * inside the 168-half m5_matmad_ra_cap with room for wider load windows
+       * unless explicitly bounded to w=2. */
+      b->cursor = agx_after_block(entry);
+      agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      std::vector<agx_index> offs;
+      for (unsigned i = 0; i < 8; ++i)
+         offs.push_back(agx_preload(b, agx_register(8 + i * 2, AGX_SIZE_32)));
+      std::vector<agx_index> accs;
+      for (unsigned i = 0; i < 32; ++i)
+         accs.push_back(agx_mov_imm(b, 32, 0));
+
+      b->cursor = agx_after_block(body);
+      auto load_tile = [&](agx_index base, agx_index off, agx_index lo_hi[2]) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned half = 0; half < 2; ++half) {
+            lo_hi[half] = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+            agx_instr *col = agx_collect_to(b, lo_hi[half], 2);
+            col->src[0] = sp->dest[half * 2];
+            col->src[1] = sp->dest[half * 2 + 1];
+         }
+      };
+      auto load_scale = [&](agx_index base, agx_index off, agx_index sc[2]) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x3, 1, false);
+         agx_instr *sp = agx_split(b, 2, v);
+         sc[0] = sp->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+         sc[1] = sp->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+      };
+      const unsigned s8_type =
+         AGX3_MATRIX_INPUT_S8 | (AGX3_MATRIX_INPUT_S8 << 4);
+      auto emit_matmad_only = [&](const agx_index a[2], const agx_index bb[2],
+                                  agx_index out_ch[8]) {
+         agx_index m0 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+         agx_matmad16_agx3_to(b, m0, a[0], bb[0], agx_null(),
+                              s8_type | AGX3_MATRIX_ZERO_ACCUM);
+         agx_index m1 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+         agx_matmad16_agx3_to(b, m1, a[1], bb[1], m0, s8_type);
+         agx_instr *sp = agx_split(b, 8, m1);
+         for (unsigned c = 0; c < 8; ++c)
+            out_ch[c] = sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      };
+      auto emit_epilogue = [&](const agx_index mm[8], agx_index sb,
+                               agx_index sa, unsigned base_acc) {
+         for (unsigned c = 0; c < 8; ++c) {
+            agx_index scaled = agx_fmul(b, mm[c], sb);
+            accs[base_acc + c] = agx_ffma(b, sa, scaled, accs[base_acc + c]);
+         }
+      };
+
+      /* Mirror a 2x2 tiled Q8_0 INT8 NAX K-loop: 8 device_loads (4 tiles + 4
+       * scales loaded right before their epilogues) + 4 matmad16 pairs. */
+      agx_index a0[2], b0[2], a1[2], b1[2];
+      agx_index bs0[2], as0[2], as1[2], bs1[2];
+      agx_index mm0[8], mm1[8], mm2[8], mm3[8];
+      load_tile(base_a, offs[0], a0);
+      load_tile(base_b, offs[1], b0);
+      emit_matmad_only(a0, b0, mm0);
+      load_scale(base_b, offs[2], bs0);
+      load_scale(base_a, offs[3], as0);
+      emit_epilogue(mm0, bs0[0], as0[0], 0);
+
+      load_tile(base_a, offs[4], a1);
+      emit_matmad_only(a1, b0, mm1);
+      load_scale(base_a, offs[5], as1);
+      emit_epilogue(mm1, bs0[1], as1[0], 8);
+
+      load_tile(base_b, offs[6], b1);
+      emit_matmad_only(a0, b1, mm2);
+      load_scale(base_b, offs[7], bs1);
+      emit_epilogue(mm2, bs1[0], as0[1], 16);
+
+      emit_matmad_only(a1, b1, mm3);
+      emit_epilogue(mm3, bs1[1], as1[1], 24);
+
+      agx_index out = accs[0];
+      for (unsigned i = 1; i < accs.size(); ++i)
+         out = agx_fadd(b, out, accs[i]);
+      agx_unit_test(b, out);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before m5 matmad window cap");
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after m5 matmad window cap");
+
+      unsigned loads_before_first_matmad = 0;
+      agx_foreach_instr_in_block(body, I) {
+         if (I->op == AGX_OPCODE_MATMAD16_AGX3)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_matmad++;
+      }
+
+      if (!emit_agx3d) {
+         EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
+         EXPECT_GT(ctx->m5_hoist_ra_cap, 0u);
+         EXPECT_LE(loads_before_first_matmad, 2u);
+
+         agx_ra(ctx);
+         ASSERT_FALSE(ctx->ra_failed);
+         EXPECT_EQ(ctx->out->stats.spills, 0u);
+         EXPECT_LE(ctx->max_reg + 1u, 184u);
+      } else {
+         EXPECT_FALSE(ctx->out->m5_matmad_ilp_capped);
       }
       ralloc_free(s.mem);
    }

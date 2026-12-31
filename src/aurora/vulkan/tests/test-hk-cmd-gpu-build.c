@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx_bo.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "util/vma.h"
 #include "hk_cmd_buffer.h"
@@ -55,17 +56,37 @@ struct fake_bo {
 static uint64_t next_va;
 static unsigned live_bos;
 static bool fail_bo_create;
+static enum agx_bo_flags last_bo_flags;
+static uint32_t last_bind_flags;
+static unsigned bind_calls;
+static bool vdm_lock_live;
+static struct hk_device dev;
+
+static void
+assert_vdm_lock_not_held(void)
+{
+   if (!vdm_lock_live)
+      return;
+#if UTIL_FUTEX_SUPPORTED
+   assert(p_atomic_read(&dev.vdm.lock.val) == 0);
+#else
+   assert(mtx_trylock(&dev.vdm.lock.mtx) == thrd_success);
+   mtx_unlock(&dev.vdm.lock.mtx);
+#endif
+}
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
                      enum agx_bo_flags flags, const char *label)
 {
+   assert_vdm_lock_not_held();
    /* The GPU writes these slabs: no cached CPU mapping may alias them. */
    assert(!(flags & AGX_BO_WRITEBACK));
    assert(size <= HK_CMD_SLAB_MAX_SIZE);
    if (fail_bo_create)
       return NULL;
 
+   last_bo_flags = flags;
    struct fake_bo *fake = calloc(1, sizeof(*fake));
    assert(fake);
    fake->va = (struct agx_va){.addr = next_va, .size_B = size};
@@ -84,6 +105,7 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
 void
 __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 {
+   assert_vdm_lock_not_held();
    if (bo && --bo->refcnt == 0) {
       live_bos--;
       free(container_of(bo, struct fake_bo, bo));
@@ -94,6 +116,11 @@ int
 __wrap_agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                    size_t size_B, uint64_t offset_B, uint32_t flags)
 {
+   assert_vdm_lock_not_held();
+   if (bo) {
+      last_bind_flags = flags;
+      bind_calls++;
+   }
    return 0;
 }
 
@@ -117,7 +144,6 @@ struct recorder {
 
 static struct hk_instance inst;
 static struct hk_physical_device pdev;
-static struct hk_device dev;
 static struct recorder rec[2];
 
 static void
@@ -155,6 +181,7 @@ setup(enum agx_chip chip)
    simple_mtx_init(&dev.dev.bo_map_lock, mtx_plain);
    simple_mtx_init(&dev.dev.vma_lock, mtx_plain);
    simple_mtx_init(&dev.vdm.lock, mtx_plain);
+   vdm_lock_live = true;
    for (unsigned class = 0; class < HK_CMD_SLAB_COUNT; ++class) {
       list_inithead(&dev.vdm.slabs[class]);
       list_inithead(&dev.vdm.full[class]);
@@ -214,6 +241,7 @@ teardown(void)
       util_vma_heap_finish(&dev.dev.g17p_vdm_alias_heap);
    }
    hk_cmd_pending_finish(&dev);
+   vdm_lock_live = false;
    simple_mtx_destroy(&dev.cmd_pending_lock);
    simple_mtx_destroy(&dev.vdm.lock);
    simple_mtx_destroy(&dev.dev.vma_lock);
@@ -543,6 +571,60 @@ test_vdm_alias(void)
    teardown();
 }
 
+/* GPU-only command slabs opt into AGX_BO_GPU_CACHED (and propagate
+ * AGX_BIND_CACHED onto G17P compact VDM aliases) iff the kernel UAPI exposes
+ * cached VM binds. */
+static void
+test_gpu_cached_slab_flags(void)
+{
+   /* Negative: without cached-bind support, slabs and aliases stay uncached. */
+   setup(AGX_CHIP_G17P);
+   dev.dev.asahi_cached_binds = false;
+   assert(hk_device_gpu_only_bo_flags(&dev) == 0);
+
+   bind_calls = 0;
+   last_bo_flags = 0;
+   last_bind_flags = 0;
+   next_va = AGX_G17P_VDM_USER_LIMIT;
+   assert(draw(&rec[0], HK_CMD_SLAB_VDM_GPU, 256, 256).alias != 0);
+   assert((last_bo_flags & AGX_BO_GPU_CACHED) == 0);
+   assert(bind_calls == 1);
+   assert((last_bind_flags & AGX_BIND_CACHED) == 0);
+
+   last_bo_flags = 0;
+   draw(&rec[0], HK_CMD_SLAB_IOTO_GPU, 256, 64);
+   assert(last_bo_flags == (AGX_BO_EXEC | AGX_BO_LOW_VA));
+
+   last_bo_flags = 0;
+   draw(&rec[0], HK_CMD_SLAB_DATA_GPU, 256, 16);
+   assert(last_bo_flags == 0);
+   teardown();
+
+   /* Positive: with cached-bind support, all three GPU-only slab classes set
+    * AGX_BO_GPU_CACHED and G17P VDM aliases bind with AGX_BIND_CACHED. */
+   setup(AGX_CHIP_G17P);
+   dev.dev.asahi_cached_binds = true;
+   assert(hk_device_gpu_only_bo_flags(&dev) == AGX_BO_GPU_CACHED);
+
+   bind_calls = 0;
+   last_bo_flags = 0;
+   last_bind_flags = 0;
+   next_va = AGX_G17P_VDM_USER_LIMIT;
+   assert(draw(&rec[0], HK_CMD_SLAB_VDM_GPU, 256, 256).alias != 0);
+   assert(last_bo_flags == AGX_BO_GPU_CACHED);
+   assert(bind_calls == 1);
+   assert((last_bind_flags & AGX_BIND_CACHED) != 0);
+
+   last_bo_flags = 0;
+   draw(&rec[0], HK_CMD_SLAB_IOTO_GPU, 256, 64);
+   assert(last_bo_flags == (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_GPU_CACHED));
+
+   last_bo_flags = 0;
+   draw(&rec[0], HK_CMD_SLAB_DATA_GPU, 256, 16);
+   assert(last_bo_flags == AGX_BO_GPU_CACHED);
+   teardown();
+}
+
 int
 main(void)
 {
@@ -555,6 +637,7 @@ main(void)
    test_reset();
    test_out_of_memory();
    test_vdm_alias();
+   test_gpu_cached_slab_flags();
    printf("test-hk-cmd-gpu-build: PASS\n");
    return 0;
 }

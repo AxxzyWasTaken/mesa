@@ -54,6 +54,10 @@ struct hk_agx3_g17p_graphics_program_desc {
    bool preloaded_root;
    bool patchable;
    uint64_t patchable_mask;
+   uint64_t inline_imm_mask;
+   uint64_t inline_imm_va_mask;
+   bool long_ldimm;
+   const uint8_t *base_groups;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */

@@ -652,7 +652,7 @@ check_depth_bias(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
    hk_fs2cs_release_end(cmd);
    const struct hk_cs *cs = cmd->current_cs.cs;
    const bool dispatch = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
-   const bool ok = dispatch == !(reads_z && depth_bias);
+   const bool ok = dispatch == !reads_z;
    printf("%s depth bias %-3s, gl_FragCoord.z %-8s runs as a %s\n",
           ok ? "ok  " : "FAIL", depth_bias ? "on" : "off",
           reads_z ? "read" : "not read", dispatch ? "dispatch" : "render");

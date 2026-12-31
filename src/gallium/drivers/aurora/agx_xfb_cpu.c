@@ -19,11 +19,17 @@
 #include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
+#include "draw/draw_vs.h"
+#include "tgsi/tgsi_exec.h"
+#include "compiler/nir/nir_serialize.h"
 #include "compiler/nir/nir_xfb_info.h"
+#include "util/blob.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
 #include "agx_state.h"
+
+#define AGX_XFB_CPU_SHADER_CACHE_LIMIT 256u
 
 struct agx_xfb_render {
    struct vbuf_render base;
@@ -176,9 +182,99 @@ agx_xfb_cpu_init(struct agx_context *ctx)
    return true;
 }
 
+static void
+agx_xfb_delete_dvs(struct draw_context *draw, struct draw_vertex_shader *dvs)
+{
+   if (draw->vs.vertex_shader == dvs)
+      draw_bind_vertex_shader(draw, NULL);
+   /* vs_exec_delete() frees dvs->state.tokens without clearing
+    * machine->Tokens, allowing allocator ABA reuse to skip rebinding. */
+   if (!draw->llvm && draw->vs.tgsi.machine &&
+       draw->vs.tgsi.machine->Tokens == dvs->state.tokens)
+      draw->vs.tgsi.machine->Tokens = NULL;
+   draw_delete_vertex_shader(draw, dvs);
+}
+
+static void
+agx_xfb_cpu_clear_shaders_locked(struct agx_context *ctx)
+{
+   if (!ctx->xfb_shaders)
+      return;
+
+   if (ctx->xfb_draw) {
+      hash_table_u64_foreach(ctx->xfb_shaders, entry) {
+         agx_xfb_delete_dvs(ctx->xfb_draw, entry.data);
+      }
+   }
+   _mesa_hash_table_u64_clear(ctx->xfb_shaders);
+}
+
+static struct draw_vertex_shader *
+agx_xfb_cpu_build_vs_locked(struct agx_context *ctx,
+                            struct agx_uncompiled_shader *so,
+                            const struct pipe_stream_output_info *so_info,
+                            nir_shader *nir)
+{
+   if (!agx_xfb_cpu_init(ctx)) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   if (!ctx->xfb_shaders) {
+      ctx->xfb_shaders = _mesa_hash_table_u64_create(NULL);
+      if (!ctx->xfb_shaders) {
+         ralloc_free(nir);
+         return NULL;
+      }
+   }
+
+   agx_swtnl_lower_for_draw(nir);
+   if (!agx_swtnl_can_interpret(nir)) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = nir,
+      .stream_output = *so_info,
+   };
+
+   struct draw_vertex_shader *dvs =
+      draw_create_vertex_shader(ctx->xfb_draw, &state);
+   if (!dvs) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   const uint64_t key = agx_shader_ctx_cache_key(so);
+   struct draw_vertex_shader *prev =
+      _mesa_hash_table_u64_search(ctx->xfb_shaders, key);
+   if (prev) {
+      agx_xfb_delete_dvs(ctx->xfb_draw, prev);
+      _mesa_hash_table_u64_remove(ctx->xfb_shaders, key);
+   }
+
+   /* Bound per-context cache growth when shared shaders are deleted on other
+    * contexts. Only evict while no vertex shader is currently bound. */
+   if (_mesa_hash_table_u64_num_entries(ctx->xfb_shaders) >=
+          AGX_XFB_CPU_SHADER_CACHE_LIMIT &&
+       ctx->xfb_draw->vs.vertex_shader == NULL)
+      agx_xfb_cpu_clear_shaders_locked(ctx);
+
+   _mesa_hash_table_u64_insert(ctx->xfb_shaders, key, dvs);
+   return dvs;
+}
+
 void
 agx_xfb_cpu_destroy(struct agx_context *ctx)
 {
+   if (ctx->xfb_shaders) {
+      agx_xfb_cpu_clear_shaders_locked(ctx);
+      _mesa_hash_table_u64_destroy(ctx->xfb_shaders);
+      ctx->xfb_shaders = NULL;
+   }
+
    /* The vbuf stage owns the render. */
    if (ctx->xfb_draw)
       draw_destroy(ctx->xfb_draw);
@@ -206,34 +302,31 @@ agx_xfb_cpu_create_vs(struct agx_context *ctx, struct agx_uncompiled_shader *so,
        BITSET_COUNT(nir->info.images_used) || nir->info.uses_bindless)
       return;
 
-   simple_mtx_lock(&ctx->xfb_cpu_lock);
-   if (!agx_xfb_cpu_init(ctx)) {
-      simple_mtx_unlock(&ctx->xfb_cpu_lock);
-      return;
-   }
-
    nir_shader *clone = nir_shader_clone(NULL, nir);
-   if (!clone) {
-      simple_mtx_unlock(&ctx->xfb_cpu_lock);
+   if (!clone)
       return;
-   }
-   struct pipe_shader_state state = {
-      .type = PIPE_SHADER_IR_NIR,
-      .stream_output = cso->stream_output,
-   };
 
-   agx_swtnl_lower_for_draw(clone);
-   if (!agx_swtnl_can_interpret(clone)) {
-      ralloc_free(clone);
-      simple_mtx_unlock(&ctx->xfb_cpu_lock);
-      return;
-   }
-
-   state.ir.nir = clone;
-   so->xfb_cpu_vs = draw_create_vertex_shader(ctx->xfb_draw, &state);
-   if (!so->xfb_cpu_vs)
-      ralloc_free(clone);
+   simple_mtx_lock(&ctx->xfb_cpu_lock);
+   if (agx_xfb_cpu_build_vs_locked(ctx, so, &cso->stream_output, clone))
+      so->xfb_cpu_eligible = true;
    simple_mtx_unlock(&ctx->xfb_cpu_lock);
+}
+
+struct draw_vertex_shader *
+agx_xfb_cpu_lookup_vs(struct agx_context *ctx,
+                      const struct agx_uncompiled_shader *so)
+{
+   if (!ctx || !so)
+      return NULL;
+
+   simple_mtx_lock(&ctx->xfb_cpu_lock);
+   struct draw_vertex_shader *dvs =
+      ctx->xfb_shaders
+         ? _mesa_hash_table_u64_search(ctx->xfb_shaders,
+                                       agx_shader_ctx_cache_key(so))
+         : NULL;
+   simple_mtx_unlock(&ctx->xfb_cpu_lock);
+   return dvs;
 }
 
 void
@@ -243,13 +336,16 @@ agx_xfb_cpu_delete_vs(struct agx_context *ctx, struct agx_uncompiled_shader *so)
       return;
 
    simple_mtx_lock(&ctx->xfb_cpu_lock);
-   if (so->xfb_cpu_vs && ctx->xfb_draw) {
-      if (ctx->xfb_draw->vs.vertex_shader == so->xfb_cpu_vs)
-         draw_bind_vertex_shader(ctx->xfb_draw, NULL);
-      draw_delete_vertex_shader(ctx->xfb_draw, so->xfb_cpu_vs);
+   if (ctx->xfb_shaders) {
+      const uint64_t key = agx_shader_ctx_cache_key(so);
+      struct draw_vertex_shader *dvs =
+         _mesa_hash_table_u64_search(ctx->xfb_shaders, key);
+      if (dvs) {
+         _mesa_hash_table_u64_remove(ctx->xfb_shaders, key);
+         if (ctx->xfb_draw)
+            agx_xfb_delete_dvs(ctx->xfb_draw, dvs);
+      }
    }
-
-   so->xfb_cpu_vs = NULL;
    simple_mtx_unlock(&ctx->xfb_cpu_lock);
 }
 
@@ -267,8 +363,7 @@ agx_xfb_cpu_applies(struct agx_context *ctx,
    struct agx_uncompiled_shader *vs = ctx->stage[MESA_SHADER_VERTEX].shader;
 
    return agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) && !indirect &&
-          ctx->xfb_draw && ctx->xfb_render && vs && vs->xfb_cpu_vs &&
-          ctx->attributes &&
+          vs && vs->xfb_cpu_eligible && ctx->attributes &&
           !ctx->stage[MESA_SHADER_GEOMETRY].shader &&
           !ctx->stage[MESA_SHADER_TESS_EVAL].shader;
 }
@@ -322,11 +417,42 @@ agx_xfb_cpu_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (!ctx || !info || !draw_info)
       return;
 
+   struct agx_uncompiled_shader *vs = ctx->stage[MESA_SHADER_VERTEX].shader;
+   if (!vs || !vs->xfb_cpu_eligible || !ctx->attributes)
+      return;
+
+   const uint64_t vs_key = agx_shader_ctx_cache_key(vs);
    simple_mtx_lock(&ctx->xfb_cpu_lock);
+   struct draw_vertex_shader *dvs =
+      ctx->xfb_shaders ? _mesa_hash_table_u64_search(ctx->xfb_shaders, vs_key)
+                       : NULL;
+   if (!dvs) {
+      simple_mtx_unlock(&ctx->xfb_cpu_lock);
+      agx_shader_wait_ready(vs);
+      if (!vs->early_serialized_nir.data || !vs->early_serialized_nir.size)
+         return;
+
+      struct blob_reader reader;
+      blob_reader_init(&reader, vs->early_serialized_nir.data,
+                       vs->early_serialized_nir.size);
+      nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+      if (!nir)
+         return;
+
+      simple_mtx_lock(&ctx->xfb_cpu_lock);
+      dvs = ctx->xfb_shaders
+               ? _mesa_hash_table_u64_search(ctx->xfb_shaders, vs_key)
+               : NULL;
+      if (dvs)
+         ralloc_free(nir);
+      else
+         dvs = agx_xfb_cpu_build_vs_locked(ctx, vs, &vs->base.stream_output,
+                                           nir);
+   }
+
    struct draw_context *draw = ctx->xfb_draw;
    struct agx_xfb_render *r = agx_xfb_render(ctx->xfb_render);
-   struct agx_uncompiled_shader *vs = ctx->stage[MESA_SHADER_VERTEX].shader;
-   if (!draw || !r || !vs || !vs->xfb_cpu_vs || !ctx->attributes) {
+   if (!draw || !r || !dvs) {
       simple_mtx_unlock(&ctx->xfb_cpu_lock);
       return;
    }
@@ -354,7 +480,7 @@ agx_xfb_cpu_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    };
 
    draw_set_rasterizer_state(draw, &rast, NULL);
-   draw_bind_vertex_shader(draw, vs->xfb_cpu_vs);
+   draw_bind_vertex_shader(draw, dvs);
 
    unsigned num_attribs = MIN2(ctx->attributes->num_attribs,
                                (unsigned)ARRAY_SIZE(ctx->attributes->pipe));

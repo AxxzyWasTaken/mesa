@@ -3,6 +3,7 @@
  */
 #include "agx3_resource_ir.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,48 +12,269 @@ struct interval {
    uint16_t base, halves;
 };
 
-/* For each event, find the first existing dataflow dependency that must
- * complete it: a drain, or an access to a token it writes (n if none).
+struct cf_level {
+   uint32_t post_drain;
+   uint32_t else_drain;
+   uint32_t *post_access;
+   uint32_t *else_access;
+   bool has_else;
+};
+
+static inline uint32_t
+u32_min(uint32_t a, uint32_t b)
+{
+   return a < b ? a : b;
+}
+
+static inline uint32_t
+u32_max(uint32_t a, uint32_t b)
+{
+   return a > b ? a : b;
+}
+
+static inline void
+cf_state_copy(uint32_t *dst_drain, uint32_t *dst_access, uint32_t src_drain,
+              const uint32_t *src_access, unsigned token_count)
+{
+   *dst_drain = src_drain;
+   if (token_count)
+      memcpy(dst_access, src_access, (size_t)token_count * sizeof(uint32_t));
+}
+
+static inline void
+cf_state_merge(uint32_t *dst_drain, uint32_t *dst_access, uint32_t src_drain,
+               const uint32_t *src_access, unsigned token_count)
+{
+   const uint32_t d_drain = *dst_drain;
+   *dst_drain = u32_max(d_drain, src_drain);
+   for (unsigned t = 0; t < token_count; ++t) {
+      const uint32_t d_eff = u32_min(d_drain, dst_access[t]);
+      const uint32_t s_eff = u32_min(src_drain, src_access[t]);
+      dst_access[t] = u32_max(d_eff, s_eff);
+   }
+}
+
+/* For each event, find the earliest instruction by which existing dataflow or
+ * drains must permanently retire it across structured control flow (n if none).
+ *
+ * The backward pass mirrors agx3_slot_core.c's forward structured CF joins in
+ * exact reverse order:
+ *  - An else arm's accesses do not overwrite next_access[] seen by its sibling
+ *    then arm (which joins post-pop directly, skipping else).
+ *  - An access inside a single-arm if or loop body does not retire an event
+ *    from outside that level (merging the post-pop state at cf_push keeps the
+ *    later of the two paths).
+ *  - A break joins the target loop's post-pop state, so accesses or backedge
+ *    drains after the break do not retire events issued before it.
+ *  - AGX3_SLOT_CF_DRAIN clears pending generations after the instruction
+ *    executes (before its CF joins), retiring them by i + 1.
+ *
  * This is an allocation preference, not a substitute for scoreboard hazards:
  * slot pressure may complete it sooner, and reusing its range may itself need
  * a wait. Avoid such a wait when another otherwise-dead range is available.
  */
 static bool
 find_completions(const struct agx3_slot_instr *base, unsigned n,
+                 const struct agx3_resource_use *uses, size_t use_count,
                  uint32_t *completion)
 {
-   /* Where each token is next accessed. Zero means nowhere: an access that
-    * follows an event is never the first instruction. */
-   uint32_t *next_access = NULL;
-   uint32_t next_drain = n;
-
-   for (unsigned i = 0; i < n && !next_access; ++i) {
-      if (base[i].is_async && base[i].nr_dsts) {
-         next_access = calloc(AGX3_SLOT_NUM_TOKENS, sizeof(*next_access));
-         if (!next_access)
-            return false;
+   unsigned token_count = 0;
+   for (size_t u = 0; u < use_count; ++u) {
+      if (!uses[u].through_completion)
+         continue;
+      const struct agx3_slot_instr *I = &base[uses[u].instruction];
+      for (unsigned d = 0; d < (unsigned)I->nr_dsts; ++d) {
+         if ((unsigned)I->dst[d] + 1u > token_count)
+            token_count = (unsigned)I->dst[d] + 1u;
       }
+   }
+
+   bool cf_valid = true;
+   unsigned depth = 0, max_depth = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      const struct agx3_slot_instr *I = &base[i];
+      if ((unsigned)I->cf_break > depth || (I->cf_else && !depth) ||
+          (unsigned)I->cf_pop > depth) {
+         cf_valid = false;
+         break;
+      }
+      depth -= I->cf_pop;
+      if ((unsigned)I->cf_push > UINT_MAX - depth) {
+         cf_valid = false;
+         break;
+      }
+      depth += I->cf_push;
+      if (depth > max_depth)
+         max_depth = depth;
+   }
+   const unsigned end_depth = depth;
+
+   enum {
+      STACK_TOKENS = 256,
+      STACK_DEPTH = 8,
+      STACK_ARENA = 2048,
+   };
+   const unsigned max_cf_depth = 65536u;
+   const size_t max_arena_elems = (size_t)1u << 20;
+
+   if (!cf_valid || max_depth > max_cf_depth) {
+      for (unsigned i = 0; i < n; ++i)
+         completion[i] = n;
+      return true;
+   }
+
+   size_t arena_elems = 0;
+   if (max_depth && token_count) {
+      if ((size_t)max_depth > SIZE_MAX / 2u ||
+          (size_t)max_depth * 2u > SIZE_MAX / token_count ||
+          (size_t)max_depth * 2u * token_count > max_arena_elems) {
+         /* Deep nesting with a wide token space: drop per-token tracking and
+          * keep conservative CF-aware drain tracking only. */
+         token_count = 0;
+      } else {
+         arena_elems = (size_t)max_depth * 2u * token_count;
+      }
+   }
+
+   uint32_t stack_next[STACK_TOKENS];
+   struct cf_level stack_levels[STACK_DEPTH];
+   uint32_t stack_arena[STACK_ARENA];
+   uint32_t *next_access = NULL;
+   struct cf_level *levels = NULL;
+   uint32_t *arena = NULL;
+   bool ok = false;
+
+   if (token_count) {
+      next_access = token_count <= (unsigned)STACK_TOKENS
+                       ? stack_next
+                       : malloc((size_t)token_count * sizeof(*next_access));
+      if (!next_access)
+         goto done;
+      for (unsigned t = 0; t < token_count; ++t)
+         next_access[t] = n;
+   }
+
+   if (max_depth) {
+      levels = max_depth <= (unsigned)STACK_DEPTH
+                  ? stack_levels
+                  : malloc((size_t)max_depth * sizeof(*levels));
+      if (!levels)
+         goto done;
+      if (arena_elems) {
+         arena = arena_elems <= (size_t)STACK_ARENA
+                    ? stack_arena
+                    : malloc(arena_elems * sizeof(*arena));
+         if (!arena)
+            goto done;
+      }
+      uint32_t *cursor = arena;
+      for (unsigned d = 0; d < max_depth; ++d) {
+         levels[d].post_drain = n;
+         levels[d].else_drain = n;
+         levels[d].has_else = false;
+         if (token_count) {
+            levels[d].post_access = cursor;
+            cursor += token_count;
+            levels[d].else_access = cursor;
+            cursor += token_count;
+         } else {
+            levels[d].post_access = NULL;
+            levels[d].else_access = NULL;
+         }
+      }
+   }
+
+   uint32_t next_drain = n;
+   unsigned bdepth = 0;
+   for (unsigned d = 0; d < end_depth; ++d) {
+      struct cf_level *L = &levels[bdepth++];
+      L->has_else = false;
+      cf_state_copy(&L->post_drain, L->post_access, next_drain, next_access,
+                    token_count);
    }
 
    for (unsigned i = n; i-- > 0;) {
-      completion[i] = next_drain;
-      if (base[i].drain)
-         next_drain = i;
-      if (!next_access)
-         continue;
-      for (unsigned d = 0; d < base[i].nr_dsts; ++d) {
-         const uint32_t next = next_access[base[i].dst[d]];
-         if (next && next < completion[i])
-            completion[i] = next;
+      const struct agx3_slot_instr *I = &base[i];
+
+      if (max_depth) {
+         for (unsigned p = 0; p < (unsigned)I->cf_push; ++p) {
+            const struct cf_level *L = &levels[--bdepth];
+            if (L->has_else) {
+               cf_state_merge(&next_drain, next_access, L->else_drain,
+                              L->else_access, token_count);
+            } else {
+               cf_state_merge(&next_drain, next_access, L->post_drain,
+                              L->post_access, token_count);
+            }
+         }
+         for (unsigned p = 0; p < (unsigned)I->cf_pop; ++p) {
+            struct cf_level *L = &levels[bdepth++];
+            L->has_else = false;
+            cf_state_copy(&L->post_drain, L->post_access, next_drain,
+                          next_access, token_count);
+         }
+         if (I->cf_else) {
+            struct cf_level *L = &levels[bdepth - 1];
+            if (!L->has_else) {
+               cf_state_copy(&L->else_drain, L->else_access, next_drain,
+                             next_access, token_count);
+               L->has_else = true;
+            } else {
+               cf_state_merge(&L->else_drain, L->else_access, next_drain,
+                              next_access, token_count);
+            }
+            /* Forward execution from then reaches both pop (when all active
+             * lanes took then) and else (via agx3_slot_core's join at else).
+             * Merging L->post into the else state ignores earlier else-only
+             * retirements while preserving any break out of else past pop. */
+            cf_state_merge(&next_drain, next_access, L->post_drain,
+                           L->post_access, token_count);
+         }
+         if (I->cf_break) {
+            const struct cf_level *L = &levels[bdepth - I->cf_break];
+            cf_state_merge(&next_drain, next_access, L->post_drain,
+                           L->post_access, token_count);
+         }
       }
-      for (unsigned d = 0; d < base[i].nr_dsts; ++d)
-         next_access[base[i].dst[d]] = i;
-      for (unsigned s = 0; s < base[i].nr_srcs; ++s)
-         next_access[base[i].src[s]] = i;
+
+      if (I->cf == AGX3_SLOT_CF_DRAIN && i + 1 < next_drain)
+         next_drain = i + 1;
+
+      uint32_t c = next_drain;
+      if (token_count) {
+         for (unsigned d = 0; d < (unsigned)I->nr_dsts; ++d) {
+            const unsigned tok = I->dst[d];
+            if (tok < token_count && next_access[tok] < c)
+               c = next_access[tok];
+         }
+      }
+      completion[i] = c;
+
+      if (I->drain)
+         next_drain = i;
+      if (token_count) {
+         for (unsigned d = 0; d < (unsigned)I->nr_dsts; ++d) {
+            const unsigned tok = I->dst[d];
+            if (tok < token_count)
+               next_access[tok] = i;
+         }
+         for (unsigned s = 0; s < (unsigned)I->nr_srcs; ++s) {
+            const unsigned tok = I->src[s];
+            if (tok < token_count)
+               next_access[tok] = i;
+         }
+      }
    }
 
-   free(next_access);
-   return true;
+   ok = true;
+done:
+   if (arena && arena != stack_arena)
+      free(arena);
+   if (levels && levels != stack_levels)
+      free(levels);
+   if (next_access && next_access != stack_next)
+      free(next_access);
+   return ok;
 }
 
 static int
@@ -164,8 +386,6 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
    }
    /* Completions only rank reusing one value's range against another's. */
    const bool rank_reuse = value_count > 1;
-   if (rank_reuse && !find_completions(base, instruction_count, completion))
-      goto done;
 
    for (size_t v = 0; v < value_count; ++v) {
       const struct agx3_resource_value *V = &values[v];
@@ -182,6 +402,7 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
       };
    }
 
+   bool has_through_completion = false;
    for (size_t u = 0; u < use_count; ++u) {
       const struct agx3_resource_use *U = &uses[u];
       if (U->value >= value_count || U->instruction >= instruction_count)
@@ -193,7 +414,17 @@ agx3_resource_lower(const struct agx3_resource_value *values, size_t value_count
          goto done;
       if (U->instruction > live[U->value].last)
          live[U->value].last = U->instruction;
-      if (U->through_completion && rank_reuse) {
+      has_through_completion |= U->through_completion;
+   }
+
+   if (rank_reuse && has_through_completion) {
+      if (!find_completions(base, instruction_count, uses, use_count,
+                            completion))
+         goto done;
+      for (size_t u = 0; u < use_count; ++u) {
+         const struct agx3_resource_use *U = &uses[u];
+         if (!U->through_completion)
+            continue;
          const unsigned end = completion[U->instruction] - 1;
          if (end > live[U->value].completion_last)
             live[U->value].completion_last = end;

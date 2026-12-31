@@ -26,7 +26,7 @@
 #include "hk_build_interface.h"
 #include "agx3_node.h"
 #if defined(HK_AGX3_REFIT_DIRECT_GRID)
-layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
+layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_direct_grid_args grid; };
 #elif defined(HK_AGX3_REFIT_TOP) && defined(HK_AGX3_REFIT_BATCHED)
 RO_TYPE(hk_agx3_refit_top_args, 8);
@@ -66,7 +66,7 @@ store_grid(uint64_t address, uint groups, uint local_x)
 }
 
 #ifdef HK_AGX3_REFIT_DIRECT_GRID
-shared uint s_subgroup_totals[HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u];
+shared uint s_subgroup_totals[HK_AGX3_REFIT_GROUP_SIZE];
 shared uint s_chunk_total;
 
 void
@@ -76,56 +76,54 @@ main()
    uint sg_id = gl_SubgroupID;
    uint sg_lane = gl_SubgroupInvocationID;
    uint running = 0u;
-   for (uint base = 0u; base < grid.count; base += HK_AGX3_REFIT_TOP_GROUP_SIZE) {
+   for (uint base = 0u; base < grid.count; base += HK_AGX3_REFIT_GROUP_SIZE) {
       uint i = base + tid;
       uint groups = 0u;
+      hk_agx3_refit_direct_source src;
       if (i < grid.count) {
-         uint64_t meta =
-            DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).metadata;
-         if (meta != 0ul) {
-            libagx_gen1_as_metadata live =
-               DEREF(REF(libagx_gen1_as_metadata)(meta));
-            if (live.retained_bytes != 0ul) {
-               uint64_t retained = live.native_base + live.retained_offset;
-               hk_agx3_retained_state saved =
-                  DEREF(REF(hk_agx3_retained_state)(retained));
-               uint jobs = saved.job_count;
-               uint leaves = saved.leaf_jobs;
-               if (leaves > jobs || leaves + saved.inner_jobs != jobs)
-                  leaves = jobs;
-               groups = (leaves + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
-                        HK_AGX3_NODE_JOBS_PER_GROUP;
-            }
-         }
+         hk_agx3_refit_direct_task task =
+            DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i));
+         src = hk_agx3_refit_direct_load(task.metadata, task.node_bound);
+         groups = max(1u, (src.leaf_jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+                             HK_AGX3_NODE_JOBS_PER_GROUP);
       }
       uint sg_inc = subgroupInclusiveAdd(groups);
-      if (sg_lane == 31u)
+      if (sg_lane == gl_SubgroupSize - 1u)
          s_subgroup_totals[sg_id] = sg_inc;
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-      if (sg_id == 0u) {
-         uint v = sg_lane < (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u)
-                     ? s_subgroup_totals[sg_lane]
-                     : 0u;
-         uint ex = subgroupExclusiveAdd(v);
-         if (sg_lane < (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u))
-            s_subgroup_totals[sg_lane] = ex;
-         if (sg_lane == (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u) - 1u)
-            s_chunk_total = ex + v;
+      if (tid == 0u) {
+         uint sum = 0u;
+         for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            uint v = s_subgroup_totals[s];
+            s_subgroup_totals[s] = sum;
+            sum += v;
+         }
+         s_chunk_total = sum;
       }
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-      if (i < grid.count)
-         DEREF(INDEX(uint32_t, grid.group_ends, i)) =
-            running + s_subgroup_totals[sg_id] + sg_inc;
+      if (i < grid.count) {
+         uint end = running + s_subgroup_totals[sg_id] + sg_inc;
+         src.first_group = end - groups;
+         DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).source = src;
+         DEREF(INDEX(uint32_t, grid.group_ends, i)) = end;
+      }
       running += s_chunk_total;
-      if (base + HK_AGX3_REFIT_TOP_GROUP_SIZE < grid.count) {
+      if (base + HK_AGX3_REFIT_GROUP_SIZE < grid.count) {
          controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                         gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
       }
    }
-   if (tid == 0u)
-      store_grid(grid.grid, running, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+   for (uint s = tid; s < grid.grid_count; s += HK_AGX3_REFIT_GROUP_SIZE) {
+      uint64_t start = uint64_t(s) * uint64_t(grid.max_groups);
+      uint slice = uint64_t(running) > start
+                      ? uint(min(uint64_t(running) - start,
+                                 uint64_t(grid.max_groups)))
+                      : 0u;
+      store_grid(grid.grid + uint64_t(s) * uint64_t(HK_AGX3_REFIT_GRID_BYTES),
+                 slice, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+   }
 }
 #else /* !HK_AGX3_REFIT_DIRECT_GRID */
 
@@ -196,6 +194,9 @@ save(uint id)
                   id)) = ~0u;
    if (id >= jobs)
       return;
+   DEREF(INDEX(uint32_t,
+               args.retained + uint64_t(HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)),
+               id)) = 0u;
    hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
    uint count = min(job.child_count, 8u);
    /* Hand out the job's child offsets or positions only, and keep the
@@ -348,16 +349,73 @@ prepare(uint id, uint stride)
 {
    uint64_t source = args.retained;
    uint leaf_bound = args.leaf_bound;
+   bool meta_ok = source != 0ul;
    if (args.metadata != 0ul) {
       libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
-      source = live.native_base + live.retained_offset;
-      /* What follows the nodes of a structure updated in place has the room
-       * its own bound gave it. */
-      if (args.copy == 0u)
-         leaf_bound = live.leaf_bound;
+      if (live.version != LIBAGX_GEN1_AS_METADATA_VERSION ||
+          live.retained_bytes == 0ul || live.native_base == 0ul) {
+         meta_ok = false;
+      } else {
+         source = live.native_base + live.retained_offset;
+         meta_ok = source != 0ul;
+         /* What follows the nodes of a structure updated in place has the room
+          * its own bound gave it. */
+         if (args.copy == 0u)
+            leaf_bound = live.leaf_bound;
+      }
    }
-   hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(source));
-   uint jobs = saved.job_count;
+   hk_agx3_retained_state saved;
+   saved.job_count = 0u;
+   saved.active_leaves = 0u;
+   saved.end_slot = 0u;
+   saved.depth = 0u;
+   saved.deepest_level = 0u;
+   saved.leaf_jobs = 0u;
+   saved.inner_jobs = 0u;
+   uint jobs = 0u;
+   if (meta_ok) {
+      saved = DEREF(REF(hk_agx3_retained_state)(source));
+      jobs = saved.job_count;
+   }
+   if (!meta_ok || jobs > args.node_bound || saved.active_leaves > leaf_bound) {
+      if (id != 0u)
+         return;
+      hk_agx3_refit_state refit;
+      refit.dispatch[0] = 0u;
+      refit.dispatch[1] = 1u;
+      refit.dispatch[2] = 1u;
+      refit.job_count = 0u;
+      refit.retained = 0ul;
+      refit.end_slot = 0u;
+      refit.leaf_bound = leaf_bound;
+      DEREF(REF(hk_agx3_refit_state)(args.refit)) = refit;
+      if (args.grids != 0ul) {
+         store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_ENCODE * HK_AGX3_REFIT_GRID_BYTES),
+                    0u, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+         store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_PROPAGATE * HK_AGX3_REFIT_GRID_BYTES),
+                    0u, HK_AGX3_REFIT_GROUP_SIZE);
+         for (uint l = 0u; l < HK_AGX3_REFIT_LEVELS; ++l) {
+            store_grid(args.grids +
+                          uint64_t((HK_AGX3_REFIT_GRID_LEVEL + l) * HK_AGX3_REFIT_GRID_BYTES),
+                       0u, HK_AGX3_REFIT_GROUP_SIZE);
+         }
+      }
+      if (args.envelope != 0ul) {
+         hk_agx3_envelope_job job;
+         job.bounds = REF(vk_ir_node)(args.bounds);
+         job.output_bvh = args.output_bvh;
+         job.end_slot = 0u;
+         job.primitive_count = 0u;
+         job.node_count = 0u;
+         job.depth = 0u;
+         job.opaque_build_word = HK_AGX3_PLAN_EMPTY;
+         job.resource_id = args.resource_id;
+         job.geometry_type = args.geometry_type;
+         job.leaf_bound = leaf_bound;
+         DEREF(REF(hk_agx3_envelope_job)(args.envelope)) = job;
+      }
+      return;
+   }
    if (args.copy != 0u) {
       /* An update into another structure keeps it updatable: copy the state,
        * the records and every child offset the leaf jobs may use. */
@@ -488,9 +546,13 @@ propagate(uint id)
       uvec3 exponent;
       bool ok = all_ok && fit_root(lo, hi, base, exponent);
       if (ok) {
+         if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+            agx3_as_widen_grid(base, hi, exponent);
          uint64_t node = args.output_bvh + uint64_t(job.root_slot) * 64ul;
          for (uint t = 0; t < 8u; ++t) {
             bool word_ok = true;
+            if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+               agx3_as_widen_child(base, exponent, child_lo[t], child_hi[t]);
             uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
                                       job.child_slot, args.slot_bias,
                                       base, exponent, child_lo[t], child_hi[t],
@@ -542,9 +604,14 @@ inner(uint id)
    bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
              fit_root(lo, hi, base, exponent);
    uint64_t word = 0ul;
-   if (ok)
+   if (ok) {
+      if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+         agx3_as_widen_grid(base, hi, exponent);
+         agx3_as_widen_child(base, exponent, my_lo, my_hi);
+      }
       word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot, args.slot_bias,
                        base, exponent, my_lo, my_hi, ok);
+   }
    uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
    bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
    if (!live)
@@ -690,6 +757,8 @@ image_bounds()
    if (metadata == 0ul || (TOP_ARG(flags) & HK_AGX3_REFIT_TOP_KEEP_RETAINED) == 0u)
       return uvec2(TOP_ARG(leaf_bound), TOP_ARG(node_bound));
    libagx_gen1_as_metadata live = DEREF(REF(libagx_gen1_as_metadata)(metadata));
+   if (live.version != LIBAGX_GEN1_AS_METADATA_VERSION)
+      return uvec2(TOP_ARG(leaf_bound), TOP_ARG(node_bound));
    return uvec2(live.leaf_bound, live.node_bound);
 }
 
@@ -710,8 +779,10 @@ publish_refit_metadata(uint jobs, uint active_leaves, uvec2 image_bound,
    if ((flags & HK_AGX3_REFIT_TOP_KEEP_RETAINED) != 0u) {
       libagx_gen1_as_metadata previous =
          DEREF(REF(libagx_gen1_as_metadata)(metadata));
-      live.retained_offset = previous.retained_offset;
-      live.retained_bytes = previous.retained_bytes;
+      if (previous.version == LIBAGX_GEN1_AS_METADATA_VERSION) {
+         live.retained_offset = previous.retained_offset;
+         live.retained_bytes = previous.retained_bytes;
+      }
    } else if ((build_flags & 1u) != 0u) { /* Vulkan ALLOW_UPDATE */
       live.retained_offset = TOP_ARG(retained_offset);
       live.retained_bytes =
@@ -867,6 +938,8 @@ void
 propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
               uint64_t bounds, uint64_t output_bvh, uint slot_bias)
 {
+   if (jobs > TOP_ARG(node_bound))
+      return;
    uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
    uint64_t counters = TOP_ARG(counters);
    for (uint i = tid; i < jobs; i += HK_AGX3_REFIT_TOP_GROUP_SIZE)
@@ -905,6 +978,8 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
          vec3 base;
          uvec3 exponent;
          bool ok = all_ok && fit_root(lo, hi, base, exponent);
+         if (ok && TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+            agx3_as_widen_grid(base, hi, exponent);
          /* Store parent bounds before root_word() so lo/hi die before the
           * 8-child quantization loop. */
          store_aabb(uint64_t(INDEX(vk_aabb, bounds, job.position)),
@@ -921,6 +996,8 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
                   c_hi = DEREF(INDEX(vk_aabb, bounds, job.first + t)).max;
                }
                bool word_ok = true;
+               if (TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+                  agx3_as_widen_child(base, exponent, c_lo, c_hi);
                uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
                                          job.child_slot, slot_bias,
                                          base, exponent, c_lo, c_hi, word_ok);
@@ -968,7 +1045,8 @@ main()
       if (meta_ptr != 0ul) {
          libagx_gen1_as_metadata live =
             DEREF(REF(libagx_gen1_as_metadata)(meta_ptr));
-         if (live.retained_bytes != 0ul)
+         if (live.version == LIBAGX_GEN1_AS_METADATA_VERSION &&
+             live.retained_bytes != 0ul && live.native_base != 0ul)
             retained = live.native_base + live.retained_offset;
       }
    }
@@ -979,6 +1057,11 @@ main()
       leaf_jobs = saved.leaf_jobs;
       inner_jobs = saved.inner_jobs;
       active_leaves = saved.active_leaves;
+      if (jobs > TOP_ARG(node_bound)) {
+         jobs = 0u;
+         retained = 0ul;
+         active_leaves = 0u;
+      }
    }
 
    if (jobs != 0u && top_levels != 0u) {
@@ -1039,14 +1122,19 @@ main()
             /* The reductions skip the NaN bounds of a child that failed. */
             bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
                       fit_root(lo, hi, base, exponent);
+            if (ok && TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+               agx3_as_widen_grid(base, hi, exponent);
             /* Write parent bounds now so lo/hi die before root_word(); overwritten
              * with HK_AGX3_FAILED_BOUNDS below if any child fails. */
             if (lane == 0u && ok)
                store_aabb(uint64_t(INDEX(vk_aabb, bounds, job.position)), lo, hi);
             uint64_t word = 0ul;
-            if (ok)
+            if (ok) {
+               if (TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+                  agx3_as_widen_child(base, exponent, my_lo, my_hi);
                word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot,
                                 slot_bias, base, exponent, my_lo, my_hi, ok);
+            }
             uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
             bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
             if (live) {

@@ -54,6 +54,38 @@ check_crawl(bool constant_handle, bool clamped)
 static void
 check_reads_images_texel_buffers(void)
 {
+   /* A recorded zero remains authoritative for dimensions and sets, but
+    * lowering may introduce a texel-buffer access after recording. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-recorded-access");
+      BITSET_WORD *tb = b.shader->info.texture_buffers;
+      BITSET_SET(tb, HK_NIR_TB_IMG_DIMS_RECORDED);
+      BITSET_SET(tb, HK_NIR_TB_IMG_SETS_RECORDED);
+      BITSET_SET(tb, HK_NIR_TB_READS_DIM_SHIFT + 2);
+      BITSET_SET(tb, HK_NIR_TB_IMG_WRITE_SET_SHIFT + HK_MAX_SETS - 1);
+      CHECK(hk_shader_reads_img_dims(b.shader) == HK_IMG_DIM_3D);
+      CHECK(!hk_shader_writes_img_dims(b.shader));
+      CHECK(!hk_shader_img_read_sets_mask(b.shader));
+      CHECK(hk_shader_img_write_sets_mask(b.shader) == BITFIELD_BIT(HK_MAX_SETS - 1));
+
+      b.shader->info.use_lowered_image_to_global = true;
+      CHECK(!hk_shader_reads_texel_buffers(b.shader));
+      nir_bindless_image_load(
+         &b, 4, 32, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT);
+      CHECK(hk_shader_reads_texel_buffers(b.shader));
+      BITSET_SET(tb, HK_NIR_TB_READS_TEXEL_BUF);
+      struct hk_nir_image_access img = hk_shader_image_access(b.shader);
+      CHECK(img.read_dims == HK_IMG_DIM_ALL && img.write_dims == HK_IMG_DIM_ALL);
+      CHECK(img.read_sets == BITFIELD_MASK(HK_MAX_SETS));
+      CHECK(img.write_sets == BITFIELD_MASK(HK_MAX_SETS));
+      CHECK(img.reads_texel_buffers && img.writes_texel_buffers);
+      CHECK(img.writes_images && img.reads_storage);
+      ralloc_free(b.shader);
+   }
+
    /* 1. Uniform texel buffer txf (GLSL_SAMPLER_DIM_BUF): NOT reads_images,
     * IS reads_texel_buffers. */
    {

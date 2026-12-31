@@ -1941,6 +1941,147 @@ TEST(GuardChains, CoalesceIdenticalConditionEliminatesRedundantInnerIfs)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_op_in_shader(nir_shader *s, nir_op op)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl)
+         count += count_alu_op_in_block(block, op);
+   }
+   return count;
+}
+
+TEST(GuardChains, ReuseSeparableWeightsAcrossRows)
+{
+   for (bool reversed : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "separable weights");
+      nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *coord = nir_u2f32(&b, lid);
+      nir_def *one = nir_imm_float(&b, 1);
+      nir_def *x[8], *guard[8];
+      for (unsigned i = 0; i < 8; ++i) {
+         x[i] = nir_fadd_imm(&b, coord, -(float)i);
+         guard[i] = nir_fneu(&b, x[i], nir_imm_float(&b, 0));
+      }
+
+      /* Four horizontal filters share the first four weights. The vertical
+       * filter uses different inputs and must remain independent. */
+      nir_def *sum = one;
+      for (unsigned row = 0; row < 5; ++row) {
+         for (unsigned col = 0; col < 4; ++col) {
+            unsigned i = row == 4 ? col + 4 : col;
+            nir_if *nif = nir_push_if(&b, guard[i]);
+            if (reversed)
+               nir_push_else(&b, nif);
+            nir_def *a = nir_fmul_imm(&b, x[i], 3.14159265f);
+            nir_def *c = nir_fmul_imm(&b, x[i], 1.57079633f);
+            nir_def *weight = nir_fmul(&b, nir_fdiv(&b, nir_fsin(&b, a), a),
+                                       nir_fdiv(&b, nir_fsin(&b, c), c));
+            nir_pop_if(&b, nif);
+            nir_def *value = reversed ? nir_if_phi(&b, one, weight)
+                                      : nir_if_phi(&b, weight, one);
+            sum = nir_fadd(&b, sum, value);
+         }
+      }
+      make_store_global(&b, sum, nir_imm_int64(&b, 4096), 4);
+      nir_validate_shader(b.shader, "before guarded reuse");
+      EXPECT_EQ(count_op_in_shader(b.shader, nir_op_fsin), 40u);
+      EXPECT_TRUE(agx_nir_opt_reuse_guarded_trig(b.shader));
+      nir_opt_dce(b.shader);
+      nir_opt_dead_cf(b.shader);
+      nir_validate_shader(b.shader, "after guarded reuse");
+      EXPECT_EQ(count_op_in_shader(b.shader, nir_op_fsin), 16u);
+      EXPECT_EQ(count_ifs(b.shader), 8u);
+      EXPECT_FALSE(agx_nir_opt_reuse_guarded_trig(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, GuardedTrigRequiresIdenticalEdgesAndMath)
+{
+   enum Change { None, Guard, Channel, Opcode, Scale, Fallback, Controls, Load };
+   for (Change change : {None, Guard, Channel, Opcode, Scale, Fallback,
+                         Controls, Load}) {
+      SCOPED_TRACE(change);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guarded trig");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *cond = nir_ult_imm(&b, nir_channel(&b, lid, 0), 8);
+      nir_def *other = nir_ult_imm(&b, nir_channel(&b, lid, 1), 8);
+      nir_def *addr = nir_imm_int64(&b, 4096);
+      nir_def *v = nir_u2f32(&b, lid);
+      nir_def *out[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *fallback = nir_imm_float(&b, i && change == Fallback ? 0 : 1);
+         nir_if *nif = nir_push_if(&b, i && change == Guard ? other : cond);
+         nir_def *src = change == Load
+                           ? make_load_global(&b, 3, 32, addr, 4, ACCESS_VOLATILE)
+                           : v;
+         nir_alu_instr *trig = nir_alu_instr_create(
+            b.shader, i && change == Opcode ? nir_op_fcos : nir_op_fsin);
+         trig->src[0].src = nir_src_for_ssa(src);
+         trig->src[0].swizzle[0] = i && change == Channel ? 1 : 0;
+         trig->fp_math_ctrl = nir_op_valid_fp_math_ctrl(
+            trig->op, i && change == Controls ? nir_fp_no_fast_math
+                                              : nir_fp_fast_math);
+         nir_def_init(&trig->instr, &trig->def, 1, 32);
+         nir_builder_instr_insert(&b, &trig->instr);
+         nir_def *scaled =
+            nir_fmul_imm(&b, &trig->def, i && change == Scale ? 3 : 2);
+         nir_pop_if(&b, nif);
+         out[i] = nir_if_phi(&b, scaled, fallback);
+      }
+      make_store_global(&b, nir_vec2(&b, out[0], out[1]), addr, 4);
+      nir_validate_shader(b.shader, "before scalar comparison");
+      EXPECT_EQ(agx_nir_opt_reuse_guarded_trig(b.shader), change == None);
+      nir_opt_dce(b.shader);
+      nir_opt_dead_cf(b.shader);
+      nir_validate_shader(b.shader, "after scalar comparison");
+      EXPECT_EQ(count_ifs(b.shader), change == None ? 1u : 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, GuardedTrigStaysInScopeAndKeepsStores)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "guarded trig scope");
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *cond = nir_ult_imm(&b, lid, 8);
+   nir_def *x = nir_u2f32(&b, lid);
+   nir_def *fallback = nir_imm_float(&b, 1);
+   nir_def *addr = nir_imm_int64(&b, 4096);
+   auto guarded = [&](bool store) {
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *value = nir_fcos(&b, x);
+      if (store)
+         make_store_global(&b, x, addr, 4);
+      nir_pop_if(&b, nif);
+      return nir_if_phi(&b, value, fallback);
+   };
+
+   nir_if *outer = nir_push_if(&b, nir_ult_imm(&b, lid, 4));
+   nir_def *a = guarded(false);
+   nir_push_else(&b, outer);
+   nir_def *c = guarded(false);
+   nir_def *d = guarded(true);
+   nir_def *sum = nir_fadd(&b, c, d);
+   nir_pop_if(&b, outer);
+   nir_def *result = nir_if_phi(&b, a, sum);
+   make_store_global(&b, result, nir_imm_int64(&b, 8192), 4);
+
+   nir_validate_shader(b.shader, "before guarded trig scope");
+   EXPECT_TRUE(agx_nir_opt_reuse_guarded_trig(b.shader));
+   nir_opt_dce(b.shader);
+   nir_opt_dead_cf(b.shader);
+   nir_validate_shader(b.shader, "after guarded trig scope");
+   EXPECT_EQ(count_op_in_shader(b.shader, nir_op_fcos), 2u);
+   EXPECT_EQ(count_ifs(b.shader), 4u);
+   ralloc_free(b.shader);
+}
+
 TEST(GuardChains, LazyMetadataPreservationFastPaths)
 {
    /* Single-if loop-free shader (no nested ifs, no sibling ifs, no loops):

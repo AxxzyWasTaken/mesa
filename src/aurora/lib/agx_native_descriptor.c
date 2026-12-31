@@ -320,6 +320,14 @@ agx_pack_native_texture(enum agx_descriptor_generation generation,
           semantic->height > 32768)
          return false;
 
+      /* Texture Gen10 encodes Image mode in bits 64..65, overlapping the low
+       * two bits of Address (address >> 4). Non-normal modes therefore require
+       * 64-byte alignment so packing Image mode cannot corrupt Address or
+       * vice versa.
+       */
+      if (semantic->mode != AGX_IMAGE_MODE_NORMAL && (semantic->address & 0x3f))
+         return false;
+
       if (strided ? ((semantic->stride & 0xf) || (semantic->stride >> 4) > 0xffffu)
                   : (!semantic->depth || semantic->depth > 0x10000u))
          return false;
@@ -495,7 +503,7 @@ agx_pack_native_pbe(enum agx_descriptor_generation generation,
       array_multisample;
    const bool interchange = legacy->layout == AGX_LAYOUT_INTERCHANGE;
    /* The extension of a linear image holds its layer count and stride. */
-   const bool linear_array = gen9 && array && legacy->extended &&
+   const bool linear_array = (gen9 || gen10) && array && legacy->extended &&
                              legacy->layout == AGX_LAYOUT_LINEAR;
    const bool compressed_gen9 =
       legacy->compressed && gen9 &&

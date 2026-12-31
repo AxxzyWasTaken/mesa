@@ -584,9 +584,43 @@ test_polygon_and_primitive_msaa(void)
 static int
 test_multiround_uniforms(enum agx_chip chip)
 {
+   /* Tight GPR packing avoids reserving a dead 2-dword base slot on address-
+    * cache hits, so a 180-half (90-dword) range plus an 8-half range fits in a
+    * single round on M5's 127-dword register file instead of spilling to two. */
+   {
+      struct agx3_ioto_uniform_range single_ranges[] = {
+         { .start_halfs = 0, .size_halfs = 8, .address = 0x4000001000 },
+         { .start_halfs = 8, .size_halfs = 180, .address = 0x5000010000 },
+      };
+      uint8_t sbody[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      struct agx_ioto_inflight_load sloads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      struct agx_ioto_inflight_load ssort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      struct agx_ioto_load_cache_entry scache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      const struct agx3_ioto_uniform_program_desc sload_desc = {
+         .ranges = single_ranges,
+         .range_count = ARRAY_SIZE(single_ranges), .patchable = true,
+      };
+      const struct agx3_ioto_uniform_program_workspace sworkspace = {
+         .body = sbody, .body_capacity = sizeof(sbody),
+         .loads = sloads, .load_capacity = ARRAY_SIZE(sloads),
+         .sort = ssort, .sort_capacity = ARRAY_SIZE(ssort),
+         .cache = scache, .cache_capacity = ARRAY_SIZE(scache),
+      };
+      size_t sbody_size, slast_copy, sfirst_copy;
+      CHECK(agx3_ioto_uniform_program_body_generate(chip, &sload_desc,
+                                                    sworkspace, &sbody_size,
+                                                    &slast_copy));
+      CHECK(agx_ioto_program_first_copy_offset(chip, sbody, sbody_size,
+                                               &sfirst_copy));
+      CHECK(sfirst_copy == slast_copy);
+   }
+
+   /* A 260-half (130-dword) range exceeds M5's 127-dword register file even
+    * under tight packing, exercising genuinely multi-round emission and
+    * post-early-COPY relocation patching. */
    struct agx3_ioto_uniform_range ranges[] = {
       { .start_halfs = 0, .size_halfs = 8, .address = 0x4000001000 },
-      { .start_halfs = 8, .size_halfs = 180, .address = 0x5000010000 },
+      { .start_halfs = 8, .size_halfs = 260, .address = 0x5000010000 },
    };
    struct agx3_g17p_graphics_program_desc desc = {
       .usc_clusters = m5_clusters(chip),
@@ -641,9 +675,11 @@ test_multiround_uniforms(enum agx_chip chip)
    for (unsigned i = 0; i < first.relocation_count; ++i) {
       const struct agx_ioto_load_relocation *rel = &first.relocations[i];
       uint8_t low[8], high[8];
-      const uint8_t ln = 8, hn = 8;
+      const uint8_t ln = 8;
+      uint8_t hn = 0, hn2 = 0;
       agx_ioto_load_pack_ldimm_long(rel->dest_half, rel->address, low);
-      agx_ioto_load_pack_ldimm_long(rel->dest_half + 2, rel->address >> 32, high);
+      CHECK(agx_ioto_load_pack_ldimm(chip, rel->dest_half + 2,
+                                     rel->address >> 32, high, &hn));
       CHECK(ln == rel->low_length && hn == rel->high_length);
       CHECK(rel->offset + ln + hn <= first.program.length);
       CHECK(!memcmp(patched + rel->offset, low, ln));
@@ -651,7 +687,9 @@ test_multiround_uniforms(enum agx_chip chip)
       later_relocation |= rel->offset > first_copy;
       uint64_t address = rel->address + 0x100000;
       agx_ioto_load_pack_ldimm_long(rel->dest_half, address, low);
-      agx_ioto_load_pack_ldimm_long(rel->dest_half + 2, address >> 32, high);
+      CHECK(agx_ioto_load_pack_ldimm(chip, rel->dest_half + 2, address >> 32,
+                                     high, &hn2) &&
+            hn2 == hn);
       memcpy(patched + rel->offset, low, ln);
       memcpy(patched + rel->offset + ln, high, hn);
    }

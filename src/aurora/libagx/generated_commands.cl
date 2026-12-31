@@ -34,19 +34,50 @@ libagx_dgc_patch_roots_batch(constant uint64_t *descs,
 }
 
 /*
- * Batched GPU builder for AGX3+ graphics generated commands: expands active
- * sequences (0 <= seq < *sequenceCount) into GPU-local root tables (when
- * direct-push is ineligible), per-sequence VS/FS Ioto programs, FS PPP
- * records, and VDM sub-stream draw records terminated by a returning
- * VDM Stream Link at seq == count.
+ * Batched GPU builder for AGX3+ graphics generated commands: compacts non-empty
+ * active sequences (0 <= seq < *sequenceCount with count != 0 &&
+ * instanceCount != 0) per 32-sequence SIMDgroup chunk using ballot + popcount
+ * with zero shared memory and zero barriers. Only live sequences emit GPU-local
+ * root tables, VS/FS Ioto programs, FS PPP records, and VDM draw records; each
+ * active chunk terminates with a VDM Stream Link to the next chunk or directly
+ * to return_link_compact on the last active chunk (collapsing empty chunks to
+ * one 8-byte Stream Link).
  */
 KERNEL(LIBAGX_DGC_VDM_WG_SIZE)
 libagx_build_dgc_vdm_batch(constant uint64_t *descs,
                            constant struct libagx_dgc_vdm_wg *wgs,
                            uint32_t wg_count)
 {
-   libagx_build_dgc_vdm_lane(descs, wgs, wg_count, cl_group_id.x,
-                             cl_local_id.x);
+   static_assert(LIBAGX_DGC_VDM_SEQS_PER_WG == LIBAGX_DGC_VDM_WG_SIZE,
+                 "one sequence per thread avoids serial loop overhead");
+   static_assert(LIBAGX_DGC_VDM_WG_SIZE == 32u,
+                 "single 32-lane SIMDgroup ballot compaction");
+
+   const uint32_t wg_id = cl_group_id.x;
+   const uint32_t lid = cl_local_id.x;
+   if (wg_id >= wg_count)
+      return;
+
+   const struct libagx_dgc_vdm_wg wg = wgs[wg_id];
+   constant struct libagx_dgc_vdm_desc *desc =
+      (constant struct libagx_dgc_vdm_desc *)(uintptr_t)descs[wg.job_idx];
+   const uint32_t count = libagx_dgc_vdm_effective_count(desc);
+
+   if (wg.seq_base >= count) {
+      if (wg.seq_base == 0u && lid == 0u)
+         libagx_dgc_vdm_write_stream_link(desc->sub_vdm,
+                                          desc->return_link_compact);
+      return;
+   }
+
+   const bool live =
+      libagx_dgc_vdm_lane_is_live(desc, wg.seq_base + lid, count);
+   const uint32_t live_mask = sub_group_ballot(live).x;
+   const uint32_t live_count = popcount(live_mask);
+   const uint32_t compact_idx = popcount(live_mask & ((1u << lid) - 1u));
+
+   libagx_build_dgc_vdm_lane_emit(desc, wg.seq_base, count, lid, live,
+                                  compact_idx, live_count);
 }
 
 /*

@@ -1269,6 +1269,95 @@ check_idle_slot_preference(void)
    }
 }
 
+static void
+check_retire_before_reuse(void)
+{
+   struct agx3_slot_result r[16];
+
+   /* Non-async instruction with retire_before_reuse must be rejected. */
+   {
+      struct agx3_slot_instr bad = mov(0);
+      bad.retire_before_reuse = true;
+      CHECK(!agx3_slot_assign(&bad, 1, 6, r));
+   }
+
+   /* A 0-dst retire_before_reuse op keeps its slot off the free-reuse list:
+    * a later async op prefers an already-waited idle slot over stalling on
+    * the retire_before_reuse slot. */
+   {
+      struct agx3_slot_instr uv = {0};
+      uv.is_async = true;
+      uv.retire_before_reuse = true;
+      struct agx3_slot_instr p[] = { uv, ld(0), st(0), ld(2), st(2) };
+      CHECK(agx3_slot_assign(p, 5, 2, r));
+      CHECK(r[0].slot == 1 && r[0].wait_mask == 0);
+      CHECK(r[1].slot == 2 && r[1].wait_mask == 0);
+      CHECK(r[2].wait_mask == 2);
+      CHECK(r[3].slot == 2 && r[3].wait_mask == 0);
+      CHECK(r[4].wait_mask == 2);
+   }
+
+   /* Wrapping onto a retire_before_reuse slot when all slots are busy must
+    * wait on that slot before reissuing it. */
+   {
+      struct agx3_slot_instr p[8];
+      for (unsigned i = 0; i < 7; ++i) {
+         p[i] = (struct agx3_slot_instr){
+            .is_async = true,
+            .retire_before_reuse = true,
+         };
+      }
+      p[7] = ld(10);
+      CHECK(agx3_slot_assign(p, 8, 6, r));
+      for (unsigned i = 0; i < 6; ++i)
+         CHECK(r[i].slot == i + 1 && r[i].wait_mask == 0);
+      CHECK(r[6].slot == 1 && r[6].wait_mask == 1);
+      CHECK(r[7].slot == 2 && r[7].wait_mask == 2);
+   }
+
+   /* preferred_slot targeting an unretired retire_before_reuse slot must wait
+    * on that slot, and after an explicit drain the same slot can be reused
+    * without waiting. */
+   {
+      struct agx3_slot_instr uv = {0};
+      uv.is_async = true;
+      uv.retire_before_reuse = true;
+      struct agx3_slot_instr reuse = ld(4);
+      reuse.preferred_slot = 1;
+      struct agx3_slot_instr fence = {.drain = true};
+      struct agx3_slot_instr reuse2 = ld(6);
+      reuse2.preferred_slot = 1;
+
+      struct agx3_slot_instr p[] = { uv, reuse, st(4), uv, fence, reuse2 };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      CHECK(r[0].slot == 1 && r[0].wait_mask == 0);
+      CHECK(r[1].slot == 1 && r[1].wait_mask == 1);
+      CHECK(r[2].wait_mask == 1);
+      CHECK(r[3].slot == 2 && r[3].wait_mask == 0);
+      CHECK(r[4].wait_mask == 2);
+      CHECK(r[5].slot == 1 && r[5].wait_mask == 0);
+   }
+
+   /* Structured if/else join preserves retire_before_reuse from an arm so
+    * post-merge reuse of that slot still waits. */
+   {
+      struct agx3_slot_instr open = st(0), other = st(0), close = st(0);
+      open.cf_push = 1;
+      open.cf_arm = true;
+      other.cf_else = true;
+      close.cf_pop = 1;
+      struct agx3_slot_instr uv = {0};
+      uv.is_async = true;
+      uv.retire_before_reuse = true;
+      struct agx3_slot_instr reuse = ld(10);
+      reuse.preferred_slot = 1;
+      struct agx3_slot_instr p[] = { open, uv, other, mov(20), close, reuse };
+      CHECK(agx3_slot_assign(p, 6, 6, r));
+      CHECK(r[1].slot == 1 && r[1].wait_mask == 0);
+      CHECK(r[5].slot == 1 && r[5].wait_mask == 1);
+   }
+}
+
 int main(void)
 {
    struct agx3_slot_result r[64];
@@ -2626,6 +2715,7 @@ int main(void)
    check_cf_join_retired_alias();
    check_consumer_aware_join();
    check_idle_slot_preference();
+   check_retire_before_reuse();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);

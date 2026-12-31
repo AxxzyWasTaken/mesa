@@ -114,7 +114,23 @@ check_gen9_linear_array(void)
    CHECK(!agx_pbe_agx3_2d_linear_array_pack(9, &fields, 1, 192, &array));
    CHECK(!agx_pbe_agx3_2d_linear_array_pack(
       9, &fields, 1, (UINT64_C(1) << 34) + 128, &array));
-   CHECK(!agx_pbe_agx3_2d_linear_array_pack(10, &fields, 1, 16384, &array));
+
+   /* Gen10 uses the same word2 layout with a 28-bit layer stride (up to 32 GiB). */
+   CHECK(agx_pbe_agx3_2d_pack(10, &fields, &flat));
+   CHECK(agx_pbe_agx3_2d_linear_array_pack(10, &fields, 5, 16384, &array));
+   CHECK(agx_load_le64(&array.bytes[0]) ==
+         ((agx_load_le64(&flat.bytes[0]) & ~UINT64_C(0xf)) | 3));
+   CHECK(agx_load_le64(&array.bytes[8]) ==
+         (agx_load_le64(&flat.bytes[8]) | UINT64_C(1) << 63));
+   CHECK(agx_load_le64(&array.bytes[16]) == (4 | (UINT64_C(127) << 11)));
+   CHECK(agx_load_le64(&array.bytes[24]) == 0);
+   CHECK(array.length == flat.length);
+   CHECK(agx_pbe_agx3_2d_linear_array_pack(10, &fields, 2048,
+                                           UINT64_C(1) << 35, &array));
+   CHECK(agx_load_le64(&array.bytes[16]) == (UINT64_C(1) << 39) - 1);
+   CHECK(!agx_pbe_agx3_2d_linear_array_pack(
+      10, &fields, 1, (UINT64_C(1) << 35) + 128, &array));
+   CHECK(!agx_pbe_agx3_2d_linear_array_pack(8, &fields, 1, 16384, &array));
 
    struct agx_pbe_agx3_2d_fields bad = fields;
    bad.layout = 2;

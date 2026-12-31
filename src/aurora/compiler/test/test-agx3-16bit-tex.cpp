@@ -471,9 +471,113 @@ TEST(Agx3Tex16BitReturns, PositiveShaderWithPreamblePreservesMetadata)
 }
 
 /*
+ * Positive FLOAT_CONTROLS_DENORM_PRESERVE_FP16 coverage: AGX3 hardware
+ * AGX3_TEX_W16 preserves FP16 subnormals natively, so DenormPreserve(FP16)
+ * unlocks W16 across all AGX3 targets (AGX3B/AGX3C/AGX3D) while keeping
+ * AGX3C/AGX3D indexed fetches and AGX2 conservatively on the 32-bit path.
+ */
+TEST(Agx3Tex16BitReturns, PositiveDenormPreserveFp16AcrossAgx3Targets)
+{
+   const std::array<enum agx_chip, 6> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17S, AGX_CHIP_G17G, AGX_CHIP_G18G,
+   };
+   const struct {
+      const char *name;
+      nir_texop op;
+      bool non_imm;
+   } compute_cases[] = {
+      {"txl_imm", nir_texop_txl, false},
+      {"txl_handle", nir_texop_txl, true},
+      {"tg4_imm", nir_texop_tg4, false},
+      {"txf_imm", nir_texop_txf, false},
+   };
+
+   for (enum agx_chip chip : chips) {
+      for (const auto &tc : compute_cases) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/" + tc.name);
+         nir_shader *s = make_compute_tex_shader(
+            tc.name, tc.op, nir_type_float32, 0xf, tc.non_imm, 0,
+            nir_op_f2f16, nir_fp_fast_math,
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false);
+
+         struct agx_shader_info info = {};
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
+         EXPECT_EQ(info.stats.spills, 0u);
+         EXPECT_EQ(info.stats.fills, 0u);
+         EXPECT_EQ(stats.smp_w16, 1u);
+         EXPECT_EQ(stats.smp_w32, 0u);
+         EXPECT_EQ(stats.narrow_f2f16, 0u);
+         ralloc_free(s);
+      }
+
+      /* Fragment implicit-LOD tex and biased txb under DenormPreserve(FP16). */
+      for (nir_texop op : {nir_texop_tex, nir_texop_txb}) {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/frag_op=" +
+                      std::to_string((int)op));
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "frag_denorm_preserve");
+         b.shader->info.io_lowered = true;
+         b.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP16;
+
+         nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *xy = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+         nir_def *bias = op == nir_texop_txb ? nir_imm_float16(&b, 0.5f) : NULL;
+         nir_tex_instr *tex =
+            build_tex_2d(&b, op, nir_type_float32, xy, bias, NULL, NULL, 0, 0);
+         nir_store_global(&b, nir_f2f16(&b, &tex->def), out_addr);
+
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(b.shader, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, 1u);
+         EXPECT_EQ(stats.smp_w32, 0u);
+         EXPECT_EQ(stats.narrow_f2f16, 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* Indexed txf: W16 on AGX3B, W32 on AGX3C / AGX3D. */
+      struct agx_device_key dev = {};
+      agx_device_key_set_target(&dev, chip);
+      const bool expect_indexed_w16 =
+         dev.encoding == AGX_ISA_ENCODING_AGX3B;
+      {
+         SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/txf_indexed");
+         nir_shader *s = make_compute_tex_shader(
+            "txf_indexed_dp", nir_texop_txf, nir_type_float32, 0xf, true, 0,
+            nir_op_f2f16, nir_fp_fast_math,
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false);
+
+         decoded_tex_stats stats = {};
+         ASSERT_TRUE(compile_and_decode(s, chip, NULL, &stats));
+         EXPECT_EQ(stats.smp_w16, expect_indexed_w16 ? 1u : 0u);
+         EXPECT_EQ(stats.smp_w32, expect_indexed_w16 ? 0u : 1u);
+         if (expect_indexed_w16) {
+            EXPECT_EQ(stats.narrow_f2f16, 0u);
+         }
+         ralloc_free(s);
+      }
+   }
+
+   /* AGX2 (G14G) stays untouched even with DenormPreserve(FP16). */
+   {
+      nir_shader *s = make_compute_tex_shader(
+         "agx2_tex_dp", nir_texop_txl, nir_type_float32, 0xf, false, 0,
+         nir_op_f2f16, nir_fp_fast_math, FLOAT_CONTROLS_DENORM_PRESERVE_FP16,
+         false);
+      struct agx_shader_info info = {};
+      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G14G, &info, NULL));
+      EXPECT_GE(info.stats.alu, 4u);
+      ralloc_free(s);
+   }
+}
+
+/*
  * Negative / precision controls: exact f2f16, SignedZeroInfNanPreserve,
- * explicit f2f16_rtz/f2f16_rtne opcodes, and FP16 rounding/denorm execution
- * modes must stay AGX3_TEX_W32. FP32-only FTZ does not block W16.
+ * explicit f2f16_rtz/f2f16_rtne opcodes, and FP16 rounding or FTZ execution
+ * modes must stay AGX3_TEX_W32. FP16 DenormPreserve and FP32-only FTZ allow
+ * W16.
  */
 TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
 {
@@ -492,15 +596,37 @@ TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
        FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16, false},
       {"mode_rte_fp16", nir_op_f2f16, nir_fp_fast_math,
        FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16, false},
-      {"mode_denorm_preserve_fp16", nir_op_f2f16, nir_fp_fast_math,
+      {"mode_denorm_preserve_fp16_allows_w16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP16, true},
+      {"mode_denorm_preserve_fp16_ftz_fp32_allows_w16", nir_op_f2f16,
+       nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32,
+       true},
+      {"mode_denorm_preserve_and_rtz_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+          FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16,
+       false},
+      {"mode_denorm_preserve_and_rte_fp16", nir_op_f2f16, nir_fp_fast_math,
+       FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+          FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16,
+       false},
+      {"mode_denorm_preserve_fp16_exact_f2f16", nir_op_f2f16, nir_fp_exact,
        FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false},
+      {"mode_denorm_preserve_fp16_preserve_sz_inf_nan", nir_op_f2f16,
+       nir_fp_preserve_sz_inf_nan, FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false},
+      {"mode_denorm_preserve_fp16_explicit_rtz", nir_op_f2f16_rtz,
+       nir_fp_fast_math, FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false},
+      {"mode_denorm_preserve_fp16_explicit_rtne", nir_op_f2f16_rtne,
+       nir_fp_fast_math, FLOAT_CONTROLS_DENORM_PRESERVE_FP16, false},
       {"mode_denorm_ftz_fp16", nir_op_f2f16, nir_fp_fast_math,
        FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16, false},
       {"mode_denorm_ftz_fp32_allows_w16", nir_op_f2f16, nir_fp_fast_math,
        FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
    };
 
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+   for (enum agx_chip chip :
+        {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (const auto &tc : cases) {
          SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/" + tc.name);
          nir_shader *s = make_compute_tex_shader(
@@ -512,6 +638,9 @@ TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
          ASSERT_TRUE(compile_and_decode(s, chip, &info, &stats));
          EXPECT_EQ(stats.smp_w16, tc.expect_w16 ? 1u : 0u);
          EXPECT_EQ(stats.smp_w32, tc.expect_w16 ? 0u : 1u);
+         if (tc.expect_w16) {
+            EXPECT_EQ(stats.narrow_f2f16, 0u);
+         }
 
          ralloc_free(s);
       }

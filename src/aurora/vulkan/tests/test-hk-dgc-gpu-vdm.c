@@ -152,10 +152,8 @@ static void
 run_wgs(const uint64_t *descs, const struct libagx_dgc_vdm_wg *wgs,
         uint32_t wg_count)
 {
-   for (uint32_t wg = 0; wg < wg_count; ++wg) {
-      for (uint32_t lid = 0; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid)
-         libagx_build_dgc_vdm_lane(descs, wgs, wg_count, wg, lid);
-   }
+   for (uint32_t wg = 0; wg < wg_count; ++wg)
+      libagx_build_dgc_vdm_wg_host(descs, wgs, wg_count, wg);
 }
 
 struct host_seq {
@@ -252,25 +250,32 @@ test_host_counts_and_conditional(void)
 
       struct host_seq *seqs = calloc(max_c, sizeof(*seqs));
       CHECK(seqs != NULL);
-      for (uint32_t i = 0; i < max_c; ++i)
+      for (uint32_t i = 0; i < max_c; ++i) {
          seqs[i].scale[0] = 0x1000u + i;
+         seqs[i].draw = (VkDrawIndirectCommand){3u + i, 1u, i, 0u};
+      }
 
       uint32_t vdm_tmpl[40] = {0};
       uint32_t rec_dw = 0, vs_off = 0, vs_raw = 0, fs_off = 0, ind_off = 0;
       build_host_vdm_template(AGX_CHIP_G16G, true, false, false, vdm_tmpl,
                               &rec_dw, &vs_off, &vs_raw, &fs_off, &ind_off);
 
+      const uint32_t total_wgs = DIV_ROUND_UP(max_c, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      const uint32_t chunk_seqs = MIN2(max_c, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      const uint32_t chunk_vdm_stride_B = (uint32_t)ALIGN_POT(
+         (size_t)chunk_seqs * rec_dw * 4u + 8u, 16u);
+      const size_t sub_vdm_bytes = (size_t)total_wgs * chunk_vdm_stride_B;
+
       uint8_t vs_tmpl[64];
       memset(vs_tmpl, 0xaa, sizeof(vs_tmpl));
       uint8_t *vs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
-      uint32_t *sub_vdm =
-         calloc((size_t)max_c * rec_dw + 2u, sizeof(uint32_t));
-      CHECK(sub_vdm != NULL);
-      memset(sub_vdm, 0x55, ((size_t)max_c * rec_dw + 2u) * 4u);
+      uint8_t *sub_vdm = alloc_aligned_zero(16, sub_vdm_bytes);
+      memset(sub_vdm, 0x55, sub_vdm_bytes);
 
       const uint64_t dest_lo = agx_ioto_load_ldimm_long_dest(4);
       const uint64_t dest_hi = agx_ioto_load_ldimm_long_dest(6);
       uint32_t count_val = raw_c;
+      const uint64_t sub_vdm_compact = 0x0000000100000000ull;
       const uint64_t return_compact = 0x0000001234567890ull;
 
       struct libagx_dgc_vdm_desc desc = {
@@ -278,6 +283,7 @@ test_host_counts_and_conditional(void)
          .count_buffer = (uintptr_t)&count_val,
          .vdm_template = (uintptr_t)vdm_tmpl,
          .sub_vdm = (uintptr_t)sub_vdm,
+         .sub_vdm_compact = sub_vdm_compact,
          .return_link_compact = return_compact,
          .vs_ioto_template = (uintptr_t)vs_tmpl,
          .vs_ioto_out = (uintptr_t)vs_out,
@@ -290,6 +296,7 @@ test_host_counts_and_conditional(void)
          .vdm_vs_pipe_raw_tmpl = vs_raw,
          .vdm_fs_ppp_word_off = UINT32_MAX,
          .vdm_indirect_word_off = ind_off,
+         .chunk_vdm_stride_B = chunk_vdm_stride_B,
          .vs_ioto_copy_dwords = sizeof(vs_tmpl) / 4u,
          .vs_ioto_stride_B = 64u,
          .vs_reloc_count = 2u,
@@ -312,8 +319,6 @@ test_host_counts_and_conditional(void)
             },
       };
 
-      const uint32_t total_wgs =
-         DIV_ROUND_UP(max_c + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
       struct libagx_dgc_vdm_wg wgs[16];
       CHECK(total_wgs <= ARRAY_SIZE(wgs));
       for (uint32_t w = 0; w < total_wgs; ++w)
@@ -323,38 +328,56 @@ test_host_counts_and_conditional(void)
       const uint64_t descs[1] = {(uintptr_t)&desc};
       run_wgs(descs, wgs, total_wgs);
 
-      for (uint32_t i = 0; i < eff_c; ++i) {
-         const uint8_t *prog = vs_out + (size_t)i * 64u;
-         CHECK(decode_ldimm_long_pair(prog, 8, dest_lo, dest_hi) ==
-               (uintptr_t)&seqs[i].scale[0]);
-         CHECK(decode_ldimm_long_pair(prog, 24, dest_lo, dest_hi) ==
-               (uintptr_t)&seqs[i].draw.firstVertex);
+      if (eff_c == 0u) {
+         struct agx_vdm_decoded_record link;
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, sub_vdm, 8u, &link));
+         CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+         CHECK(link.data.stream_link.target == return_compact);
+      } else {
+         const uint32_t active_wgs =
+            DIV_ROUND_UP(eff_c, LIBAGX_DGC_VDM_SEQS_PER_WG);
+         for (uint32_t w = 0; w < active_wgs; ++w) {
+            const uint32_t base = w * LIBAGX_DGC_VDM_SEQS_PER_WG;
+            const uint32_t n = MIN2(eff_c - base, LIBAGX_DGC_VDM_SEQS_PER_WG);
+            const uint8_t *chunk = sub_vdm + (size_t)w * chunk_vdm_stride_B;
+            for (uint32_t j = 0; j < n; ++j) {
+               const uint32_t i = base + j;
+               const uint8_t *prog = vs_out + (size_t)i * 64u;
+               CHECK(decode_ldimm_long_pair(prog, 8, dest_lo, dest_hi) ==
+                     (uintptr_t)&seqs[i].scale[0]);
+               CHECK(decode_ldimm_long_pair(prog, 24, dest_lo, dest_hi) ==
+                     (uintptr_t)&seqs[i].draw.firstVertex);
 
-         const uint8_t *vdm = (const uint8_t *)(sub_vdm + (size_t)i * rec_dw);
-         struct agx_vdm_decoded_record r0, r1;
-         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm, rec_dw * 4u, &r0));
-         CHECK(r0.kind == AGX_VDM_RECORD_STATE_UPDATE);
-         CHECK(r0.data.state_update.pipeline == (uintptr_t)prog);
-         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm + r0.length,
-                                  rec_dw * 4u - r0.length, &r1));
-         CHECK(r1.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED);
-         CHECK(r1.data.index_list_indirect_nonindexed.indirect_buffer ==
-               (uintptr_t)&seqs[i].draw);
+               const uint8_t *vdm = chunk + (size_t)j * rec_dw * 4u;
+               struct agx_vdm_decoded_record r0, r1;
+               CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm, rec_dw * 4u, &r0));
+               CHECK(r0.kind == AGX_VDM_RECORD_STATE_UPDATE);
+               CHECK(r0.data.state_update.pipeline == (uintptr_t)prog);
+               CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm + r0.length,
+                                        rec_dw * 4u - r0.length, &r1));
+               CHECK(r1.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED);
+               CHECK(r1.data.index_list_indirect_nonindexed.indirect_buffer ==
+                     (uintptr_t)&seqs[i].draw);
+            }
+            struct agx_vdm_decoded_record link;
+            CHECK(agx_vdm_decode_one(
+               AGX_CHIP_G16G, chunk + (size_t)n * rec_dw * 4u, 8u, &link));
+            CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+            const uint64_t expected_target =
+               (w + 1u == active_wgs)
+                  ? return_compact
+                  : (sub_vdm_compact + (uint64_t)(w + 1u) * chunk_vdm_stride_B);
+            CHECK(link.data.stream_link.target == expected_target);
+         }
       }
-
-      struct agx_vdm_decoded_record link;
-      CHECK(agx_vdm_decode_one(
-         AGX_CHIP_G16G, (const uint8_t *)(sub_vdm + (size_t)eff_c * rec_dw), 8u,
-         &link));
-      CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
-      CHECK(link.data.stream_link.target == return_compact);
 
       /* Conditional rendering matrix (pred = 0/1 x inverted = 0/1) on small case. */
       if (tc == 2) {
+         struct agx_vdm_decoded_record link;
          for (uint32_t pred = 0; pred <= 1; ++pred) {
             for (uint32_t inv = 0; inv <= 1; ++inv) {
                const bool active = (pred != 0) != (inv != 0);
-               memset(sub_vdm, 0x55, ((size_t)max_c * rec_dw + 2u) * 4u);
+               memset(sub_vdm, 0x55, sub_vdm_bytes);
                memset(vs_out, 0x33, (size_t)max_c * 64u);
                uint32_t pred_val = pred;
                desc.predicate_buffer = (uintptr_t)&pred_val;
@@ -363,8 +386,7 @@ test_host_counts_and_conditional(void)
 
                const uint32_t expect_c = active ? eff_c : 0u;
                CHECK(agx_vdm_decode_one(
-                  AGX_CHIP_G16G,
-                  (const uint8_t *)(sub_vdm + (size_t)expect_c * rec_dw), 8u,
+                  AGX_CHIP_G16G, sub_vdm + (size_t)expect_c * rec_dw * 4u, 8u,
                   &link));
                CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
                CHECK(link.data.stream_link.target == return_compact);
@@ -401,6 +423,8 @@ test_host_heterogeneous_batch(void)
          .size = 256u + 16u * i,
          .stride = 32u + 4u * (i & 3u),
       };
+      seqs[i].draw = (VkDrawIndirectCommand){3u + i, 1u, i, 0u};
+      seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){3u + i, 1u, 0u, (int32_t)i, 0u};
    }
 
    struct hk_root_descriptor_table base_root;
@@ -528,6 +552,7 @@ test_host_heterogeneous_batch(void)
          .in_buffer = (uintptr_t)seqs,
          .vdm_template = (uintptr_t)vdm_t0,
          .sub_vdm = (uintptr_t)sub0,
+         .sub_vdm_compact = 0x20000000ull,
          .return_link_compact = 0x10000100ull,
          .vs_ioto_template = (uintptr_t)ioto_tmpl,
          .vs_ioto_out = (uintptr_t)vs0,
@@ -540,6 +565,7 @@ test_host_heterogeneous_batch(void)
          .vdm_vs_pipe_raw_tmpl = vs_raw0,
          .vdm_fs_ppp_word_off = UINT32_MAX,
          .vdm_indirect_word_off = ind_off0,
+         .chunk_vdm_stride_B = (uint32_t)ALIGN_POT(6u * rec_dw0 * 4u + 8u, 16u),
          .vs_ioto_copy_dwords = 16,
          .vs_ioto_stride_B = 64,
          .vs_reloc_count = 1,
@@ -556,6 +582,7 @@ test_host_heterogeneous_batch(void)
          .roots_out = (uintptr_t)roots1,
          .vdm_template = (uintptr_t)vdm_t1,
          .sub_vdm = (uintptr_t)sub1,
+         .sub_vdm_compact = 0x20010000ull,
          .return_link_compact = 0x10000200ull,
          .vs_ioto_template = (uintptr_t)ioto_tmpl,
          .vs_ioto_out = (uintptr_t)vs1,
@@ -573,9 +600,10 @@ test_host_heterogeneous_batch(void)
          .vdm_vs_pipe_raw_tmpl = vs_raw1,
          .vdm_fs_ppp_word_off = fs_off1,
          .vdm_indirect_word_off = ind_off1,
+         .fs_ppp_stride_B = 32,
+         .chunk_vdm_stride_B = (uint32_t)ALIGN_POT(5u * rec_dw1 * 4u + 8u, 16u),
          .vs_ioto_copy_dwords = 16,
          .vs_ioto_stride_B = 64,
-         .fs_ppp_stride_B = 32,
          .vs_reloc_count = 1,
          .vs_relocs = {{.dest_lo = dest_lo,
                         .dest_hi = dest_hi,
@@ -588,6 +616,7 @@ test_host_heterogeneous_batch(void)
          .dgc_desc = (uintptr_t)&dgc_desc,
          .vdm_template = (uintptr_t)vdm_t2,
          .sub_vdm = (uintptr_t)sub2,
+         .sub_vdm_compact = 0x20020000ull,
          .return_link_compact = 0x10000300ull,
          .fs_desc = (uintptr_t)&fs2_desc,
          .fs_ppp_out = (uintptr_t)fs2_ppp,
@@ -601,12 +630,14 @@ test_host_heterogeneous_batch(void)
          .vdm_fs_ppp_word_off = fs_off2,
          .vdm_indirect_word_off = ind_off2,
          .fs_ppp_stride_B = 32,
+         .chunk_vdm_stride_B = (uint32_t)ALIGN_POT(4u * rec_dw2 * 4u + 8u, 16u),
       },
       {
          .in_buffer = (uintptr_t)seqs,
          .count_buffer = (uintptr_t)&count3,
          .vdm_template = (uintptr_t)vdm_t3,
          .sub_vdm = (uintptr_t)sub3,
+         .sub_vdm_compact = 0x20030000ull,
          .return_link_compact = 0x10000400ull,
          .vs_ioto_template = (uintptr_t)ioto_tmpl,
          .vs_ioto_out = (uintptr_t)vs3,
@@ -620,6 +651,7 @@ test_host_heterogeneous_batch(void)
          .vdm_vs_pipe_raw_tmpl = vs_raw3,
          .vdm_fs_ppp_word_off = UINT32_MAX,
          .vdm_indirect_word_off = ind_off3,
+         .chunk_vdm_stride_B = (uint32_t)ALIGN_POT(5u * rec_dw3 * 4u + 8u, 16u),
          .vs_ioto_copy_dwords = 16,
          .vs_ioto_stride_B = 64,
          .vs_reloc_count = 1,
@@ -750,6 +782,531 @@ test_host_heterogeneous_batch(void)
    printf("ok   %s\n", test_name);
 }
 
+static void
+test_host_compaction_and_empty_chunks(void)
+{
+   test_name = "host: zero-prim compaction, empty-chunk stream links, global_seq";
+
+   uint32_t vdm_tmpl[40] = {0};
+   uint32_t rec_dw = 0, vs_off = 0, vs_raw = 0, fs_off = 0, ind_off = 0;
+   build_host_vdm_template(AGX_CHIP_G16G, true, true, true, vdm_tmpl, &rec_dw,
+                           &vs_off, &vs_raw, &fs_off, &ind_off);
+
+   struct hk_root_descriptor_table base_root;
+   memset(&base_root, 0, sizeof(base_root));
+   base_root.root_desc_addr = 0xdeadbeef00000000ull;
+   const uint32_t root_size = sizeof(base_root);
+   const uint32_t root_stride = ALIGN_POT(root_size, 16u);
+
+   const uint64_t dest_lo = agx_ioto_load_ldimm_long_dest(4);
+   const uint64_t dest_hi = agx_ioto_load_ldimm_long_dest(6);
+   uint8_t ioto_tmpl[64];
+   memset(ioto_tmpl, 0x22, sizeof(ioto_tmpl));
+
+   /* 1. Single all-empty chunk (32 seqs: indexCount==0, instanceCount==0, both==0):
+    *    must emit one 8-byte Stream Link at offset 0 -> return_link_compact and
+    *    write zero bytes to roots, VS/FS Ioto, and FS PPP outputs. */
+   {
+      const uint32_t max_c = 32u;
+      struct host_seq seqs[32];
+      memset(seqs, 0, sizeof(seqs));
+      for (uint32_t i = 0; i < max_c; ++i) {
+         if ((i % 3u) == 0u)
+            seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){0u, 2u, 0u, 0, 0u};
+         else if ((i % 3u) == 1u)
+            seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){12u, 0u, 0u, 0, 0u};
+         else
+            seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){0u, 0u, 0u, 0, 0u};
+      }
+      struct libagx_dgc_desc dgc_desc = {
+         .sequences = (uintptr_t)seqs,
+         .zero_page = 0x40000000ull,
+         .stride_B = sizeof(seqs[0]),
+         .push_offset_B = hk_root_descriptor_offset(push),
+         .push_count = 1,
+         .push = {{.src_dw = LIBAGX_DGC_SEQUENCE_INDEX, .dst_dw = 4}},
+      };
+
+      const uint32_t chunk_stride =
+         (uint32_t)ALIGN_POT((size_t)max_c * rec_dw * 4u + 8u, 16u);
+      uint8_t *sub_vdm = alloc_aligned_zero(16, chunk_stride);
+      uint8_t *roots_out = alloc_aligned_zero(64, (size_t)max_c * root_stride);
+      uint8_t *vs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      uint8_t *fs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      uint8_t *fs_ppp = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      memset(sub_vdm, 0x5a, chunk_stride);
+      memset(roots_out, 0x3c, (size_t)max_c * root_stride);
+      memset(vs_out, 0x3c, (size_t)max_c * 64u);
+      memset(fs_out, 0x3c, (size_t)max_c * 64u);
+      memset(fs_ppp, 0x3c, (size_t)max_c * 64u);
+
+      struct libagx_dgc_fs_desc fs_desc = {
+         .ioto_template = (uintptr_t)ioto_tmpl,
+         .ioto_out = (uintptr_t)fs_out,
+         .ioto_copy_dwords = 16,
+         .ioto_stride_B = 64,
+         .ppp_dwords = 7,
+         .ppp_pipe_raw_tmpl = 0x18u,
+         .ppp_words = {1, 2, 3, 4, 0, 0, 7},
+      };
+      const uint64_t ret_target = 0x0000000512340000ull;
+      struct libagx_dgc_vdm_desc desc = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .sub_vdm_compact = 0x0000000400000000ull,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)seqs,
+         .return_link_compact = ret_target,
+         .dgc_desc = (uintptr_t)&dgc_desc,
+         .base_root = (uintptr_t)&base_root,
+         .roots_out = (uintptr_t)roots_out,
+         .vs_ioto_out = (uintptr_t)vs_out,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .fs_ppp_out = (uintptr_t)fs_ppp,
+         .fs_ppp_compact = 0x0000000410000000ull,
+         .fs_desc = (uintptr_t)&fs_desc,
+         .max_count = max_c,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw_indexed),
+         .param_offset_B = offsetof(VkDrawIndexedIndirectCommand, vertexOffset),
+         .base_root_size_B = root_size,
+         .root_stride_B = root_stride,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .vdm_record_dwords = rec_dw,
+         .vdm_vs_pipe_word_off = vs_off,
+         .vdm_vs_pipe_raw_tmpl = vs_raw,
+         .vdm_fs_ppp_word_off = fs_off,
+         .vdm_indirect_word_off = ind_off,
+         .fs_ppp_stride_B = 64,
+         .chunk_vdm_stride_B = chunk_stride,
+      };
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
+      run_wgs(descs, &wg, 1);
+
+      struct agx_vdm_decoded_record link;
+      CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, sub_vdm, 8u, &link));
+      CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+      CHECK(link.data.stream_link.target == ret_target);
+      for (size_t b = 8u; b < chunk_stride; ++b)
+         CHECK(sub_vdm[b] == 0x5a);
+      for (size_t b = 0; b < (size_t)max_c * root_stride; ++b)
+         CHECK(roots_out[b] == 0x3c);
+      for (size_t b = 0; b < (size_t)max_c * 64u; ++b) {
+         CHECK(vs_out[b] == 0x3c);
+         CHECK(fs_out[b] == 0x3c);
+         CHECK(fs_ppp[b] == 0x3c);
+      }
+
+      free(fs_ppp);
+      free(fs_out);
+      free(vs_out);
+      free(roots_out);
+      free(sub_vdm);
+   }
+
+   /* 2. Single-live chunk at lane 0, middle lane 15, lane 31, and full 32-live. */
+   const uint32_t single_patterns[] = {0u, 15u, 31u, 32u /* all 32 live */};
+   for (unsigned pi = 0; pi < ARRAY_SIZE(single_patterns); ++pi) {
+      const uint32_t pat = single_patterns[pi];
+      struct host_seq seqs[32];
+      memset(seqs, 0, sizeof(seqs));
+      for (uint32_t i = 0; i < 32u; ++i) {
+         seqs[i].scale[0] = 0x7000u + i;
+         if (pat == 32u || i == pat) {
+            seqs[i].draw_indexed =
+               (VkDrawIndexedIndirectCommand){6u + i, 2u, 0u, (int32_t)i, 0u};
+         }
+      }
+      struct libagx_dgc_desc dgc_desc = {
+         .sequences = (uintptr_t)seqs,
+         .zero_page = 0x40000000ull,
+         .stride_B = sizeof(seqs[0]),
+         .push_offset_B = hk_root_descriptor_offset(push),
+         .push_count = 2,
+         .push =
+            {
+               {.src_dw = offsetof(struct host_seq, scale) / 4u, .dst_dw = 0},
+               {.src_dw = LIBAGX_DGC_SEQUENCE_INDEX, .dst_dw = 4},
+            },
+      };
+      const uint32_t chunk_stride =
+         (uint32_t)ALIGN_POT(32u * rec_dw * 4u + 8u, 16u);
+      uint8_t *sub_vdm = alloc_aligned_zero(16, chunk_stride);
+      uint8_t *roots_out = alloc_aligned_zero(64, 32u * root_stride);
+      uint8_t *vs_out = alloc_aligned_zero(64, 32u * 64u);
+      uint8_t *fs_out = alloc_aligned_zero(64, 32u * 64u);
+      uint8_t *fs_ppp = alloc_aligned_zero(64, 32u * 64u);
+      memset(roots_out, 0x7e, 32u * root_stride);
+      memset(vs_out, 0x7e, 32u * 64u);
+
+      struct libagx_dgc_fs_desc fs_desc = {
+         .ioto_template = (uintptr_t)ioto_tmpl,
+         .ioto_out = (uintptr_t)fs_out,
+         .ioto_copy_dwords = 16,
+         .ioto_stride_B = 64,
+         .ppp_dwords = 7,
+         .ppp_pipe_raw_tmpl = 0x18u,
+         .ppp_words = {1, 2, 3, 4, 0, 0, 7},
+      };
+      const uint64_t ret_target = 0x0000000600001000ull;
+      struct libagx_dgc_vdm_desc desc = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .sub_vdm_compact = 0x0000000610000000ull,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)seqs,
+         .return_link_compact = ret_target,
+         .dgc_desc = (uintptr_t)&dgc_desc,
+         .base_root = (uintptr_t)&base_root,
+         .roots_out = (uintptr_t)roots_out,
+         .vs_ioto_out = (uintptr_t)vs_out,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .fs_ppp_out = (uintptr_t)fs_ppp,
+         .fs_ppp_compact = 0x0000000620000000ull,
+         .fs_desc = (uintptr_t)&fs_desc,
+         .max_count = 32u,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw_indexed),
+         .param_offset_B = offsetof(VkDrawIndexedIndirectCommand, vertexOffset),
+         .base_root_size_B = root_size,
+         .root_stride_B = root_stride,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .vdm_record_dwords = rec_dw,
+         .vdm_vs_pipe_word_off = vs_off,
+         .vdm_vs_pipe_raw_tmpl = vs_raw,
+         .vdm_fs_ppp_word_off = fs_off,
+         .vdm_indirect_word_off = ind_off,
+         .fs_ppp_stride_B = 64,
+         .chunk_vdm_stride_B = chunk_stride,
+      };
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
+      run_wgs(descs, &wg, 1);
+
+      const uint32_t expected_live = (pat == 32u) ? 32u : 1u;
+      for (uint32_t c = 0; c < expected_live; ++c) {
+         const uint32_t orig_seq = (pat == 32u) ? c : pat;
+         const struct hk_root_descriptor_table *r =
+            (const struct hk_root_descriptor_table *)(roots_out +
+                                                      (size_t)c * root_stride);
+         uint32_t push_dw[16];
+         memcpy(push_dw, r->push, sizeof(push_dw));
+         CHECK(push_dw[0] == seqs[orig_seq].scale[0]);
+         CHECK(push_dw[4] == orig_seq); /* ORIGINAL seq, NOT compacted slot c! */
+
+         const uint8_t *vdm = sub_vdm + (size_t)c * rec_dw * 4u;
+         struct agx_vdm_decoded_record r0, r1, r2;
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm, rec_dw * 4u, &r0));
+         CHECK(r0.kind == AGX_VDM_RECORD_STATE_UPDATE);
+         CHECK(r0.data.state_update.pipeline == (uintptr_t)(vs_out + (size_t)c * 64u));
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm + r0.length,
+                                  rec_dw * 4u - r0.length, &r1));
+         CHECK(r1.kind == AGX_VDM_RECORD_PPP_STATE_UPDATE);
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm + r0.length + r1.length,
+                                  rec_dw * 4u - r0.length - r1.length, &r2));
+         CHECK(r2.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED);
+         CHECK(r2.data.index_list_indirect_indexed.indirect_buffer ==
+               (uintptr_t)&seqs[orig_seq].draw_indexed);
+      }
+      struct agx_vdm_decoded_record link;
+      CHECK(agx_vdm_decode_one(
+         AGX_CHIP_G16G, sub_vdm + (size_t)expected_live * rec_dw * 4u, 8u,
+         &link));
+      CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+      CHECK(link.data.stream_link.target == ret_target);
+      for (uint32_t c = expected_live; c < 32u; ++c) {
+         CHECK(roots_out[(size_t)c * root_stride] == 0x7e);
+         CHECK(vs_out[(size_t)c * 64u] == 0x7e);
+      }
+
+      free(fs_ppp);
+      free(fs_out);
+      free(vs_out);
+      free(roots_out);
+      free(sub_vdm);
+   }
+
+   /* 3. Multi-chunk (4 WGs) with seq_offset=17, count_buffer=114 (eff_c=97:
+    *    chunk 0 = mixed empty/live, chunk 1 = ALL empty, chunk 2 = all 32 live,
+    *    chunk 3 = 1 live at lane 0 + OOB garbage at seq >= 97). Walk the VDM
+    *    Stream Links end-to-end just like hardware VDM. */
+   {
+      const uint32_t seq_offset = 17u;
+      const uint32_t max_c = 110u; /* 4 WGs */
+      const uint32_t raw_count = seq_offset + 97u; /* eff_c = 97 -> 4 active chunks */
+      const uint32_t eff_c = 97u;
+      const uint32_t total_seqs = seq_offset + max_c;
+
+      struct host_seq *seqs = calloc(total_seqs, sizeof(*seqs));
+      CHECK(seqs != NULL);
+      uint32_t expected_live_seqs[110];
+      uint32_t expected_live_count = 0;
+
+      for (uint32_t g = 0; g < total_seqs; ++g) {
+         for (unsigned j = 0; j < 4; ++j) {
+            seqs[g].scale[j] = 0x1000u * g + j;
+            seqs[g].tint[j] = 0x2000u * g + j;
+         }
+         seqs[g].vb = (VkBindVertexBufferIndirectCommandEXT){
+            .bufferAddress = 0x50000000ull + (uint64_t)g * 0x100ull,
+            .size = 512u,
+            .stride = 32u,
+         };
+         if (g < seq_offset)
+            continue;
+         const uint32_t seq = g - seq_offset;
+         if (seq >= eff_c) {
+            /* Past count_buffer: non-zero garbage MUST NOT be emitted. */
+            seqs[g].draw_indexed =
+               (VkDrawIndexedIndirectCommand){0xdeadbeefu, 0xbeefu, 0u, 0, 0u};
+            continue;
+         }
+         bool is_live = false;
+         if (seq < 32u) {
+            /* Chunk 0: mixed pattern including lane 0, lane 31, gaps, count==0, inst==0. */
+            if (seq == 0u || seq == 3u || seq == 7u || seq == 16u ||
+                seq == 29u || seq == 31u)
+               is_live = true;
+            else if ((seq & 1u) != 0u)
+               seqs[g].draw_indexed = (VkDrawIndexedIndirectCommand){0u, 3u, 0u, 0, 0u};
+            else
+               seqs[g].draw_indexed = (VkDrawIndexedIndirectCommand){9u, 0u, 0u, 0, 0u};
+         } else if (seq < 64u) {
+            /* Chunk 1: ALL EMPTY (must collapse to single 8-byte Stream Link!). */
+            is_live = false;
+            seqs[g].draw_indexed = (VkDrawIndexedIndirectCommand){0u, 1u, 0u, 0, 0u};
+         } else if (seq < 96u) {
+            /* Chunk 2: ALL 32 LIVE. */
+            is_live = true;
+         } else {
+            /* Chunk 3 (seq == 96): 1 LIVE at lane 0. */
+            is_live = true;
+         }
+         if (is_live) {
+            seqs[g].draw_indexed =
+               (VkDrawIndexedIndirectCommand){3u + seq, 1u + (seq & 3u), 0u,
+                                              (int32_t)g, 0u};
+            expected_live_seqs[expected_live_count++] = seq;
+         }
+      }
+
+      struct libagx_dgc_desc dgc_desc = {
+         .sequences = (uintptr_t)seqs,
+         .zero_page = 0x40000000ull,
+         .stride_B = sizeof(seqs[0]),
+         .push_offset_B = hk_root_descriptor_offset(push),
+         .attrib_base_offset_B = hk_root_descriptor_offset(draw.attrib_base),
+         .attrib_clamp_offset_B = hk_root_descriptor_offset(draw.attrib_clamps),
+         .attrib_stride_offset_B = hk_root_descriptor_offset(draw.attrib_strides),
+         .push_count = 3,
+         .attrib_count = 1,
+         .push =
+            {
+               {.src_dw = offsetof(struct host_seq, scale) / 4u, .dst_dw = 0},
+               {.src_dw = LIBAGX_DGC_SEQUENCE_INDEX, .dst_dw = 4},
+               {.src_dw = offsetof(struct host_seq, tint) / 4u, .dst_dw = 8},
+            },
+         .attribs = {{.src_dw = offsetof(struct host_seq, vb) / 4u,
+                      .slot = 0,
+                      .elsize_B = 16,
+                      .offset_B = 0}},
+      };
+
+      const uint32_t total_wgs = DIV_ROUND_UP(max_c, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      CHECK(total_wgs == 4u);
+      const uint32_t chunk_stride =
+         (uint32_t)ALIGN_POT(32u * rec_dw * 4u + 8u, 16u);
+      uint8_t *sub_vdm = alloc_aligned_zero(16, (size_t)total_wgs * chunk_stride);
+      uint8_t *roots_out = alloc_aligned_zero(64, (size_t)max_c * root_stride);
+      uint8_t *vs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      uint8_t *fs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      uint8_t *fs_ppp = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      memset(sub_vdm, 0x55, (size_t)total_wgs * chunk_stride);
+      memset(roots_out, 0x66, (size_t)max_c * root_stride);
+      memset(vs_out, 0x66, (size_t)max_c * 64u);
+      memset(fs_out, 0x66, (size_t)max_c * 64u);
+      memset(fs_ppp, 0x66, (size_t)max_c * 64u);
+
+      struct libagx_dgc_fs_desc fs_desc = {
+         .ioto_template = (uintptr_t)ioto_tmpl,
+         .ioto_out = (uintptr_t)fs_out,
+         .ioto_copy_dwords = 16,
+         .ioto_stride_B = 64,
+         .ppp_dwords = 7,
+         .ppp_pipe_raw_tmpl = 0x18u,
+         .ppp_words = {1, 2, 3, 4, 0, 0, 7},
+         .reloc_count = 1,
+         .relocs = {{.dest_lo = dest_lo,
+                     .dest_hi = dest_hi,
+                     .delta = hk_root_descriptor_offset(push) + 32u,
+                     .offset = 16,
+                     .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT}},
+      };
+
+      const uint64_t sub_vdm_compact = 0x0000000700000000ull;
+      const uint64_t ret_target = 0x0000000800000000ull;
+      uint32_t count_val = raw_count;
+      struct libagx_dgc_vdm_desc desc = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .sub_vdm_compact = sub_vdm_compact,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)seqs,
+         .count_buffer = (uintptr_t)&count_val,
+         .return_link_compact = ret_target,
+         .dgc_desc = (uintptr_t)&dgc_desc,
+         .base_root = (uintptr_t)&base_root,
+         .roots_out = (uintptr_t)roots_out,
+         .vs_ioto_out = (uintptr_t)vs_out,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .fs_ppp_out = (uintptr_t)fs_ppp,
+         .fs_ppp_compact = 0x0000000720000000ull,
+         .fs_desc = (uintptr_t)&fs_desc,
+         .max_count = max_c,
+         .seq_offset = seq_offset,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw_indexed),
+         .param_offset_B = offsetof(VkDrawIndexedIndirectCommand, vertexOffset),
+         .base_root_size_B = root_size,
+         .root_stride_B = root_stride,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .vs_reloc_count = 2,
+         .vs_relocs =
+            {
+               {.dest_lo = dest_lo,
+                .dest_hi = dest_hi,
+                .delta = hk_root_descriptor_offset(push),
+                .offset = 8,
+                .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT},
+               {.dest_lo = dest_lo,
+                .dest_hi = dest_hi,
+                .delta = 0,
+                .offset = 24,
+                .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS},
+            },
+         .vdm_record_dwords = rec_dw,
+         .vdm_vs_pipe_word_off = vs_off,
+         .vdm_vs_pipe_raw_tmpl = vs_raw,
+         .vdm_fs_ppp_word_off = fs_off,
+         .vdm_indirect_word_off = ind_off,
+         .fs_ppp_stride_B = 64,
+         .chunk_vdm_stride_B = chunk_stride,
+      };
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      struct libagx_dgc_vdm_wg wgs[4];
+      for (uint32_t w = 0; w < 4u; ++w)
+         wgs[w] = (struct libagx_dgc_vdm_wg){.job_idx = 0, .seq_base = w * 32u};
+      run_wgs(descs, wgs, 4u);
+
+      /* Walk the VDM Stream Links from chunk 0 to ret_target. */
+      uint32_t cur_chunk = 0u;
+      uint32_t seen_draws = 0u;
+      uint32_t chunk_live_counts[4] = {0, 0, 0, 0};
+      for (;;) {
+         CHECK(cur_chunk < 4u);
+         const uint8_t *chunk_ptr = sub_vdm + (size_t)cur_chunk * chunk_stride;
+         size_t pos = 0;
+         for (;;) {
+            struct agx_vdm_decoded_record r;
+            CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, chunk_ptr + pos,
+                                     chunk_stride - pos, &r));
+            if (r.kind == AGX_VDM_RECORD_STREAM_LINK) {
+               if (r.data.stream_link.target == ret_target) {
+                  CHECK(cur_chunk == 3u);
+                  goto walk_done;
+               }
+               const uint64_t next_target =
+                  sub_vdm_compact + (uint64_t)(cur_chunk + 1u) * chunk_stride;
+               CHECK(r.data.stream_link.target == next_target);
+               cur_chunk++;
+               break;
+            }
+
+            CHECK(seen_draws < expected_live_count);
+            const uint32_t orig_seq = expected_live_seqs[seen_draws];
+            const uint32_t global_seq = seq_offset + orig_seq;
+            const uint32_t out_slot =
+               cur_chunk * 32u + chunk_live_counts[cur_chunk];
+
+            CHECK(r.kind == AGX_VDM_RECORD_STATE_UPDATE);
+            CHECK(r.data.state_update.pipeline ==
+                  (uintptr_t)(vs_out + (size_t)out_slot * 64u));
+            pos += r.length;
+
+            struct agx_vdm_decoded_record pr;
+            CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, chunk_ptr + pos,
+                                     chunk_stride - pos, &pr));
+            CHECK(pr.kind == AGX_VDM_RECORD_PPP_STATE_UPDATE);
+            CHECK(pr.data.ppp_state_update.pointer ==
+                  desc.fs_ppp_compact + (uint64_t)out_slot * 64u);
+            pos += pr.length;
+
+            struct agx_vdm_decoded_record dr;
+            CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, chunk_ptr + pos,
+                                     chunk_stride - pos, &dr));
+            CHECK(dr.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED);
+            CHECK(dr.data.index_list_indirect_indexed.indirect_buffer ==
+                  (uintptr_t)&seqs[global_seq].draw_indexed);
+            pos += dr.length;
+
+            const struct hk_root_descriptor_table *root =
+               (const struct hk_root_descriptor_table *)(roots_out +
+                                                         (size_t)out_slot *
+                                                            root_stride);
+            CHECK(root->root_desc_addr == (uintptr_t)root);
+            uint32_t push_dw[16];
+            memcpy(push_dw, root->push, sizeof(push_dw));
+            CHECK(push_dw[0] == seqs[global_seq].scale[0]);
+            CHECK(push_dw[4] == global_seq);
+            CHECK(push_dw[8] == seqs[global_seq].tint[0]);
+            CHECK(root->draw.attrib_base[0] == seqs[global_seq].vb.bufferAddress);
+
+            CHECK(decode_ldimm_long_pair(vs_out + (size_t)out_slot * 64u, 8,
+                                         dest_lo, dest_hi) ==
+                  (uintptr_t)root + hk_root_descriptor_offset(push));
+            CHECK(decode_ldimm_long_pair(vs_out + (size_t)out_slot * 64u, 24,
+                                         dest_lo, dest_hi) ==
+                  (uintptr_t)&seqs[global_seq].draw_indexed.vertexOffset);
+            CHECK(decode_ldimm_long_pair(fs_out + (size_t)out_slot * 64u, 16,
+                                         dest_lo, dest_hi) ==
+                  (uintptr_t)root + hk_root_descriptor_offset(push) + 32u);
+
+            chunk_live_counts[cur_chunk]++;
+            seen_draws++;
+         }
+      }
+walk_done:
+      CHECK(seen_draws == expected_live_count);
+      CHECK(chunk_live_counts[0] == 6u);
+      CHECK(chunk_live_counts[1] == 0u);
+      CHECK(chunk_live_counts[2] == 32u);
+      CHECK(chunk_live_counts[3] == 1u);
+
+      /* Chunk 1 was all empty: zero root/Ioto/PPP writes in slots 32..63. */
+      for (uint32_t s = 32u; s < 64u; ++s) {
+         CHECK(roots_out[(size_t)s * root_stride] == 0x66);
+         CHECK(vs_out[(size_t)s * 64u] == 0x66);
+         CHECK(fs_out[(size_t)s * 64u] == 0x66);
+         CHECK(fs_ppp[(size_t)s * 64u] == 0x66);
+      }
+      /* Unused tail slots in chunk 0 (slots 6..31) and chunk 3 (slots 97..109) untouched. */
+      for (uint32_t s = 6u; s < 32u; ++s)
+         CHECK(roots_out[(size_t)s * root_stride] == 0x66);
+      for (uint32_t s = 97u; s < max_c; ++s)
+         CHECK(roots_out[(size_t)s * root_stride] == 0x66);
+
+      free(fs_ppp);
+      free(fs_out);
+      free(vs_out);
+      free(roots_out);
+      free(sub_vdm);
+      free(seqs);
+   }
+
+   printf("ok   %s\n", test_name);
+}
+
 /* ==========================================================================
  * Part B & C: Real Vulkan device tests under libasahi_noop_drm_shim
  * ========================================================================== */
@@ -826,6 +1383,7 @@ struct dev_seq {
    uint32_t index;
    uint32_t pad[3];
    float tint[4];
+   VkBindVertexBufferIndirectCommandEXT vb;
    VkDrawIndirectCommand draw;
    VkDrawIndexedIndirectCommand draw_indexed;
 };
@@ -1176,11 +1734,23 @@ test_device_lazy_twin_and_beamng_scale(void)
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
       .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
    };
+   VkPhysicalDeviceMemoryProperties mem_props;
+   IPROC(GetPhysicalDeviceMemoryProperties)(pdev, &mem_props);
+   uint32_t host_mem_type = UINT32_MAX;
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+      if ((breq.memoryTypeBits & (1u << i)) &&
+          (mem_props.memoryTypes[i].propertyFlags &
+           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+         host_mem_type = i;
+         break;
+      }
+   }
+   CHECK(host_mem_type != UINT32_MAX);
    const VkMemoryAllocateInfo balloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &bflags,
       .allocationSize = breq.size,
-      .memoryTypeIndex = ffs(breq.memoryTypeBits) - 1,
+      .memoryTypeIndex = host_mem_type,
    };
    CHECK(PROC(AllocateMemory)(g_device, &balloc, NULL, &buf_mem) == VK_SUCCESS);
    CHECK(PROC(BindBufferMemory)(g_device, buf, buf_mem, 0) == VK_SUCCESS);
@@ -1200,6 +1770,11 @@ test_device_lazy_twin_and_beamng_scale(void)
          seqs[i].scale[j] = 1.0f + i + 0.1f * j;
          seqs[i].tint[j] = 0.25f * (j + 1) + i;
       }
+      seqs[i].vb = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = buf_gpu + 163840u,
+         .size = 4096u,
+         .stride = 16u,
+      };
       seqs[i].draw = (VkDrawIndirectCommand){3, 1, i, 0};
       seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){3, 1, 0, i, 0};
    }
@@ -1485,7 +2060,7 @@ test_device_lazy_twin_and_beamng_scale(void)
       orig_fs_desc_gpu[c] = vdesc->fs_desc;
 
       unsigned dgc_fs_sites = 0;
-      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, s) {
+      hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, s) {
          /* Zero dead libagx_dgc_root reservations anywhere in GPU-built DGC! */
          CHECK(s->generated_root == NULL);
          if (s->kind == HK_LAZY_TWIN_SITE_AGX3_DGC_FS)
@@ -1575,7 +2150,6 @@ test_device_lazy_twin_and_beamng_scale(void)
 
    PROC(FreeCommandBuffers)(g_device, cpool, ARRAY_SIZE(cbs), cbs);
    PROC(DestroySampler)(g_device, custom_samp, NULL);
-   PROC(DestroyPipeline)(g_device, lazy_pipe, NULL);
 
    /* ---- Part C: BeamNG-scale 995-call / ~77,610-sequence stress test ---- */
    test_name = "device: BeamNG-scale 995-call / 77,610-seq recording";
@@ -1665,6 +2239,317 @@ test_device_lazy_twin_and_beamng_scale(void)
       PROC(FreeCommandBuffers)(g_device, cpool, 1, &cb);
    }
 
+   /* ---- Part D: Invariant FS hoisting across VB tokens + multi-chunk compaction ---- */
+   test_name = "device: invariant FS hoisting (VB + VS-push) & multi-chunk compaction";
+   {
+      const VkIndirectCommandsVertexBufferTokenEXT vb_tok = {
+         .vertexBindingUnit = 1,
+      };
+      /* Layout D1: VB(1) + VS-only push(scale 0..16) + seq_index(16..20) +
+       * DRAW_INDEXED. Neither plain_pipe nor sampled_tint_fragment_code reads
+       * vertex input or push bytes 0..20, so FS PPP/Ioto MUST be hoisted! */
+      const VkIndirectCommandsLayoutTokenEXT d1_toks[4] = {
+         {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+          .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_VERTEX_BUFFER_EXT,
+          .offset = offsetof(struct dev_seq, vb),
+          .data.pVertexBuffer = &vb_tok},
+         b1_toks[0],
+         b1_toks[1],
+         b1_toks[3],
+      };
+      const VkIndirectCommandsLayoutCreateInfoEXT d1_linfo = {
+         .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+         .shaderStages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .indirectStride = sizeof(struct dev_seq),
+         .pipelineLayout = pl,
+         .tokenCount = ARRAY_SIZE(d1_toks),
+         .pTokens = d1_toks,
+      };
+      VkIndirectCommandsLayoutEXT d1_layout;
+      CHECK(PROC(CreateIndirectCommandsLayoutEXT)(g_device, &d1_linfo, NULL,
+                                                  &d1_layout) == VK_SUCCESS);
+
+      /* Layout D2: VB(1) + scale(0..16) + tint(32..48) + DRAW_INDEXED.
+       * sampled_tint_fragment_code DOES read push.tint (32..48), so FS MUST
+       * remain dynamic (fs_desc != 0) on lazy_pipe. */
+      const VkIndirectCommandsLayoutTokenEXT d2_toks[4] = {
+         d1_toks[0],
+         b1_toks[0],
+         b1_toks[2],
+         b1_toks[3],
+      };
+      const VkIndirectCommandsLayoutCreateInfoEXT d2_linfo = {
+         .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+         .shaderStages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+         .indirectStride = sizeof(struct dev_seq),
+         .pipelineLayout = pl,
+         .tokenCount = ARRAY_SIZE(d2_toks),
+         .pTokens = d2_toks,
+      };
+      VkIndirectCommandsLayoutEXT d2_layout;
+      CHECK(PROC(CreateIndirectCommandsLayoutEXT)(g_device, &d2_linfo, NULL,
+                                                  &d2_layout) == VK_SUCCESS);
+
+      /* Populate 70 sequences: chunk 0 mixed live/empty, chunk 1 all empty,
+       * chunk 2 sparse live (seqs 64 & 69). */
+      const uint32_t d_max = 70u;
+      *(uint32_t *)(buf_map + count_off) = d_max;
+      uint32_t expect_live[70];
+      uint32_t expect_n = 0;
+      for (uint32_t i = 0; i < d_max; ++i) {
+         bool live = false;
+         if (i < 32u)
+            live = (i == 0u || i == 5u || i == 31u);
+         else if (i < 64u)
+            live = false;
+         else
+            live = (i == 64u || i == 69u);
+
+         if (live) {
+            seqs[i].draw_indexed =
+               (VkDrawIndexedIndirectCommand){3u + i, 1u, 0u, (int32_t)i, 0u};
+            expect_live[expect_n++] = i;
+         } else {
+            seqs[i].draw_indexed =
+               (i & 1u) ? (VkDrawIndexedIndirectCommand){0u, 1u, 0u, 0, 0u}
+                        : (VkDrawIndexedIndirectCommand){6u, 0u, 0u, 0, 0u};
+         }
+      }
+
+      /* Test 3 cases:
+       *  0: plain_pipe + d1_layout (VB + VS-push -> static FS hoisted!)
+       *  1: lazy_pipe  + d1_layout (textured FS reading set 0 + push.tint,
+       *                             unaffected by VB/scale/seq -> static FS hoisted!)
+       *  2: lazy_pipe  + d2_layout (VB + push.tint -> FS dynamic, fs_desc != 0!) */
+      for (unsigned mode = 0; mode < 3u; ++mode) {
+         const bool expect_fs_dynamic = (mode == 2u);
+         VkPipeline use_pipe = (mode == 0u) ? plain_pipe : lazy_pipe;
+         VkIndirectCommandsLayoutEXT use_layout =
+            (mode == 2u) ? d2_layout : d1_layout;
+
+         VkCommandBuffer cb;
+         const VkCommandBufferAllocateInfo one_ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = cpool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+         };
+         CHECK(PROC(AllocateCommandBuffers)(g_device, &one_ai, &cb) ==
+               VK_SUCCESS);
+         const VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         };
+         CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = img_view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo rinfo = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {64, 64},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         PROC(CmdBeginRendering)(cb, &rinfo);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, use_pipe);
+         if (mode != 0u) {
+            PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl,
+                                        0, 1, &dset, 0, NULL);
+         }
+         uint32_t zeros[16] = {0};
+         PROC(CmdPushConstants)(cb, pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64,
+                                zeros);
+         const VkBuffer vbs[4] = {buf, buf, buf, buf};
+         const VkDeviceSize vbo[4] = {163840, 167936, 172032, 176128};
+         PROC(CmdBindVertexBuffers)(cb, 1, 4, vbs, vbo);
+         PROC(CmdBindIndexBuffer)(cb, buf, 180224, VK_INDEX_TYPE_UINT16);
+
+         const VkGeneratedCommandsPipelineInfoEXT gp = {
+            .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+            .pipeline = use_pipe,
+         };
+         const VkGeneratedCommandsInfoEXT ginfo = {
+            .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+            .pNext = &gp,
+            .shaderStages = VK_SHADER_STAGE_ALL_GRAPHICS,
+            .indirectCommandsLayout = use_layout,
+            .indirectAddress = buf_gpu,
+            .indirectAddressSize = sizeof(struct dev_seq) * d_max,
+            .maxSequenceCount = d_max,
+            .sequenceCountAddress = buf_gpu + count_off,
+         };
+         PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &ginfo);
+
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         CHECK(!vk_command_buffer_has_error(&cmd->vk));
+         struct hk_cs *pre = cmd->current_cs.pre_gfx;
+         CHECK(pre != NULL);
+         CHECK(pre->dgc_vdm_pending.desc_count == 1u);
+         CHECK(pre->dgc_vdm_pending.wg_count == 3u);
+
+         const uint64_t desc_gpu =
+            ((const uint64_t *)pre->dgc_vdm_pending.descs.cpu)[0];
+         const struct libagx_dgc_vdm_desc *vdesc =
+            cpu_address_cmd(cmd, desc_gpu, sizeof(*vdesc));
+         CHECK(vdesc->roots_out != 0);
+         CHECK(vdesc->sub_vdm_compact != 0 && vdesc->chunk_vdm_stride_B > 0);
+
+         if (expect_fs_dynamic) {
+            CHECK(vdesc->fs_desc != 0);
+            CHECK(vdesc->fs_ppp_out != 0 && vdesc->fs_ppp_compact != 0);
+            CHECK(vdesc->vdm_fs_ppp_word_off != UINT32_MAX);
+         } else {
+            CHECK(vdesc->fs_desc == 0);
+            CHECK(vdesc->fs_ppp_out == 0 && vdesc->fs_ppp_compact == 0);
+            CHECK(vdesc->vdm_fs_ppp_word_off == UINT32_MAX);
+            unsigned dgc_fs_sites = 0;
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, s) {
+               if (s->kind == HK_LAZY_TWIN_SITE_AGX3_DGC_FS)
+                  dgc_fs_sites++;
+            }
+            CHECK(dgc_fs_sites == 0u);
+         }
+
+         /* Simulate all 3 WGs of the driver-emitted descriptor when static-FS
+          * (mode 0 & 1) and verify multi-chunk Stream Link compaction +
+          * original SEQUENCE_INDEX preservation! */
+         if (!expect_fs_dynamic) {
+            struct libagx_dgc_vdm_desc sim = *vdesc;
+            sim.in_buffer = (uintptr_t)(buf_map + (vdesc->in_buffer - buf_gpu));
+            sim.count_buffer =
+               (uintptr_t)(buf_map + (vdesc->count_buffer - buf_gpu));
+            sim.vdm_template = (uintptr_t)cpu_address_cmd(
+               cmd, vdesc->vdm_template, vdesc->vdm_record_dwords * 4u);
+
+            const size_t sub_B = 3u * (size_t)vdesc->chunk_vdm_stride_B;
+            uint8_t *sub_vdm = alloc_aligned_zero(16, sub_B);
+            sim.sub_vdm = (uintptr_t)sub_vdm;
+
+            struct libagx_dgc_desc dgc_copy = {0};
+            memcpy(&dgc_copy,
+                   cpu_address_cmd(cmd, vdesc->dgc_desc, sizeof(dgc_copy)),
+                   sizeof(dgc_copy));
+            dgc_copy.sequences =
+               (uintptr_t)(buf_map + (dgc_copy.sequences - buf_gpu));
+            dgc_copy.count =
+               (uintptr_t)(buf_map + (dgc_copy.count - buf_gpu));
+            sim.dgc_desc = (uintptr_t)&dgc_copy;
+            sim.base_root = (uintptr_t)cpu_address_cmd(
+               cmd, vdesc->base_root, vdesc->base_root_size_B);
+            uint8_t *roots_host =
+               alloc_aligned_zero(64, (size_t)d_max * vdesc->root_stride_B);
+            memset(roots_host, 0x77, (size_t)d_max * vdesc->root_stride_B);
+            sim.roots_out = (uintptr_t)roots_host;
+
+            uint8_t *vs_host = NULL;
+            if (vdesc->vs_ioto_out) {
+               sim.vs_ioto_template = (uintptr_t)cpu_address_cmd(
+                  cmd, vdesc->vs_ioto_template,
+                  vdesc->vs_ioto_copy_dwords * 4u);
+               vs_host = alloc_aligned_zero(
+                  64, (size_t)d_max * vdesc->vs_ioto_stride_B);
+               sim.vs_ioto_out = (uintptr_t)vs_host;
+            }
+
+            const uint64_t descs_h[1] = {(uintptr_t)&sim};
+            const struct libagx_dgc_vdm_wg wgs_h[3] = {
+               {.job_idx = 0, .seq_base = 0u},
+               {.job_idx = 0, .seq_base = 32u},
+               {.job_idx = 0, .seq_base = 64u},
+            };
+            run_wgs(descs_h, wgs_h, 3u);
+
+            const enum agx_chip chip = g_dev->dev.chip;
+            uint32_t cur_chunk = 0u;
+            uint32_t seen = 0u;
+            uint32_t per_chunk_live[3] = {0, 0, 0};
+            for (;;) {
+               const uint8_t *chunk =
+                  sub_vdm + (size_t)cur_chunk * vdesc->chunk_vdm_stride_B;
+               size_t pos = 0;
+               for (;;) {
+                  struct agx_vdm_decoded_record r;
+                  CHECK(agx_vdm_decode_one(chip, chunk + pos,
+                                           vdesc->chunk_vdm_stride_B - pos,
+                                           &r));
+                  if (r.kind == AGX_VDM_RECORD_STREAM_LINK) {
+                     if (r.data.stream_link.target ==
+                         vdesc->return_link_compact) {
+                        CHECK(cur_chunk == 2u);
+                        goto d_walk_done;
+                     }
+                     CHECK(r.data.stream_link.target ==
+                           vdesc->sub_vdm_compact +
+                              (uint64_t)(cur_chunk + 1u) *
+                                 vdesc->chunk_vdm_stride_B);
+                     cur_chunk++;
+                     break;
+                  }
+                  CHECK(seen < expect_n);
+                  const uint32_t orig_seq = expect_live[seen];
+                  const uint32_t out_slot =
+                     cur_chunk * 32u + per_chunk_live[cur_chunk];
+
+                  if (vdesc->vdm_vs_pipe_word_off != UINT32_MAX) {
+                     CHECK(r.kind == AGX_VDM_RECORD_STATE_UPDATE);
+                     CHECK(r.data.state_update.pipeline ==
+                           (uintptr_t)vs_host +
+                              (uint64_t)out_slot * vdesc->vs_ioto_stride_B);
+                     pos += r.length;
+                     CHECK(agx_vdm_decode_one(chip, chunk + pos,
+                                              vdesc->chunk_vdm_stride_B - pos,
+                                              &r));
+                  }
+                  /* Static FS hoisted: NEVER a PPP State Update record! */
+                  CHECK(r.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED);
+                  CHECK(r.data.index_list_indirect_indexed.indirect_buffer ==
+                        sim.in_buffer + (uint64_t)orig_seq * sizeof(struct dev_seq) +
+                           offsetof(struct dev_seq, draw_indexed));
+                  pos += r.length;
+
+                  const struct hk_root_descriptor_table *root =
+                     (const struct hk_root_descriptor_table *)(roots_host +
+                                                               (size_t)out_slot *
+                                                                  vdesc->root_stride_B);
+                  uint32_t push_dw[16];
+                  memcpy(push_dw, root->push, sizeof(push_dw));
+                  CHECK(push_dw[4] == orig_seq);
+
+                  per_chunk_live[cur_chunk]++;
+                  seen++;
+               }
+            }
+d_walk_done:
+            CHECK(seen == expect_n);
+            CHECK(per_chunk_live[0] == 3u);
+            CHECK(per_chunk_live[1] == 0u);
+            CHECK(per_chunk_live[2] == 2u);
+            /* Chunk 1 empty: slots 32..63 untouched in roots_host. */
+            for (uint32_t s = 32u; s < 64u; ++s)
+               CHECK(roots_host[(size_t)s * vdesc->root_stride_B] == 0x77);
+
+            free(vs_host);
+            free(roots_host);
+            free(sub_vdm);
+         }
+
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         PROC(FreeCommandBuffers)(g_device, cpool, 1, &cb);
+      }
+
+      PROC(DestroyIndirectCommandsLayoutEXT)(g_device, d2_layout, NULL);
+      PROC(DestroyIndirectCommandsLayoutEXT)(g_device, d1_layout, NULL);
+   }
+   printf("ok   %s\n", test_name);
+
+   PROC(DestroyPipeline)(g_device, lazy_pipe, NULL);
    PROC(DestroyPipeline)(g_device, plain_pipe, NULL);
    PROC(DestroyIndirectCommandsLayoutEXT)(g_device, b2_layout, NULL);
    PROC(DestroyIndirectCommandsLayoutEXT)(g_device, b1_layout, NULL);
@@ -1682,12 +2567,277 @@ test_device_lazy_twin_and_beamng_scale(void)
    IPROC(DestroyInstance)(instance, NULL);
 }
 
+/* Reference dword-by-dword relocation oracle for verifying the 2-pass
+ * vectorized libagx_dgc_copy_and_reloc_ioto() across arbitrary offsets,
+ * RAW32/short/long encodings, overlapping/shared-dword relocs, and tails. */
+static void
+ref_copy_and_reloc_ioto(uint32_t *dst, const uint32_t *src,
+                        uint32_t copy_dwords,
+                        const struct libagx_dgc_ioto_reloc *relocs,
+                        uint32_t reloc_count, uint64_t params_va,
+                        uint64_t seq_root, uint64_t seq_va)
+{
+   for (uint32_t k = 0u; k < copy_dwords; ++k) {
+      uint32_t w = src[k];
+      const uint32_t byte_off = k * 4u;
+      for (uint32_t r = 0u; r < reloc_count; ++r) {
+         const struct libagx_dgc_ioto_reloc rel = relocs[r];
+         const uint32_t lo_off = rel.offset;
+         const uint64_t base =
+            libagx_dgc_reloc_base(rel.kind, params_va, seq_root, seq_va) +
+            rel.delta;
+         if (rel.short_mask & LIBAGX_DGC_IOTO_RELOC_RAW32) {
+            w = libagx_dgc_ioto_patch_raw32_dword(w, byte_off, lo_off,
+                                                  (uint32_t)base);
+            continue;
+         }
+         const bool low_short = (rel.short_mask & 1u) != 0u;
+         const bool hi_short = (rel.short_mask & 2u) != 0u;
+         const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
+         const uint32_t lo_imm = (uint32_t)base;
+         const uint32_t hi_imm = (uint32_t)(base >> 32);
+         const uint64_t lo_word =
+            low_short
+               ? 0u
+               : (rel.dest_lo | libagx_dgc_ioto_ldimm_long_immediate(lo_imm));
+         const uint64_t hi_word =
+            hi_short
+               ? 0u
+               : (rel.dest_hi | libagx_dgc_ioto_ldimm_long_immediate(hi_imm));
+         w = libagx_dgc_ioto_patch_dword(w, byte_off, lo_off, low_short,
+                                         lo_word, lo_imm);
+         w = libagx_dgc_ioto_patch_dword(w, byte_off, hi_off, hi_short, hi_word,
+                                         hi_imm);
+      }
+      dst[k] = w;
+   }
+}
+
+static void
+test_host_reloc_and_vector_edge_cases(void)
+{
+   test_name = "host: 2-pass Ioto reloc, vectorized root copy, 32-wide WG boundary";
+
+   /* 1. Exhaustive Ioto copy+reloc checks against reference oracle. */
+   uint32_t tmpl[32], got[36], ref[36];
+   for (uint32_t i = 0; i < ARRAY_SIZE(tmpl); ++i)
+      tmpl[i] = 0xa5000000u ^ (i * 0x01010101u);
+
+   const uint64_t params_va = UINT64_C(0x0000123456789ab0);
+   const uint64_t seq_root = UINT64_C(0x0000007fedcba980);
+   const uint64_t seq_va = UINT64_C(0x0000001020304050);
+
+   /* Zero relocs across non-multiple-of-4 copy_dwords + canary protection. */
+   const uint32_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 19, 32};
+   for (unsigned li = 0; li < ARRAY_SIZE(lengths); ++li) {
+      const uint32_t n = lengths[li];
+      for (uint32_t i = 0; i < ARRAY_SIZE(got); ++i)
+         got[i] = ref[i] = 0xdeadbeefu;
+      libagx_dgc_copy_and_reloc_ioto((uintptr_t)got, (uintptr_t)tmpl, n, NULL,
+                                     0, params_va, seq_root, seq_va);
+      ref_copy_and_reloc_ioto(ref, tmpl, n, NULL, 0, params_va, seq_root,
+                              seq_va);
+      CHECK(memcmp(got, ref, sizeof(got)) == 0);
+      for (uint32_t i = n; i < ARRAY_SIZE(got); ++i)
+         CHECK(got[i] == 0xdeadbeefu);
+   }
+
+   /* Mixed RAW32 (all 4 alignments + straddling end + OOB), short/long ldimm
+    * at offset%4 == 0 and 2, and two short relocs sharing one 32-bit dword. */
+   const struct libagx_dgc_ioto_reloc relocs[] = {
+      /* RAW32 at byte offsets 0, 5, 10, 15 */
+      {.delta = 0x11, .offset = 0, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x22, .offset = 5, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x33, .offset = 10, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x44, .offset = 15, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      /* Long+long at 2-byte unaligned offset 22 */
+      {.dest_lo = UINT64_C(0x0000000100000005),
+       .dest_hi = UINT64_C(0x0000000200000009),
+       .delta = 0x100, .offset = 22, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = 0},
+      /* Short+long at offset 40 */
+      {.dest_lo = 0, .dest_hi = UINT64_C(0x000000030000000d),
+       .delta = 0x200, .offset = 40, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = 1},
+      /* Long+short at offset 54 */
+      {.dest_lo = UINT64_C(0x0000000400000011), .dest_hi = 0,
+       .delta = 0x300, .offset = 54, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = 2},
+      /* Two short+short relocs sharing dword 17 (bytes 68..71) and sequential
+       * overwrite order check on byte 70. */
+      {.delta = 0x12, .offset = 68, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = 3},
+      {.delta = 0x77, .offset = 70, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = 3},
+      /* Straddling end of copy_dwords=19 (76 bytes) at byte 74 + OOB at 80. */
+      {.delta = 0x55, .offset = 74, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x66, .offset = 80, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+   };
+   for (unsigned li = 0; li < ARRAY_SIZE(lengths); ++li) {
+      const uint32_t n = lengths[li];
+      for (uint32_t i = 0; i < ARRAY_SIZE(got); ++i)
+         got[i] = ref[i] = 0xfeedfaceu;
+      libagx_dgc_copy_and_reloc_ioto((uintptr_t)got, (uintptr_t)tmpl, n, relocs,
+                                     ARRAY_SIZE(relocs), params_va, seq_root,
+                                     seq_va);
+      ref_copy_and_reloc_ioto(ref, tmpl, n, relocs, ARRAY_SIZE(relocs),
+                              params_va, seq_root, seq_va);
+      CHECK(memcmp(got, ref, sizeof(got)) == 0);
+      for (uint32_t i = n; i < ARRAY_SIZE(got); ++i)
+         CHECK(got[i] == 0xfeedfaceu);
+   }
+
+   /* 2. Vectorized root copy across odd/small sizes and 8B vs 16B alignment. */
+   uint32_t base_root_buf[20];
+   uint32_t dst_root_buf[20];
+   for (uint32_t i = 0; i < ARRAY_SIZE(base_root_buf); ++i)
+      base_root_buf[i] = 0x33000000u + i;
+   struct libagx_dgc_desc dgc_desc = {
+      .push_offset_B = 8,
+      .push_count = 1,
+      .push = {{.dst_dw = 0, .src_dw = 1}},
+   };
+   const uint32_t seq_data[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                 0x44444444u};
+   const uint32_t root_sizes[] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 60};
+   for (unsigned align_off = 0; align_off <= 2; align_off += 2) {
+      for (unsigned si = 0; si < ARRAY_SIZE(root_sizes); ++si) {
+         const uint32_t sz = root_sizes[si];
+         const uint32_t dws = sz >> 2;
+         for (uint32_t i = 0; i < ARRAY_SIZE(dst_root_buf); ++i)
+            dst_root_buf[i] = 0xcafebabeu;
+         const uint64_t src_va = (uintptr_t)(base_root_buf + align_off);
+         const uint64_t dst_va = (uintptr_t)dst_root_buf;
+         libagx_dgc_copy_root_and_patch(&dgc_desc, seq_data, 7, src_va, dst_va,
+                                        sz);
+         for (uint32_t k = 0; k < dws; ++k) {
+            uint32_t exp = base_root_buf[align_off + k];
+            if (dws >= 2 && k == 0)
+               exp = (uint32_t)dst_va;
+            else if (dws >= 2 && k == 1)
+               exp = (uint32_t)(dst_va >> 32);
+            else if (k == 2)
+               exp = seq_data[1];
+            CHECK(dst_root_buf[k] == exp);
+         }
+         for (uint32_t k = dws; k < ARRAY_SIZE(dst_root_buf); ++k)
+            CHECK(dst_root_buf[k] == 0xcafebabeu);
+      }
+   }
+
+   /* 3. Workgroup boundary at LIBAGX_DGC_VDM_SEQS_PER_WG (32) with odd VDM
+    *    record size (7 dwords), static VS/FS offsets (0xffffffffu), and both
+    *    HAL300 (6-dw) and HAL200 (7-dw) FS PPP records. */
+   const uint32_t seq_count = LIBAGX_DGC_VDM_SEQS_PER_WG + 1u;
+   uint32_t vdm_tmpl[7] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70};
+   const uint32_t chunk_stride_B =
+      (uint32_t)ALIGN_POT(LIBAGX_DGC_VDM_SEQS_PER_WG * 7u * 4u + 8u, 16u);
+   uint8_t *sub_vdm = alloc_aligned_zero(16, 2u * chunk_stride_B);
+   uint8_t in_buf[40 * 32];
+   uint8_t fs_ppp_buf[40 * 64];
+   uint32_t fs_ioto_tmpl[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+   uint8_t fs_ioto_out[40 * 64];
+   memset(in_buf, 0, sizeof(in_buf));
+   for (uint32_t s = 0; s < seq_count; ++s) {
+      uint32_t *draw_w = (uint32_t *)(in_buf + (size_t)s * 32u + 8u);
+      draw_w[0] = 3u + s;
+      draw_w[1] = 1u;
+   }
+
+   for (uint32_t ppp_dws = 6u; ppp_dws <= 7u; ++ppp_dws) {
+      memset(sub_vdm, 0xcc, 2u * chunk_stride_B);
+      memset(fs_ppp_buf, 0xdd, sizeof(fs_ppp_buf));
+      memset(fs_ioto_out, 0, sizeof(fs_ioto_out));
+      struct libagx_dgc_fs_desc fs_desc = {
+         .ioto_out = (uintptr_t)fs_ioto_out,
+         .ioto_template = (uintptr_t)fs_ioto_tmpl,
+         .ioto_copy_dwords = 8,
+         .ioto_stride_B = 64,
+         .ppp_dwords = ppp_dws,
+         .ppp_pipe_raw_tmpl = 0x00123456u,
+         .ppp_words = {0xaa0, 0xaa1, 0xaa2, 0xaa3, 0xdead0, 0xdead1, 0xaa6},
+      };
+      struct libagx_dgc_vdm_desc desc = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .sub_vdm_compact = UINT64_C(0x30000000),
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)in_buf,
+         .return_link_compact = UINT64_C(0x1234567890),
+         .fs_ppp_out = (uintptr_t)fs_ppp_buf,
+         .fs_ppp_compact = UINT64_C(0x20000000),
+         .fs_desc = (uintptr_t)&fs_desc,
+         .max_count = seq_count,
+         .in_stride_B = 32,
+         .action_offset_B = 8,
+         .vdm_record_dwords = 7,
+         .vdm_vs_pipe_word_off = 0xffffffffu,
+         .vdm_fs_ppp_word_off = 2,
+         .vdm_indirect_word_off = 5,
+         .fs_ppp_stride_B = 64,
+         .chunk_vdm_stride_B = chunk_stride_B,
+      };
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      const struct libagx_dgc_vdm_wg wgs[2] = {
+         {.job_idx = 0, .seq_base = 0},
+         {.job_idx = 0, .seq_base = LIBAGX_DGC_VDM_SEQS_PER_WG},
+      };
+      run_wgs(descs, wgs, 2);
+
+      for (uint32_t s = 0; s < seq_count; ++s) {
+         const uint32_t wg_idx = s / LIBAGX_DGC_VDM_SEQS_PER_WG;
+         const uint32_t lane = s % LIBAGX_DGC_VDM_SEQS_PER_WG;
+         const uint32_t *rec =
+            (const uint32_t *)(sub_vdm + (size_t)wg_idx * chunk_stride_B +
+                               (size_t)lane * 7u * 4u);
+         CHECK(rec[0] == vdm_tmpl[0] && rec[1] == vdm_tmpl[1] &&
+               rec[4] == vdm_tmpl[4]);
+         const uint64_t ppp_c = desc.fs_ppp_compact + (uint64_t)s * 64u;
+         CHECK(rec[2] == ((ppp_dws << 8) | (uint32_t)((ppp_c >> 32) & 0xffu)));
+         CHECK(rec[3] == (uint32_t)ppp_c);
+         const uint64_t draw_va = desc.in_buffer + (uint64_t)s * 32u + 8u;
+         CHECK(rec[5] == (uint32_t)((draw_va >> 32) & 0xffffu));
+         CHECK(rec[6] == ((uint32_t)draw_va & 0xfffffffcu));
+
+         const uint32_t *ppp = (const uint32_t *)(fs_ppp_buf + (size_t)s * 64u);
+         const uint64_t fs_va = fs_desc.ioto_out + (uint64_t)s * 64u;
+         for (uint32_t k = 0; k < 4u; ++k)
+            CHECK(ppp[k] == fs_desc.ppp_words[k]);
+         CHECK(ppp[4] == (fs_desc.ppp_pipe_raw_tmpl |
+                          (uint32_t)(((fs_va >> 38) & 0x3ffu) << 22)));
+         CHECK(ppp[5] == (uint32_t)(fs_va >> 6));
+         if (ppp_dws == 7u)
+            CHECK(ppp[6] == fs_desc.ppp_words[6]);
+      }
+      const uint32_t *link0 =
+         (const uint32_t *)(sub_vdm + LIBAGX_DGC_VDM_SEQS_PER_WG * 7u * 4u);
+      const uint64_t next_chunk_compact = desc.sub_vdm_compact + chunk_stride_B;
+      CHECK(link0[0] == (0x80000000u | (uint32_t)(next_chunk_compact >> 32)));
+      CHECK(link0[1] == (uint32_t)next_chunk_compact);
+
+      const uint32_t *ret =
+         (const uint32_t *)(sub_vdm + chunk_stride_B + 1u * 7u * 4u);
+      CHECK(ret[0] == (0x80000000u | (uint32_t)(desc.return_link_compact >> 32)));
+      CHECK(ret[1] == (uint32_t)desc.return_link_compact);
+   }
+   free(sub_vdm);
+
+   printf("ok   %s\n", test_name);
+}
+
 int
 main(void)
 {
    setvbuf(stdout, NULL, _IOLBF, 0);
    test_host_counts_and_conditional();
    test_host_heterogeneous_batch();
+   test_host_compaction_and_empty_chunks();
+   test_host_reloc_and_vector_edge_cases();
    test_device_lazy_twin_and_beamng_scale();
    return 0;
 }

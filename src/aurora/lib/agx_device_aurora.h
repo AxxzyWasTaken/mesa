@@ -13,8 +13,24 @@
 
 #include "drm-uapi/aurora_drm.h"
 #include "agx_device.h"
+#include "agx_drm_g18_staged.h"
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
+
+/* Remember a bounded suffix of recent whole-attachment render footprints
+ * across submissions on each queue so exact render prior narrowing works
+ * both within a submission and across submission boundaries. */
+#define AGX_AURORA_RENDER_LOOKBACK 32
+
+struct agx_aurora_render_span {
+   uint64_t start;
+   uint64_t end;
+};
+
+struct agx_aurora_render_footprint {
+   uint8_t count;
+   struct agx_aurora_render_span ranges[DRM_AURORA_MAX_ATTACHMENTS];
+};
 
 /* DRM_ASAHI_BIND_CACHED of the kernel UAPI. Bind ops of both kernel drivers
  * carry it: agx_aurora_v2_bo_bind() translates it for drm/aurora. */
@@ -28,6 +44,8 @@ struct agx_aurora_v2_queue {
    uint32_t prod_bytes;
    uint64_t submitted_renders;
    uint64_t submitted_computes;
+   struct agx_aurora_render_footprint *recent_renders;
+   uint32_t recent_render_valid;
    uint8_t *ring; /* ring_bytes of command packets */
    const struct drm_aurora_queue_progress *progress;
    simple_mtx_t lock;

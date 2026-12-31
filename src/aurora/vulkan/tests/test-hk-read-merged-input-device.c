@@ -925,6 +925,157 @@ check(const struct test *t, VkSampleCountFlagBits samples)
 }
 
 static void
+check_secondary_cb_local_read(void)
+{
+   const struct test t = {
+      .name = "secondary local read color",
+      .kind = LOCAL_READ,
+      .reads = COLOR,
+      .before = DRAWS,
+   };
+   const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+
+   for (unsigned i = 0; i < COLORS; ++i)
+      colors[i] = create_target(COLOR_FORMAT, samples);
+   depth = create_target(depth_format(&t), samples);
+
+   const VkDescriptorImageInfo input = {
+      .imageView = colors[1].view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+      .pImageInfo = &input,
+   };
+   PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+
+   VkPipeline pipe_write = create_pipeline(&t, WRITE, samples, VK_NULL_HANDLE);
+   VkPipeline pipe_read = create_pipeline(&t, READ, samples, VK_NULL_HANDLE);
+
+   const VkCommandBufferAllocateInfo sec_alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer sec = VK_NULL_HANDLE;
+   CHECK(PROC(AllocateCommandBuffers)(device, &sec_alloc, &sec) == VK_SUCCESS);
+
+   const VkFormat fmts[COLORS] = {COLOR_FORMAT, COLOR_FORMAT};
+   const VkCommandBufferInheritanceRenderingInfo inh_render = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .colorAttachmentCount = COLORS,
+      .pColorAttachmentFormats = fmts,
+      .depthAttachmentFormat = depth_format(&t),
+      .rasterizationSamples = samples,
+   };
+   const VkCommandBufferInheritanceInfo inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &inh_render,
+   };
+   const VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+               VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inh,
+   };
+   CHECK(PROC(BeginCommandBuffer)(sec, &sec_begin) == VK_SUCCESS);
+   PROC(CmdSetLineStippleEnableEXT)(sec, VK_FALSE);
+   PROC(CmdBindPipeline)(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_write);
+   PROC(CmdDraw)(sec, 27, 1, 0, 0);
+
+   /* Color-only BY_REGION local-read barrier (e.g. DXVK copyImageInline). */
+   const VkMemoryBarrier color_lr = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+   };
+   PROC(CmdPipelineBarrier)(sec, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_DEPENDENCY_BY_REGION_BIT, 1, &color_lr, 0, NULL,
+                            0, NULL);
+
+   PROC(CmdBindPipeline)(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_read);
+   PROC(CmdBindDescriptorSets)(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                               1, &set, 0, NULL);
+   PROC(CmdDraw)(sec, 27, 1, 0, 0);
+   CHECK(PROC(EndCommandBuffer)(sec) == VK_SUCCESS);
+
+   const enum agx_chip chip = dev->dev.chip;
+   const bool expect_tile = hk_local_read_tilebuffer(chip);
+
+   for (unsigned suspending = 0; suspending < 2; ++suspending) {
+      VkCommandBuffer cb = VK_NULL_HANDLE;
+      struct hk_cmd_buffer *cmd = begin_commands(&cb);
+
+      VkRenderingAttachmentInfo atts[COLORS + 1];
+      for (unsigned i = 0; i < COLORS; ++i) {
+         atts[i] = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = colors[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+      }
+      atts[COLORS] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
+                  (suspending ? VK_RENDERING_SUSPENDING_BIT : 0),
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = COLORS,
+         .pColorAttachments = atts,
+         .pDepthAttachment = &atts[COLORS],
+      };
+
+      PROC(CmdBeginRendering)(cb, &info);
+      PROC(CmdExecuteCommands)(cb, 1, &sec);
+      const bool kept_lr = cmd->state.gfx.render.kept_local_read_barrier;
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      unsigned vdms = 0;
+      unsigned total_draws = 0;
+      list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+         if (cs->type == HK_CS_VDM) {
+            vdms++;
+            total_draws += cs->stats.cmds;
+         }
+      }
+
+      const bool want_kept = expect_tile && !suspending;
+      const unsigned want_vdms = want_kept ? 1u : 2u;
+      const bool ok = kept_lr == want_kept && vdms == want_vdms &&
+                      total_draws == 2u;
+      printf("%s 1x %-44s secondary%s: kept_lr=%u vdms=%u draws=%u%s\n",
+             agx_chip_name(chip), t.name, suspending ? " (suspending)" : "",
+             kept_lr, vdms, total_draws, ok ? "" : "   WRONG");
+      failures += !ok;
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &sec);
+   PROC(DestroyPipeline)(device, pipe_read, NULL);
+   PROC(DestroyPipeline)(device, pipe_write, NULL);
+   for (unsigned i = 0; i < COLORS; ++i)
+      destroy_target(&colors[i]);
+   destroy_target(&depth);
+}
+
+static void
 create_indirect_buffer(void)
 {
    const VkBufferCreateInfo info = {
@@ -1072,6 +1223,8 @@ main(void)
          check(&tests[i], samples);
       }
    }
+   context = "secondary local read";
+   check_secondary_cb_local_read();
 
    context = "teardown";
    PROC(DestroyPipelineLayout)(device, layout, NULL);

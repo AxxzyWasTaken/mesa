@@ -838,7 +838,7 @@ hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
 
 /*
  * The general compute stream, for what has to run behind the last launch in
- * `prev`. That launch may have sealed its stream (HK_G18_BATCH_LAUNCHES), and
+ * `prev`. That launch may have sealed its stream (HK_AGX3D_BATCH_LAUNCHES), and
  * nothing orders the next one after it: that one waits on the sealed stream,
  * as in hk_cmd_buffer_m5_window_cs().
  */
@@ -992,8 +992,13 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    if (unlikely(pDependencyInfo->pNext)) {
       VkDependencyInfo lowered;
-      VkBufferMemoryBarrier2 *b =
-         hk_lower_range_barriers(pDependencyInfo, &lowered);
+      VkBufferMemoryBarrier2 *b = NULL;
+      VkResult lower_res =
+         hk_lower_range_barriers(pDependencyInfo, &lowered, &b);
+      if (unlikely(lower_res != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, lower_res);
+         return;
+      }
       if (b) {
          hk_CmdSetEvent2(commandBuffer, _event, &lowered);
          free(b);
@@ -1004,6 +1009,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1035,8 +1041,20 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
-      if (!hk_cmd_alias_scope(cmd)) {
-         hk_cdm_note_alias_site(cmd, cs);
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
+      const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
+      const bool ro_shadow_buf_writes = cs->may_write_ro_shadow_buf;
+      const bool flush_mem =
+         hk_cmd_alias_scope(cmd) || cs->has_unflushed_sparse_xfer_dst ||
+         (dev->host_alias.dynamic && ro_shadow_buf_writes &&
+          p_atomic_read(&dev->ro_shadow_writable_live) != 0) ||
+         (hk_cdm_opt_img_alias_active(dev) && opt_img_writes);
+      if (!flush_mem) {
+         hk_cdm_note_alias_site_flags(
+            cmd, cs,
+            (ro_shadow_buf_writes ? HK_ALIAS_SITE_RO_SHADOW : 0) |
+               (opt_img_writes ? HK_ALIAS_SITE_OPT_IMG : 0));
       } else if (hk_cdm_visibility_flush_needed(dev, cs, true)) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
@@ -1082,6 +1100,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_flush_deferred_clears(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    VK_FROM_HANDLE(hk_event, event, _event);
@@ -1131,6 +1150,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
    hk_sync_fold_def_buf_barriers(cmd);
    hk_sync_invalidate_usc_anchor(cmd);
    hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
@@ -1144,27 +1164,38 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (likely(!pDependencyInfos[i].pNext))
          continue;
 
-      VkDependencyInfo *deps = malloc(eventCount * sizeof(*deps));
+      const VkMemoryRangeBarriersInfoKHR *ranges = vk_find_struct_const(
+         pDependencyInfos[i].pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
+      if (!ranges || !ranges->memoryRangeBarrierCount)
+         continue;
+
+      VkDependencyInfo *deps = malloc((size_t)eventCount * sizeof(*deps));
       VkBufferMemoryBarrier2 **bs = calloc(eventCount, sizeof(*bs));
-      bool any = false;
-      if (deps && bs) {
+      VkResult lower_res =
+         (deps && bs) ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (lower_res == VK_SUCCESS) {
          for (uint32_t j = 0; j < eventCount; ++j) {
-            bs[j] = hk_lower_range_barriers(&pDependencyInfos[j], &deps[j]);
-            if (bs[j])
-               any = true;
-            else
+            if (likely(!pDependencyInfos[j].pNext)) {
+               deps[j] = pDependencyInfos[j];
+               continue;
+            }
+            lower_res =
+               hk_lower_range_barriers(&pDependencyInfos[j], &deps[j], &bs[j]);
+            if (unlikely(lower_res != VK_SUCCESS))
+               break;
+            if (!bs[j])
                deps[j] = pDependencyInfos[j];
          }
-         if (any)
+         if (lower_res == VK_SUCCESS)
             hk_CmdWaitEvents2(commandBuffer, eventCount, pEvents, deps);
          for (uint32_t j = 0; j < eventCount; ++j)
             free(bs[j]);
       }
       free(deps);
       free(bs);
-      if (any)
-         return;
-      break;
+      if (unlikely(lower_res != VK_SUCCESS))
+         vk_command_buffer_set_error(&cmd->vk, lower_res);
+      return;
    }
 
    hk_flush_deferred_clears(cmd);
@@ -1236,6 +1267,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         cmd->current_cs.cs->rt_batch_end = NULL;
+         cmd->current_cs.cs->rt_batch_count = 0;
          if (cmd->current_cs.cs->stats.cmds > 0 &&
              agx_chip_indirect_geometry_flush(dev->dev.chip) &&
              agx_dev_native_indirect_groups(&dev->dev) &&

@@ -131,13 +131,15 @@ TYPE(hk_agx3_retained_job, 4);
 /* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
  * child slot: `blocks` quantized triangle blocks (QTB) and one record per
  * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
- * its records after them. The G15 unit hands the triangle program
- * child slot + child for each candidate, so G15 leaves put the records
- * first and the QTBs after them, in the same slots. */
+ * its records after them. The G15 RT unit hands the triangle program child
+ * slot + child for each candidate and never reads QTB slots, so G15 leaves
+ * store only their `count` full-precision triangle records (`blocks = 0`). */
 #define HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
 #define HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
 #define HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
 #define HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
+#define HK_AGX3_LEAF_SLOTS_BLOCKS_FIRST(count) ((count) + HK_AGX3_M5_QTB_BLOCK_COUNT(count))
+#define HK_AGX3_LEAF_SLOTS_RECORDS_FIRST(count) (count)
 
 #define HK_AGX3_RETAINED_STATE_BYTES 32u
 #define HK_AGX3_RETAINED_JOB_BYTES 24u
@@ -158,8 +160,10 @@ TYPE(hk_agx3_retained_job, 4);
    (HK_AGX3_RETAINED_OFFSETS(jobs) + (leaves) * 4u)
 #define HK_AGX3_RETAINED_SLOTS(jobs, leaves)                                   \
    (HK_AGX3_RETAINED_LEVELS(jobs, leaves) + HK_AGX3_RETAINED_LEVEL_BYTES + (jobs) * 4u)
-#define HK_AGX3_RETAINED_BYTES(jobs, leaves)                                   \
+#define HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)                                \
    (HK_AGX3_RETAINED_SLOTS(jobs, leaves) + (leaves) * 4u)
+#define HK_AGX3_RETAINED_BYTES(jobs, leaves)                                   \
+   (HK_AGX3_RETAINED_ARRIVALS(jobs, leaves) + (jobs) * 4u)
 
 /* Refit phases. A full build that allows updates saves its jobs, numbers
  * them leaf first, then counts its inner jobs by level and lists them. An
@@ -439,6 +443,9 @@ struct hk_m5_refit_batch_args {
 struct hk_m5_leaf_task {
    VOID_REF jobs;
    REF(uint32_t) status;
+   /* HK_M5_LEAF_FLAG_*, on top of those of the batch. */
+   uint32_t flags;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
@@ -533,34 +540,68 @@ struct hk_agx3_refit_encode_batch_args {
    uint32_t base_group;
 };
 
-/* Push constants of direct single-geometry in-place triangle refit encoding
- * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips triangle placement
- * by loading vertices directly from the application's buffers using the source
- * structure's retained child offsets. The encoder needs nothing from prepare
- * either: an update of up to HK_AGX3_REFIT_FUSED_MAX_LEAVES (8192) triangles
- * skips it, while a larger one runs it beside the encoder for the arrival
- * counters and launch geometries of its inner levels. */
-struct hk_agx3_refit_direct_args {
-   VOID_REF metadata;
-   VOID_REF bounds;
-   VOID_REF output_bvh;
-   REF(uint32_t) status;
-   vk_bvh_geometry_data geometry;
-   uint32_t slot_bias;
-   uint32_t leaf_bound;
+/* Snapshot the live structure once while sizing the direct refit. The
+ * encoder can then read its task without following metadata that its last
+ * workgroup will overwrite. These fields are private to the dispatch.
+ */
+struct hk_agx3_refit_direct_source {
+   uint64_t retained;
+   uint32_t job_count;
+   uint32_t active_leaves;
+   uint32_t leaf_jobs;
+   uint32_t first_group;
 };
 
-/* Batched direct in-place triangle refit task (single- or multi-geometry). */
+#ifndef VULKAN
+typedef struct hk_agx3_refit_direct_source hk_agx3_refit_direct_source;
+#else
+hk_agx3_refit_direct_source
+hk_agx3_refit_direct_load(uint64_t metadata, uint32_t node_bound)
+{
+   hk_agx3_refit_direct_source src =
+      hk_agx3_refit_direct_source(0ul, 0u, 0u, 0u, 0u);
+   if (metadata != 0ul) {
+      libagx_gen1_as_metadata live =
+         DEREF(REF(libagx_gen1_as_metadata)(metadata));
+      if (live.version == LIBAGX_GEN1_AS_METADATA_VERSION &&
+          live.retained_bytes != 0ul && live.native_base != 0ul) {
+         uint64_t retained = live.native_base + live.retained_offset;
+         hk_agx3_retained_state saved =
+            DEREF(REF(hk_agx3_retained_state)(retained));
+         if (saved.job_count <= node_bound) {
+            src.retained = retained;
+            src.job_count = saved.job_count;
+            src.active_leaves = saved.active_leaves;
+            src.leaf_jobs = saved.leaf_jobs;
+            if (src.leaf_jobs > src.job_count ||
+                src.leaf_jobs + saved.inner_jobs != src.job_count)
+               src.leaf_jobs = src.job_count;
+         }
+      }
+   }
+   return src;
+}
+#endif
+
+/* Direct-to-native in-place GEN1 triangle refit task (agx3_direct_refit.comp):
+ * loads vertices directly from the application's geometry buffers, encodes
+ * native GEN1 leaf and inner nodes bottom-up via retained self-resetting
+ * arrival counters, and writes the GEN1 envelope and live metadata in one
+ * compute dispatch. */
 struct hk_agx3_refit_direct_task {
    VOID_REF metadata;
    VOID_REF bounds;
    VOID_REF output_bvh;
    REF(uint32_t) status;
+   REF(uint32_t) envelope_status;
    REF(vk_bvh_geometry_data) geometries;
    uint32_t geometry_count;
    uint32_t slot_bias;
    uint32_t leaf_bound;
-   uint32_t padding;
+   uint32_t node_bound;
+   uint32_t resource_id;
+   uint32_t build_flags;
+   hk_agx3_refit_direct_source source;
 };
 
 #ifdef VULKAN
@@ -570,14 +611,20 @@ TYPE(hk_agx3_refit_direct_task, 8);
 struct hk_agx3_refit_direct_grid_args {
    REF(hk_agx3_refit_direct_task) tasks;
    REF(uint32_t) group_ends;
-   /* The batch's launch geometry (HK_AGX3_REFIT_GRID_BYTES) to write. */
+   /* Launch geometries (grid_count * HK_AGX3_REFIT_GRID_BYTES) to write. */
    VOID_REF grid;
    uint32_t count;
+   uint32_t max_groups;
+   uint32_t grid_count;
    uint32_t padding;
 };
 
+/* Specialization IDs 0 through 6 belong to the common BVH builder. */
+#define HK_AGX3_REFIT_TINY_ID 16
+
 struct hk_agx3_refit_direct_batch_args {
    REF(hk_agx3_refit_direct_task) tasks;
+   /* Zero for the single workgroup path without a sizing pass. */
    REF(uint32_t) group_ends;
    uint32_t count;
    uint32_t base_group;
@@ -749,7 +796,12 @@ struct hk_agx3_leaf_args {
 
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
  * (count mode) rather than M5's 0x81 (indexed lane mode). */
-#define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
+#define HK_M5_LEAF_FLAG_G18_AABB              (1u << 0)
+/* M6 (AGX3D) hardware traversal accepts full float32 BLAS bounds in instance
+ * records up to FLT_MAX without overflowing its ray error margin. */
+#define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
+/* The jobs are those of a structure of instances (agx3_as_margin.h). */
+#define HK_M5_LEAF_FLAG_TOP_LEVEL             (1u << 2)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
@@ -764,6 +816,16 @@ struct hk_agx3_leaf_args {
 #define HK_AGX3_NODE_INSTANCES 2
 /* Procedural (AABB) leaf cluster: 48-byte native bounding-box records. */
 #define HK_AGX3_NODE_AABBS 3
+/* GEN1 G15 (records-first) mixed inner+leaf triangle node: child_count packs
+ * inner_count (bits 0..2, 1..7) and leaf_count (bits 3..5, 1..7, sum <= 8),
+ * matching the hardware control byte. triangle_offsets[0..inner_count-1] hold
+ * inner children (slots child_slot + 0..inner_count-1) and
+ * triangle_offsets[inner_count..inner_count+leaf_count-1] hold inline leaf
+ * triangles or pairs (slots child_slot + inner_count..inner_count+leaf_count-1). */
+#define HK_AGX3_NODE_MIXED 4
+#define HK_AGX3_MIXED_COUNTS(inner, leaf) (((inner) & 7u) | (((leaf) & 7u) << 3))
+#define HK_AGX3_MIXED_INNER_COUNT(packed) ((packed) & 7u)
+#define HK_AGX3_MIXED_LEAF_COUNT(packed) (((packed) >> 3) & 7u)
 
 /* Finish a single opaque triangle geometry after the node jobs. Bounds name
  * a vk_ir_node from the common builder; metadata offsets remain AS-relative. */
@@ -940,6 +1002,10 @@ struct hk_agx3_plan_args {
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle
     * opacity reads. */
    uint32_t homogeneous_opacity;
+   /* Nonzero when GEN1 triangle leaves omit QTB blocks (G15 records-first
+    * layout, hk_agx3_gen1_records_first()), allocating only `count` slots. */
+   uint32_t records_first;
+   uint32_t pad;
 };
 
 #ifdef VULKAN

@@ -928,6 +928,8 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX2, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3B, false, 16));
+   assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, true, 8));
+   assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, true, 16));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 8));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3D, false, 16));
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, true, 8));

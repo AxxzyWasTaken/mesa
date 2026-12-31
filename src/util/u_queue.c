@@ -356,8 +356,9 @@ util_queue_thread_func(void *input)
    /* signal remaining jobs if all threads are being terminated */
    mtx_lock(&queue->lock);
    if (queue->num_threads == 0) {
-      for (unsigned i = queue->read_idx; i != queue->write_idx;
-           i = (i + 1) % queue->max_jobs) {
+      /* The read and write indices also coincide when the queue is full. */
+      for (int i = queue->read_idx, remaining = queue->num_queued;
+           remaining > 0; --remaining, i = (i + 1) % queue->max_jobs) {
          if (queue->jobs[i].job) {
             if (queue->jobs[i].fence)
                util_queue_fence_signal(queue->jobs[i].fence);
@@ -621,30 +622,32 @@ util_queue_add_job_locked(struct util_queue *queue,
          struct util_queue_job *jobs =
             (struct util_queue_job*)calloc(new_max_jobs,
                                            sizeof(struct util_queue_job));
-         assert(jobs);
 
-         /* Copy all queued jobs into the new list. */
-         unsigned num_jobs = 0;
-         unsigned i = queue->read_idx;
+         if (jobs) {
+            /* Copy all queued jobs into the new list. */
+            unsigned num_jobs = 0;
+            unsigned i = queue->read_idx;
 
-         do {
-            jobs[num_jobs++] = queue->jobs[i];
-            i = (i + 1) % queue->max_jobs;
-         } while (i != queue->write_idx);
+            do {
+               jobs[num_jobs++] = queue->jobs[i];
+               i = (i + 1) % queue->max_jobs;
+            } while (i != queue->write_idx);
 
-         assert(num_jobs == queue->num_queued);
+            assert(num_jobs == queue->num_queued);
 
-         free(queue->jobs);
-         queue->jobs = jobs;
-         queue->read_idx = 0;
-         queue->write_idx = num_jobs;
-         queue->max_jobs = new_max_jobs;
-      } else {
-         /* Wait until there is a free slot. */
-         while (queue->num_queued == queue->max_jobs) {
-            util_perfetto_thread_flush();
-            cnd_wait(&queue->has_space_cond, &queue->lock);
+            free(queue->jobs);
+            queue->jobs = jobs;
+            queue->read_idx = 0;
+            queue->write_idx = num_jobs;
+            queue->max_jobs = new_max_jobs;
          }
+      }
+
+      /* A failed resize uses the same backpressure as a fixed-size queue. */
+      /* Wait until there is a free slot. */
+      while (queue->num_queued == queue->max_jobs) {
+         util_perfetto_thread_flush();
+         cnd_wait(&queue->has_space_cond, &queue->lock);
       }
    }
 
@@ -696,11 +699,15 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
       return;
 
    mtx_lock(&queue->lock);
-   for (unsigned i = queue->read_idx; i != queue->write_idx;
-        i = (i + 1) % queue->max_jobs) {
+   /* The read and write indices also coincide when the queue is full. */
+   for (int i = queue->read_idx, remaining = queue->num_queued;
+        remaining > 0; --remaining, i = (i + 1) % queue->max_jobs) {
       if (queue->jobs[i].fence == fence) {
          if (queue->jobs[i].cleanup)
             queue->jobs[i].cleanup(queue->jobs[i].job, queue->global_data, -1);
+
+         /* Account for the cancelled job before clearing its size. */
+         queue->total_jobs_size -= queue->jobs[i].job_size;
 
          /* Just clear it. The threads will treat as a no-op job. */
          memset(&queue->jobs[i], 0, sizeof(queue->jobs[i]));

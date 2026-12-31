@@ -2488,32 +2488,48 @@ resource_create(struct pipe_screen *pscreen,
    int scanout_fd = -1;
 
    if (!whandle && screen->ro && (templ2.bind & PIPE_BIND_SCANOUT)) {
-      assert(screen->info.have_EXT_image_drm_format_modifier);
-
-      /* Only LINEAR is considered the appropriate modifier for scaning out
-       * now, so sort out it if it's present, and fail if a modifier list is
-       * present but does not include LINEAR.
-       */
-      for (int i = 0; i < modifiers_count; i++) {
-         if (res->modifiers[i] == DRM_FORMAT_MOD_LINEAR) {
+      if (screen->ro->create_for_resource == renderonly_create_gpu_import_for_resource) {
+         /* Allocate the scanout image directly on the GPU so callers keep full
+          * modifier support and avoid KMS dumb buffers; import into the display
+          * device lazily when a KMS handle is requested.
+          */
+         templ2.bind |= ZINK_BIND_DMABUF | PIPE_BIND_SHARED;
+         if (!res->modifiers_count && templ2.target != PIPE_BUFFER &&
+             screen->info.have_EXT_image_drm_format_modifier) {
+            res->modifiers = malloc(sizeof(uint64_t));
+            if (!res->modifiers)
+               goto fail;
             res->modifiers[0] = DRM_FORMAT_MOD_LINEAR;
             res->modifiers_count = 1;
-            break;
          }
+      } else {
+         assert(screen->info.have_EXT_image_drm_format_modifier);
+
+         /* Only LINEAR is considered the appropriate modifier for scaning out
+          * now, so sort out it if it's present, and fail if a modifier list is
+          * present but does not include LINEAR.
+          */
+         for (int i = 0; i < modifiers_count; i++) {
+            if (res->modifiers[i] == DRM_FORMAT_MOD_LINEAR) {
+               res->modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+               res->modifiers_count = 1;
+               break;
+            }
+         }
+
+         if (modifiers_count > 0 && res->modifiers[0] != DRM_FORMAT_MOD_LINEAR)
+            goto fail;
+
+         res->ro_scanout =
+            renderonly_scanout_for_resource(&templ2, screen->ro, &scanout_handle);
+
+         if (!res->ro_scanout)
+            goto fail;
+         assert(scanout_handle.type == WINSYS_HANDLE_TYPE_FD);
+         assert(scanout_handle.modifier == DRM_FORMAT_MOD_LINEAR);
+         scanout_fd = scanout_handle.handle;
+         whandle = &scanout_handle;
       }
-
-      if (modifiers_count > 0 && res->modifiers[0] != DRM_FORMAT_MOD_LINEAR)
-         goto fail;
-
-      res->ro_scanout =
-         renderonly_scanout_for_resource(&templ2, screen->ro, &scanout_handle);
-
-      if (!res->ro_scanout)
-         goto fail;
-      assert(scanout_handle.type == WINSYS_HANDLE_TYPE_FD);
-      assert(scanout_handle.modifier == DRM_FORMAT_MOD_LINEAR);
-      scanout_fd = scanout_handle.handle;
-      whandle = &scanout_handle;
    }
 #endif
 
@@ -2820,7 +2836,8 @@ zink_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
 
    case PIPE_RESOURCE_PARAM_STRIDE: {
 #ifdef HAVE_LIBDRM
-      if (res->ro_scanout) {
+      if (res->ro_scanout &&
+          (!screen->ro || screen->ro->create_for_resource != renderonly_create_gpu_import_for_resource)) {
          *value = res->ro_scanout->stride;
          break;
       }
@@ -2838,7 +2855,8 @@ zink_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
 
    case PIPE_RESOURCE_PARAM_OFFSET: {
 #ifdef HAVE_LIBDRM
-         if (res->ro_scanout) {
+         if (res->ro_scanout &&
+             (!screen->ro || screen->ro->create_for_resource != renderonly_create_gpu_import_for_resource)) {
             *value = 0;
             break;
          }
@@ -2921,8 +2939,44 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
    if (tex->target == PIPE_BUFFER)
       tc_buffer_disable_cpu_storage(tex);
 #ifdef HAVE_LIBDRM
-   if (whandle->type == WINSYS_HANDLE_TYPE_KMS && zink_screen(pscreen)->ro)
-      return renderonly_get_handle(zink_resource(tex)->ro_scanout, whandle);
+   if (whandle->type == WINSYS_HANDLE_TYPE_KMS && zink_screen(pscreen)->ro) {
+      struct pipe_resource *plane_tex = tex;
+      unsigned plane = whandle->plane;
+      while (plane && plane_tex->next && !zink_resource_is_aux_plane(plane_tex->next)) {
+         --plane;
+         plane_tex = plane_tex->next;
+      }
+      struct zink_resource *res = zink_resource(plane_tex);
+      struct zink_screen *screen = zink_screen(pscreen);
+
+      if (!res->ro_scanout &&
+          screen->ro->create_for_resource == renderonly_create_gpu_import_for_resource &&
+          (plane_tex->bind & PIPE_BIND_SCANOUT)) {
+         struct renderonly_scanout *scanout =
+            renderonly_scanout_for_resource(plane_tex, screen->ro, NULL);
+         if (scanout && p_atomic_cmpxchg(&res->ro_scanout, NULL, scanout) != NULL)
+            renderonly_scanout_destroy(scanout, screen->ro);
+      }
+
+      if (!renderonly_get_handle(res->ro_scanout, whandle))
+         return false;
+
+      if (screen->ro->create_for_resource == renderonly_create_gpu_import_for_resource) {
+         uint64_t value;
+         zink_resource_get_param(pscreen, context, tex, whandle->plane, 0, 0,
+                                 PIPE_RESOURCE_PARAM_MODIFIER, 0, &value);
+         whandle->modifier = value;
+         if (!res->obj->is_buffer) {
+            zink_resource_get_param(pscreen, context, tex, whandle->plane, 0, 0,
+                                    PIPE_RESOURCE_PARAM_OFFSET, 0, &value);
+            whandle->offset = value;
+            zink_resource_get_param(pscreen, context, tex, whandle->plane, 0, 0,
+                                    PIPE_RESOURCE_PARAM_STRIDE, 0, &value);
+            whandle->stride = value;
+         }
+      }
+      return true;
+   }
 #endif
    if (whandle->type == WINSYS_HANDLE_TYPE_FD || whandle->type == WINSYS_HANDLE_TYPE_KMS) {
 #ifdef ZINK_USE_DMABUF

@@ -323,6 +323,9 @@ loader_is_device_render_capable(int fd)
    drmDevicePtr dev_ptr;
    bool ret;
 
+   if (drmGetNodeTypeFromFd(fd) == DRM_NODE_RENDER)
+      return true;
+
    if (drmGetDevice2(fd, 0, &dev_ptr) != 0)
       return false;
 

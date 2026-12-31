@@ -383,6 +383,50 @@ main(void)
          VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT;
       CHECK(no_locs_sz == (uint8_t)~BITFIELD_BIT(0));
 
+      /* GLSL.std.450 Atan2 lowers via nir_atan2() with
+       * nir_fp_preserve_signed_zero, so UNORM and FP16 pipelines must not
+       * collide in the pipeline cache. */
+      const uint32_t spv_atan2[] = {
+         SpvMagicNumber, 0x00010500u, 0, 16, 0,
+         (6u << SpvWordCountShift) | SpvOpExtInstImport, 1,
+            0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u,
+         (4u << SpvWordCountShift) | SpvOpDecorate, 5, SpvDecorationLocation, 0,
+         (3u << SpvWordCountShift) | SpvOpTypeFloat, 2, 32,
+         (4u << SpvWordCountShift) | SpvOpTypeVector, 3, 2, 4,
+         (4u << SpvWordCountShift) | SpvOpTypePointer, 4, SpvStorageClassOutput, 3,
+         (4u << SpvWordCountShift) | SpvOpVariable, 4, 5, SpvStorageClassOutput,
+         (7u << SpvWordCountShift) | SpvOpExtInst, 2, 6, 1, 25u /* Atan2 */, 7, 8,
+      };
+      const uint32_t h_atan2 =
+         vk_spirv_fs_hash_hints(spv_atan2, sizeof(spv_atan2));
+      CHECK(h_atan2 & VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT);
+      CHECK(h_atan2 & VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT);
+      CHECK(!(h_atan2 & VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT));
+
+      struct vk_graphics_pipeline_state st_u, st_f;
+      struct vk_vertex_input_state viu[2];
+      struct vk_input_assembly_state iau[2];
+      struct vk_rasterization_state rsu[2];
+      struct vk_multisample_state msu[2];
+      struct vk_depth_stencil_state dsu[2];
+      struct vk_render_pass_state rpu[2];
+      struct vk_color_attachment_location_state calu[2];
+      struct vk_multiview_state mvu[2];
+      init_base_state(&st_u, &viu[0], &iau[0], &rsu[0], &msu[0], &dsu[0],
+                      &rpu[0], &calu[0], &mvu[0]);
+      rpu[0].color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+      init_base_state(&st_f, &viu[1], &iau[1], &rsu[1], &msu[1], &dsu[1],
+                      &rpu[1], &calu[1], &mvu[1]);
+      rpu[1].color_attachment_formats[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+      blake3_hash hu, hf;
+      const VkShaderStageFlags vs_fs =
+         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_u, &features,
+                                                 vs_fs, h_atan2, hu);
+      hk_device_shader_ops.hash_state_with_hints(&pdev.vk, &st_f, &features,
+                                                 vs_fs, h_atan2, hf);
+      CHECK(!hash_eq(hu, hf));
+
       CHECK(vk_spirv_fs_hash_hints(NULL, 0) == 0);
       CHECK(vk_spirv_fs_hash_hints(spv_simple, 12) == 0);
    }

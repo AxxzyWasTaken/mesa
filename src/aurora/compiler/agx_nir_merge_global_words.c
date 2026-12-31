@@ -387,30 +387,133 @@ same_record(const struct word_read *a, const struct word_read *b)
           !lin_cmp_terms(&a->offset, &b->offset);
 }
 
-/* Nothing between the reads may end the invocation early, nor, for reads
- * that may not be reordered, write memory. */
 static bool
-all_execute(nir_instr *first, nir_instr *last, bool reorderable)
+is_disjoint_plain_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                              nir_var_function_temp |
+                                              nir_var_shader_out);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+is_plain_global_or_image_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_ssbo |
+                                              nir_var_mem_global);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+load_is_non_aliased_ro(const nir_intrinsic_instr *intr)
+{
+   if (!nir_intrinsic_can_reorder((nir_intrinsic_instr *)intr))
+      return false;
+   if (!nir_intrinsic_has_access(intr))
+      return true;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
+      return false;
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_REORDER)
+      return true;
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (deref &&
+          nir_deref_mode_must_be(deref, nir_var_system_value |
+                                           nir_var_read_only_modes))
+         return true;
+   }
+   return (access & (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) ==
+          (ACCESS_NON_WRITEABLE | ACCESS_RESTRICT);
+}
+
+/* Nothing between the reads may end the invocation early, synchronize/atomically
+ * modify memory (unless the read is constant), or write aliasing memory (unless
+ * the read is provably non-aliased read-only). */
+static bool
+all_execute(nir_instr *first, nir_instr *last, bool is_constant,
+            bool non_aliased_ro)
 {
    for (nir_instr *instr = nir_instr_next(first); instr != last;
         instr = nir_instr_next(instr)) {
-      if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_jump)
+      if (instr->type == nir_instr_type_call ||
+          instr->type == nir_instr_type_cmat_call ||
+          instr->type == nir_instr_type_jump)
          return false;
       if (instr->type != nir_instr_type_intrinsic)
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (!reorderable &&
-          !(nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE))
-         return false;
       switch (intr->intrinsic) {
       case nir_intrinsic_terminate:
       case nir_intrinsic_terminate_if:
       case nir_intrinsic_demote:
       case nir_intrinsic_demote_if:
+      case nir_intrinsic_demote_samples:
          return false;
+      case nir_intrinsic_barrier:
+         if (!is_constant)
+            return false;
+         continue;
       default:
          break;
       }
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
+         if (!is_constant)
+            return false;
+         continue;
+      }
+      if (nir_intrinsic_infos[intr->intrinsic].flags &
+          NIR_INTRINSIC_CAN_ELIMINATE)
+         continue;
+      if (is_disjoint_plain_store(intr))
+         continue;
+      if (non_aliased_ro && is_plain_global_or_image_store(intr))
+         continue;
+      return false;
    }
    return true;
 }
@@ -499,7 +602,8 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
           in->num_components < 1 || in->num_components > 4 ||
           (in->def.bit_size != 8 && in->def.bit_size != 16 && in->def.bit_size != 32) ||
           (nir_intrinsic_access(in) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) ||
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
+            ACCESS_CAN_SPECULATE)) ||
           (checked_offsets && !(nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) ||
           nir_intrinsic_align(in) < in->def.bit_size / 8)
          continue;
@@ -558,9 +662,13 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
          for (unsigned k = group_start; k < out_n; k++) {
             if (r[k].load->num_components < r[j].load->num_components)
                continue;
-            bool reorder = nir_intrinsic_can_reorder(r[k].load) &&
-                           nir_intrinsic_can_reorder(r[j].load);
-            if (!all_execute(&r[k].load->instr, &r[j].load->instr, reorder))
+            const bool is_constant =
+               r[k].load->intrinsic == nir_intrinsic_load_global_constant &&
+               r[j].load->intrinsic == nir_intrinsic_load_global_constant;
+            const bool non_aliased_ro = load_is_non_aliased_ro(r[k].load) &&
+                                        load_is_non_aliased_ro(r[j].load);
+            if (!all_execute(&r[k].load->instr, &r[j].load->instr, is_constant,
+                             non_aliased_ro))
                continue;
             if (r[k].load->num_components == r[j].load->num_components) {
                nir_def_replace(&r[j].load->def, &r[k].load->def);
@@ -639,10 +747,15 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
          if (r[j].load->instr.index > r[last].load->instr.index)
             last = j;
       }
-      bool reorderable = true;
-      for (unsigned j = i; j < i + count; j++)
-         reorderable &= nir_intrinsic_can_reorder(r[j].load);
-      if (!all_execute(&r[first].load->instr, &r[last].load->instr, reorderable)) {
+      bool is_constant = true;
+      bool non_aliased_ro = true;
+      for (unsigned j = i; j < i + count; j++) {
+         is_constant &=
+            r[j].load->intrinsic == nir_intrinsic_load_global_constant;
+         non_aliased_ro &= load_is_non_aliased_ro(r[j].load);
+      }
+      if (!all_execute(&r[first].load->instr, &r[last].load->instr, is_constant,
+                       non_aliased_ro)) {
          i++;
          continue;
       }
@@ -774,6 +887,7 @@ stores_can_merge(nir_instr *first, nir_instr *last,
       if (in_group)
          continue;
       if (instr->type == nir_instr_type_call ||
+          instr->type == nir_instr_type_cmat_call ||
           instr->type == nir_instr_type_jump ||
           instr->type == nir_instr_type_tex)
          return false;
@@ -785,6 +899,7 @@ stores_can_merge(nir_instr *first, nir_instr *last,
       case nir_intrinsic_terminate_if:
       case nir_intrinsic_demote:
       case nir_intrinsic_demote_if:
+      case nir_intrinsic_demote_samples:
          return false;
       default:
          break;
@@ -792,7 +907,21 @@ stores_can_merge(nir_instr *first, nir_instr *last,
       if (!(nir_intrinsic_infos[intr->intrinsic].flags &
             NIR_INTRINSIC_CAN_ELIMINATE))
          return false;
-      if (!nir_intrinsic_can_reorder(intr))
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+         return false;
+      if (intr->intrinsic == nir_intrinsic_load_shared ||
+          intr->intrinsic == nir_intrinsic_load_scratch)
+         continue;
+      if (intr->intrinsic == nir_intrinsic_load_deref) {
+         const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                              nir_var_function_temp))
+            continue;
+      }
+      if (!load_is_non_aliased_ro(intr))
          return false;
    }
    return true;
@@ -830,7 +959,8 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
       unsigned elem_bits = nir_src_bit_size(in->src[0]);
       if ((elem_bits != 8 && elem_bits != 16 && elem_bits != 32) ||
           (nir_intrinsic_access(in) &
-           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) ||
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
+            ACCESS_CAN_SPECULATE)) ||
           (checked_offsets && !(nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) ||
           nir_intrinsic_align(in) < elem_bits / 8)
          continue;
@@ -1000,7 +1130,8 @@ impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
              (in->def.bit_size == 8 || in->def.bit_size == 16 ||
               in->def.bit_size == 32) &&
              !(nir_intrinsic_access(in) &
-               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) &&
+               (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
+                ACCESS_CAN_SPECULATE)) &&
              (!checked_offsets ||
               (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
              nir_intrinsic_align(in) >= in->def.bit_size / 8) {
@@ -1014,7 +1145,7 @@ impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
                unsigned elem_bits = nir_src_bit_size(in->src[0]);
                if ((elem_bits == 8 || elem_bits == 16 || elem_bits == 32) &&
                    !(nir_intrinsic_access(in) &
-                     (ACCESS_VOLATILE | ACCESS_COHERENT |
+                     (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC |
                       ACCESS_CAN_SPECULATE)) &&
                    (!checked_offsets ||
                     (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&

@@ -94,6 +94,18 @@
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)
 
+/* Unmapped base address for null storage-buffer descriptors on soft-fault
+ * targets, placed at 32 GiB inside the unmapped [4 GiB + 80 KiB, 64 GiB)
+ * low VA reservation (above AGX_SCRATCH_PAGE_ADDRESS and below
+ * LIBAGX_PRINTF_BUFFER_ADDRESS, G17P's render context, M5's driver window,
+ * and all user/USC heaps). Redirecting only the high 32 bits to
+ * AGX_NULL_BUFFER_ADDRESS >> 32 places any null descriptor in [32 GiB, 36 GiB);
+ * with checked_offsets enabled for null-only soft-fault SSBO shaders, every
+ * 32-bit unsigned offset [0, 4 GiB), signed index [-2 GiB, +2 GiB), and ±32 KiB
+ * hardware displacement stays inside [30 GiB - 32 KiB, 40 GiB + 32 KiB),
+ * leaving >= 23 GiB unmapped on either side on all chips. */
+#define AGX_NULL_BUFFER_ADDRESS (UINT64_C(8) << 32)
+
 /* Honeykrisp G17P texel-buffer metadata follows the native texture/PBE and
  * heap-index records. These are software ABI fields, not Gen9 hardware bits.
  */
@@ -120,31 +132,42 @@
 #define AGX_G17P_BUFFER_TEXTURE_TAIL_OFFSET 76
 #define AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET 80
 #define AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET 88
-#define AGX_G17P_BUFFER_TEXTURE_RAW_NONE     0u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_RGB32    1u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32   2u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_R32      3u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_RG32     4u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_NONE        0u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RGB32       1u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32      2u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_R32         3u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RG32        4u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT 5u
+/* 6u is reserved so R32_FLOAT (7) and RG32_FLOAT (8) keep the same (kind & 3)
+ * and ((kind + 1) & 3) + 1 word-stride mapping as their integer counterparts;
+ * RGBA32 loads all 4 components from memory so float/int share RAW_RGBA32 (2).
+ */
+#define AGX_G17P_BUFFER_TEXTURE_RAW_R32_FLOAT   7u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_RG32_FLOAT  8u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_IS_RGB32(kind) \
+   ((kind) == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32 || \
+    (kind) == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT)
 /* Non-sparse identity-swizzle 32-bit raw kinds (RGBA32, R32, RG32) are lowered
  * to direct memory accesses for both uniform texel buffers (constant cache) and
  * storage texel buffers (coherent device memory). RGB32 is uniform-only. */
 #define AGX_G17P_BUFFER_TEXTURE_RAW_IS_FAST_32B(kind) \
    ((kind) >= AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 &&   \
-    (kind) < AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8)
+    (kind) < AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 &&   \
+    (kind) != AGX_G17P_BUFFER_TEXTURE_RAW_RGB32_FLOAT)
 /* A view past the 2^28 texels a 2D descriptor can address, which the shader
  * reads and writes as plain memory at the exact address; its texture and PBE
  * are clamped stand-ins. Only unsigned integer formats.
  */
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8      5u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8     6u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8   7u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16     8u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16    9u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16  10u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32     11u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32    12u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32  13u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2 14u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8      9u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG8     10u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA8   11u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R16     12u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG16    13u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA16  14u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R32     15u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RG32    16u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGBA32  17u
+#define AGX_G17P_BUFFER_TEXTURE_RAW_LONG_RGB10A2 18u
 /* Sparse residency for a texel buffer.  G17P's buffer texture descriptor is
  * never put in AGX_IMAGE_MODE_SPARSE (hk_buffer_view.c builds a plain linear
  * 2D texture), so the hardware has no residency to report for one.  A sparse

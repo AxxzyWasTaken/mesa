@@ -200,7 +200,9 @@ test_dontneed_runs_with_both_locks_unlocked(void)
    assert(g2 && g2->handle == aged_h);
    assert(p_atomic_read(&mock.willneed_calls) == 1);
 
-   /* Shareable put must also release bo_map_lock before issuing DONTNEED. */
+   /* Shareable BOs bypass bo_cache and free directly under bo_map_lock
+    * without triggering DONTNEED; a subsequent private put advises aged g2
+    * with both bo_cache.lock and bo_map_lock unlocked. */
    struct agx_bo *sh =
       agx_bo_create(&dev, sz, AIL_PAGESIZE, AGX_BO_SHAREABLE, "sh");
    agx_bo_unreference(&dev, g2);
@@ -209,11 +211,15 @@ test_dontneed_runs_with_both_locks_unlocked(void)
    simple_mtx_unlock(&dev.bo_cache.lock);
 
    agx_bo_unreference(&dev, sh);
-   assert(p_atomic_read(&mock.dontneed_calls) == 2);
-   assert(g2->purgeable);
-   assert(!sh->purgeable);
+   assert(p_atomic_read(&mock.dontneed_calls) == 1);
+   assert(!g2->purgeable);
+   assert(dev.bo_cache.size == sz);
+   assert(p_atomic_read(&cached.value) == sz);
 
    agx_bo_unreference(&dev, g1);
+   assert(p_atomic_read(&mock.dontneed_calls) == 2);
+   assert(g2->purgeable);
+   assert(!g1->purgeable);
    finish_device(&dev);
    assert(p_atomic_read(&live.value) == 0);
    assert(p_atomic_read(&cached.value) == 0);

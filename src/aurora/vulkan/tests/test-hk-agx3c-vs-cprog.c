@@ -550,7 +550,7 @@ compile_production_layout(enum agx_chip chip, uint64_t features,
    if (expect_cprog) {
       bool found_root = false;
       for (size_t i = 0; i < count; ++i) {
-         if (sources[i] == HK_G17P_RANGE_SOURCE_ROOT &&
+         if (sources[i] == HK_IOTO_RANGE_SOURCE_ROOT &&
              ranges[i].start_halfs == shader->info.agx3_root_uniform) {
             CHECK(ranges[i].address == root_va);
             CHECK(ranges[i].size_halfs == (static_ubo ? 16 : 4));
@@ -598,7 +598,7 @@ compile_production_layout(enum agx_chip chip, uint64_t features,
       bool found_root = false;
       for (size_t i = 0; i < count; ++i) {
          CHECK(ranges[i].address != ubo_va);
-         if (sources[i] == HK_G17P_RANGE_SOURCE_ROOT &&
+         if (sources[i] == HK_IOTO_RANGE_SOURCE_ROOT &&
              ranges[i].address == root_va &&
              ranges[i].start_halfs == shader->info.agx3_root_uniform &&
              ranges[i].size_halfs > 0) {
