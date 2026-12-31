@@ -6428,18 +6428,40 @@ agx_lower_m5_alu_operands(agx_context *ctx)
 }
 
 /* AGX3C has no shifted-subtract 32-bit IADD form (`iadd d32, s0, s1.neg, shift`).
- * Run after agx_lower_agx3_widening_int() so 16-bit negated sources widened to
- * 32-bit with a nonzero shift are legalized alongside originally 32-bit ones. */
+ * G18G (AGX3D) encodes 32-bit `a - (b << 1..4)` natively in main programs via
+ * agx3_iadd_encode_g18g (register/register) and agx3_uniform_integer_encode
+ * (one uniform operand). Run after agx_lower_agx3_widening_int() so 16-bit
+ * negated sources widened to 32-bit with a nonzero shift are legalized
+ * alongside originally 32-bit ones. */
 static void
 agx_lower_m5_shifted_neg_iadd(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return;
 
+   const bool agx3d_main = agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble;
+
    agx_foreach_instr_global_safe(ctx, I) {
       if (I->op == AGX_OPCODE_IADD && I->shift && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32 && I->src[1].size == AGX_SIZE_32 &&
           I->src[1].neg && !I->src[1].abs) {
+         if (agx3d_main && I->shift <= 4 && I->nr_dests == 1 &&
+             I->nr_srcs == 2 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             !I->dest[0].memory && agx_channels(I->dest[0]) == 1 &&
+             !I->src[0].neg && !I->src[0].abs && !I->src[0].memory &&
+             !I->src[1].memory && agx_channels(I->src[1]) == 1) {
+            if (I->src[0].type == AGX_INDEX_NORMAL &&
+                I->src[0].size == AGX_SIZE_32 &&
+                agx_channels(I->src[0]) == 1 &&
+                I->src[1].type == AGX_INDEX_NORMAL)
+               continue;
+
+            struct agx3_uniform_integer_desc d;
+            if (agx3_uniform_integer_for_encoding_ext(
+                   ctx->key->dev.encoding, ctx->key->dev.emit_agx3d, I, false,
+                   &d))
+               continue;
+         }
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
          agx_index source = I->src[1];
          source.neg = false;
@@ -9606,7 +9628,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* A negated full-width IADD source means subtraction, not signed
        * extension. Materialize the minuend so the native register ISUB can
        * implement constant - value, including the negation in udiv refinement.
-       * Shifted subtraction has already been lowered to a separate shift. */
+       * Shifted subtraction has already been lowered to a separate shift.
+       * On G18G (AGX3D) main programs, `#imm8 - r32` (agx3_iadd_encode_g18g)
+       * and `#imm8 - u32` (agx3_uniform_integer_encode) encode directly. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IADD && I->nr_dests == 1 && I->nr_srcs == 2 &&
           !I->saturate && !I->shift && I->dest[0].size == AGX_SIZE_32 &&
@@ -9614,7 +9638,23 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           !I->src[0].neg && I->src[1].size == AGX_SIZE_32 &&
           I->src[1].neg && !I->src[1].abs &&
           I->src[1].type != AGX_INDEX_IMMEDIATE) {
-         I->src[0] = agx_mov_imm(&b, 32, I->src[0].value);
+         bool agx3d_native_imm_sub = false;
+         if (agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble &&
+             I->src[0].value <= UINT8_MAX &&
+             I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+             agx_channels(I->dest[0]) == 1 && !I->src[1].memory &&
+             agx_channels(I->src[1]) == 1) {
+            if (I->src[1].type == AGX_INDEX_NORMAL) {
+               agx3d_native_imm_sub = true;
+            } else {
+               struct agx3_uniform_integer_desc d;
+               agx3d_native_imm_sub = agx3_uniform_integer_for_encoding_ext(
+                  ctx->key->dev.encoding, ctx->key->dev.emit_agx3d, I, false,
+                  &d);
+            }
+         }
+         if (!agx3d_native_imm_sub)
+            I->src[0] = agx_mov_imm(&b, 32, I->src[0].value);
       }
       /* SIGNEXT becomes a signed half IADD on AGX2. On AGX3B, a plain 16-bit
        * normal register sign-extends into a 32-bit word in a single native
@@ -11623,23 +11663,28 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_imsubshl_agx:
       return agx_emit_imadshl_agx(b, instr, dst, s0, s1, agx_neg(s2), s3);
    case nir_op_isub:
-      /* The native G17P subtract form takes two registers. Do not route an
-       * immediate minuend through iadd's narrow-source sign-extension bit:
-       * that bit is not arithmetic negation and would turn `c - x` into
-       * `c + x`.
+      /* The native G17P subtract form takes two registers. On G18G (AGX3D),
+       * isub32 natively encodes `#imm8 - r32` (agx3_iadd_encode_g18g) and
+       * `#imm8 - u32` (agx3_uniform_integer_encode) in main programs. Do not
+       * route an immediate minuend through iadd's narrow-source sign-extension
+       * bit on other AGX3 targets.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          sz == 32 && s0.type == AGX_INDEX_IMMEDIATE)
+          sz == 32 && s0.type == AGX_INDEX_IMMEDIATE &&
+          !(agx_is_agx3d(&b->shader->key->dev) && !b->shader->is_preamble &&
+            s0.value <= 0xff && !s0.abs && !s0.neg &&
+            s1.type != AGX_INDEX_IMMEDIATE))
          s0 = agx_mov_imm(b, 32, s0.value);
       return agx_iadd_to(b, dst, s0, agx_neg(s1), 0);
    case nir_op_ineg:
       /* G17P's iadd operand modifier is a narrow-source sign extension, not
-       * an arithmetic negate. Materialize the zero minuend so post-RA
-       * instruction selection reaches the native register-register isub
-       * form instead of silently encoding `0 + x`.
+       * an arithmetic negate. On G18G (AGX3D), isub32 natively encodes
+       * `#0 - r32` and `#0 - u32` in main programs.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          sz == 32) {
+          sz == 32 &&
+          !(agx_is_agx3d(&b->shader->key->dev) && !b->shader->is_preamble &&
+            s0.type != AGX_INDEX_IMMEDIATE)) {
          agx_index zero = agx_mov_imm(b, 32, 0);
          return agx_iadd_to(b, dst, zero, agx_neg(s0), 0);
       }
