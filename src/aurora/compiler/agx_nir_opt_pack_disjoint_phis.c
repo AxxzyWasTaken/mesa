@@ -542,7 +542,7 @@ emit_mask_cond(nir_builder *b, nir_def *tag, uint16_t active_mask,
 
 static bool
 pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
-                 void *mem_ctx)
+                 void *parent_ctx)
 {
    struct merge_tree t;
    if (!build_merge_tree(root, &t))
@@ -564,15 +564,25 @@ pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
       return false;
    }
 
+   /* The bins and candidate ordering are private to this root. Release
+    * them on every exit instead of retaining scratch for earlier roots. */
+   void *mem_ctx = ralloc_context(parent_ctx);
+   if (!mem_ctx)
+      goto fail;
+
    struct phi_cand *raw = util_dynarray_begin(&cand_storage);
    struct phi_cand **sorted =
       ralloc_array(mem_ctx, struct phi_cand *, num_cands);
+   if (!sorted)
+      goto fail;
    for (unsigned i = 0; i < num_cands; ++i)
       sorted[i] = &raw[i];
    qsort(sorted, num_cands, sizeof(*sorted), compare_cands);
 
    /* First-fit decreasing bin packing per bit size (disjoint active masks). */
    struct pack_bin *bins = rzalloc_array(mem_ctx, struct pack_bin, num_cands);
+   if (!bins)
+      goto fail;
    unsigned num_bins = 0;
 
    for (unsigned i = 0; i < num_cands; ++i) {
@@ -591,12 +601,18 @@ pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
          bins[chosen].cap = 4;
          bins[chosen].members =
             ralloc_array(mem_ctx, struct phi_cand *, bins[chosen].cap);
+         if (!bins[chosen].members)
+            goto fail;
       }
       struct pack_bin *bin = &bins[chosen];
       if (bin->count == bin->cap) {
-         bin->cap *= 2;
-         bin->members =
-            reralloc(mem_ctx, bin->members, struct phi_cand *, bin->cap);
+         unsigned cap = bin->cap * 2;
+         struct phi_cand **members =
+            reralloc(mem_ctx, bin->members, struct phi_cand *, cap);
+         if (!members)
+            goto fail;
+         bin->members = members;
+         bin->cap = cap;
       }
       bin->members[bin->count++] = c;
       bin->used_mask |= c->active_mask;
@@ -620,10 +636,8 @@ pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
 
    const unsigned tag_halves = 1;
    if (orig_halves <= slot_halves + tag_halves ||
-       orig_halves - slot_halves - tag_halves < MIN_SAVED_HALVES) {
-      util_dynarray_fini(&cand_storage);
-      return false;
-   }
+       orig_halves - slot_halves - tag_halves < MIN_SAVED_HALVES)
+      goto fail;
 
    /* Materialize tag leaf constants and per-bitsize zeros before root->nif so
     * they dominate the entire merge tree. */
@@ -760,7 +774,14 @@ pack_merge_block(nir_builder *b, nir_block *root, BITSET_WORD *consumed,
 
    util_dynarray_fini(&tasks);
    util_dynarray_fini(&cand_storage);
+   ralloc_free(mem_ctx);
    return true;
+
+fail:
+   /* Allocation and profitability failures occur before inserting any NIR. */
+   util_dynarray_fini(&cand_storage);
+   ralloc_free(mem_ctx);
+   return false;
 }
 
 bool
@@ -827,11 +848,20 @@ agx_nir_opt_pack_disjoint_phis(nir_shader *shader)
       nir_index_instrs(impl);
 
       void *mem_ctx = ralloc_context(NULL);
+      if (!mem_ctx) {
+         nir_no_progress(impl);
+         continue;
+      }
       nir_block **blocks = ralloc_array(mem_ctx, nir_block *, impl->num_blocks);
+      BITSET_WORD *consumed = BITSET_RZALLOC(mem_ctx, impl->num_blocks);
+      if (!blocks || !consumed) {
+         ralloc_free(mem_ctx);
+         nir_no_progress(impl);
+         continue;
+      }
       nir_foreach_block(block, impl)
          blocks[block->index] = block;
 
-      BITSET_WORD *consumed = BITSET_RZALLOC(mem_ctx, impl->num_blocks);
       nir_builder b = nir_builder_create(impl);
       bool impl_progress = false;
 
