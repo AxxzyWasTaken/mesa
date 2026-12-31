@@ -655,6 +655,62 @@ test_adj_indices_indirect_first_bounds(void)
    run(&b, 6);
    for (unsigned i = 0; i < 6; ++i)
       EXPECT(gpu.adj_out[i] == 5u + tri_adj_src[i]);
+
+   /* Byte offset `first * index_size_B` at or beyond 4 GiB must not wrap in
+    * 32-bit arithmetic inside poly_index_buffer(). */
+   static const struct {
+      uint32_t index_size_B;
+      uint32_t first;
+      uint32_t range_el;
+   } high_cases[] = {
+      {4u, 0x40000000u, 0x40000008u}, /* 4 GiB byte offset (u32) */
+      {2u, 0x80000000u, 0x80000008u}, /* 4 GiB byte offset (u16) */
+      {4u, 0x80000001u, 0x80000009u}, /* >8 GiB byte offset (u32) */
+      {1u, 0xfffffff0u, 0xfffffff8u}, /* near UINT32_MAX control (u8) */
+      {4u, 0x40000008u, 0x40000008u}, /* OOB at >4 GiB -> ro_sink */
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(high_cases); ++ci) {
+      const uint32_t index_size_B = high_cases[ci].index_size_B;
+      const uint32_t first = high_cases[ci].first;
+      const uint32_t range_el = high_cases[ci].range_el;
+      const uint32_t avail_el = first < range_el ? (range_el - first) : 0u;
+      const uint32_t avail_B = avail_el * index_size_B;
+      const uint64_t base_addr =
+         (uint64_t)(uintptr_t)gpu.indices - (uint64_t)first * index_size_B;
+
+      init(0);
+      memset(gpu.adj_out, 0xff, sizeof(gpu.adj_out));
+
+      for (uint32_t k = 0; k < avail_el; ++k) {
+         const uint32_t val = 20u + k;
+         memcpy(gpu.indices + k * index_size_B, &val, index_size_B);
+      }
+      if (avail_B < INDICES_B)
+         memset(gpu.indices + avail_B, 0xee, INDICES_B - avail_B);
+
+      adj_oob_lo = (uintptr_t)(gpu.indices + avail_B);
+      adj_oob_hi = (uintptr_t)(gpu.indices + INDICES_B);
+
+      nir_builder hb = begin("adj indices indirect >4GiB offset");
+      hk_test_adj_indices_indirect_emit(
+         &hb, address(&hb, gpu.adj_out), nir_imm_int(&hb, 6),
+         nir_imm_int(&hb, first), nir_imm_int(&hb, vtx_off),
+         nir_imm_int64(&hb, base_addr), nir_imm_int(&hb, range_el),
+         nir_imm_int(&hb, index_size_B),
+         nir_imm_int(&hb, MESA_PRIM_TRIANGLES_ADJACENCY), nir_imm_int(&hb, 1),
+         nir_load_subgroup_invocation(&hb));
+      run(&hb, 6);
+
+      adj_oob_lo = adj_oob_hi = 0;
+
+      for (unsigned i = 0; i < 6; ++i) {
+         const uint32_t src = tri_adj_src[i];
+         const bool in_bounds = src < avail_el;
+         const uint32_t expected = vtx_off + (in_bounds ? (20u + src) : 0u);
+         EXPECT(gpu.adj_out[i] == expected);
+      }
+   }
 }
 
 int
