@@ -114,8 +114,6 @@ static void
 write_add_object(write_ctx *ctx, const void *obj)
 {
    uint32_t index = ctx->next_idx++;
-   if (unlikely(index == MAX_OBJECT_IDS))
-      ctx->blob->out_of_memory = true;
    _mesa_hash_table_insert(&ctx->remap_table, obj, (void *)(uintptr_t)index);
 }
 
@@ -2315,6 +2313,18 @@ enum nir_serialize_shader_flags {
    NIR_SERIALIZE_SHADER_SPEC = 1 << 3,
 };
 
+static void
+finish_object_table(write_ctx *ctx, size_t offset)
+{
+   /* Report an unrepresentable index only after the last fixup. Setting
+    * out_of_memory earlier would invalidate subsequent blob reservations.
+    * Leave the excessive count in the header so readers also reject it.
+    */
+   blob_overwrite_uint32(ctx->blob, offset, ctx->next_idx);
+   if (unlikely(ctx->next_idx > MAX_OBJECT_IDS))
+      ctx->blob->out_of_memory = true;
+}
+
 void
 nir_serialize_function(struct blob *blob, const nir_function *fxn)
 {
@@ -2330,7 +2340,7 @@ nir_serialize_function(struct blob *blob, const nir_function *fxn)
    write_function(&ctx, fxn);
    write_function_impl(&ctx, fxn->impl);
 
-   blob_overwrite_uint32(blob, idx_size_offset, ctx.next_idx);
+   finish_object_table(&ctx, idx_size_offset);
 
    _mesa_hash_table_fini(&ctx.remap_table, NULL);
    util_dynarray_fini(&ctx.phi_fixups);
@@ -2398,7 +2408,7 @@ serialize_internal(struct blob *blob, const nir_shader *nir, bool strip, bool se
    if (nir->info.uses_printf)
       u_printf_serialize_info(blob, nir->printf_info, nir->printf_info_count);
 
-   blob_overwrite_uint32(blob, idx_size_offset, ctx.next_idx);
+   finish_object_table(&ctx, idx_size_offset);
 
    _mesa_hash_table_fini(&ctx.remap_table, NULL);
    util_dynarray_fini(&ctx.phi_fixups);

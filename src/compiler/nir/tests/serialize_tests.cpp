@@ -392,6 +392,27 @@ TEST_F(nir_deserialize_malformed_test, function)
    blob_finish(&blob);
 }
 
+TEST_F(nir_deserialize_malformed_test, object_limit_failure)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &options, "object_limit");
+   for (unsigned i = 0; i < (1u << 22); ++i)
+      nir_imm_int(&b, i);
+   nir_def *late = nir_imm_int(&b, 0x12345678);
+   nir_iadd(&b, late, late);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, b.shader, false);
+   EXPECT_TRUE(blob.out_of_memory);
+   blob_finish(&blob);
+   blob_init(&blob);
+   nir_serialize_function(&blob, b.impl->function);
+   EXPECT_TRUE(blob.out_of_memory);
+   blob_finish(&blob);
+   ralloc_free(b.shader);
+}
+
 TEST_F(nir_deserialize_malformed_test, large_source_roundtrip)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
