@@ -287,6 +287,172 @@ TEST_F(AgxCoalesceUniformIfs, CaseA_EmptyThenAndTrivialMovElse)
    ralloc_free(b.shader);
 }
 
+TEST_F(AgxCoalesceUniformIfs, CaseB_RepeatedIsFastRawStoreDispatches)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "case_b_is_fast_raw_stores");
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *is_fast_raw =
+      nir_ult_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 3);
+   nir_def *size = nir_load_preamble(&b, 1, 32, .base = 18);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   for (unsigned i = 0; i < 16; i++) {
+      nir_def *coord = nir_iadd_imm(&b, tid, i);
+      nir_def *val = nir_iadd_imm(&b, tid, 100 + i);
+      nir_def *v4 = nir_vec4(&b, val, val, val, val);
+
+      nir_push_if(&b, is_fast_raw);
+      {
+         nir_def *in_bounds = nir_ult(&b, coord, size);
+         nir_push_if(&b, in_bounds);
+         {
+            nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 24);
+            nir_def *is_1ch =
+               nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 28), 0);
+            nir_push_if(&b, is_1ch);
+            {
+               nir_store_agx(&b, val, ptr, coord, .format = PIPE_FORMAT_R32_UINT);
+            }
+            nir_push_else(&b, NULL);
+            {
+               nir_store_agx(&b, v4, ptr, coord,
+                             .format = PIPE_FORMAT_R32G32B32A32_UINT);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_fence_mem_to_tex_agx(&b);
+         nir_def *alt_ptr = nir_load_preamble(&b, 1, 64, .base = 32);
+         nir_store_agx(&b, v4, alt_ptr, coord,
+                       .format = PIPE_FORMAT_R32G32B32A32_UINT);
+      }
+      nir_pop_if(&b, NULL);
+   }
+
+   nir_divergence_analysis(b.shader);
+   /* 16 outer is_fast_raw + 16 in_bounds + 16 is_1ch = 48 ifs */
+   EXPECT_EQ(count_ifs(b.shader), 48u);
+
+   EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+   nir_validate_shader(b.shader, "after case B is_fast_raw stores");
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after case B cse/dce");
+
+   /* 16 outer is_fast_raw capped to 2 batches of 8 + 16 in_bounds + 16 is_1ch = 34 ifs. */
+   EXPECT_EQ(count_ifs(b.shader), 34u);
+
+   ralloc_free(b.shader);
+}
+
+TEST_F(AgxCoalesceUniformIfs, CaseB_PhiDependentMidEscapingAndNestedCseFusion)
+{
+   /* Part 1: Phi-dependent mid_0 + escaping mid_0 def across two-sided if(u). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "case_b_phi_dep_escaping");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *bufA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *bufB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      auto emit_step = [&](nir_def *coord) -> nir_def * {
+         nir_push_if(&b, u);
+         nir_def *t_val = nir_load_agx(&b, 1, 32, bufA, coord,
+                                       .format = PIPE_FORMAT_R32_UINT);
+         nir_push_else(&b, NULL);
+         nir_fence_mem_to_tex_agx(&b);
+         nir_def *e_val = nir_load_agx(&b, 1, 32, bufB, coord,
+                                       .format = PIPE_FORMAT_R32_UINT);
+         nir_pop_if(&b, NULL);
+         return nir_if_phi(&b, t_val, e_val);
+      };
+
+      nir_def *v0 = emit_step(tid);
+      /* mid_0 depends on v0 (previous merge phi!) AND escapes past if_1. */
+      nir_def *coord1 = nir_iadd_imm(&b, v0, 7);
+      nir_def *v1 = emit_step(coord1);
+
+      nir_store_agx(&b, nir_iadd(&b, coord1, v1), out, tid,
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after phi-dep escaping coalesce");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: Round 1 fuses outer if(u); CSE merges inner uniform condition;
+    * Round 2 fuses the newly-adjacent inner uniform ifs! */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "case_b_nested_cse_round2");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *bufA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *bufB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      auto emit_nested = [&](nir_def *coord) -> nir_def * {
+         nir_push_if(&b, u);
+         nir_def *t_raw = nir_load_constant_agx(
+            &b, 1, 32, bufA, coord,
+            .access = (enum gl_access_qualifier)ACCESS_CAN_SPECULATE,
+            .format = PIPE_FORMAT_R32_UINT);
+         nir_def *u_inner =
+            nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 36), 0);
+         nir_if *inner = nir_push_if(&b, u_inner);
+         inner->control = nir_selection_control_dont_flatten;
+         nir_def *t_masked = nir_iand_imm(&b, t_raw, 0xffff);
+         nir_pop_if(&b, inner);
+         nir_def *t_val = nir_if_phi(&b, t_masked, t_raw);
+         nir_push_else(&b, NULL);
+         nir_def *e_val = nir_load_agx(&b, 1, 32, bufB, coord,
+                                       .format = PIPE_FORMAT_R32_UINT);
+         nir_pop_if(&b, NULL);
+         return nir_if_phi(&b, t_val, e_val);
+      };
+
+      nir_def *v0 = emit_nested(tid);
+      nir_def *coord1 = nir_iadd_imm(&b, tid, 1);
+      nir_def *v1 = emit_nested(coord1);
+      nir_store_agx(&b, nir_iadd(&b, v0, v1), out, tid,
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 4u); /* 2 outer + 2 inner */
+
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after round 1 nested");
+      nir_opt_copy_prop(b.shader);
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+      nir_divergence_analysis(b.shader);
+
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after round 2 nested");
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+
+      unsigned df_after = 0;
+      EXPECT_EQ(count_ifs(b.shader, &df_after), 2u); /* 1 outer + 1 inner */
+      EXPECT_EQ(df_after, 1u);
+      ralloc_free(b.shader);
+   }
+}
+
 /* Adversarial Test #1: 64 loads all live afterward — verify live-out GPR cap
  * and local live-pressure guard split into bounded batches across multiple
  * optimization rounds and do NOT cause spills or occupancy drops through full
@@ -830,7 +996,7 @@ TEST_F(AgxCoalesceUniformIfs, Adversarial_DistantSinkablePeakDoesNotBypassLocalC
 }
 
 /* Adversarial Test #1e: Pressure folded from an already-fused `if1` (via
- * phis-only or nested bottom-up fusion) MUST be preserved when Case A
+ * phis-only, nested bottom-up fusion, or Case B) MUST be preserved when Case A
  * considers hoisting a subsequent load across the fused `if0`. */
 TEST_F(AgxCoalesceUniformIfs, Adversarial_FusedHighPressureIfPreventsCaseAHoist)
 {
@@ -997,6 +1163,69 @@ TEST_F(AgxCoalesceUniformIfs, Adversarial_FusedHighPressureIfPreventsCaseAHoist)
       EXPECT_EQ(count_ifs(s_hi), 3u);
       ralloc_free(s_hi);
    }
+
+   /* Subcase 3 (Commit 2): Sibling Case B small-ALU -> Case A:
+    * if0(low); small pure ALU mid (0 escaping); if1(arm_live); load; if2(low).
+    * Low arm_live (2): Case B fuses if0+if1 and Case A hoists load (3 -> 1).
+    * Boundary arm_live (34, ~75 halves -> headroom ~3): Case B with 0 escaping
+    * halves fuses if0+if1 (3 -> 2), then Case A MUST see the folded ~75-half
+    * peak (cand_pressure_add=6 > headroom=3) and refuse if2 (stays at 2 ifs). */
+   auto build_sibling_case_b = [&](unsigned arm_live) -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_fused_case_b_peak");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 0);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      /* Two-sided non-trivial if0 so Case A won't take if0+if1 directly. */
+      nir_push_if(&b, u);
+      nir_def *t0 = nir_iadd_imm(&b, nir_imul_imm(&b, tid, 3), 1);
+      nir_push_else(&b, NULL);
+      nir_def *e0 = nir_iadd_imm(&b, nir_imul_imm(&b, tid, 5), 2);
+      nir_pop_if(&b, NULL);
+      nir_def *v0 = nir_if_phi(&b, t0, e0);
+
+      /* Small pure ALU mid depending on v0 (forces Case B, not Case A) with
+       * zero escaping halves (only consumed inside if1). */
+      nir_def *mid_arg = nir_iadd_imm(&b, v0, 7);
+
+      /* Read-only if1 with arm_live simultaneous loads inside then arm. */
+      nir_push_if(&b, u);
+      nir_def *t1 = nir_iadd(&b, mid_arg, emit_arm_work(&b, buf, tid, arm_live, 100));
+      nir_push_else(&b, NULL);
+      nir_def *e1 = nir_iadd_imm(&b, mid_arg, 13);
+      nir_pop_if(&b, NULL);
+      nir_def *v1 = nir_if_phi(&b, t1, e1);
+
+      /* load in mid1 + read-only if2(low): Case A candidate after if0+if1 fuse. */
+      nir_def *v2 = emit_sparse_load_diamond(&b, u, buf, tid, 32);
+
+      nir_store_agx(&b, nir_iadd(&b, v1, v2), out, tid,
+                    .format = PIPE_FORMAT_R32_UINT);
+      return b.shader;
+   };
+
+   {
+      nir_shader *s_low = build_sibling_case_b(2u);
+      nir_divergence_analysis(s_low);
+      EXPECT_EQ(count_ifs(s_low), 3u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(s_low));
+      nir_validate_shader(s_low, "after sibling Case B low control");
+      EXPECT_EQ(count_ifs(s_low), 1u);
+      ralloc_free(s_low);
+
+      nir_shader *s_hi = build_sibling_case_b(34u);
+      nir_divergence_analysis(s_hi);
+      EXPECT_EQ(count_ifs(s_hi), 3u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(s_hi));
+      nir_validate_shader(s_hi, "after sibling Case B high guard");
+      /* Case B fuses if0+if1 (3->2), then Case A MUST refuse if2! */
+      EXPECT_EQ(count_ifs(s_hi), 2u);
+      ralloc_free(s_hi);
+   }
 }
 
 /* Verify selection control reconciliation: dont_flatten always wins, matching
@@ -1065,6 +1294,101 @@ TEST_F(AgxCoalesceUniformIfs, SelectionControlReconciliation)
    EXPECT_EQ(merge_controls(nir_selection_control_dont_flatten,
                             nir_selection_control_flatten),
              nir_selection_control_dont_flatten);
+}
+
+/* Adversarial Test #1c: Pressure-gated Case B MUST refuse to fuse two-sided
+ * store dispatches when shader live pressure is already near the spill guard
+ * (>= 174 half-registers, 168-half NIR live cutoff), while still fusing the
+ * exact same pattern under low live register pressure. */
+TEST_F(AgxCoalesceUniformIfs, Adversarial_CaseBRefusedUnderHighSpillPressure)
+{
+   auto build_case_b_pressure = [](unsigned n_live) -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_case_b_pressure");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_def *live[96];
+      for (unsigned i = 0; i < n_live; i++) {
+         live[i] = nir_load_agx(&b, 1, 32, buf,
+                                nir_iadd_imm(&b, tid, 100 + i),
+                                .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_def *coord1 = nir_iadd_imm(&b, tid, 1);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, coord1, outA, coord1, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, coord1, outB, coord1, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      for (unsigned i = 0; i < n_live; i++) {
+         nir_store_agx(&b, live[i], outA, nir_iadd_imm(&b, tid, 10 + i),
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      b.shader->info.io_lowered = true;
+      return b.shader;
+   };
+
+   /* Verify three regimes cleanly:
+    * 1) Low pressure (n_live = 0): fuses (2 -> 1).
+    * 2) Occupancy-cliff guard just below 160 GPRs (n_live = 72): refuses.
+    * 3) Exact single-value transition across the top ceiling
+    *    (MIN2(184 - 12, 174) - 6 = 166 NIR live halves): consecutive n_live
+    *    values cross cleanly from fuse (2 -> 1) to refuse (2 -> 2). */
+   {
+      nir_shader *s_low = build_case_b_pressure(0u);
+      nir_divergence_analysis(s_low);
+      EXPECT_EQ(count_ifs(s_low), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(s_low));
+      nir_validate_shader(s_low, "after low-pressure Case B fuse");
+      EXPECT_EQ(count_ifs(s_low), 1u);
+      ralloc_free(s_low);
+
+      nir_shader *s_occ = build_case_b_pressure(72u);
+      nir_divergence_analysis(s_occ);
+      EXPECT_EQ(count_ifs(s_occ), 2u);
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs(s_occ));
+      EXPECT_EQ(count_ifs(s_occ), 2u);
+      ralloc_free(s_occ);
+   }
+
+   unsigned last_fused = 0;
+   unsigned first_refused = 0;
+   for (unsigned n_live : {77u, 78u, 79u, 80u, 81u, 82u, 90u}) {
+      nir_shader *s = build_case_b_pressure(n_live);
+      nir_divergence_analysis(s);
+      EXPECT_EQ(count_ifs(s), 2u);
+      bool prog = agx_nir_opt_coalesce_uniform_ifs(s);
+      nir_validate_shader(s, "after Case B spill-guard pressure check");
+      if (prog) {
+         EXPECT_EQ(count_ifs(s), 1u) << "n_live=" << n_live;
+         EXPECT_EQ(first_refused, 0u) << "non-monotonic cutoff at n_live=" << n_live;
+         last_fused = n_live;
+      } else {
+         EXPECT_EQ(count_ifs(s), 2u) << "n_live=" << n_live;
+         if (first_refused == 0)
+            first_refused = n_live;
+      }
+      ralloc_free(s);
+   }
+   /* Must fuse right below the ceiling and refuse immediately at/above it. */
+   EXPECT_GE(last_fused, 77u);
+   EXPECT_LE(first_refused, 82u);
+   EXPECT_EQ(first_refused, last_fused + 1u);
 }
 
 /* Adversarial Test #2: Aliasing store-load interleaving and barriers MUST NOT
@@ -1149,6 +1473,55 @@ TEST_F(AgxCoalesceUniformIfs, Adversarial_AliasingStoreLoadAndBarrierRefused)
       EXPECT_EQ(count_ifs(b.shader), 2u);
       ralloc_free(b.shader);
    }
+}
+
+/* Adversarial Test #3: Exact cutoff on both sides of MAX_CASE_B_MID_INSTRS (8):
+ * 8 pure cloneable ALU instrs in mid fuse (2->1); 9 pure ALU instrs refuse (2->2). */
+TEST_F(AgxCoalesceUniformIfs, Adversarial_LargeMidRefusesCaseBDuplication)
+{
+   auto run_mid_n = [](unsigned n_alu) -> bool {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_mid_cutoff_case_b");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      /* >= 4 instructions across arms so medium-mid heuristic permits 5..8. */
+      nir_push_if(&b, u);
+      nir_def *a0 = nir_iadd_imm(&b, tid, 11);
+      nir_store_agx(&b, a0, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_def *b0 = nir_iadd_imm(&b, tid, 22);
+      nir_store_agx(&b, b0, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      /* Exactly n_alu pure ALU ops in mid (load_consts hoist free). */
+      nir_def *x = tid;
+      for (unsigned i = 0; i < n_alu; i++)
+         x = nir_iadd_imm(&b, x, i + 1);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, x, outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, x, outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      bool prog = agx_nir_opt_coalesce_uniform_ifs(b.shader);
+      nir_validate_shader(b.shader, "after Case B mid-instr cutoff");
+      EXPECT_EQ(count_ifs(b.shader), prog ? 1u : 2u);
+      ralloc_free(b.shader);
+      return prog;
+   };
+
+   EXPECT_TRUE(run_mid_n(8));
+   EXPECT_FALSE(run_mid_n(9));
+   EXPECT_FALSE(run_mid_n(12));
 }
 
 /* Adversarial Test #4: Divergent conditions MUST NEVER be coalesced. */
@@ -1278,36 +1651,330 @@ TEST_F(AgxCoalesceUniformIfs, Adversarial_SparseTrueAndFalseSemanticEquivalence)
    EXPECT_EQ(eval_with_u(true, false), 0x44332211u);
 }
 
-/* Pre-if0 bindless_sampler_agx in Case A mid hoists cleanly. */
-TEST_F(AgxCoalesceUniformIfs, Adversarial_BindlessSamplerCaseAHoist)
+/* Adversarial Test #6: Case B must hoist escaping load_const / load_preamble /
+ * pre-if0 bindless_image_agx before if0 (never wrapping them in merge phis,
+ * which would break constant-only ALU operands like ubfe.src[2] and chased
+ * bindless handles) and must refuse Case B if an if0-dependent bindless handle
+ * would escape as a phi. */
+TEST_F(AgxCoalesceUniformIfs, Adversarial_CaseBHoistsConstsAndBindlessHandles)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_case_a_hoist");
-   b.shader->info.workgroup_size[0] = 32;
+   /* Subcase 1: Escaping load_const feeding ubfe.src[2] + load_preamble +
+    * pre-if0 bindless_image_agx across Case B fusion compiles cleanly to AGX3B. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_case_b_const_ubfe");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
 
-   nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
-   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
-   nir_def *has_map =
-      nir_uge_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 16);
-   nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
-   nir_def *pre_idx = nir_imm_intN_t(&b, 5, 16);
-   nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *tid = nir_load_local_invocation_index(&b);
 
-   nir_def *v0 = emit_sparse_load_diamond(&b, has_map, buf, tid, 32);
-   nir_def *smp =
-      nir_bindless_sampler_agx(&b, pre_off, pre_idx, .desc_set = 0);
-   nir_def *v1 = emit_sparse_load_diamond(&b, has_map, buf,
-                                          nir_iadd_imm(&b, tid, 1), 32);
-   nir_store_agx(&b, nir_iadd(&b, nir_iadd(&b, v0, v1), nir_u2u32(&b, smp)),
-                 out, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
 
-   nir_divergence_analysis(b.shader);
-   EXPECT_EQ(count_ifs(b.shader), 2u);
-   EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
-   nir_validate_shader(b.shader, "after sampler case A hoist");
-   EXPECT_EQ(count_ifs(b.shader), 1u);
-   EXPECT_EQ(nir_def_instr(smp)->block, nir_start_block(b.impl));
-   ralloc_free(b.shader);
+      /* mid_0 contains escaping load_const (for ubfe.src[2]), load_preamble,
+       * and a pre-if0 bindless_image_agx alongside a small pure ALU op. */
+      nir_def *bits = nir_imm_int(&b, 14);
+      nir_def *p = nir_load_preamble(&b, 1, 32, .base = 30);
+      nir_def *handle = nir_bindless_image_agx(&b, p);
+      nir_def *coord1 = nir_iadd(&b, tid, p);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, nir_ubfe(&b, coord1, nir_imm_int(&b, 0), bits), outA,
+                    coord1, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, nir_ubfe(&b, coord1, nir_imm_int(&b, 2), bits), outB,
+                    coord1, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      /* Use escaping `bits` in ubfe.src[2], `p`, and `handle` after the fused
+       * if. Verify all three are hoisted before if0 (not turned into phis). */
+      nir_def *ext = nir_ubfe(&b, nir_iadd(&b, tid, p), nir_imm_int(&b, 1), bits);
+      nir_def *h_copy = nir_mov(&b, handle);
+      nir_store_agx(&b, nir_iadd(&b, ext, h_copy), outA,
+                    nir_iadd_imm(&b, tid, 2), .format = PIPE_FORMAT_R32_UINT);
+      b.shader->info.io_lowered = true;
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after case B const/handle hoist");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      EXPECT_EQ(nir_def_instr(bits)->block, nir_start_block(b.impl));
+      EXPECT_EQ(nir_def_instr(p)->block, nir_start_block(b.impl));
+      EXPECT_EQ(nir_def_instr(handle)->block, nir_start_block(b.impl));
+
+      /* Remove unused handle use before backend compile (bindless_image_agx is
+       * only valid as an image_op source in AGX backend, not as an ALU input),
+       * while keeping the escaping ubfe(bits) and load_preamble(p) live! */
+      b.cursor = nir_before_instr(nir_def_instr(h_copy));
+      nir_def_rewrite_uses(h_copy, nir_imm_int(&b, 0));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "before AGX3B compile");
+
+      struct agx_shader_key key = agx3b_key();
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 2: bindless_image_agx depending on if0's merge phi AND escaping
+    * past if1 MUST refuse Case B fusion so no merge phi wraps a chased handle. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_case_b_dep_handle_refuse");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_if(&b, u);
+      nir_def *idx_t = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_def *idx_e = nir_load_preamble(&b, 1, 32, .base = 30);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      nir_def *idx = nir_if_phi(&b, idx_t, idx_e);
+
+      nir_def *dep_handle = nir_bindless_image_agx(&b, idx);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_store_agx(&b, dep_handle, outA,
+                    nir_iadd_imm(&b, tid, 2), .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Adversarial Test #7: Two-source bindless_sampler_agx(offset, index) must
+ * check BOTH src[0] AND src[1] before hoisting into `pre`! */
+TEST_F(AgxCoalesceUniformIfs, Adversarial_BindlessSamplerTwoSourceDominance)
+{
+   /* Subcase A: src[0] pre-if0, src[1] defined by mid ALU, non-escaping.
+    * Must clone BOTH idx and bindless_sampler_agx into both arms (NEVER hoist
+    * bindless_sampler_agx to pre before idx). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_src1_mid_clone");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx16 = nir_u2u16(&b, tid);
+      nir_def *smp = nir_bindless_sampler_agx(&b, pre_off, idx16, .desc_set = 0);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, nir_u2u32(&b, smp), outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, nir_u2u32(&b, smp), outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after sampler src1 mid clone");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      /* Cloned into both arms, zero instances hoisted into start block. */
+      EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_bindless_sampler_agx),
+                2u);
+      nir_foreach_instr(instr, nir_start_block(b.impl)) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            EXPECT_NE(nir_instr_as_intrinsic(instr)->intrinsic,
+                      nir_intrinsic_bindless_sampler_agx);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase B: src[1] defined by mid ALU AND bindless_sampler_agx escapes
+    * past if1 -> MUST refuse Case B (no illegal hoist, no merge phi). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_src1_mid_escape");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_def *idx16 = nir_u2u16(&b, tid);
+      nir_def *smp = nir_bindless_sampler_agx(&b, pre_off, idx16, .desc_set = 0);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_store_agx(&b, nir_u2u32(&b, smp), outA, nir_iadd_imm(&b, tid, 2),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after sampler src1 mid escape refuse");
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase C: src[1] is an if0 merge phi AND bindless_sampler_agx escapes
+    * past if1 -> MUST refuse Case B. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_src1_phi_escape");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_if(&b, u);
+      nir_def *idx_t = nir_imm_intN_t(&b, 3, 16);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_def *idx_e = nir_imm_intN_t(&b, 7, 16);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      nir_def *idx16 = nir_if_phi(&b, idx_t, idx_e);
+
+      nir_def *smp = nir_bindless_sampler_agx(&b, pre_off, idx16, .desc_set = 0);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_store_agx(&b, nir_u2u32(&b, smp), outA, nir_iadd_imm(&b, tid, 2),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after sampler src1 phi escape refuse");
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase D: Pre-if0 bindless_sampler_agx in Case A mid hoists cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_case_a_hoist");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *has_map =
+         nir_uge_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 16);
+      nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *pre_idx = nir_imm_intN_t(&b, 5, 16);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_def *v0 = emit_sparse_load_diamond(&b, has_map, buf, tid, 32);
+      nir_def *smp =
+         nir_bindless_sampler_agx(&b, pre_off, pre_idx, .desc_set = 0);
+      nir_def *v1 = emit_sparse_load_diamond(&b, has_map, buf,
+                                             nir_iadd_imm(&b, tid, 1), 32);
+      nir_store_agx(&b, nir_iadd(&b, nir_iadd(&b, v0, v1), nir_u2u32(&b, smp)),
+                    out, tid, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after sampler case A hoist");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      EXPECT_EQ(nir_def_instr(smp)->block, nir_start_block(b.impl));
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase E: Case B hoists bindless_sampler_agx(pre_off, pre_idx) cleanly
+    * before if0 when BOTH sources predate if0, even when it escapes past if1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv_sampler_case_b_hoist");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+      nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *pre_off = nir_load_preamble(&b, 1, 32, .base = 28);
+      nir_def *pre_idx = nir_imm_intN_t(&b, 5, 16);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      nir_def *smp =
+         nir_bindless_sampler_agx(&b, pre_off, pre_idx, .desc_set = 0);
+
+      nir_push_if(&b, u);
+      nir_store_agx(&b, nir_u2u32(&b, smp), outA, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_store_agx(&b, nir_u2u32(&b, smp), outB, nir_iadd_imm(&b, tid, 1),
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+
+      /* Escaping use after if1 proves smp was hoisted to pre (not phi'd). */
+      nir_store_agx(&b, nir_u2u32(&b, smp), outA, nir_iadd_imm(&b, tid, 2),
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after sampler case B hoist");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_bindless_sampler_agx),
+                1u);
+      EXPECT_EQ(nir_def_instr(smp)->block, nir_start_block(b.impl));
+      ralloc_free(b.shader);
+   }
 }
 
 /* Adversarial Test #8: Fragment shader sparse buffer coalescing + full AGX3B
@@ -1376,6 +2043,69 @@ TEST_F(AgxCoalesceUniformIfs, FragmentShader_SparseBufferCoalesceAndCompile)
    free(part_cand.binary);
    ralloc_free(s_base);
    ralloc_free(s_cand);
+}
+
+/* Adversarial Test #9: 128-if long-chain stress test verifying O(N) runtime
+ * (no quadratic arm rescanning) and bounded batching. */
+TEST_F(AgxCoalesceUniformIfs, Stress_LongChain128UniformIfsLinearTime)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "stress_128_chain");
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+   nir_def *bufA = nir_load_preamble(&b, 1, 64, .base = 20);
+   nir_def *bufB = nir_load_preamble(&b, 1, 64, .base = 24);
+   nir_def *out = nir_load_preamble(&b, 1, 64, .base = 28);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   /* 128 read-only two-sided uniform ifs with small pure mid ALU — exercises
+    * the exact worst case that would be quadratic if try_case_a_batch rescanned
+    * the growing if0 arms on every Case B fusion. */
+   nir_def *acc = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 128; i++) {
+      nir_def *coord = nir_iadd_imm(&b, tid, i);
+      nir_push_if(&b, u);
+      nir_def *t = nir_load_constant_agx(
+         &b, 1, 32, bufA, coord,
+         .access = (enum gl_access_qualifier)ACCESS_CAN_SPECULATE,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_push_else(&b, NULL);
+      nir_def *e = nir_load_constant_agx(
+         &b, 1, 32, bufB, coord,
+         .access = (enum gl_access_qualifier)ACCESS_CAN_SPECULATE,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      acc = nir_iadd(&b, acc, nir_if_phi(&b, t, e));
+   }
+   nir_store_agx(&b, acc, out, tid, .format = PIPE_FORMAT_R32_UINT);
+
+   nir_divergence_analysis(b.shader);
+   EXPECT_EQ(count_ifs(b.shader), 128u);
+
+   /* Round 1: per-round MAX_CASE_B_BATCH_IFS=8 cap reduces 128 -> 16. */
+   EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+   nir_validate_shader(b.shader, "after 128-if round 1");
+   EXPECT_EQ(count_ifs(b.shader), 16u);
+
+   /* Rounds 2..3 (matching agx_compile_backend_once): low-pressure scalar
+    * accumulator collapses 16 -> 2 -> 1 cleanly with valid SSA dominance. */
+   const unsigned expected_after_round[2] = {2u, 1u};
+   for (unsigned r = 0; r < 2; r++) {
+      nir_opt_copy_prop(b.shader);
+      nir_opt_cse(b.shader);
+      nir_opt_remove_phis(b.shader);
+      nir_opt_dce(b.shader);
+      nir_opt_dead_cf(b.shader);
+      nir_divergence_analysis(b.shader);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after 128-if multi-round coalesce");
+      EXPECT_EQ(count_ifs(b.shader), expected_after_round[r]);
+   }
+   /* No quadratic duplication: 256 original loads remain 256 loads. */
+   EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_load_constant_agx), 256u);
+
+   ralloc_free(b.shader);
 }
 
 /* Verify non-AGX3B targets (AGX2 M1/M2 and AGX3C M5) skip the AGX3B-tuned

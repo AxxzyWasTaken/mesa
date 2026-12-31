@@ -8,8 +8,9 @@
  * condition SSA def within the same structured control-flow list.
  *
  * Lowering of sparse-residency checks (`mask_unbound_buffer_texel`,
- * `buffer_texel_write_resident`) frequently produces long runs of adjacent
- * read-only uniform `if (u)` diamonds separated by independent buffer loads:
+ * `buffer_texel_write_resident`) and storage-texel-buffer raw/image dispatch
+ * (`is_fast_raw`) frequently produces long runs of adjacent uniform `if (u)`
+ * nodes in the same block sequence:
  *
  * Case A (hoist independent read-only/pure `mid` blocks before `if_0`):
  *   raw_0 = load(...);
@@ -27,6 +28,21 @@
  *   ahead of one uniform branch reduces repeated control-flow load-drain
  *   stalls on the fast path and lets CSE collapse duplicate preamble/address
  *   loads inside the fused slow path.
+ *
+ * Case B (clone small pure `mid` blocks into both arms):
+ *   if (u) { A_0; } else { B_0; }
+ *   mid_0;  // small pure ALU/const/uniform ops (may use if_0 merge phis)
+ *   if (u) { A_1; } else { B_1; }
+ *   ==>
+ *   if (u) { A_0; mid_0'; A_1; } else { B_0; mid_0''; B_1; }
+ *
+ *   Preserves exact program order on both paths (so side-effecting stores,
+ *   fences, and nested control flow inside `A_i`/`B_i` stay ordered) and
+ *   avoids stretching live ranges across `if_0`. Capped per round by batch
+ *   length (MAX_CASE_B_BATCH_IFS), duplicated instruction count, escaping
+ *   merge-phi width, and re-estimated local/shader live-register pressure
+ *   between rounds so cloning does not bloat instruction cache or push
+ *   register pressure across occupancy/spill boundaries.
  *
  * Strict precondition: `if_0->condition.ssa == if_1->condition.ssa` AND
  * `!if_0->condition.ssa->divergent` (subgroup-uniform).
@@ -48,6 +64,11 @@
 #define MAX_CASE_A_MID_INSTRS         16u
 #define MAX_CASE_A_TOTAL_HOIST_INSTRS 64u
 #define MAX_CASE_A_BATCH_IFS          8u
+
+/* Case B budgets (cloning small pure `mid` blocks into both arms). */
+#define MAX_CASE_B_MID_INSTRS         8u
+#define MAX_CASE_B_ESCAPING_HALVES    8u
+#define MAX_CASE_B_BATCH_IFS          8u
 
 /* Pre-RA live-pressure guard margins (in half-registers). */
 #define PRESSURE_RESERVE_HALVES       6u
@@ -607,6 +628,97 @@ if_is_case_a_readonly(const nir_if *nif)
           cf_list_is_case_a_readonly(&nif->else_list);
 }
 
+static bool
+instr_hoist_free_before_if(const nir_instr *instr, const struct set *not_pre_if0)
+{
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_preamble:
+         return true;
+      case nir_intrinsic_bindless_image_agx:
+      case nir_intrinsic_bindless_sampler_agx: {
+         if (!not_pre_if0)
+            return true;
+         struct src_depends_ctx dctx = {
+            .forbidden_phis = (struct set *)not_pre_if0,
+            .depends = false,
+         };
+         nir_foreach_src((nir_instr *)instr, check_src_not_in_set, &dctx);
+         return !dctx.depends;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+static bool
+instr_is_case_b_cloneable(const nir_instr *instr)
+{
+   if (!nir_instr_def((nir_instr *)instr))
+      return false;
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_bindless_image_agx:
+      case nir_intrinsic_bindless_sampler_agx:
+         return true;
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static unsigned
+cf_list_count_instrs_capped(const struct exec_list *list, unsigned cap)
+{
+   unsigned n = 0;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         const nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            if (++n >= cap)
+               return cap;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         n += cf_list_count_instrs_capped(&nif->then_list, cap - n);
+         if (n >= cap)
+            return cap;
+         n += cf_list_count_instrs_capped(&nif->else_list, cap - n);
+         if (n >= cap)
+            return cap;
+         break;
+      }
+      case nir_cf_node_loop:
+         return cap;
+      default:
+         break;
+      }
+   }
+   return n;
+}
+
 static nir_def *
 lookup_remap_or_self(struct hash_table *map, nir_def *def)
 {
@@ -670,16 +782,18 @@ find_phi_src_for_pred(const nir_phi_instr *phi, const nir_block *pred,
    return false;
 }
 
-/* Fuse adjacent identical-condition uniform `if0` and `if1` separated by a
- * phis-only `mid` block. Rewrites merge phis, folds absorbed block pressure
- * peaks into surviving stitched blocks, and removes `if1`. */
+/* Fuse adjacent identical-condition uniform `if0` and `if1` separated by `mid`.
+ * Any non-phi instructions remaining in `mid` (0 in Case A, <= MAX_CASE_B in
+ * Case B) are cloned into both `if0->then_list` and `if0->else_list` right
+ * before splicing `if1`'s arms. Updates all merge phis, folds absorbed block
+ * pressure peaks into surviving stitched blocks, and removes `if1`. */
 static void
 fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
              struct pressure_info *pressure)
 {
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&if0->cf_node));
    nir_block *mid = nir_cf_node_as_block(nir_cf_node_next(&if0->cf_node));
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&if1->cf_node));
-   assert(block_is_phis_only(mid));
    nir_block *then_end0 = nir_if_last_then_block(if0);
    nir_block *else_end0 = nir_if_last_else_block(if0);
    nir_block *first_then1 = nir_if_first_then_block(if1);
@@ -691,13 +805,17 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
    const unsigned first_then1_out = block_live_out_halves(pressure, first_then1);
    const unsigned first_else1_peak = block_peak_halves(pressure, first_else1);
    const unsigned first_else1_out = block_live_out_halves(pressure, first_else1);
+   const unsigned mid_peak = block_peak_halves(pressure, mid);
    const unsigned after_peak = block_peak_halves(pressure, after);
    const unsigned after_out = block_live_out_halves(pressure, after);
 
    struct hash_table *then_map = _mesa_pointer_hash_table_create(NULL);
    struct hash_table *else_map = _mesa_pointer_hash_table_create(NULL);
+   struct set *not_pre_if0 = _mesa_pointer_set_create(NULL);
    struct util_dynarray mid_entries = UTIL_DYNARRAY_INIT;
    struct util_dynarray after_phis = UTIL_DYNARRAY_INIT;
+   struct util_dynarray t_clones = UTIL_DYNARRAY_INIT;
+   struct util_dynarray e_clones = UTIL_DYNARRAY_INIT;
 
    /* 1. Record merge phis of if0 in mid. */
    nir_foreach_phi(phi, mid) {
@@ -707,6 +825,7 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
       assert(ok_t && ok_e);
       (void)ok_t;
       (void)ok_e;
+      _mesa_set_add(not_pre_if0, &phi->def);
       _mesa_hash_table_insert(then_map, &phi->def, t_val);
       _mesa_hash_table_insert(else_map, &phi->def, e_val);
       struct mid_def_entry entry = {
@@ -717,11 +836,46 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
       util_dynarray_append(&mid_entries, entry);
    }
 
-   /* 2. Rewrite uses of mid's phis inside if1's arms. */
+   /* 2. Hoist zero-GPR / must-not-phi instructions (load_const, undef,
+    * load_preamble, pre-if0 bindless handles) before if0 so constants and
+    * chased handles never turn into merge phis. Clone remaining small pure
+    * instructions of mid into the tails of both arms of if0. */
+   nir_foreach_instr_safe(instr, mid) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (instr_hoist_free_before_if(instr, not_pre_if0)) {
+         exec_node_remove(&instr->node);
+         instr->block = pre;
+         exec_list_push_tail(&pre->instr_list, &instr->node);
+         continue;
+      }
+
+      nir_def *orig_def = nir_instr_def(instr);
+      assert(orig_def != NULL);
+      _mesa_set_add(not_pre_if0, orig_def);
+
+      nir_instr *t_clone = nir_instr_clone_deep(shader, instr, then_map);
+      nir_instr_insert(nir_after_block(then_end0), t_clone);
+      util_dynarray_append(&t_clones, t_clone);
+
+      nir_instr *e_clone = nir_instr_clone_deep(shader, instr, else_map);
+      nir_instr_insert(nir_after_block(else_end0), e_clone);
+      util_dynarray_append(&e_clones, e_clone);
+
+      struct mid_def_entry entry = {
+         .orig = orig_def,
+         .then_val = nir_instr_def(t_clone),
+         .else_val = nir_instr_def(e_clone),
+      };
+      util_dynarray_append(&mid_entries, entry);
+   }
+   _mesa_set_destroy(not_pre_if0, NULL);
+
+   /* 3. Rewrite uses of mid's phis and cloned defs inside if1's arms. */
    cf_list_rewrite_uses(&if1->then_list, then_map);
    cf_list_rewrite_uses(&if1->else_list, else_map);
 
-   /* 3. Record merge phis of if1 in `after`, resolving any references to mid. */
+   /* 4. Record merge phis of if1 in `after`, resolving any references to mid. */
    nir_foreach_phi(phi, after) {
       nir_def *t_val = NULL, *e_val = NULL;
       bool ok_t = find_phi_src_for_pred(phi, then_end1, &t_val);
@@ -737,7 +891,7 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
       util_dynarray_append(&after_phis, ap);
    }
 
-   /* 4. Reconcile selection control: preserve dont_flatten if either if
+   /* 5. Reconcile selection control: preserve dont_flatten if either if
     * required it (so unbound sparse loads are never speculated), and never
     * spread a `flatten` hint from one if to a merged if whose partner did not
     * request flattening. */
@@ -747,27 +901,32 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
    else if (if0->control != if1->control)
       if0->control = nir_selection_control_none;
 
-   /* 5. Splice if1->then_list and if1->else_list onto if0's arms.
+   /* 6. Splice if1->then_list and if1->else_list onto if0's arms.
     * nir_cf_reinsert stitches first_then1/first_else1 into then_end0/else_end0;
     * propagate the absorbed block peaks and live-out figures so subsequent
     * sibling and enclosing-parent pressure checks remain sound. */
+   const bool had_clones = t_clones.size > 0;
    nir_cf_list then1_cf, else1_cf;
    nir_cf_extract(&then1_cf, nir_before_cf_list(&if1->then_list),
                   nir_after_cf_list(&if1->then_list));
    nir_cf_reinsert(&then1_cf, nir_after_cf_list(&if0->then_list));
    block_merge_peak_halves(pressure, then_end0, first_then1_peak);
+   if (had_clones)
+      block_merge_peak_halves(pressure, then_end0, mid_peak);
    block_set_out_halves(pressure, then_end0, first_then1_out);
 
    nir_cf_extract(&else1_cf, nir_before_cf_list(&if1->else_list),
                   nir_after_cf_list(&if1->else_list));
    nir_cf_reinsert(&else1_cf, nir_after_cf_list(&if0->else_list));
    block_merge_peak_halves(pressure, else_end0, first_else1_peak);
+   if (had_clones)
+      block_merge_peak_halves(pressure, else_end0, mid_peak);
    block_set_out_halves(pressure, else_end0, first_else1_out);
 
    nir_block *new_then_end = nir_if_last_then_block(if0);
    nir_block *new_else_end = nir_if_last_else_block(if0);
 
-   /* 6. Materialize if1's merge phis at the top of mid and remove them from
+   /* 7. Materialize if1's merge phis at the top of mid and remove them from
     * `after` so `after` has zero phis when stitched onto `mid`. */
    util_dynarray_foreach(&after_phis, struct after_phi_entry, ap) {
       if (ap->then_val == ap->else_val) {
@@ -784,8 +943,9 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
       nir_instr_remove(&ap->phi->instr);
    }
 
-   /* 7. Walk mid's old phis in reverse. Any def still used outside the fused
-    * pair gets a merge phi at the top of mid; then remove the old phi. */
+   /* 8. Walk mid's old entries in reverse (non-phis last-to-first, then old
+    * phis). Any def still used outside the fused pair gets a merge phi at the
+    * top of mid; then remove the old instruction. */
    const unsigned n_mid =
       util_dynarray_num_elements(&mid_entries, struct mid_def_entry);
    struct mid_def_entry *entries = util_dynarray_begin(&mid_entries);
@@ -808,7 +968,18 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
       nir_instr_remove(nir_def_instr(e->orig));
    }
 
-   /* 8. Remove now-empty if1; mid (phis-only) stitches cleanly with after
+   /* 9. Remove dead clones in reverse order (keeps an unused empty arm clean). */
+   const unsigned n_clones = util_dynarray_num_elements(&t_clones, nir_instr *);
+   nir_instr **t_arr = util_dynarray_begin(&t_clones);
+   nir_instr **e_arr = util_dynarray_begin(&e_clones);
+   for (unsigned i = n_clones; i-- > 0;) {
+      if (nir_def_is_unused(nir_instr_def(t_arr[i])))
+         nir_instr_remove(t_arr[i]);
+      if (nir_def_is_unused(nir_instr_def(e_arr[i])))
+         nir_instr_remove(e_arr[i]);
+   }
+
+   /* 10. Remove now-empty if1; mid (phis-only) stitches cleanly with after
     * (no phis). Update mid's pressure metadata with after's absorbed figures. */
    nir_cf_list dead_if1;
    nir_cf_extract(&dead_if1, nir_before_cf_node(&if1->cf_node),
@@ -821,6 +992,8 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
    _mesa_hash_table_destroy(else_map, NULL);
    util_dynarray_fini(&mid_entries);
    util_dynarray_fini(&after_phis);
+   util_dynarray_fini(&t_clones);
+   util_dynarray_fini(&e_clones);
 }
 
 static bool
@@ -863,8 +1036,10 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
        !if_is_case_a_readonly(if1))
       return false;
 
-   /* Require `mid0` to contain a memory/texture load OR both `if`s to have at
-    * least one empty/trivial arm so hoisting keeps the fast arm empty. */
+   /* Decide whether Case A is preferable to Case B for this pair:
+    * Use Case A when `mid0` has a memory/texture load (which Case B must never
+    * duplicate), OR when `if0` & `if1` have at least one empty/trivial arm
+    * (so hoisting avoids duplicating `mid0` and keeps the fast arm empty). */
    bool mid0_has_load = false;
    nir_foreach_instr(instr, mid0) {
       if (instr->type == nir_instr_type_phi)
@@ -1054,6 +1229,102 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
 }
 
 static bool
+block_is_inside_cf_node(const nir_block *blk, const nir_cf_node *root)
+{
+   for (const nir_cf_node *n = &blk->cf_node; n != NULL; n = n->parent) {
+      if (n == root)
+         return true;
+   }
+   return false;
+}
+
+/* Check if Case B (cloning small pure `mid` into both arms of `if0`) is legal
+ * and profitable for `(if0, mid, if1)`. */
+static bool
+can_fuse_case_b(nir_if *if0, nir_block *mid, nir_if *if1,
+                const struct pressure_info *pressure, unsigned local_peak)
+{
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&if1->cf_node));
+   struct set *not_pre_if0 = _mesa_pointer_set_create(NULL);
+   nir_foreach_phi(phi, mid) {
+      _mesa_set_add(not_pre_if0, &phi->def);
+   }
+
+   unsigned mid_non_phis = 0;
+   unsigned escaping_halves = 0;
+   bool ok = true;
+   nir_foreach_instr(instr, mid) {
+      if (instr->type == nir_instr_type_phi)
+         continue;
+      if (instr_hoist_free_before_if(instr, not_pre_if0))
+         continue;
+      if (++mid_non_phis > MAX_CASE_B_MID_INSTRS ||
+          !instr_is_case_b_cloneable(instr)) {
+         ok = false;
+         break;
+      }
+
+      nir_def *def = nir_instr_def(instr);
+      _mesa_set_add(not_pre_if0, def);
+      bool escapes = false;
+      nir_foreach_use_including_if(use, def) {
+         if (nir_src_is_if(use)) {
+            nir_if *uif = nir_src_use_if(use);
+            if (!block_is_inside_cf_node(nir_if_first_then_block(uif),
+                                         &if1->cf_node)) {
+               escapes = true;
+               break;
+            }
+         } else {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->block == mid)
+               continue;
+            if (block_is_inside_cf_node(ui->block, &if1->cf_node))
+               continue;
+            if (ui->block == after && ui->type == nir_instr_type_phi)
+               continue;
+            escapes = true;
+            break;
+         }
+      }
+      if (escapes) {
+         /* Never wrap chased bindless handles or constants in a merge phi. */
+         if (instr_must_never_become_phi(instr)) {
+            ok = false;
+            break;
+         }
+         escaping_halves += def_live_halves(def);
+         if (escaping_halves > MAX_CASE_B_ESCAPING_HALVES) {
+            ok = false;
+            break;
+         }
+      }
+   }
+
+   _mesa_set_destroy(not_pre_if0, NULL);
+   if (!ok)
+      return false;
+
+   const unsigned headroom = local_pressure_headroom(local_peak);
+   if (pressure->shader_peak + PRESSURE_RESERVE_HALVES >=
+          PRESSURE_SPILL_GUARD_HALVES ||
+       headroom == 0 || escaping_halves > headroom)
+      return false;
+
+   /* For medium-sized mid blocks (5..8 instrs), avoid duplicating into two
+    * tiny ifs where branch overhead does not outweigh code duplication. */
+   if (mid_non_phis > 4) {
+      unsigned arm_work =
+         cf_list_count_instrs_capped(&if0->then_list, 4) +
+         cf_list_count_instrs_capped(&if0->else_list, 4);
+      if (arm_work < 4)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
 coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
                              struct pressure_info *pressure)
 {
@@ -1112,12 +1383,20 @@ coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
             break;
 
          if (block_is_phis_only(mid)) {
-            if (!if0_readonly || !if_is_case_a_readonly(if1) ||
-                fused_count >= MAX_CASE_A_BATCH_IFS)
+            if (fused_count >= MAX_CASE_B_BATCH_IFS)
                break;
-            local_peak = MAX2(local_peak, MAX2(block_peak_halves(pressure, mid),
-                                               if_peak_halves(pressure, if1)));
+            bool if1_ro = if0_readonly && if_is_case_a_readonly(if1);
+            const unsigned cand_peak =
+               MAX2(local_peak, MAX2(block_peak_halves(pressure, mid),
+                                     if_peak_halves(pressure, if1)));
+            if (!if1_ro &&
+                (pressure->shader_peak + PRESSURE_RESERVE_HALVES >=
+                    PRESSURE_SPILL_GUARD_HALVES ||
+                 local_pressure_headroom(cand_peak) == 0))
+               break;
+            local_peak = cand_peak;
             fuse_if_pair(shader, if0, if1, pressure);
+            if0_readonly = if1_ro;
             fused_count++;
             progress = true;
             continue;
@@ -1130,6 +1409,21 @@ coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
              * consecutive batches. */
             advance_past_if0 = true;
             break;
+         }
+
+         if (fused_count < MAX_CASE_B_BATCH_IFS) {
+            const unsigned cand_peak =
+               MAX2(local_peak, MAX2(block_peak_halves(pressure, mid),
+                                     if_peak_halves(pressure, if1)));
+            if (can_fuse_case_b(if0, mid, if1, pressure, cand_peak)) {
+               bool if1_ro = if0_readonly && if_is_case_a_readonly(if1);
+               fuse_if_pair(shader, if0, if1, pressure);
+               if0_readonly = if1_ro;
+               local_peak = cand_peak;
+               fused_count++;
+               progress = true;
+               continue;
+            }
          }
 
          break;
