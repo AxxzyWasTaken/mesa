@@ -2275,6 +2275,108 @@ test_root_reads_classes_mask_and_push_constants_fast(void)
    printf("PASS test_root_reads_classes_mask_and_push_constants_fast\n");
 }
 
+static void
+test_cmd_draw_indexed_tail_paths_and_bind_ib_fast(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   struct hk_buffer ib_buf = {0};
+   ib_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   ib_buf.vk.size = 0x1000;
+   ib_buf.vk.device_address = UINT64_C(0x5010000000);
+
+   /* 1. hk_CmdBindIndexBuffer steady-state fast path: same indexType updates
+    *    address/range without dirtying dynamic graphics state. */
+   cmd->used_gfx = true;
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   const uint32_t dyn_gen0 = cmd->vk.dynamic_graphics_state.generation;
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address);
+   CHECK(gfx->index.buffer.range == 0x1000);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U16);
+
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0x80,
+                         VK_INDEX_TYPE_UINT16);
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address + 0x80);
+   CHECK(gfx->index.buffer.range == 0x1000 - 0x80);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U16);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+   CHECK(!vk_dynamic_graphics_state_any_dirty(&cmd->vk.dynamic_graphics_state));
+
+   /* hk_CmdBindIndexBuffer2KHR fast path with explicit size. */
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                             hk_buffer_to_handle(&ib_buf), 0x100, 0x200,
+                             VK_INDEX_TYPE_UINT16);
+   CHECK(gfx->index.buffer.addr == ib_buf.vk.device_address + 0x100);
+   CHECK(gfx->index.buffer.range == 0x200);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+
+   /* Slow fallback: indexType change updates primitive_restart_index. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT32);
+   CHECK(gfx->index.size == AGX_INDEX_SIZE_U32);
+   CHECK(cmd->vk.dynamic_graphics_state.ia.primitive_restart_index ==
+         UINT32_MAX);
+
+   /* Slow fallback: NULL buffer binds zero-page range 0. */
+   hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd), VK_NULL_HANDLE, 0,
+                             VK_WHOLE_SIZE, VK_INDEX_TYPE_UINT32);
+   CHECK(gfx->index.buffer.addr == AGX_ZERO_PAGE_ADDRESS);
+   CHECK(gfx->index.buffer.range == 0);
+
+   /* 2. hk_CmdDrawIndexed steady-state + IB rebind + dynbuf_only + push_only
+    *    fast leaf tails. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0, VK_INDEX_TYPE_UINT16);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, gfx->index.buffer, true);
+   fast->is_hal300 = true;
+   fast->is_native_agx3 = false;
+   fast->is_agx3d = true;
+   fast->cached_cmd_mem = true;
+   f.cs.m5_ppp_emitted_valid = true;
+   f.cs.g17p_primitive_bound = HK_G17P_NO_OVERFLOW_PRIMITIVES + 1;
+   f.cs.sync.has_fs = true;
+   f.cs.pass_merge_buf_reads_unsafe = true;
+
+   /* Steady-state indexed draw (no bypass): emits 32 B HAL300 record. */
+   uint8_t *cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 12, 1, 4, 2, 0);
+   CHECK((size_t)((uint8_t *)f.cs.current - cur0) == 32);
+   CHECK(f.cs.stats.cmds == 1);
+   uint32_t w[8];
+   memcpy(w, cur0, sizeof(w));
+   CHECK(w[1] == (uint32_t)(ib_buf.vk.device_address + 8));
+   CHECK(w[2] == 12 && w[3] == 1 && w[4] == 2 && w[5] == 7u);
+
+   /* Steady-state indexed draw after IB offset rebind updates fast->index_buffer
+    * inline without falling back to slow path. */
+   hk_CmdBindIndexBuffer(hk_cmd_buffer_to_handle(cmd),
+                         hk_buffer_to_handle(&ib_buf), 0x40,
+                         VK_INDEX_TYPE_UINT16);
+   cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, -1, 0);
+   CHECK((size_t)((uint8_t *)f.cs.current - cur0) == 32);
+   CHECK(fast->index_buffer.addr == ib_buf.vk.device_address + 0x40);
+   memcpy(w, cur0, sizeof(w));
+   CHECK(w[1] == (uint32_t)(ib_buf.vk.device_address + 0x40));
+   CHECK(w[2] == 6 && w[4] == (uint32_t)-1);
+
+   /* Zero-count draw is a no-op. */
+   cur0 = f.cs.current;
+   hk_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 0, 1, 0, 0, 0);
+   CHECK(f.cs.current == cur0);
+
+   fixture_fini(&f);
+   printf("PASS test_cmd_draw_indexed_tail_paths_and_bind_ib_fast\n");
+}
+
 int
 main(void)
 {
@@ -2288,6 +2390,7 @@ main(void)
    test_cmd_draw_tail_paths_and_template_sync();
    test_agx3d_mixed_inline_vb_and_push();
    test_root_reads_classes_mask_and_push_constants_fast();
+   test_cmd_draw_indexed_tail_paths_and_bind_ib_fast();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S,
