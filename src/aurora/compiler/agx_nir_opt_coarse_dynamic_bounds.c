@@ -3936,3 +3936,236 @@ agx_nir_opt_coarse_dynamic_bounds(nir_shader *nir, bool fold_byte_offsets)
 {
    return agx_nir_opt_coarse_dynamic_bounds_ex(nir, fold_byte_offsets, 192u);
 }
+
+static bool
+is_trivial_between_ult_and_bcsel(nir_instr *ins, nir_def *ult_def)
+{
+   switch (ins->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_intrinsic:
+      return is_general_load_preamble(nir_instr_def(ins));
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(ins);
+      if (alu->op == nir_op_mov)
+         return true;
+      if (alu->op == nir_op_bcsel && alu->src[0].src.ssa == ult_def)
+         return true;
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+/*
+ * Fold remaining unversioned multi-component robust-per-element vector bounds
+ * checks:
+ *
+ *    cond = ult(off, u_limit);
+ *    res.c = bcsel(cond, val.c, 0);   (for >= 2 components of one load)
+ *
+ * into:
+ *
+ *    res.c = bounds_lt_agx(val.c, off, u_limit);
+ *
+ * ONLY when:
+ *  1. `u_limit` is a uniform 32-bit aligned general `@load_preamble` slot
+ *     (`< 512`), occupying zero GPRs in AGX `icmpsel`. Divergent or GPR
+ *     limits are never folded because keeping a 32-bit limit live across
+ *     selects can cost more GPRs than a 16-bit predicate.
+ *  2. Every use of `ult` is an in-block 32-bit scalar zero-fallback `bcsel`
+ *     selecting a component of the same multi-component `robust-per-element`
+ *     `load_agx` or `load_constant_agx`.
+ *  3. `off` is either already live past the last `bcsel` or no non-trivial
+ *     instruction sits between `ult` and the last `bcsel`, ensuring `off`'s
+ *     32-bit live range is never extended across intervening ALU or loads.
+ */
+bool
+agx_nir_fold_vec_bounds_lt(nir_shader *nir)
+{
+   if (nir->info.internal)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   if (!(impl->valid_metadata & nir_metadata_divergence)) {
+      nir_divergence_options opts =
+         nir->options ? nir->options->divergence_analysis_options : 0;
+      nir_divergence_analysis_impl(impl, opts);
+   }
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_index_instrs(impl);
+
+   bool progress = false;
+   void *mem_ctx = ralloc_context(NULL);
+   struct util_dynarray matched;
+   util_dynarray_init(&matched, mem_ctx);
+
+   nir_foreach_block(blk, impl) {
+      util_dynarray_clear(&matched);
+
+      nir_foreach_instr(instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_ult || alu->def.num_components != 1 ||
+             alu->def.bit_size != 1)
+            continue;
+
+         nir_scalar off = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar lim = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+         if (off.def->bit_size != 32 || lim.def->bit_size != 32)
+            continue;
+
+         /* Strict zero-GPR uniform preamble limit guard. */
+         if (lim.def->divergent || !is_general_load_preamble(lim.def))
+            continue;
+         nir_intrinsic_instr *lim_pre =
+            nir_instr_as_intrinsic(nir_def_instr(lim.def));
+         unsigned lim_slot = nir_intrinsic_base(lim_pre) + lim.comp * 2u;
+         if ((lim_slot & 1u) || lim_slot + 2u > COARSE_DYN_PREAMBLE_SLOTS)
+            continue;
+
+         /* Every use of `ult` must be an in-block 32-bit zero-fallback bcsel
+          * selecting components of the same multi-component robust load. */
+         nir_intrinsic_instr *vec_load = NULL;
+         nir_alu_instr *last_bcsel = NULL;
+         unsigned num_bcsels = 0;
+         bool ok = true;
+
+         nir_foreach_use_including_if(u, &alu->def) {
+            nir_alu_instr *bcsel = NULL;
+            if (!is_zero_fallback_bcsel(u, &bcsel) ||
+                bcsel->instr.block != blk || bcsel->def.bit_size != 32) {
+               ok = false;
+               break;
+            }
+
+            nir_scalar val = nir_scalar_resolved(bcsel->src[1].src.ssa,
+                                                 bcsel->src[1].swizzle[0]);
+            nir_intrinsic_instr *ld = nir_def_as_intrinsic_or_null(val.def);
+            if (!ld ||
+                (ld->intrinsic != nir_intrinsic_load_agx &&
+                 ld->intrinsic != nir_intrinsic_load_constant_agx) ||
+                ld->def.bit_size != 32 || ld->def.num_components < 2 ||
+                !(nir_intrinsic_access(ld) & ACCESS_ROBUST_PER_ELEMENT)) {
+               ok = false;
+               break;
+            }
+
+            if (!vec_load)
+               vec_load = ld;
+            else if (vec_load != ld) {
+               ok = false;
+               break;
+            }
+
+            if (!last_bcsel || bcsel->instr.index > last_bcsel->instr.index)
+               last_bcsel = bcsel;
+            num_bcsels++;
+         }
+
+         if (!ok || num_bcsels < 2u || !last_bcsel)
+            continue;
+
+         /* Ensure folding does not extend `off`'s 32-bit live range across
+          * non-trivial instructions. Only treat `off` as already live past
+          * `last_bcsel` when a scalar use is strictly later in `blk` or in a
+          * block/predecessor dominated by `blk` (never an earlier or sibling
+          * block). */
+         bool off_already_live = false;
+         if (off.def->num_components == 1) {
+            nir_foreach_use_including_if(u, off.def) {
+               if (nir_src_is_if(u)) {
+                  nir_block *if_pred = nir_cf_node_as_block(
+                     nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
+                  if (if_pred == blk || nir_block_dominates(blk, if_pred)) {
+                     off_already_live = true;
+                     break;
+                  }
+                  continue;
+               }
+               nir_instr *ui = nir_src_use_instr(u);
+               if (ui->type == nir_instr_type_phi) {
+                  nir_phi_instr *phi = nir_instr_as_phi(ui);
+                  nir_foreach_phi_src(psrc, phi) {
+                     if (&psrc->src == u &&
+                         (psrc->pred == blk ||
+                          nir_block_dominates(blk, psrc->pred))) {
+                        off_already_live = true;
+                        break;
+                     }
+                  }
+                  if (off_already_live)
+                     break;
+                  continue;
+               }
+               if ((ui->block == blk && ui->index > last_bcsel->instr.index) ||
+                   (ui->block != blk && nir_block_dominates(blk, ui->block))) {
+                  off_already_live = true;
+                  break;
+               }
+            }
+         }
+
+         if (!off_already_live) {
+            for (nir_instr *cur = nir_instr_next(&alu->instr);
+                 cur && cur != &last_bcsel->instr; cur = nir_instr_next(cur)) {
+               if (!is_trivial_between_ult_and_bcsel(cur, &alu->def)) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (!ok)
+               continue;
+         }
+
+         util_dynarray_append(&matched, alu);
+      }
+
+      util_dynarray_foreach(&matched, nir_alu_instr *, alup) {
+         nir_alu_instr *alu = *alup;
+         nir_scalar off = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar lim = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+
+         nir_foreach_use_safe(u, &alu->def) {
+            nir_alu_instr *bcsel = nir_instr_as_alu(nir_src_use_instr(u));
+            nir_alu_instr *blt =
+               nir_alu_instr_create(nir, nir_op_bounds_lt_agx);
+            nir_def_init(&blt->instr, &blt->def, 1, 32);
+            blt->src[0].src = nir_src_for_ssa(bcsel->src[1].src.ssa);
+            blt->src[0].swizzle[0] = bcsel->src[1].swizzle[0];
+            blt->src[1].src = nir_src_for_ssa(off.def);
+            blt->src[1].swizzle[0] = off.comp;
+            blt->src[2].src = nir_src_for_ssa(lim.def);
+            blt->src[2].swizzle[0] = lim.comp;
+            nir_instr_insert(nir_before_instr(&bcsel->instr), &blt->instr);
+            nir_def_replace(&bcsel->def, &blt->def);
+         }
+
+         nir_instr_remove(&alu->instr);
+         progress = true;
+      }
+   }
+
+   ralloc_free(mem_ctx);
+
+   nir_foreach_function_impl(other, nir) {
+      if (other == impl) {
+         nir_progress(progress, other,
+                      progress ? nir_metadata_control_flow : nir_metadata_all);
+      } else {
+         nir_no_progress(other);
+      }
+   }
+
+   return progress;
+}

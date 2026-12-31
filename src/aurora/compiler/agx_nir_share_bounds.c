@@ -12,6 +12,7 @@
 #include "util/u_dynarray.h"
 #include "aurora/lib/agx_abi.h"
 #include "agx_nir.h"
+#include "agx_nir_pressure.h"
 #include "nir.h"
 
 /*
@@ -53,6 +54,7 @@
 
 struct bound_read {
    nir_alu_instr *alu;
+   nir_def *atom_def;
    uint32_t c, n;
    bool saturating;
 };
@@ -454,12 +456,18 @@ bound_read_cmp(const void *pa, const void *pb)
       return a->c < b->c ? -1 : 1;
    if (a->n != b->n)
       return a->n < b->n ? -1 : 1;
+   unsigned a_atom = nir_def_instr(a->atom_def)->index;
+   unsigned b_atom = nir_def_instr(b->atom_def)->index;
+   if (a_atom != b_atom)
+      return a_atom < b_atom ? -1 : 1;
    return (a->alu->instr.index > b->alu->instr.index) -
           (a->alu->instr.index < b->alu->instr.index);
 }
 
 static bool
-share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
+share_group(nir_builder *b, nir_block *block, struct bound_group *g,
+            bool compact_strict_lt, unsigned max_regs,
+            struct agx_nir_pressure_state *ps, void *mem_ctx)
 {
    unsigned count = util_dynarray_num_elements(&g->reads, struct bound_read);
    if (count < 2)
@@ -475,17 +483,55 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
    for (unsigned i = 0; i < count; i++) {
       if (BITSET_TEST(done, i))
          continue;
+      if (compact_strict_lt && g->x.def && i > 0 && !BITSET_TEST(done, i - 1) &&
+          reads[i].c == reads[i - 1].c && reads[i].n == reads[i - 1].n &&
+          reads[i].atom_def == reads[i - 1].atom_def)
+         continue;
 
       uint32_t c_min = reads[i].c;
       unsigned win_count = 0;
       unsigned alu_reads = 0;
       bool any_sat = false;
+      unsigned win_min_idx = UINT32_MAX;
+      unsigned win_max_idx = 0;
       for (unsigned j = i; j < count; j++) {
          if (BITSET_TEST(done, j))
             continue;
          if ((uint64_t)reads[j].c - c_min >= SHARE_BOUNDS_MAX_IMM)
             break;
          if ((uint64_t)reads[j].c - c_min + reads[j].n <= SHARE_BOUNDS_MAX_IMM) {
+            if (compact_strict_lt && g->x.def) {
+               unsigned grp_end = j;
+               unsigned grp_min = reads[j].alu->instr.index;
+               unsigned grp_max = grp_min;
+               while (grp_end + 1 < count &&
+                      !BITSET_TEST(done, grp_end + 1) &&
+                      reads[grp_end + 1].c == reads[j].c &&
+                      reads[grp_end + 1].n == reads[j].n &&
+                      reads[grp_end + 1].atom_def == reads[j].atom_def) {
+                  grp_end++;
+                  unsigned gi = reads[grp_end].alu->instr.index;
+                  grp_min = MIN2(grp_min, gi);
+                  grp_max = MAX2(grp_max, gi);
+               }
+               unsigned nmin = win_count ? MIN2(win_min_idx, grp_min) : grp_min;
+               unsigned nmax = win_count ? MAX2(win_max_idx, grp_max) : grp_max;
+               if (nmax - nmin > 64u) {
+                  if (!win_count)
+                     break;
+                  j = grp_end;
+                  continue;
+               }
+               win_min_idx = nmin;
+               win_max_idx = nmax;
+               for (unsigned k = j; k <= grp_end; k++) {
+                  win[win_count++] = k;
+                  alu_reads += reads[k].c > 0;
+                  any_sat |= reads[k].saturating;
+               }
+               j = grp_end;
+               continue;
+            }
             win[win_count++] = j;
             alu_reads +=
                reads[j].alu->op == nir_op_bounds_agx || reads[j].c > 0;
@@ -497,9 +543,85 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
          continue;
 
       unsigned earliest = win[0];
+      unsigned latest = win[0];
       for (unsigned k = 1; k < win_count; k++) {
          if (reads[win[k]].alu->instr.index < reads[earliest].alu->instr.index)
             earliest = win[k];
+         if (reads[win[k]].alu->instr.index > reads[latest].alu->instr.index)
+            latest = win[k];
+      }
+
+      /* In compact post-fold mode (bounds_lt_agx only), sharing emits
+       * `base = X + c_min` (when c_min > 0) plus `rest = usub_sat(size, base)`.
+       * Skip unless sharing frees at least two distinct offset-add defs (never
+       * split a single vector load, non-folded shared offsets, or a lone X+c
+       * pair), keep the window compact so `rest` does not span long shading
+       * regions, and require occupancy headroom so keeping `rest` live
+       * alongside X never drops an occupancy tier. Earlier scalar callers pass
+       * compact_strict_lt = false so existing sharing is unaffected. */
+      if (compact_strict_lt) {
+         if (g->x.def) {
+            if (reads[latest].alu->instr.index -
+                   reads[earliest].alu->instr.index >
+                64u)
+               continue;
+
+            unsigned distinct_c = 0;
+            unsigned freed_adds = 0;
+            for (unsigned k = 0; k < win_count; k++) {
+               unsigned idx = win[k];
+               if (k == 0 || reads[idx].c != reads[win[k - 1]].c)
+                  distinct_c++;
+               if (reads[idx].c == 0)
+                  continue;
+               nir_def *end_def = reads[idx].alu->src[1].src.ssa;
+               bool seen_before = false;
+               for (unsigned p = 0; p < k; p++) {
+                  if (reads[win[p]].c > 0 &&
+                      reads[win[p]].alu->src[1].src.ssa == end_def) {
+                     seen_before = true;
+                     break;
+                  }
+               }
+               if (seen_before)
+                  continue;
+
+               bool only_in_win = true;
+               nir_foreach_use_including_if(u, end_def) {
+                  if (nir_src_is_if(u)) {
+                     only_in_win = false;
+                     break;
+                  }
+                  nir_instr *ui = nir_src_use_instr(u);
+                  bool matched = false;
+                  for (unsigned m = 0; m < win_count; m++) {
+                     nir_alu_instr *walu = reads[win[m]].alu;
+                     if (ui == &walu->instr && u == &walu->src[1].src) {
+                        matched = true;
+                        break;
+                     }
+                  }
+                  if (!matched) {
+                     only_in_win = false;
+                     break;
+                  }
+               }
+               if (only_in_win)
+                  freed_adds++;
+            }
+
+            const unsigned min_distinct = (!any_sat && c_min) ? 3u : 2u;
+            if (distinct_c < min_distinct || freed_adds < 2u)
+               continue;
+         }
+
+         agx_nir_pressure_ensure(ps, b->impl, mem_ctx);
+         if (ps->num_blocks > 0 && block->index < ps->num_blocks) {
+            unsigned bp = ps->blk_peak[block->index];
+            if (!agx_nir_pressure_fits_occupancy(ps->shader_peak, bp, bp, 4u,
+                                                 max_regs))
+               continue;
+         }
       }
 
       b->cursor = nir_before_instr(&reads[earliest].alu->instr);
@@ -532,6 +654,13 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
          BITSET_SET(done, idx);
       }
 
+      if (compact_strict_lt && ps->ready && block->index < ps->num_blocks) {
+         ps->blk_peak[block->index] =
+            (uint16_t)MIN2((unsigned)ps->blk_peak[block->index] + 2u,
+                           UINT16_MAX);
+         ps->shader_peak = MAX2(ps->shader_peak, ps->blk_peak[block->index]);
+      }
+
       progress = true;
    }
 
@@ -540,7 +669,9 @@ share_group(nir_builder *b, struct bound_group *g, void *mem_ctx)
 
 static bool
 share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
-            struct hash_table *ranges, void *mem_ctx)
+            bool compact_strict_lt, unsigned max_regs,
+            struct agx_nir_pressure_state *ps, struct hash_table *ranges,
+            void *mem_ctx)
 {
    struct set *groups = NULL;
    struct util_dynarray order;
@@ -550,7 +681,8 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
          continue;
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       const bool strict_lt = alu->op == nir_op_bounds_lt_agx;
-      if ((alu->op != nir_op_bounds_agx && !strict_lt) ||
+      if ((compact_strict_lt ? !strict_lt
+                             : (alu->op != nir_op_bounds_agx && !strict_lt)) ||
           alu->def.bit_size != 32 || alu->def.num_components != 1)
          continue;
 
@@ -566,6 +698,11 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
       if (!match_end(b->shader, ranges, end, strict_lt, size_below_u32_max, &x,
                      &read.c, &read.n, &read.saturating))
          continue;
+      read.atom_def =
+         read.c > 0
+            ? alu->src[1].src.ssa
+            : nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0])
+                 .def;
 
       if (!groups) {
          groups = _mesa_set_create(mem_ctx, group_hash, group_equal);
@@ -593,7 +730,8 @@ share_block(nir_builder *b, nir_block *block, bool size_below_u32_max,
 
    bool progress = false;
    util_dynarray_foreach(&order, struct bound_group *, g)
-      progress |= share_group(b, *g, mem_ctx);
+      progress |=
+         share_group(b, block, *g, compact_strict_lt, max_regs, ps, mem_ctx);
 
    return progress;
 }
@@ -656,14 +794,16 @@ agx_nir_fold_field_offsets(nir_shader *s)
 }
 
 static bool
-impl_has_bounds_alu(nir_function_impl *impl)
+impl_has_bounds_alu(nir_function_impl *impl, bool compact_strict_lt)
 {
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
          const nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if ((alu->op == nir_op_bounds_agx || alu->op == nir_op_bounds_lt_agx) &&
+         const bool strict_lt = alu->op == nir_op_bounds_lt_agx;
+         if ((compact_strict_lt ? strict_lt
+                                : (alu->op == nir_op_bounds_agx || strict_lt)) &&
              alu->def.bit_size == 32 && alu->def.num_components == 1)
             return true;
       }
@@ -672,13 +812,14 @@ impl_has_bounds_alu(nir_function_impl *impl)
 }
 
 bool
-agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
+agx_nir_share_bounds_ex(nir_shader *s, bool size_below_u32_max,
+                        bool compact_strict_lt, unsigned max_regs)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(s);
    if (!impl)
       return false;
 
-   if (!impl_has_bounds_alu(impl)) {
+   if (!impl_has_bounds_alu(impl, compact_strict_lt)) {
       nir_foreach_function_impl(other, s)
          nir_no_progress(other);
       return false;
@@ -686,13 +827,15 @@ agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
 
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *ranges = _mesa_pointer_hash_table_create(mem_ctx);
+   struct agx_nir_pressure_state ps = {0};
    nir_builder b = nir_builder_create(impl);
    bool progress = false;
 
    nir_index_instrs(impl);
 
    nir_foreach_block(block, impl)
-      progress |= share_block(&b, block, size_below_u32_max, ranges, mem_ctx);
+      progress |= share_block(&b, block, size_below_u32_max, compact_strict_lt,
+                              max_regs, &ps, ranges, mem_ctx);
 
    ralloc_free(mem_ctx);
    nir_foreach_function_impl(other, s) {
@@ -700,6 +843,12 @@ agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
          nir_no_progress(other);
    }
    return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+bool
+agx_nir_share_bounds(nir_shader *s, bool size_below_u32_max)
+{
+   return agx_nir_share_bounds_ex(s, size_below_u32_max, false, 0u);
 }
 
 #define DOM_UBO_MAX_FACTS 32u

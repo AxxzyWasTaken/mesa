@@ -316,6 +316,8 @@ bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir,
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
+bool agx_nir_share_bounds_ex(struct nir_shader *s, bool size_below_u32_max,
+                             bool compact_strict_lt, unsigned max_regs);
 bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
 bool agx_nir_lower_atomics_ex(struct nir_shader *s, bool native_fadd,
@@ -760,6 +762,7 @@ bool agx_nir_opt_coarse_dynamic_bounds(struct nir_shader *shader,
 bool agx_nir_opt_coarse_dynamic_bounds_ex(struct nir_shader *shader,
                                           bool fold_byte_offsets,
                                           unsigned max_regs);
+bool agx_nir_fold_vec_bounds_lt(struct nir_shader *shader);
 bool agx_nir_opt_divergent_record_bounds(struct nir_shader *shader,
                                          bool fold_byte_offsets);
 bool agx_nir_opt_divergent_record_bounds_ex(struct nir_shader *shader,
