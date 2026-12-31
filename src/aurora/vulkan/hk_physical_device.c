@@ -1326,24 +1326,6 @@ hk_sparse_address_space_size(const struct agx_device *dev)
    return size;
 }
 
-/* Share the workgroup sizes between the property and the shape query. */
-static const struct {
-   uint32_t wg_invocations;
-   uint32_t m_gran, n_gran, k_gran;
-} cmat_wg_shapes[] = {
-   {128, 32, 16, 16},
-   {256, 32, 32, 16},
-};
-
-static uint32_t
-hk_cmat_max_workgroup_size(void)
-{
-   uint32_t max_size = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmat_wg_shapes); ++i)
-      max_size = MAX2(max_size, cmat_wg_shapes[i].wg_invocations);
-   return max_size;
-}
-
 void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
@@ -3631,34 +3613,40 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
       }
    }
    if (pdev->vk.supported_features.cooperativeMatrixWorkgroupScope) {
-      for (unsigned w = 0; w < ARRAY_SIZE(cmat_wg_shapes); ++w) {
-         for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
-            if (!gemm16 && (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                      configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR))
-         continue;
-      if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
-                          configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
-               continue;
-            if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                         configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
-                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
-                         configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
-               continue;
-            /* 32x16@128 and 32x32@256 split to 8x8 subgroup tiles; iGeMM16x16x16 is 16x16 only. */
-            if (configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
-                configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR)
-               continue;
+      for (unsigned i = 0; i < ARRAY_SIZE(configs); ++i) {
+         /* These shapes allow K >= 32. A larger K is split into products of 16,
+          * each of which would saturate, instead of the final sum only.
+          */
+         if (configs[i].sat)
+            continue;
+         const bool is_int8 =
+            configs[i].a == VK_COMPONENT_TYPE_SINT8_KHR ||
+            configs[i].a == VK_COMPONENT_TYPE_UINT8_KHR ||
+            configs[i].b == VK_COMPONENT_TYPE_SINT8_KHR ||
+            configs[i].b == VK_COMPONENT_TYPE_UINT8_KHR;
+         if (!bf16 && (configs[i].a == VK_COMPONENT_TYPE_BFLOAT16_KHR ||
+                       configs[i].b == VK_COMPONENT_TYPE_BFLOAT16_KHR))
+            continue;
+         if (!fp8 && (configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                      configs[i].a == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT ||
+                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT ||
+                      configs[i].b == VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT))
+            continue;
+         unsigned wg_count = 0;
+         const struct hk_cmat_wg_shape *wg_shapes =
+            hk_cmat_wg_shape_table(gemm16, is_int8, &wg_count);
+         for (unsigned w = 0; w < wg_count; ++w) {
             vk_outarray_append_typed(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
                *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV) {
                   .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
-                  .MGranularity = cmat_wg_shapes[w].m_gran,
-                  .NGranularity = cmat_wg_shapes[w].n_gran,
-                  .KGranularity = cmat_wg_shapes[w].k_gran,
+                  .MGranularity = wg_shapes[w].m_gran,
+                  .NGranularity = wg_shapes[w].n_gran,
+                  .KGranularity = wg_shapes[w].k_gran,
                   .AType = configs[i].a, .BType = configs[i].b,
                   .CType = configs[i].c, .ResultType = configs[i].c,
                   .saturatingAccumulation = VK_FALSE,
                   .scope = VK_SCOPE_WORKGROUP_KHR,
-                  .workgroupInvocations = cmat_wg_shapes[w].wg_invocations,
+                  .workgroupInvocations = wg_shapes[w].wg_invocations,
                };
             }
          }

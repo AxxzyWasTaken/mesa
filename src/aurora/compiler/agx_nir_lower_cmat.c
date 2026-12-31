@@ -5660,24 +5660,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    }
    unsigned num_sg = (unsigned)(wg_size / 32);
 
-   bool has_2x2 = false;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_cmat_call &&
-                nir_instr_as_cmat_call(instr)->op == nir_cmat_call_op_reduce_2x2)
-               has_2x2 = true;
-            if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
-                  enum glsl_base_type t = matrix_desc(intr->src[1]).element_type;
-                  if (t == GLSL_TYPE_INT8 || t == GLSL_TYPE_UINT8)
-                     has_2x2 = true;
-               }
-            }
-         }
-      }
-   }
+   bool require_16 = needs_16x16_pieces(nir);
 
    /* A is replicated across subgroup columns and B across rows. For
     * shaders using only one operand, split its distributed dimension as
@@ -5696,7 +5679,7 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
    unsigned best_sg_m = 0, best_sg_n = 0, tile_gran = 0;
    for (unsigned pass = 0; pass < 2 && !best_sg_m; ++pass) {
       unsigned gran = pass == 0 ? 16 : 8;
-      if (gran == 8 && has_2x2)
+      if (gran == 8 && require_16)
          continue;
       unsigned best_cost = UINT32_MAX;
       for (unsigned m = 1; m <= num_sg; ++m) {

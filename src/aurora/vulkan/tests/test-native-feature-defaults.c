@@ -938,6 +938,43 @@ main(void)
    assert(hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_AGX3C, false, 16));
    assert(!hk_cmat_has_native_f16_accum(AGX_ISA_ENCODING_UNKNOWN, false, 8));
 
+   /* Workgroup-scope cooperative-matrix shapes: FP configs include 32x16@64
+    * (16x16 per subgroup) plus 32x16@128 and 32x32@256; INT8 configs are only
+    * exposed when hardware GEMM16 is present and every INT8 shape must divide
+    * across wg_invocations / 32 subgroups into >= 16x16 subgroup tiles. */
+   assert(hk_cmat_max_workgroup_size() == 256);
+   {
+      unsigned n_fp = 0, n_i8_off = 0, n_i8 = 0;
+      const struct hk_cmat_wg_shape *fp =
+         hk_cmat_wg_shape_table(true, false, &n_fp);
+      const struct hk_cmat_wg_shape *i8_off =
+         hk_cmat_wg_shape_table(false, true, &n_i8_off);
+      const struct hk_cmat_wg_shape *i8 =
+         hk_cmat_wg_shape_table(true, true, &n_i8);
+      assert(fp && n_fp == 3);
+      assert(fp[0].wg_invocations == 64 && fp[0].m_gran == 32 &&
+             fp[0].n_gran == 16 && fp[0].k_gran == 16);
+      assert(!i8_off && n_i8_off == 0);
+      assert(i8 && n_i8 == 3);
+      for (unsigned i = 0; i < n_i8; ++i) {
+         assert(i8[i].wg_invocations >= 32 && i8[i].wg_invocations % 32 == 0);
+         assert(i8[i].k_gran >= 16 && i8[i].k_gran % 16 == 0);
+         const unsigned num_sg = i8[i].wg_invocations / 32;
+         bool fits16 = false;
+         for (unsigned sg_m = 1; sg_m <= num_sg; ++sg_m) {
+            if (num_sg % sg_m)
+               continue;
+            const unsigned sg_n = num_sg / sg_m;
+            if (i8[i].m_gran % sg_m == 0 && (i8[i].m_gran / sg_m) >= 16 &&
+                (i8[i].m_gran / sg_m) % 16 == 0 &&
+                i8[i].n_gran % sg_n == 0 && (i8[i].n_gran / sg_n) >= 16 &&
+                (i8[i].n_gran / sg_n) % 16 == 0)
+               fits16 = true;
+         }
+         assert(fits16);
+      }
+   }
+
    /* G16G (M4) shares AGX3B ISA + HAL200 CS with G17P, while VDM indirect
     * index bounds cover all AGX3 path chips (including G17D per
     * agx_chip_vdm_indirect_index_bounds). */
