@@ -622,7 +622,7 @@ TEST(RegisterCache, Agx3cBoundsCacheWindowInLongBlock)
    } cases[] = {
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
    };
 
    for (const auto &c : cases) {
