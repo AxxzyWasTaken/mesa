@@ -1521,48 +1521,54 @@ static void
 test_dmabuf_modifier_external_only(void)
 {
    /* AGX2 has in-place decompression for all formats, so no modifier is
-    * external-only. Gen9 (AGX3B) has in-place libagx_agx3_decompress for
-    * agx_g17p_compression_color_format() colour formats (external_only = false)
-    * and keeps unsupported formats external-only. Gen10 keeps
-    * GPU_TILED_COMPRESSED external-only. INTERCHANGE stays renderable on all
-    * generations for compositor scanout FBOs. */
-   static const enum agx_descriptor_generation gens[] = {
-      AGX_DESCRIPTOR_GENERATION_7,
-      AGX_DESCRIPTOR_GENERATION_8,
-      AGX_DESCRIPTOR_GENERATION_9,
-      AGX_DESCRIPTOR_GENERATION_10,
+    * external-only. Gen9 (AGX3B) and M5 (AGX3C) have in-place
+    * libagx_agx3_decompress for agx_g17p_compression_color_format() colour
+    * formats (external_only = false) and keep unsupported formats
+    * external-only. G18G (AGX3D) keeps GPU_TILED_COMPRESSED external-only.
+    * INTERCHANGE stays renderable on all chips for compositor scanout FBOs. */
+   static const struct {
+      enum agx_chip chip;
+      bool color, other;
+   } cases[] = {
+      /* chip, colour format external-only, other format external-only */
+      {AGX_CHIP_G13G, false, false}, {AGX_CHIP_G14G, false, false},
+      {AGX_CHIP_G15G, false, true},  {AGX_CHIP_G16G, false, true},
+      {AGX_CHIP_G17P, false, true},  {AGX_CHIP_G17G, false, true},
+      {AGX_CHIP_G17S, false, true},  {AGX_CHIP_G17C, false, true},
+      {AGX_CHIP_G17D, false, true},  {AGX_CHIP_G18G, true, true},
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(gens); ++i) {
-      const bool agx2 = agx_gallium_descriptor_generation_is_agx2(gens[i]);
-      const bool gen9 = gens[i] == AGX_DESCRIPTOR_GENERATION_9;
+   static const enum pipe_format color_formats[] = {
+      PIPE_FORMAT_B8G8R8A8_UNORM,
+      PIPE_FORMAT_R10G10B10A2_UNORM,
+      PIPE_FORMAT_R16G16B16A16_FLOAT,
+   };
+   /* Outside agx_g17p_compression_color_format() */
+   static const enum pipe_format other_formats[] = {
+      PIPE_FORMAT_R32G32B32A32_FLOAT,
+      PIPE_FORMAT_Z32_FLOAT,
+   };
+   static const uint64_t plain_modifiers[] = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_APPLE_INTERCHANGE,
+      DRM_FORMAT_MOD_LINEAR,
+   };
 
-      /* Gen9-supported colour formats are renderable on AGX2 and Gen9,
-       * external-only on Gen10. */
-      CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-               PIPE_FORMAT_B8G8R8A8_UNORM) == (!agx2 && !gen9));
-      CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-               PIPE_FORMAT_R10G10B10A2_UNORM) == (!agx2 && !gen9));
-      CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-               PIPE_FORMAT_R16G16B16A16_FLOAT) == (!agx2 && !gen9));
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const enum agx_chip chip = cases[i].chip;
 
-      /* Formats outside agx_g17p_compression_color_format() stay external-only
-       * on both Gen9 and Gen10. */
-      CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-               PIPE_FORMAT_R32G32B32A32_FLOAT) == !agx2);
-      CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-               PIPE_FORMAT_Z32_FLOAT) == !agx2);
+      for (unsigned f = 0; f < ARRAY_SIZE(color_formats); ++f)
+         CHECK(agx_gallium_dmabuf_modifier_external_only(
+                  chip, DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+                  color_formats[f]) == cases[i].color);
 
-      CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED, PIPE_FORMAT_B8G8R8A8_UNORM));
-      CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM));
-      CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_LINEAR, PIPE_FORMAT_B8G8R8A8_UNORM));
+      for (unsigned f = 0; f < ARRAY_SIZE(other_formats); ++f)
+         CHECK(agx_gallium_dmabuf_modifier_external_only(
+                  chip, DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+                  other_formats[f]) == cases[i].other);
+
+      for (unsigned m = 0; m < ARRAY_SIZE(plain_modifiers); ++m)
+         CHECK(!agx_gallium_dmabuf_modifier_external_only(
+            chip, plain_modifiers[m], PIPE_FORMAT_B8G8R8A8_UNORM));
    }
 }
 

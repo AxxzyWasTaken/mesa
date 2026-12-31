@@ -845,8 +845,8 @@ agx_g17p_private_compression_shape_allowed(const struct agx_device *dev,
    return false;
 }
 
-/* Gen9 (AGX3B: G15/G16/G17P) shared GPU_TILED_COMPRESSED colour images,
- * admitted only when explicit DRM modifiers are negotiated
+/* Gen9 (AGX3B: G15/G16/G17P) and M5 (AGX3C) shared GPU_TILED_COMPRESSED colour
+ * images, admitted only when explicit DRM modifiers are negotiated
  * (agx_select_modifier_from_list()). Prefer uncompressed GPU_TILED below
  * 65536 texels (256x256 equivalent) when an uncompressed fallback modifier is
  * also in the caller's list, so real Wayland window/compositor surfaces
@@ -863,7 +863,7 @@ agx_g17p_shared_compression_allowed(const struct agx_device *dev,
                                     const struct pipe_resource *templ,
                                     bool allow_small)
 {
-   return agx_chip_gen9_color_compression(dev->chip) &&
+   return agx_gallium_shared_color_decompress_supported(dev->chip) &&
           templ->target == PIPE_TEXTURE_2D && templ->last_level == 0 &&
           templ->depth0 == 1 && templ->array_size == 1 &&
           templ->nr_samples <= 1 && templ->width0 >= 16 &&
@@ -1076,9 +1076,9 @@ agx_compression_allowed(const struct agx_resource *pres,
    /* Compression changes both the image allocation and every write
     * descriptor of it. AGX2 handles any compressed image, decompressing in
     * place where needed (agx_gallium_shared_compression_supported()). On AGX3,
-    * Gen9 admits private images plus explicit-modifier single-level 2D shared
-    * GPU_TILED_COMPRESSED colour images (decompressed in place via
-    * libagx_agx3_decompress when needed), while Gen10 remains private-only.
+    * Gen9 and M5 admit private images plus explicit-modifier single-level 2D
+    * shared GPU_TILED_COMPRESSED colour images (decompressed in place via
+    * libagx_agx3_decompress when needed), while G18G remains private-only.
     */
    if (agx_gallium_descriptor_generation_is_agx3(generation)) {
       if (!agx_g17p_private_compression_allowed(dev, &pres->base.b) &&
@@ -3349,7 +3349,7 @@ agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
    /* A shared compressed Interchange or GPU-tiled resource cannot be
     * reallocated to a new BO: swapping rsrc->bo would detach it from the
     * display or peer holding the dma-buf. GPU-tiled images are decompressed in
-    * place by the batch that uses them, while Interchange fails closed. Gen10
+    * place by the batch that uses them, while Interchange fails closed. G18G
     * has neither path for a GPU-tiled import and still reallocates it.
     */
    if (agx_resource_is_shared_interchange(rsrc) ||
@@ -5633,9 +5633,8 @@ agx_dmabuf_modifier_external_only(struct pipe_screen *screen, uint64_t modifier,
        agx_video_interchange_format(format))
       return true;
 
-   return agx_gallium_dmabuf_modifier_external_only(
-      agx_chip_descriptor_generation(agx_device(screen)->chip), modifier,
-      format);
+   return agx_gallium_dmabuf_modifier_external_only(agx_device(screen)->chip,
+                                                    modifier, format);
 }
 
 /* The modifiers of agx_best_modifiers the device can use for this format.

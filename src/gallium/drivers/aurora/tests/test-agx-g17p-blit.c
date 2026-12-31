@@ -895,20 +895,22 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
 
    const enum agx_descriptor_generation desc_gen =
       agx_chip_descriptor_generation(dev->chip);
-   const bool gen9_shared_comp = agx_chip_gen9_color_compression(dev->chip);
+   const bool gen9 = agx_chip_gen9_color_compression(dev->chip);
+   /* Gen9 and M5 decompress shared colour images in place, G18G does not. */
+   const bool agx3_shared_comp = gen9 || agx_chip_g17_m5(dev->chip);
    ext_only = false;
    const bool comp_ok = screen->is_dmabuf_modifier_supported(
       screen, DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
       PIPE_FORMAT_B8G8R8A8_UNORM, &ext_only);
    const bool want_comp_ext =
-      !agx_gallium_shared_compression_supported(desc_gen) && !gen9_shared_comp;
+      !agx_gallium_shared_compression_supported(desc_gen) && !agx3_shared_comp;
    if (!comp_ok || ext_only != want_comp_ext) {
       fprintf(stderr,
               "GPU_TILED_COMPRESSED BGRA8 support=%d ext_only=%d on %s (want 1, %d)\n",
               comp_ok, ext_only, agx_chip_name(dev->chip), want_comp_ext);
       ok = false;
    }
-   /* Formats outside Gen9 shared colour compression (e.g. 16-byte RGBA32)
+   /* Formats outside AGX3 shared colour compression (e.g. 16-byte RGBA32)
     * remain external-only on Gen9/Gen10 and renderable on AGX2. */
    ext_only = false;
    const bool comp_16b_ok = screen->is_dmabuf_modifier_supported(
@@ -1478,12 +1480,13 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
       pipe_resource_reference(&tb, NULL);
    }
 
-   /* Gen9 shared GPU_TILED_COMPRESSED: explicit-modifier Wayland/GBM surfaces
-    * get compressed GPU tiling with initialized uncompressed metadata (zero
-    * #FF00FF), in-place libagx_agx3_decompress on texture feedback loops
-    * (without swapping rsrc->bo or rejecting the batch), clean 0->1->0
-    * oscillation back to compressed EOT, void-alpha X8/X2 fast-clear
-    * exclusion, and fail-closed incompatible view / writable image guards. */
+   /* Gen9 and M5 shared GPU_TILED_COMPRESSED: explicit-modifier Wayland/GBM
+    * surfaces get compressed GPU tiling with metadata that decodes (initialized
+    * to uncompressed on Gen9, where zero reads as #FF00FF), in-place
+    * libagx_agx3_decompress on texture feedback loops (without swapping
+    * rsrc->bo or rejecting the batch), clean 0->1->0 oscillation back to
+    * compressed EOT, void-alpha X8/X2 fast-clear exclusion, and fail-closed
+    * incompatible view / writable image guards. */
    {
       const uint64_t comp_mods[] = {
          DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
@@ -1510,7 +1513,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
          struct agx_resource *sh_rsrc = agx_resource(sh);
          const uint64_t want_sh_mod =
             (agx_gallium_shared_compression_supported(desc_gen) ||
-             gen9_shared_comp)
+             agx3_shared_comp)
                ? DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED
                : DRM_FORMAT_MOD_APPLE_GPU_TILED;
          if (sh_rsrc->modifier != want_sh_mod) {
@@ -1830,21 +1833,22 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                pctx->delete_fs_state(pctx, agx2_fb_fs_cso);
          }
 
-         if (gen9_shared_comp &&
+         if (agx3_shared_comp &&
              sh_rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
             struct agx_bo *orig_bo = sh_rsrc->bo;
 
             /* Fresh Gen9 shared compressed metadata must be initialized to the
-             * format's uncompressed subtile mode (never 0x00 / #FF00FF). */
+             * format's uncompressed subtile mode (never 0x00 / #FF00FF). M5
+             * decodes zeroed metadata as zero. */
             const uint8_t *map = agx_bo_map(sh_rsrc->bo);
             const uint8_t want_meta =
-               ail_subtile_uncompressed_mode(sh_rsrc->layout.format);
+               gen9 ? ail_subtile_uncompressed_mode(sh_rsrc->layout.format) : 0;
             bool meta_ok = map != NULL && sh_rsrc->layout.compressed &&
                            sh_rsrc->layout.tiling == AIL_TILING_GPU &&
                            sh_rsrc->layout.metadata_offset_B > 0 &&
                            sh_rsrc->layout.size_B >
                               sh_rsrc->layout.metadata_offset_B &&
-                           want_meta != 0;
+                           (want_meta != 0) == gen9;
             if (meta_ok) {
                const size_t meta_size =
                   (size_t)(sh_rsrc->layout.size_B -
@@ -1859,7 +1863,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             }
             if (!meta_ok) {
                fprintf(stderr,
-                       "shared Gen9 GPU_TILED_COMPRESSED metadata init failed on %s\n",
+                       "shared GPU_TILED_COMPRESSED metadata init failed on %s\n",
                        agx_chip_name(dev->chip));
                ok = false;
             }
@@ -1870,7 +1874,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             agx_decompress(ctx, sh_rsrc, "test shared gpu_tiled_compressed");
             if (sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                fprintf(stderr,
-                       "shared Gen9 GPU_TILED_COMPRESSED BO swapped on agx_decompress\n");
+                       "shared GPU_TILED_COMPRESSED BO swapped on agx_decompress\n");
                ok = false;
             }
 
@@ -1902,7 +1906,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             if (sh_rt_rejected || !sh_rt_decomp || !sh_rt_fb ||
                 sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                fprintf(stderr,
-                       "shared Gen9 GPU_TILED_COMPRESSED R32_UINT RT: "
+                       "shared GPU_TILED_COMPRESSED R32_UINT RT: "
                        "rejected=%d decomp=%d fb=%d bo_same=%d compressed=%d\n",
                        sh_rt_rejected, sh_rt_decomp, sh_rt_fb,
                        sh_rsrc->bo == orig_bo, sh_rsrc->layout.compressed);
@@ -1978,7 +1982,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (sh_cs_rejected || !sh_cs_decomp || !kept_prior_ssbo ||
                    sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                   fprintf(stderr,
-                          "shared Gen9 GPU_TILED_COMPRESSED imageStore: "
+                          "shared GPU_TILED_COMPRESSED imageStore: "
                           "rejected=%d decomp=%d prior=%d bo_same=%d "
                           "compressed=%d\n",
                           sh_cs_rejected, sh_cs_decomp, kept_prior_ssbo,
@@ -2008,7 +2012,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (ld_rejected || !ld_decomp || !ld_written ||
                    sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                   fprintf(stderr,
-                          "shared Gen9 GPU_TILED_COMPRESSED R32_UINT imageLoad: "
+                          "shared GPU_TILED_COMPRESSED R32_UINT imageLoad: "
                           "rejected=%d decomp=%d written=%d bo_same=%d "
                           "compressed=%d\n",
                           ld_rejected, ld_decomp, ld_written,
@@ -2016,7 +2020,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                   ok = false;
                }
 
-               /* Alternating compute shaders on the same Gen9 shared compressed
+               /* Alternating compute shaders on the same shared compressed
                 * image in ONE batch must dedupe libagx_agx3_decompress to a
                 * single dispatch, and re-run it if a compressed upload writes
                 * the image in the same batch. */
@@ -2048,7 +2052,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                       p_atomic_read(&sh_rsrc->last_shared_decompress_seq) !=
                          alt_batch->seq) {
                      fprintf(stderr,
-                             "shared Gen9 alternating compute dedupe failed on "
+                             "shared alternating compute dedupe failed on "
                              "%s: batch=%p same=%d rej=%d count=%u (want 1) "
                              "seq=%" PRIu64 " (want %" PRIu64 ")\n",
                              agx_chip_name(dev->chip), (void *)alt_batch,
@@ -2114,7 +2118,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                             post_re_count != 2 || sh_rsrc->bo != orig_bo ||
                             !sh_rsrc->layout.compressed) {
                            fprintf(stderr,
-                                   "shared Gen9 compressed-upload invalidation "
+                                   "shared compressed-upload invalidation "
                                    "failed on %s: same=%d/%d seq_after=%" PRIu64
                                    " rej=%d count=%u (want 2) bo_same=%d "
                                    "compressed=%d\n",
@@ -2252,7 +2256,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                    has_decomp != is_fb_step || has_fb != is_fb_step ||
                    sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                   fprintf(stderr,
-                          "shared Gen9 GPU_TILED_COMPRESSED 0->1->0 step %u "
+                          "shared GPU_TILED_COMPRESSED 0->1->0 step %u "
                           "failed on %s: rej=%d vdm=%d cdm=%d decomp=%d fb=%d "
                           "bo_same=%d compressed=%d\n",
                           step, agx_chip_name(dev->chip), rej, has_vdm, has_cdm,
@@ -2356,7 +2360,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                    !plain_load || !plain_resolve || sh_rsrc->bo != orig_bo ||
                    !sh_rsrc->layout.compressed) {
                   fprintf(stderr,
-                          "shared Gen9 R32_UINT plain draw failed on %s: "
+                          "shared R32_UINT plain draw failed on %s: "
                           "rej=%d bg=%#" PRIx64 " pbg=%#" PRIx64 " eot=%#" PRIx64
                           " peot=%#" PRIx64 " load=%d res=%d vdm=%d decomp=%d "
                           "fb=%d bo_same=%d compressed=%d\n",
@@ -2447,7 +2451,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                       !mrt_fb_bit || !mrt_load || !mrt_resolve ||
                       sh_rsrc->bo != orig_bo || !sh_rsrc->layout.compressed) {
                      fprintf(stderr,
-                             "shared Gen9 R32_UINT mixed MRT draw failed on %s: "
+                             "shared R32_UINT mixed MRT draw failed on %s: "
                              "rej=%d bg=%#" PRIx64 " pbg=%#" PRIx64 " eot=%#" PRIx64
                              " peot=%#" PRIx64 " sp=%d load=%d res=%d vdm=%d "
                              "decomp=%d fb=%d bo_same=%d compressed=%d\n",
@@ -2530,7 +2534,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                   if (sv_rej || !sv_decomp || sh_rsrc->bo != orig_bo ||
                       !sh_rsrc->layout.compressed) {
                      fprintf(stderr,
-                             "shared Gen9 GPU_TILED_COMPRESSED R32_UINT "
+                             "shared GPU_TILED_COMPRESSED R32_UINT "
                              "sampler view failed on %s: rej=%d decomp=%d "
                              "bo_same=%d compressed=%d\n",
                              agx_chip_name(dev->chip), sv_rej, sv_decomp,
@@ -2655,7 +2659,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                pipe_resource_reference(&vr, NULL);
             }
 
-            /* Contrasting cutoff & negative allocations on Gen9:
+            /* Contrasting cutoff & negative allocations:
              * - Modifier-less shared stays LINEAR.
              * - Below 65536 texels (130x130, 256x255) or <16px edge (8192x8)
              *   stays plain GPU_TILED so small XWayland/glamor shared pixmaps
@@ -2687,7 +2691,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (!mr || agx_resource(mr)->modifier !=
                              DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
                   fprintf(stderr,
-                          "shared Gen9 200x200 compressed-only got %p mod %#llx\n",
+                          "shared 200x200 compressed-only got %p mod %#llx\n",
                           (void *)mr,
                           mr ? (unsigned long long)agx_resource(mr)->modifier : 0ull);
                   ok = false;
@@ -2705,7 +2709,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (!wr || agx_resource(wr)->modifier !=
                              DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
                   fprintf(stderr,
-                          "shared Gen9 512x256 got mod %#llx (want GPU_TILED_COMPRESSED)\n",
+                          "shared 512x256 got mod %#llx (want GPU_TILED_COMPRESSED)\n",
                           wr ? (unsigned long long)agx_resource(wr)->modifier : 0ull);
                   ok = false;
                }
@@ -2724,7 +2728,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                    agx_resource(sr)->modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED ||
                    agx_resource(sr)->layout.compressed) {
                   fprintf(stderr,
-                          "shared Gen9 130x130 got mod %#llx compressed=%d (want GPU_TILED)\n",
+                          "shared 130x130 got mod %#llx compressed=%d (want GPU_TILED)\n",
                           sr ? (unsigned long long)agx_resource(sr)->modifier : 0ull,
                           sr ? agx_resource(sr)->layout.compressed : -1);
                   ok = false;
@@ -2747,7 +2751,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                      if (agx_writer_get(ctx, sr_rsrc->bo->handle) != NULL ||
                          ctx->batch != NULL) {
                         fprintf(stderr,
-                                "shared Gen9 130x130 upload %u fell back to GPU blit\n",
+                                "shared 130x130 upload %u fell back to GPU blit\n",
                                 k);
                         ok = false;
                         break;
@@ -2777,7 +2781,7 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
                if (!nr ||
                    agx_resource(nr)->modifier != DRM_FORMAT_MOD_APPLE_GPU_TILED) {
                   fprintf(stderr,
-                          "shared Gen9 negative case %u got mod %#llx (want GPU_TILED)\n",
+                          "shared negative case %u got mod %#llx (want GPU_TILED)\n",
                           nc,
                           nr ? (unsigned long long)agx_resource(nr)->modifier : 0ull);
                   ok = false;
