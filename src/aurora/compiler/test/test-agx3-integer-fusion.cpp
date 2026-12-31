@@ -226,3 +226,232 @@ TEST(AGX3IntegerFusion, DistributeSharedBaseShiftInLateAlgebraic)
    ralloc_free(b.shader);
    glsl_type_singleton_decref();
 }
+
+static void
+compile_compute_for_chip(nir_shader *nir, enum agx_chip chip,
+                         struct agx_shader_part *out)
+{
+   nir->info.workgroup_size[0] = 32;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, chip);
+   key.no_preamble = true;
+   key.reserved_preamble = 32;
+
+   if (key.dev.encoding == AGX_ISA_ENCODING_AGX3C)
+      agx_preprocess_nir_m5(nir);
+   else
+      agx_preprocess_nir(nir);
+
+   *out = {};
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, out)) << "chip=" << chip;
+   ASSERT_NE(out->binary, nullptr) << "chip=" << chip;
+}
+
+TEST(AGX3IntegerFusion, SharedImadshlStrideAndMultiUseShiftBaseOnAGX3)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 4 taps `(base + y_i * stride) << 2` with a vector-component uniform
+    * stride (matching load_preamble). On AGX3, keeping `(base << 2)` and
+    * `(stride << 2)` shared emits 1 imad per tap instead of splitting shifted
+    * imadshl_agx back into 2 instructions per tap. */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G16G,
+                              AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shared_stride_shift");
+
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *params = agx_test_load_preamble(&b, 2, 32, 4);
+      nir_def *stride = nir_channel(&b, params, 0);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_channel(&b, gid, 0);
+      nir_def *y0 = nir_channel(&b, gid, 1);
+      nir_def *y1 = nir_iadd_imm(&b, y0, 1);
+      nir_def *y2 = nir_iadd_imm(&b, y0, 2);
+      nir_def *y3 = nir_iadd_imm(&b, y0, 3);
+
+      nir_def *o0 = nir_ishl_imm(&b, nir_iadd(&b, base, nir_imul(&b, y0, stride)), 2);
+      nir_def *o1 = nir_ishl_imm(&b, nir_iadd(&b, base, nir_imul(&b, y1, stride)), 2);
+      nir_def *o2 = nir_ishl_imm(&b, nir_iadd(&b, base, nir_imul(&b, y2, stride)), 2);
+      nir_def *o3 = nir_ishl_imm(&b, nir_iadd(&b, base, nir_imul(&b, y3, stride)), 2);
+
+      nir_def *v0 = nir_load_global(&b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, o0)));
+      nir_def *v1 = nir_load_global(&b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, o1)));
+      nir_def *v2 = nir_load_global(&b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, o2)));
+      nir_def *v3 = nir_load_global(&b, 1, 32, nir_iadd(&b, addr, nir_u2u64(&b, o3)));
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, v0, v1), nir_iadd(&b, v2, v3));
+      nir_store_global(&b, sum, addr);
+
+      struct agx_shader_part part;
+      compile_compute_for_chip(b.shader, chip, &part);
+      if (chip == AGX_CHIP_G18G)
+         EXPECT_LE(part.info.stats.instrs, 26u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, FuseNegImulSubsAndSharedIshl5)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Multiple `base - x * #k` and shared `base +/- (x << 5)` taps on AGX3C
+    * negate `x` once and fuse every tap into a single imad, eliminating the
+    * standalone shift-by-5 and imad+isub pairs. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fuse_neg_imul_subs");
+
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *params = agx_test_load_preamble(&b, 2, 32, 4);
+      nir_def *stride = nir_channel(&b, params, 0);
+      nir_def *base = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      nir_def *sh5 = nir_ishl_imm(&b, stride, 5);
+      nir_def *t0 = nir_isub(&b, base, nir_imul_imm(&b, stride, 12));
+      nir_def *t1 = nir_isub(&b, base, nir_imul_imm(&b, stride, 20));
+      nir_def *t2 = nir_isub(&b, base, nir_imul_imm(&b, stride, 28));
+      nir_def *t3 = nir_isub(&b, base, sh5);
+      nir_def *t4 = nir_iadd(&b, base, sh5);
+
+      nir_def *res = nir_ixor(&b, nir_ixor(&b, nir_ixor(&b, t0, t1),
+                                           nir_ixor(&b, t2, t3)),
+                              t4);
+      nir_store_global(&b, res, addr);
+
+      struct agx_shader_part part;
+      compile_compute_for_chip(b.shader, chip, &part);
+      /* 1 preload/get_sr + 1 neg + 5 imads + 4 xors + 1 store + stop.
+       * Without fusion this needs 18+ instructions (bfi + 3 imad+isub pairs). */
+      EXPECT_LE(part.info.stats.instrs, 14u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, G18GNativeImmediateAndShiftedIsub32)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto build = []() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g_native_isub32");
+
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *uval = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *y = nir_channel(&b, gid, 1);
+
+      /* #0 - u32, #31 - r32, r32 - (r32 << 2), r32 - (u32 << 3) */
+      nir_def *a = nir_ineg(&b, uval);
+      nir_def *c = nir_isub(&b, nir_imm_int(&b, 31), x);
+      nir_def *d = nir_isub(&b, x, nir_ishl_imm(&b, y, 2));
+      nir_def *e = nir_isub(&b, y, nir_ishl_imm(&b, uval, 3));
+      nir_def *res = nir_ixor(&b, nir_ixor(&b, a, c), nir_ixor(&b, d, e));
+      nir_store_global(&b, res, addr);
+      return b.shader;
+   };
+
+   struct agx_shader_part g16g, g17s, g18g;
+   nir_shader *s_g16g = build();
+   nir_shader *s_g17s = build();
+   nir_shader *s_g18g = build();
+
+   compile_compute_for_chip(s_g16g, AGX_CHIP_G16G, &g16g);
+   compile_compute_for_chip(s_g17s, AGX_CHIP_G17S, &g17s);
+   compile_compute_for_chip(s_g18g, AGX_CHIP_G18G, &g18g);
+
+   /* G18G encodes #0 - u32, #31 - r32, and shifted 32-bit isub32 directly
+    * without materializing #0/#31 or splitting shifts into bfi. */
+   EXPECT_LT(g18g.info.stats.instrs, g17s.info.stats.instrs);
+   EXPECT_EQ(g18g.info.stats.native_ldimm, 0u);
+
+   free(g16g.binary);
+   free(g17s.binary);
+   free(g18g.binary);
+   ralloc_free(s_g16g);
+   ralloc_free(s_g17s);
+   ralloc_free(s_g18g);
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, ElideRedundantU8MaskInBytePackAndU2u8)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto build_store = [](bool clamped) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         clamped ? "u8_pack_clamped" : "u8_pack_unclamped");
+
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *vals = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
+      nir_def *bytes[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *ch = nir_channel(&b, vals, i);
+         /* Both paths run 1 ALU op per lane (umin vs iadd), isolating only the
+          * 2 redundant `and #0xff` masks elided when the low lanes fit in u8. */
+         nir_def *v = clamped ? nir_umin(&b, ch, nir_imm_int(&b, 255))
+                              : nir_iadd_imm(&b, ch, 1);
+         bytes[i] = nir_u2u8(&b, v);
+      }
+      nir_def *packed = nir_vec(&b, bytes, 4);
+      nir_store_global(&b, packed, nir_iadd_imm(&b, addr, 16), .align_mul = 4);
+      return b.shader;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_shader *s_clamped = build_store(true);
+      nir_shader *s_unclamped = build_store(false);
+      struct agx_shader_part p_clamped, p_unclamped;
+
+      compile_compute_for_chip(s_clamped, chip, &p_clamped);
+      compile_compute_for_chip(s_unclamped, chip, &p_unclamped);
+
+      /* Eliding the 2 low-lane `and #0xff` masks saves 2 instructions. */
+      EXPECT_EQ(p_clamped.info.stats.instrs + 2u, p_unclamped.info.stats.instrs);
+
+      free(p_clamped.binary);
+      free(p_unclamped.binary);
+      ralloc_free(s_clamped);
+      ralloc_free(s_unclamped);
+   }
+
+   /* Also verify direct nir_op_u2u8 elides `and #0xff` on ushr(x, 24) and
+    * preserves it on arbitrary 32-bit inputs. */
+   auto build_u2u8 = [](bool shift24) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         shift24 ? "u2u8_shr24" : "u2u8_shr16");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *shifted = nir_ushr_imm(&b, x, shift24 ? 24 : 16);
+      nir_def *res = nir_u2u16(&b, nir_u2u8(&b, shifted));
+      nir_store_global(&b, res, nir_iadd_imm(&b, addr, 16), .align_mul = 2);
+      return b.shader;
+   };
+
+   nir_shader *s_shr24 = build_u2u8(true);
+   nir_shader *s_shr16 = build_u2u8(false);
+   struct agx_shader_part p_shr24, p_shr16;
+   compile_compute_for_chip(s_shr24, AGX_CHIP_G18G, &p_shr24);
+   compile_compute_for_chip(s_shr16, AGX_CHIP_G18G, &p_shr16);
+   EXPECT_LT(p_shr24.info.stats.instrs, p_shr16.info.stats.instrs);
+
+   free(p_shr24.binary);
+   free(p_shr16.binary);
+   ralloc_free(s_shr24);
+   ralloc_free(s_shr16);
+   glsl_type_singleton_decref();
+}
