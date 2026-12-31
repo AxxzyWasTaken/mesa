@@ -811,11 +811,11 @@ factor_iadd_tree(nir_builder *b, nir_alu_instr *root,
       nir_def *prod = nir_imul(b, nir_mov_scalar(b, var_muls[i].a),
                                nir_mov_scalar(b, var_muls[i].b));
       if (!neg_consumed) {
-         pos_acc = nir_isub(b, prod, neg_acc);
+         prod = nir_isub(b, prod, neg_acc);
          neg_consumed = true;
-      } else {
-         pos_acc = pos_acc ? nir_iadd(b, pos_acc, prod) : prod;
       }
+      /* The small shifts above may have started the sum already. */
+      pos_acc = pos_acc ? nir_iadd(b, pos_acc, prod) : prod;
    }
 
    if (deferred_plain_pos) {

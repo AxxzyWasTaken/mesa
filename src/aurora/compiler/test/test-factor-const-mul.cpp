@@ -1640,6 +1640,110 @@ TEST(FactorConstMul, MultiUseInBlockLinearExpansion)
    ralloc_free(b.shader);
 }
 
+TEST(FactorConstMul, KeepsSmallShiftNextToVariableProducts)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "factor-shift-var-mul");
+
+   nir_def *v[5];
+   for (unsigned i = 0; i < 5; ++i)
+      v[i] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, i * 4),
+                                    .range = 4);
+
+   /* v0 * v1 + (v2 << 1) - v3 * v4 */
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *lhs =
+      nir_imadshl_agx(&b, v[0], v[1], nir_ishl_imm(&b, v[2], 1), zero);
+   nir_def *rhs = nir_imadshl_agx(&b, v[3], v[4], zero, zero);
+   nir_store_global(&b, nir_isub(&b, lhs, rhs), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   EXPECT_TRUE(agx_nir_opt_factor_const_mul(b.shader));
+   nir_validate_shader(b.shader, "factor-shift-var-mul");
+
+   const uint32_t vals[5] = {3, 5, 1000, 7, 11};
+   EXPECT_EQ(eval_push_const_u32(b.shader, vals, 5), 15u + 2000u - 77u);
+   ralloc_free(b.shader);
+}
+
+/* Random sums must keep their value, whatever the pass makes of them. */
+TEST(FactorConstMul, RandomSumsKeepTheirValue)
+{
+   uint32_t state = 1;
+   auto rnd = [&](uint32_t n) {
+      state = state * 1664525u + 1013904223u;
+      return (state >> 16) % n;
+   };
+   const uint32_t inputs[][6] = {
+      {1u, 10u, 100u, 1000u, 10000u, 100000u},
+      {0xffffffffu, 0x80000001u, 0x12345678u, 0x9abcdef0u, 7u, 0x7fffu},
+      {0x3f1d2b07u, 0xc4a80053u, 0x0000fff1u, 0x80008000u, 0x55aa1235u, 3u},
+   };
+   const int factors[] = {-255, -19, -4, -3, -2, -1, 1, 2, 3, 6, 16, 37, 342};
+   unsigned changed = 0;
+
+   for (unsigned n = 0; n < 3000 && !HasFailure(); ++n) {
+      const unsigned bits = n % 4 ? 32 : 16;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "factor-random");
+
+      nir_def *vals[6 + 12];
+      unsigned count = 0;
+      for (; count < 6; ++count) {
+         vals[count] = nir_u2uN(
+            &b,
+            nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, count * 4),
+                                   .range = 4),
+            bits);
+      }
+
+      const unsigned ops = 2 + rnd(11);
+      for (unsigned i = 0; i < ops; ++i) {
+         /* Mostly the newest values, so that they form a tree. */
+         auto pick = [&]() {
+            return vals[rnd(2) ? count - 1 - rnd(MIN2(3, count)) : rnd(count)];
+         };
+         nir_def *x = pick(), *y = pick(), *z = pick();
+         nir_def *factor =
+            nir_imm_intN_t(&b, factors[rnd(ARRAY_SIZE(factors))], bits);
+         const unsigned s = rnd(5);
+         nir_def *shift = nir_imm_intN_t(&b, s, bits);
+         nir_def *r;
+         switch (rnd(9)) {
+         case 0:
+         case 1: r = nir_iadd(&b, x, y); break;
+         case 2:
+         case 3: r = nir_isub(&b, x, y); break;
+         case 4: r = nir_imul(&b, x, factor); break;
+         case 5: r = nir_ishl_imm(&b, x, s); break;
+         case 6: r = nir_ineg(&b, x); break;
+         case 7:
+            r = nir_imadshl_agx(&b, x, rnd(2) ? y : factor, z, shift);
+            break;
+         default:
+            r = nir_imsubshl_agx(&b, x, rnd(2) ? y : factor, z, shift);
+            break;
+         }
+         vals[count++] = r;
+      }
+      nir_store_global(&b, nir_u2u32(&b, vals[count - 1]),
+                       nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_opt_dce(b.shader);
+
+      nir_shader *orig = nir_shader_clone(NULL, b.shader);
+      changed += agx_nir_opt_factor_const_mul(b.shader);
+      nir_validate_shader(b.shader, "factor-random");
+      for (const auto &in : inputs) {
+         EXPECT_EQ(eval_push_const_u32(b.shader, in, 6),
+                   eval_push_const_u32(orig, in, 6))
+            << "sum " << n << ", " << bits << " bits";
+      }
+      ralloc_free(orig);
+      ralloc_free(b.shader);
+   }
+   EXPECT_GE(changed, 100u);
+}
+
 TEST(FactorConstMul, SeedNegWithPlainPosFoldsIntoImsub)
 {
    nir_builder b = nir_builder_init_simple_shader(
