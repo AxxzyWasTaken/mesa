@@ -16851,9 +16851,14 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
 /* Fuse a SCIB shift-left `t = imadshl_agx(0, 1, val, s)` (1 <= s <= 4) into
  * every consumer when ALL consumers are iadd, isub (subtrahend), or unshifted
  * imadshl_agx/imsubshl_agx. Eliminates `t` completely (net -1 SCIB op, 0 extra
- * IC ops, and frees a potentially long-lived register across consumers). */
+ * IC ops, and frees a potentially long-lived register across consumers).
+ *
+ * On AGX3, imadshl_agx/imsubshl_agx with src[1] != 1 has no shifted-imad
+ * encoding and splits into two instructions (imad + shifted iadd), which would
+ * expand 1 + N instructions into 2 * N. Keep `t` shared when any consumer is a
+ * true multiply-add on AGX3. */
 static bool
-agx_nir_fuse_all_shift_adds(nir_shader *nir)
+agx_nir_fuse_all_shift_adds(nir_shader *nir, bool agx3)
 {
    bool progress = false;
 
@@ -16878,7 +16883,8 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
             if (s < 1 || s > 4)
                continue;
             nir_def *val = t->src[2].src.ssa;
-            if (val->num_components != 1 || val->bit_size != t->def.bit_size)
+            const uint8_t val_comp = t->src[2].swizzle[0];
+            if (val->bit_size != t->def.bit_size)
                continue;
 
             unsigned uses = 0;
@@ -16922,7 +16928,9 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
                       u->src[0].src.ssa == &t->def ||
                       u->src[1].src.ssa == &t->def ||
                       !nir_src_is_const(u->src[3].src) ||
-                      nir_alu_src_as_uint(u->src[3]) != 0) {
+                      nir_alu_src_as_uint(u->src[3]) != 0 ||
+                      (agx3 && (!nir_src_is_const(u->src[1].src) ||
+                                nir_alu_src_as_uint(u->src[1]) != 1))) {
                      ok = false;
                      break;
                   }
@@ -16944,21 +16952,230 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
                   unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
                   nir_def *other = u->src[other_idx].src.ssa;
                   nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
-                  nir_def *rep = nir_imadshl_agx(&b, other, one, val, imm_s);
+                  nir_def *v = nir_channel(&b, val, val_comp);
+                  nir_def *rep = nir_imadshl_agx(&b, other, one, v, imm_s);
                   nir_def_replace(&u->def, rep);
                } else if (u->op == nir_op_isub) {
                   nir_def *other = u->src[0].src.ssa;
                   nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
-                  nir_def *rep = nir_imsubshl_agx(&b, other, one, val, imm_s);
+                  nir_def *v = nir_channel(&b, val, val_comp);
+                  nir_def *rep = nir_imsubshl_agx(&b, other, one, v, imm_s);
                   nir_def_replace(&u->def, rep);
                } else {
                   nir_src_rewrite(&u->src[2].src, val);
-                  u->src[2].swizzle[0] = 0;
+                  u->src[2].swizzle[0] = val_comp;
                   nir_src_rewrite(&u->src[3].src, imm_s);
                   u->src[3].swizzle[0] = 0;
                }
             }
             nir_instr_remove(&t->instr);
+            impl_progress = true;
+         }
+      }
+
+      if (impl_progress)
+         progress = true;
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+/* On AGX3C (M5/G18G), imadd32 has no subtract-product form (imsub), so each
+ * `base - (x * #k)` (1 <= k <= 255) lowers to two instructions (imad + isub),
+ * as does `base - (uniform_x << s)` (bfi + isub). When a block has >= 2 such
+ * subtractions sharing the same scalar 32-bit factor `x`, negate `x` once and
+ * fuse every tap into a single `imadshl_agx(-x, #k, base, 0)` (exact mod 2^32,
+ * saving N - 1 instructions). Runs after late algebraic fusion so
+ * nir_opt_algebraic cannot undo the negation. */
+struct agx_neg_sub_tap {
+   nir_alu_instr *sub;
+   nir_alu_instr *ishl_def;
+   nir_def *x_def;
+   uint8_t x_comp;
+   nir_def *base_def;
+   uint8_t base_comp;
+   uint32_t k;
+};
+
+static bool
+agx_ishl_all_uses_add_sub(nir_alu_instr *sh, nir_block *block)
+{
+   nir_foreach_use_including_if(src, &sh->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu || use->block != block)
+         return false;
+      nir_alu_instr *u = nir_instr_as_alu(use);
+      if (u->def.num_components != 1 || u->def.bit_size != 32)
+         return false;
+      if (u->op == nir_op_iadd) {
+         unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
+         if (u->src[other_idx].src.ssa == &sh->def ||
+             nir_src_is_const(u->src[other_idx].src))
+            return false;
+      } else if (u->op == nir_op_isub) {
+         if (&u->src[1].src != src || u->src[0].src.ssa == &sh->def ||
+             nir_src_is_const(u->src[0].src))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+agx_nir_fuse_neg_imul_subs(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         struct agx_neg_sub_tap taps[64];
+         unsigned nr_taps = 0;
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu || nr_taps >= ARRAY_SIZE(taps))
+               continue;
+            nir_alu_instr *u = nir_instr_as_alu(instr);
+            if (u->def.num_components != 1 || u->def.bit_size != 32)
+               continue;
+
+            if (u->op == nir_op_isub) {
+               if (nir_src_is_const(u->src[0].src))
+                  continue;
+               nir_def *rhs = u->src[1].src.ssa;
+               if (rhs->num_components != 1 || rhs->bit_size != 32)
+                  continue;
+               nir_instr *ri = nir_def_instr(rhs);
+               if (ri->type != nir_instr_type_alu || ri->block != block)
+                  continue;
+               nir_alu_instr *mul = nir_instr_as_alu(ri);
+
+               if (mul->op == nir_op_imul && list_is_singular(&rhs->uses)) {
+                  unsigned c_idx = 2;
+                  if (nir_src_is_const(mul->src[0].src) &&
+                      !nir_src_is_const(mul->src[1].src))
+                     c_idx = 0;
+                  else if (nir_src_is_const(mul->src[1].src) &&
+                           !nir_src_is_const(mul->src[0].src))
+                     c_idx = 1;
+                  else
+                     continue;
+
+                  uint32_t k = (uint32_t)nir_alu_src_as_uint(mul->src[c_idx]);
+                  if (k < 1u || k > 255u)
+                     continue;
+
+                  taps[nr_taps++] = (struct agx_neg_sub_tap){
+                     .sub = u,
+                     .x_def = mul->src[1 - c_idx].src.ssa,
+                     .x_comp = mul->src[1 - c_idx].swizzle[0],
+                     .base_def = u->src[0].src.ssa,
+                     .base_comp = u->src[0].swizzle[0],
+                     .k = k,
+                  };
+               } else if (mul->op == nir_op_ishl &&
+                          !nir_src_is_const(mul->src[0].src) &&
+                          nir_src_is_const(mul->src[1].src)) {
+                  unsigned s = nir_alu_src_as_uint(mul->src[1]);
+                  if (s >= 5u && s <= 7u &&
+                      agx_ishl_all_uses_add_sub(mul, block)) {
+                     taps[nr_taps++] = (struct agx_neg_sub_tap){
+                        .sub = u,
+                        .ishl_def = mul,
+                        .x_def = mul->src[0].src.ssa,
+                        .x_comp = mul->src[0].swizzle[0],
+                        .base_def = u->src[0].src.ssa,
+                        .base_comp = u->src[0].swizzle[0],
+                        .k = 1u << s,
+                     };
+                  }
+               }
+            } else if (u->op == nir_op_imsubshl_agx) {
+               if (nir_src_is_const(u->src[0].src) ||
+                   !nir_src_is_const(u->src[1].src) ||
+                   nir_alu_src_as_uint(u->src[1]) != 1 ||
+                   nir_src_is_const(u->src[2].src) ||
+                   u->src[2].src.ssa->divergent ||
+                   !nir_src_is_const(u->src[3].src))
+                  continue;
+               unsigned s = nir_alu_src_as_uint(u->src[3]);
+               if (s < 1u || s > 4u)
+                  continue;
+
+               taps[nr_taps++] = (struct agx_neg_sub_tap){
+                  .sub = u,
+                  .x_def = u->src[2].src.ssa,
+                  .x_comp = u->src[2].swizzle[0],
+                  .base_def = u->src[0].src.ssa,
+                  .base_comp = u->src[0].swizzle[0],
+                  .k = 1u << s,
+               };
+            }
+         }
+
+         if (nr_taps < 2)
+            continue;
+
+         bool used[64] = {false};
+         for (unsigned i = 0; i < nr_taps; ++i) {
+            if (used[i])
+               continue;
+
+            unsigned count = 0;
+            for (unsigned j = i; j < nr_taps; ++j) {
+               if (!used[j] && taps[j].x_def == taps[i].x_def &&
+                   taps[j].x_comp == taps[i].x_comp)
+                  count++;
+            }
+            if (count < 2)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_before_instr(&taps[i].sub->instr));
+            nir_def *x_val = nir_channel(&b, taps[i].x_def, taps[i].x_comp);
+            nir_def *neg_x = nir_ineg(&b, x_val);
+            neg_x->divergent = taps[i].x_def->divergent;
+
+            for (unsigned j = i; j < nr_taps; ++j) {
+               if (used[j] || taps[j].x_def != taps[i].x_def ||
+                   taps[j].x_comp != taps[i].x_comp)
+                  continue;
+               used[j] = true;
+               b.cursor = nir_before_instr(&taps[j].sub->instr);
+               nir_def *base =
+                  nir_channel(&b, taps[j].base_def, taps[j].base_comp);
+               nir_def *rep = nir_imadshl_agx(
+                  &b, neg_x, nir_imm_int(&b, taps[j].k), base, nir_imm_int(&b, 0));
+               rep->divergent = taps[j].sub->def.divergent;
+               nir_def_replace(&taps[j].sub->def, rep);
+
+               /* Rewrite sibling iadd(base, shl) uses of a shared ishl(x, 5..7)
+                * into imadshl_agx(x, 1<<s, base, 0) so the shift becomes dead. */
+               if (taps[j].ishl_def) {
+                  nir_alu_instr *sh = taps[j].ishl_def;
+                  nir_foreach_use_safe(src, &sh->def) {
+                     nir_alu_instr *use =
+                        nir_instr_as_alu(nir_src_use_instr(src));
+                     if (use->op != nir_op_iadd)
+                        continue;
+                     unsigned other_idx = (&use->src[0].src == src) ? 1 : 0;
+                     b.cursor = nir_before_instr(&use->instr);
+                     nir_def *other = nir_channel(
+                        &b, use->src[other_idx].src.ssa,
+                        use->src[other_idx].swizzle[0]);
+                     nir_def *add_rep = nir_imadshl_agx(
+                        &b, x_val, nir_imm_int(&b, taps[j].k), other,
+                        nir_imm_int(&b, 0));
+                     add_rep->divergent = use->def.divergent;
+                     nir_def_replace(&use->def, add_rep);
+                  }
+               }
+            }
             impl_progress = true;
          }
       }
@@ -19089,7 +19306,7 @@ pre_preamble_resumed:
       NIR_PASS(fused_imuls, nir, agx_nir_fuse_all_imul_adds);
       progress |= fused_imuls;
       NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
-      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
+      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds, byte_indices || m5);
       bool fused_imuls_late = false;
       NIR_PASS(fused_imuls_late, nir, agx_nir_fuse_all_imul_adds);
       fused_imuls |= fused_imuls_late;
@@ -19106,6 +19323,12 @@ pre_preamble_resumed:
          NIR_PASS(_, nir, nir_opt_cse);
       }
    } while (progress);
+
+   if (m5 && agx_nir_fuse_neg_imul_subs(nir)) {
+      late_progress = true;
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
