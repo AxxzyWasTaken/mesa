@@ -5041,3 +5041,336 @@ TEST_F(Agx3bComputeOccupancySchedule,
    EXPECT_EQ(vec4_seen, NR_COLS * NR_SUBTILES * 2u);
    EXPECT_EQ(max_pair_ffma_gap, 0u);
 }
+
+/* 4-row x 8-col split-nibble quantized outer-product loop (mirroring
+ * llama.cpp iq4_xs n=8): each column's 8 vec4 B loads have reduction order
+ * (+64B, +0B), (+80B, +16B), (+96B, +32B), (+112B, +48B), so byte-offset
+ * K_PAIR pairs (+0B, +16B) across two different subtiles and overflows 248
+ * halves. Topological-distance 4-column batched slicing (K_COL4) with an
+ * intra-subtile A-decode prologue collapses peak pressure below 248 halves
+ * while keeping 4-column B-load batches and setting dev_load_sliced. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       DevLoadKCol4DistSlicingRescuesSplitNibbleTile)
+{
+   auto run_case = [&](bool fast_compile, int *peak_before_out,
+                       int *peak_after_out, bool *sliced_out,
+                       unsigned *max_vec4_run_out) {
+      struct agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      key.fast_compile = fast_compile;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index laddr = agx_preload(b, agx_register(10, AGX_SIZE_16));
+
+      constexpr unsigned NR_ROWS = 4;
+      constexpr unsigned NR_COLS = 8;
+      constexpr unsigned NR_SUBTILES = 4;
+      agx_index acc_in[NR_ROWS][NR_COLS];
+      for (unsigned r = 0; r < NR_ROWS; ++r) {
+         for (unsigned c = 0; c < NR_COLS; ++c) {
+            acc_in[r][c] = agx_preload(
+               b, agx_register(12 + (r * NR_COLS + c) * 2, AGX_SIZE_32));
+         }
+      }
+      /* Hold extra live loop-invariant state so K_COL4 (one half-subtile of A
+       * + 4 columns of B) fits below 248 halves, while byte-offset K_PAIR
+       * (mixing (+0B, +16B) across two subtiles) and fast_compile column-major
+       * BATCH/DEV_LOAD (holding all 4 subtiles of A) stay above 248 halves. */
+      constexpr unsigned NR_HELD = 18;
+      std::vector<agx_index> held;
+      for (unsigned i = 0; i < NR_HELD; ++i)
+         held.push_back(agx_fadd(b, iv, agx_mov_imm(b, 32, 0x3f800000u + i)));
+
+      b->cursor = agx_after_block(loop);
+
+      auto make_ro_load = [&](agx_index dst, agx_index base, agx_index idx,
+                              unsigned mask, int16_t byte_off) {
+         agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           mask, 0, false);
+         L->memory_can_reorder = true;
+         L->memory_byte_offset = byte_off;
+         return L;
+      };
+
+      agx_index col_idx[NR_COLS];
+      for (unsigned c = 0; c < NR_COLS; ++c)
+         col_idx[c] = agx_iadd(b, iv, agx_immediate(c * 32), 0);
+
+      agx_index b_elems[NR_COLS][NR_SUBTILES][2][4];
+      agx_index acc[NR_ROWS][NR_COLS];
+      for (unsigned r = 0; r < NR_ROWS; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            acc[r][c] = acc_in[r][c];
+
+      for (unsigned r = 0; r < NR_ROWS; ++r) {
+         agx_index row_scale = agx_temp(ctx, AGX_SIZE_32);
+         agx_index soff = agx_iadd(b, iv, agx_immediate(r * 4), 0);
+         make_ro_load(row_scale, base_a, soff, 0x1, 0);
+
+         for (unsigned s = 0; s < NR_SUBTILES; ++s) {
+            /* Split-nibble subtile: high nibble uses B offset (s + 4) * 16,
+             * low nibble uses B offset s * 16, reduced sequentially into
+             * acc[r][c] so dist(high) > dist(low) across subtiles 0..3. */
+            agx_index w[2][4];
+            for (unsigned p = 0; p < 2; ++p) {
+               agx_index packed = agx_temp(ctx, AGX_SIZE_32);
+               agx_local_load_to(
+                  b, packed, agx_immediate((r * NR_SUBTILES + s) * 8 + p * 4),
+                  laddr, AGX_FORMAT_I32, 0x1);
+               for (unsigned k = 0; k < 4; ++k) {
+                  agx_index bits = agx_ushr(b, packed, agx_immediate(k * 8));
+                  w[p][k] = agx_fadd(b, bits, row_scale);
+               }
+            }
+
+            for (unsigned c = 0; c < NR_COLS; ++c) {
+               if (r == 0) {
+                  const int16_t offs[2] = {
+                     (int16_t)((s + NR_SUBTILES) * 16),
+                     (int16_t)(s * 16),
+                  };
+                  for (unsigned p = 0; p < 2; ++p) {
+                     agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+                     make_ro_load(vec, base_b, col_idx[c], 0xf, offs[p]);
+                     agx_instr *sp = agx_split(b, 4, vec);
+                     for (unsigned k = 0; k < 4; ++k) {
+                        sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+                        b_elems[c][s][p][k] = sp->dest[k];
+                     }
+                  }
+               }
+               for (unsigned p = 0; p < 2; ++p) {
+                  for (unsigned k = 0; k < 4; ++k)
+                     acc[r][c] = agx_ffma(b, b_elems[c][s][p][k], w[p][k],
+                                          acc[r][c]);
+               }
+            }
+         }
+      }
+
+      b->cursor = agx_after_block(exit);
+      for (unsigned r = 0; r < NR_ROWS; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            agx_unit_test(b, acc[r][c]);
+      for (agx_index h : held)
+         agx_unit_test(b, h);
+
+      agx_validate(ctx, "before K_COL4 split-nibble test");
+      *peak_before_out = block_peak_halves(ctx, loop);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after K_COL4 split-nibble test");
+
+      *peak_after_out = block_peak_halves(ctx, loop);
+      *sliced_out = loop->dev_load_sliced;
+
+      unsigned cur_run = 0;
+      unsigned max_run = 0;
+      unsigned first4_ok = 0;
+      unsigned vec4_seen = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD &&
+             agx_index_size_16(I->dest[0]) == 8) {
+            if (vec4_seen < 4 && I->memory_byte_offset == NR_SUBTILES * 16)
+               first4_ok++;
+            vec4_seen++;
+            cur_run++;
+            max_run = MAX2(max_run, cur_run);
+         } else if (I->op == AGX_OPCODE_FFMA) {
+            cur_run = 0;
+         }
+      }
+      *max_vec4_run_out = max_run;
+      if (!fast_compile)
+         EXPECT_EQ(first4_ok, 4u);
+   };
+
+   int peak_before = 0, peak_after = 0;
+   bool sliced = false;
+   unsigned max_run = 0;
+   run_case(false, &peak_before, &peak_after, &sliced, &max_run);
+   ASSERT_GT(peak_before, 272);
+   /* 8 rematerializable col_idx[c] iadds add 16 halves to raw SSA peak;
+    * non-remat pressure drops below 248 halves while keeping 4-column B-load
+    * batches in dist-descending (+64B) order. */
+   EXPECT_LE(peak_after, 264) << "before=" << peak_before << " after=" << peak_after;
+   EXPECT_TRUE(sliced);
+   EXPECT_GE(max_run, 4u);
+
+   /* Tier-0 fast_compile must skip K-subtile slicing modes. */
+   int fc_before = 0, fc_after = 0;
+   bool fc_sliced = false;
+   unsigned fc_run = 0;
+   run_case(true, &fc_before, &fc_after, &fc_sliced, &fc_run);
+   EXPECT_GT(fc_after, 272);
+   EXPECT_LT(peak_after, fc_after);
+}
+
+/* When a split-half outer-product loop has heavy decoded A weights per subtile
+ * (mirroring llama.cpp nvfp4 n=8) such that 4-column B-load batching (K_COL4)
+ * still exceeds pressure_budget + 24, K_DIST_SINGLE falls back to draining one
+ * column per K-subtile in topological distance order with an intra-subtile
+ * A-decode prologue, fitting within 248 halves without setting dev_load_sliced
+ * so post-pressure agx_ilp_schedule() can still hoist B loads for latency. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       DevLoadKDistSingleRescuesHeavySplitSubtileAndAllowsIlp)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   agx_index laddr = agx_preload(b, agx_register(10, AGX_SIZE_16));
+
+   constexpr unsigned NR_ROWS = 4;
+   constexpr unsigned NR_COLS = 8;
+   constexpr unsigned NR_SUBTILES = 4;
+   /* Hold 26 extra live 32-bit values across the loop (52 halves) alongside
+    * acc_in + acc (128 halves) and 16 decoded float weights per half-subtile
+    * (32 halves): one column's vec4 B load (8 halves) fits below 248 halves
+    * under K_DIST_SINGLE, while 4-column B-load batching (K_COL4) pushes
+    * past 272 halves (pressure_budget + 24). */
+   agx_index acc_in[NR_ROWS][NR_COLS];
+   for (unsigned r = 0; r < NR_ROWS; ++r) {
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         acc_in[r][c] = agx_preload(
+            b, agx_register(12 + (r * NR_COLS + c) * 2, AGX_SIZE_32));
+      }
+   }
+   constexpr unsigned NR_HELD = 20;
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < NR_HELD; ++i)
+      held.push_back(agx_fadd(b, iv, agx_mov_imm(b, 32, 0x3f800000u + i)));
+
+   b->cursor = agx_after_block(loop);
+
+   auto make_ro_load = [&](agx_index dst, agx_index base, agx_index idx,
+                           unsigned mask, int16_t byte_off) {
+      agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                        mask, 0, false);
+      L->memory_can_reorder = true;
+      L->memory_byte_offset = byte_off;
+      return L;
+   };
+
+   agx_index col_idx[NR_COLS];
+   for (unsigned c = 0; c < NR_COLS; ++c)
+      col_idx[c] = agx_iadd(b, iv, agx_immediate(c * 32), 0);
+
+   agx_index b_elems[NR_COLS][NR_SUBTILES][2][4];
+   agx_index acc[NR_ROWS][NR_COLS];
+   for (unsigned r = 0; r < NR_ROWS; ++r)
+      for (unsigned c = 0; c < NR_COLS; ++c)
+         acc[r][c] = acc_in[r][c];
+
+   for (unsigned r = 0; r < NR_ROWS; ++r) {
+      agx_index row_scale = agx_temp(ctx, AGX_SIZE_32);
+      agx_index soff = agx_iadd(b, iv, agx_immediate(r * 4), 0);
+      make_ro_load(row_scale, base_a, soff, 0x1, 0);
+
+      for (unsigned s = 0; s < NR_SUBTILES; ++s) {
+         /* Mirror nvfp4: each subtile s uses B(+16B) with A_hi first, then
+          * B(+0B) with A_lo, with independent A decodes for each half. */
+         agx_index w[2][4];
+         for (unsigned p = 0; p < 2; ++p) {
+            agx_index packed = agx_temp(ctx, AGX_SIZE_32);
+            agx_local_load_to(
+               b, packed, agx_immediate((r * NR_SUBTILES + s) * 8 + p * 4),
+               laddr, AGX_FORMAT_I32, 0x1);
+            for (unsigned k = 0; k < 4; ++k) {
+               agx_index bits = agx_ushr(b, packed, agx_immediate(k * 8));
+               w[p][k] = agx_fadd(b, bits, row_scale);
+            }
+         }
+
+         for (unsigned c = 0; c < NR_COLS; ++c) {
+            if (r == 0) {
+               const int16_t offs[2] = {
+                  (int16_t)(s * 32 + 16),
+                  (int16_t)(s * 32),
+               };
+               for (unsigned p = 0; p < 2; ++p) {
+                  agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+                  make_ro_load(vec, base_b, col_idx[c], 0xf, offs[p]);
+                  agx_instr *sp = agx_split(b, 4, vec);
+                  for (unsigned k = 0; k < 4; ++k) {
+                     sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+                     b_elems[c][s][p][k] = sp->dest[k];
+                  }
+               }
+            }
+            for (unsigned p = 0; p < 2; ++p) {
+               for (unsigned k = 0; k < 4; ++k)
+                  acc[r][c] = agx_ffma(b, b_elems[c][s][p][k], w[p][k],
+                                       acc[r][c]);
+            }
+         }
+      }
+   }
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned r = 0; r < NR_ROWS; ++r)
+      for (unsigned c = 0; c < NR_COLS; ++c)
+         agx_unit_test(b, acc[r][c]);
+   for (agx_index h : held)
+      agx_unit_test(b, h);
+
+   agx_validate(ctx, "before K_DIST_SINGLE test");
+   const int peak_before = block_peak_halves(ctx, loop);
+   ASSERT_GT(peak_before, 272);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after K_DIST_SINGLE pressure schedule");
+
+   const int peak_after = block_peak_halves(ctx, loop);
+   EXPECT_LE(peak_after, 248) << "before=" << peak_before << " after=" << peak_after;
+   EXPECT_FALSE(loop->dev_load_sliced);
+
+   /* Verify K_DIST_SINGLE ordered all 8 columns of subtile 0's high half
+    * (+16B, highest reduction distance) before any +0B load. */
+   unsigned first8_hi = 0;
+   unsigned vec4_seen = 0;
+   agx_foreach_instr_in_block(loop, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD &&
+          agx_index_size_16(I->dest[0]) == 8) {
+         if (vec4_seen < 8 && I->memory_byte_offset == 16)
+            first8_hi++;
+         vec4_seen++;
+      }
+   }
+   EXPECT_EQ(first8_hi, 8u);
+
+   /* Verify agx_ilp_schedule() runs cleanly on the K_DIST_SINGLE schedule. */
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after K_DIST_SINGLE ILP schedule");
+   EXPECT_LE(block_peak_halves(ctx, loop), 248);
+}

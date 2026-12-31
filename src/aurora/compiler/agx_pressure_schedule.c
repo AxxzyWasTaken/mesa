@@ -87,6 +87,8 @@ enum pressure_slice_mode {
    PRESSURE_SLICE_TEX,
    PRESSURE_SLICE_DEV_LOAD_BATCH,
    PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+   PRESSURE_SLICE_DEV_LOAD_K_COL4,
+   PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE,
    PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
    PRESSURE_SLICE_DEV_LOAD,
 };
@@ -1268,10 +1270,15 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    bool tex_slice = slice_mode != PRESSURE_SLICE_NONE;
+   const bool k_dist_mode =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4 ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE;
    bool slice_batch_loads = slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH ||
-                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR;
+                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                            slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4;
    const bool k_slice_mode =
       slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+      k_dist_mode ||
       slice_mode == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
    const bool dev_load_slice =
       slice_mode == PRESSURE_SLICE_DEV_LOAD ||
@@ -1416,18 +1423,24 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                   };
                }
             }
+            int32_t k_col_stride = 0;
             if (k >= 4) {
                qsort(keys, k, sizeof(*keys), cmp_tex_slice_key);
                if (k_slice_mode) {
                   /* Group anchors by column (max_sink, sink_bits), order each
-                   * column's loads by (index base, byte offset, SSA id) to
-                   * recover K-subtile order independent of prior greedy
-                   * passes, and transpose (col, pos) into (pos / pair_div,
-                   * col). Each K-subtile then drains across all columns
-                   * (killing both its B loads and its decoded A weights)
-                   * before opening the next K-subtile. */
+                   * column's loads by (index base, byte offset, SSA id) in
+                   * K_PAIR/K_SINGLE (or by topological reduction distance
+                   * first in K_COL4/K_DIST_SINGLE to match split-nibble
+                   * subtile chains like (+64B, +0B) in iq4_xs and (+16B, +0B)
+                   * in nvfp4), and transpose (col, pos) into (pos / pair_div,
+                   * col / col_batch). In K_COL4/K_DIST_SINGLE, reserve slot 0
+                   * of each K-subtile for shared intra-subtile producers
+                   * (decoded A weights) so column B loads do not sit live
+                   * across A decoding. */
                   const unsigned pair_div =
                      slice_mode == PRESSURE_SLICE_DEV_LOAD_K_PAIR ? 2u : 1u;
+                  const unsigned col_batch =
+                     slice_mode == PRESSURE_SLICE_DEV_LOAD_K_COL4 ? 4u : 1u;
                   unsigned nr_cols = 0;
                   for (unsigned r = 0; r < k; ++r) {
                      if (r == 0 ||
@@ -1436,6 +1449,11 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                             sink_bits[keys[r - 1].node_index])
                         nr_cols++;
                   }
+                  const unsigned nr_col_groups =
+                     (nr_cols + col_batch - 1u) / col_batch;
+                  const unsigned stride =
+                     k_dist_mode ? (nr_col_groups + 1u) : nr_cols;
+                  k_col_stride = k_dist_mode ? (int32_t)stride : 0;
                   unsigned col_id = 0;
                   unsigned r = 0;
                   while (r < k) {
@@ -1450,17 +1468,24 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         const agx_instr *ti = nodes[tmp.node_index]->instr;
                         unsigned j = i;
                         while (j > r &&
-                               dev_load_k_order_less(
-                                  ti, nodes[keys[j - 1].node_index]->instr)) {
+                               (k_dist_mode
+                                   ? (tmp.dist > keys[j - 1].dist ||
+                                      (tmp.dist == keys[j - 1].dist &&
+                                       dev_load_k_order_less(
+                                          ti, nodes[keys[j - 1].node_index]->instr)))
+                                   : dev_load_k_order_less(
+                                        ti, nodes[keys[j - 1].node_index]->instr))) {
                            keys[j] = keys[j - 1];
                            j--;
                         }
                         keys[j] = tmp;
                      }
+                     const unsigned col_slot =
+                        k_dist_mode ? (col_id / col_batch + 1u) : col_id;
                      for (unsigned i = r; i < end; ++i) {
                         const unsigned k_group = (i - r) / pair_div;
                         nodes[keys[i].node_index]->tex_slice =
-                           (int32_t)(k_group * nr_cols + col_id);
+                           (int32_t)(k_group * stride + col_slot);
                      }
                      col_id++;
                      r = end;
@@ -1499,8 +1524,15 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                      continue;
                   util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
                      struct sched_node *nv = (struct sched_node *)e->child;
-                     if (nv->index < nr_dag && is_nontex[nv->index] &&
-                         (nv->tex_slice < 0 || su < nv->tex_slice)) {
+                     if (nv->index >= nr_dag || !is_nontex[nv->index])
+                        continue;
+                     if (nv->tex_slice < 0) {
+                        nv->tex_slice = su;
+                     } else if (k_col_stride > 0 && su != nv->tex_slice &&
+                                (su / k_col_stride) ==
+                                   (nv->tex_slice / k_col_stride)) {
+                        nv->tex_slice = (su / k_col_stride) * k_col_stride;
+                     } else if (su < nv->tex_slice) {
                         nv->tex_slice = su;
                      }
                   }
@@ -2349,21 +2381,28 @@ agx_pressure_schedule(agx_context *ctx)
                 * budget. */
                if (best_remat > pressure_budget + 24 &&
                    ctx->stage == MESA_SHADER_COMPUTE && nr_wide_dev >= 4) {
-                  const enum pressure_slice_mode dev_modes[4] = {
+                  const enum pressure_slice_mode dev_modes[6] = {
                      PRESSURE_SLICE_DEV_LOAD_BATCH,
                      PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+                     PRESSURE_SLICE_DEV_LOAD_K_COL4,
+                     PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE,
                      PRESSURE_SLICE_DEV_LOAD_K_SINGLE,
                      PRESSURE_SLICE_DEV_LOAD,
                   };
                   for (unsigned dm = 0;
                        dm < ARRAY_SIZE(dev_modes) && best_remat > pressure_budget;
                        ++dm) {
+                     const bool is_k_dist =
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_COL4 ||
+                        dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_DIST_SINGLE;
                      const bool is_k_slice =
                         dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                        is_k_dist ||
                         dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE;
                      if (is_k_slice && ctx->key && ctx->key->fast_compile)
                         continue;
-                     if (dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR &&
+                     if ((dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                          is_k_dist) &&
                          best_remat <= pressure_budget + 24)
                         continue;
                      if (dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_SINGLE &&
@@ -2407,7 +2446,8 @@ agx_pressure_schedule(agx_context *ctx)
                         best_peak = tmp_peak;
                         block->dev_load_sliced =
                            dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_BATCH ||
-                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR;
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_PAIR ||
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_K_COL4;
                      }
                   }
                }
