@@ -18589,7 +18589,8 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       grid_vs = agx_1d(gfx->tess.tes_direct_threads);
 
    if (gs_batch) {
-      hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs, main, grid_vs,
+      hk_launch_gs_batched(cmd, is_indirect ? &gsi : NULL, vs,
+                           main->info.gs.xfb ? pre_gs : NULL, main, grid_vs,
                            grid_gs, wg);
    } else {
       const bool line_stipple = hk_line_stipple_active(cmd);
@@ -41639,11 +41640,14 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
           !hk_conservative_rast_active(cmd)) {
          const struct hk_shader *gs_main =
             hk_main_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
+         const struct hk_shader *gs_count =
+            hk_count_gs_variant(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]);
          const struct hk_shader *gs_vs =
             hk_bound_sw_vs_before_gs(&cmd->state.gfx);
          gs_batch = hk_gs_batchable(
             dev->dev.chip, agx_is_indirect(draw.b), gs_main->info.gs.xfb,
-            hk_gs_queries_active(cmd),
+            hk_gs_queries_active(cmd) ||
+               (gs_main->info.gs.xfb && gs_count->info.gs.count_words),
             gs_vs->b.info.uses_ray_traversal ||
                gs_main->b.info.uses_ray_traversal);
       }
@@ -48481,16 +48485,35 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
 
    if (copies > 0) {
       perf_debug(cmd, "XFB counter copy");
+      const bool batch =
+         hk_xfb_counters_batchable(hk_cmd_buffer_device(cmd)->dev.chip);
+
+      /* The batch joins the pre-graphics stream, so open that here. */
+      if (batch) {
+         cmd->gs_batch.recording = true;
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+         cmd->gs_batch.recording = false;
+      }
       if (cmd->current_cs.pre_gfx)
          hk_sync_pre_gfx_wait_all(cmd, cmd->current_cs.pre_gfx);
 
-      const enum agx_barrier xfb_barrier = hk_pre_gfx_weak_barrier(cmd, false);
-      libagx_copy_xfb_counters(cmd, agx_1d(copies), xfb_barrier,
-                               hk_pool_upload(cmd, &params, sizeof(params), 8));
-      hk_pre_gfx_note_weak_output(cmd, xfb_barrier);
+      const uint64_t upload = hk_pool_upload(cmd, &params, sizeof(params), 8);
+
+      if (unlikely(!upload)) {
+         /* The command buffer has the error. */
+      } else if (batch) {
+         hk_gs_batch_copy_xfb_counters(
+            cmd, begin ? HK_GS_STAGE_VS : HK_GS_STAGE_GS, copies, upload);
+      } else {
+         const enum agx_barrier xfb_barrier =
+            hk_pre_gfx_weak_barrier(cmd, false);
+         libagx_copy_xfb_counters(cmd, agx_1d(copies), xfb_barrier, upload);
+         hk_pre_gfx_note_weak_output(cmd, xfb_barrier);
+      }
    }
    if (!begin)
       gfx->xfb_enabled = false;
+   cmd->gs_batch.xfb_draw = false;
 }
 
 static void

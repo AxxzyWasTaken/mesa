@@ -1022,7 +1022,7 @@ main(void)
 
       for (unsigned d = 0; d < 3; ++d) {
          cur_draw = d;
-         hk_launch_gs_batched(gs_cmd, &gsi, &gs_vs, &gs_main,
+         hk_launch_gs_batched(gs_cmd, &gsi, &gs_vs, NULL, &gs_main,
                               agx_grid_indirect_local(0x1000 + d * 64),
                               agx_grid_indirect_local(0x2000 + d * 64), wg);
       }
@@ -1066,7 +1066,8 @@ main(void)
            !hk_gs_batchable(AGX_CHIP_G18G, false, false, false, true) &&
            hk_gs_batchable(AGX_CHIP_G13G, false, false, false, false) &&
            hk_gs_batchable(AGX_CHIP_G13G, true, false, false, false) &&
-           !hk_gs_batchable(AGX_CHIP_G13G, false, true, false, false) &&
+           hk_gs_batchable(AGX_CHIP_G13G, false, true, false, false) &&
+           !hk_gs_batchable(AGX_CHIP_G13G, false, true, true, false) &&
            !hk_gs_batchable(AGX_CHIP_G13G, false, false, true, false) &&
            !hk_gs_batchable(AGX_CHIP_G13G, false, false, false, true));
 
@@ -1076,7 +1077,7 @@ main(void)
       struct hk_cs *dir_pre = open_pre_gfx(gs_dir);
       for (unsigned d = 0; d < 3; ++d) {
          cur_draw = d;
-         hk_launch_gs_batched(gs_dir, NULL, &gs_vs, &gs_main, agx_1d(64),
+         hk_launch_gs_batched(gs_dir, NULL, &gs_vs, NULL, &gs_main, agx_1d(64),
                               agx_1d(32), wg);
       }
       hk_tess_batch_flush(gs_dir);
@@ -1106,14 +1107,14 @@ main(void)
       struct hk_cmd_buffer *gs_mix = new_cmd();
       struct hk_cs *mix_pre = open_pre_gfx(gs_mix);
       cur_draw = 0;
-      hk_launch_gs_batched(gs_mix, &gsi, &gs_vs_spill, &gs_main_spill,
+      hk_launch_gs_batched(gs_mix, &gsi, &gs_vs_spill, NULL, &gs_main_spill,
                            agx_grid_indirect_local(0x1000),
                            agx_grid_indirect_local(0x2000), wg);
       cur_draw = 1;
-      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(2),
+      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, NULL, &gs_main, agx_1d(2),
                            agx_1d(0), wg);
       cur_draw = 2;
-      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, &gs_main, agx_1d(3),
+      hk_launch_gs_batched(gs_mix, NULL, &gs_vs, NULL, &gs_main, agx_1d(3),
                            agx_1d(1), wg);
       cur_draw = 0;
       hk_tess_batch_flush(gs_mix);
@@ -1154,10 +1155,10 @@ main(void)
          struct hk_cmd_buffer *gs_dir_spill = new_cmd();
          struct hk_cs *pre = open_pre_gfx(gs_dir_spill);
          cur_draw = 0;
-         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs_spill, &gs_main_spill,
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs_spill, NULL, &gs_main_spill,
                               agx_1d(64), agx_1d(32), wg);
          cur_draw = 1;
-         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs, &gs_main, agx_1d(64),
+         hk_launch_gs_batched(gs_dir_spill, NULL, &gs_vs, NULL, &gs_main, agx_1d(64),
                               agx_1d(32), wg);
          cur_draw = 0;
          hk_tess_batch_flush(gs_dir_spill);
@@ -1177,10 +1178,10 @@ main(void)
          struct hk_cmd_buffer *gs_dir_spec = new_cmd();
          struct hk_cs *pre = open_pre_gfx(gs_dir_spec);
          cur_draw = 0;
-         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs_spec, NULL, &gs_main_spec,
                               agx_1d(64), agx_1d(32), wg);
          cur_draw = 1;
-         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+         hk_launch_gs_batched(gs_dir_spec, NULL, &gs_vs, NULL, &gs_main, agx_1d(64),
                               agx_1d(32), wg);
          cur_draw = 0;
          hk_tess_batch_flush(gs_dir_spec);
@@ -1194,10 +1195,10 @@ main(void)
          hk_cmd_buffer_device(g18_dir_spec)->dev.chip = AGX_CHIP_G18G;
          struct hk_cs *g18_pre = open_pre_gfx(g18_dir_spec);
          cur_draw = 0;
-         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs_spec, &gs_main_spec,
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs_spec, NULL, &gs_main_spec,
                               agx_1d(64), agx_1d(32), wg);
          cur_draw = 1;
-         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs, &gs_main, agx_1d(64),
+         hk_launch_gs_batched(g18_dir_spec, NULL, &gs_vs, NULL, &gs_main, agx_1d(64),
                               agx_1d(32), wg);
          cur_draw = 0;
          hk_tess_batch_flush(g18_dir_spec);
@@ -1225,10 +1226,10 @@ main(void)
          struct hk_cmd_buffer *gs_dir_rq = new_cmd();
          struct hk_cs *pre = open_pre_gfx(gs_dir_rq);
          cur_draw = 0;
-         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs_rq, &gs_main_rq,
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs_rq, NULL, &gs_main_rq,
                               agx_1d(64), agx_1d(32), wg);
          cur_draw = 1;
-         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs, &gs_main, agx_1d(64),
+         hk_launch_gs_batched(gs_dir_rq, NULL, &gs_vs, NULL, &gs_main, agx_1d(64),
                               agx_1d(32), wg);
          cur_draw = 0;
          hk_tess_batch_flush(gs_dir_rq);
@@ -1480,13 +1481,13 @@ main(void)
       const struct agx_workgroup wg = agx_workgroup(64, 1, 1);
       g18_dispatches = 0;
       cur_draw = 0;
-      hk_launch_gs_batched(g18_gs, NULL, &g18_vs_spill, &g18_main,
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs_spill, NULL, &g18_main,
                            agx_1d(64), agx_1d(32), wg);
       cur_draw = 1;
-      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, NULL, &g18_main,
                            agx_1d(64), agx_1d(32), wg);
       cur_draw = 2;
-      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, &g18_main,
+      hk_launch_gs_batched(g18_gs, NULL, &g18_vs, NULL, &g18_main,
                            agx_1d(64), agx_1d(32), wg);
       cur_draw = 0;
       hk_tess_batch_flush(g18_gs);
@@ -1517,7 +1518,7 @@ main(void)
       open_pre_gfx(g18_gs64);
       for (unsigned d = 0; d < HK_AGX3D_BATCH_LAUNCHES; ++d) {
          cur_draw = d;
-         hk_launch_gs_batched(g18_gs64, NULL, &g18_vs, &g18_main,
+         hk_launch_gs_batched(g18_gs64, NULL, &g18_vs, NULL, &g18_main,
                               agx_1d(64), agx_1d(32), wg);
       }
       cur_draw = 0;
@@ -1787,18 +1788,18 @@ main(void)
       struct hk_cmd_buffer *mg = new_cmd();
       struct hk_cs *mg_pre = open_pre_gfx(mg);
       cur_draw = 0;
-      hk_launch_gs_batched(mg, NULL, &mg_vs, &mg_main, agx_1d(64), agx_1d(32),
+      hk_launch_gs_batched(mg, NULL, &mg_vs, NULL, &mg_main, agx_1d(64), agx_1d(32),
                            wg);
       cur_draw = 1;
-      hk_launch_gs_batched(mg, &gsi, &mg_vs, &mg_main,
+      hk_launch_gs_batched(mg, &gsi, &mg_vs, NULL, &mg_main,
                            agx_grid_indirect_local(0x1000),
                            agx_grid_indirect_local(0x2000), wg);
       cur_draw = 2;
-      hk_launch_gs_batched(mg, &gsi, &mg_vs, &mg_main,
+      hk_launch_gs_batched(mg, &gsi, &mg_vs, NULL, &mg_main,
                            agx_grid_indirect_local(0x1040),
                            agx_grid_indirect_local(0x2040), wg);
       cur_draw = 3;
-      hk_launch_gs_batched(mg, NULL, &mg_vs, &mg_main, agx_1d(64), agx_1d(32),
+      hk_launch_gs_batched(mg, NULL, &mg_vs, NULL, &mg_main, agx_1d(64), agx_1d(32),
                            wg);
       cur_draw = 0;
       hk_tess_batch_flush(mg);
@@ -1823,10 +1824,10 @@ main(void)
       struct hk_cmd_buffer *gs_img = new_cmd();
       struct hk_cs *gs_img_pre = open_pre_gfx(gs_img);
       cur_draw = 0;
-      hk_launch_gs_batched(gs_img, NULL, &mg_vs_img, &mg_main, agx_1d(64),
+      hk_launch_gs_batched(gs_img, NULL, &mg_vs_img, NULL, &mg_main, agx_1d(64),
                            agx_1d(32), wg);
       cur_draw = 1;
-      hk_launch_gs_batched(gs_img, NULL, &mg_vs, &mg_main, agx_1d(64),
+      hk_launch_gs_batched(gs_img, NULL, &mg_vs, NULL, &mg_main, agx_1d(64),
                            agx_1d(32), wg);
       cur_draw = 0;
       hk_tess_batch_flush(gs_img);
@@ -1887,15 +1888,15 @@ main(void)
       a2_spill.b.info.stats.instrs = 2;
       a2_spill.b.info.scratch_size = HK_M5_OVERLAP_MAX_SCRATCH_B + 16;
       cur_draw = 0;
-      hk_launch_gs_batched(a2_gs, &gsi, &mg_vs, &mg_main,
+      hk_launch_gs_batched(a2_gs, &gsi, &mg_vs, NULL, &mg_main,
                            agx_grid_indirect_local(0x1000),
                            agx_grid_indirect_local(0x2000), wg);
       cur_draw = 1;
-      hk_launch_gs_batched(a2_gs, &gsi, &a2_spill, &mg_main,
+      hk_launch_gs_batched(a2_gs, &gsi, &a2_spill, NULL, &mg_main,
                            agx_grid_indirect_local(0x1040),
                            agx_grid_indirect_local(0x2040), wg);
       cur_draw = 2;
-      hk_launch_gs_batched(a2_gs, &gsi, &mg_vs, &mg_main,
+      hk_launch_gs_batched(a2_gs, &gsi, &mg_vs, NULL, &mg_main,
                            agx_grid_indirect_local(0x1080),
                            agx_grid_indirect_local(0x2080), wg);
       cur_draw = 0;
@@ -1915,6 +1916,84 @@ main(void)
            memcmp(r, exp_a2_gs, sizeof(exp_a2_gs)) == 0 &&
            !a2_gs_pre->cdm_flush_pending && a2_gs_pre->scratch.cs.main);
       hk_tess_batch_reset(a2_gs);
+
+      /* AGX2 transform feedback: independent blocks take three flushes, but a
+       * second draw in one block continues where the first ended. */
+      struct hk_cmd_buffer *a2_xfb = new_cmd();
+      hk_cmd_buffer_device(a2_xfb)->dev.chip = AGX_CHIP_G13G;
+      struct hk_cs *a2_xfb_pre = open_pre_gfx(a2_xfb);
+      static struct hk_shader a2_pre_gs;
+      a2_pre_gs.b.info.stats.instrs = 2;
+      for (unsigned d = 0; d < 2; ++d) {
+         cur_draw = d;
+         hk_gs_batch_copy_xfb_counters(a2_xfb, HK_GS_STAGE_VS, 4, 0x3000);
+         hk_launch_gs_batched(a2_xfb, NULL, &mg_vs, &a2_pre_gs, &mg_main,
+                              agx_1d(64), agx_1d(64), wg);
+         hk_gs_batch_copy_xfb_counters(a2_xfb, HK_GS_STAGE_GS, 1, 0x4000);
+         a2_xfb->gs_batch.xfb_draw = false;
+      }
+      hk_tess_batch_flush(a2_xfb);
+      n = decode(a2_xfb_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_a2_xfb[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS, STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_XFB,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_XFB, STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS, STRONG,
+      };
+      T("AGX2 transform feedback: independent blocks overlap",
+        link_ok && n == ARRAY_SIZE(exp_a2_xfb) &&
+           memcmp(r, exp_a2_xfb, sizeof(exp_a2_xfb)) == 0 &&
+           !a2_xfb->gs_batch.xfb && !a2_xfb_pre->cdm_flush_pending);
+      hk_tess_batch_reset(a2_xfb);
+
+      struct hk_cmd_buffer *a2_seq = new_cmd();
+      hk_cmd_buffer_device(a2_seq)->dev.chip = AGX_CHIP_G13G;
+      struct hk_cs *a2_seq_pre = open_pre_gfx(a2_seq);
+      for (unsigned d = 0; d < 2; ++d) {
+         cur_draw = d;
+         hk_launch_gs_batched(a2_seq, NULL, &mg_vs, &a2_pre_gs, &mg_main,
+                              agx_1d(64), agx_1d(64), wg);
+      }
+      hk_tess_batch_flush(a2_seq);
+      n = decode(a2_seq_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_a2_seq[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS, STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_XFB, STRONG,
+         LAUNCH | (0u << 4) | HK_GS_STAGE_GS, STRONG,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_VS, STRONG,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_XFB, STRONG,
+         LAUNCH | (1u << 4) | HK_GS_STAGE_GS, STRONG,
+      };
+      T("AGX2 transform feedback: draws of one block stay in order",
+        link_ok && n == ARRAY_SIZE(exp_a2_seq) &&
+           memcmp(r, exp_a2_seq, sizeof(exp_a2_seq)) == 0);
+      hk_tess_batch_reset(a2_seq);
+
+      /* A counter load must not wait for a draw: a barrier may follow it. */
+      struct hk_cmd_buffer *a2_load = new_cmd();
+      hk_cmd_buffer_device(a2_load)->dev.chip = AGX_CHIP_G13G;
+      struct hk_cs *a2_load_pre = open_pre_gfx(a2_load);
+      cur_draw = 0;
+      hk_gs_batch_copy_xfb_counters(a2_load, HK_GS_STAGE_VS, 4, 0x3000);
+      T("AGX2 transform feedback: a counter load alone is pending work",
+        a2_load->gs_batch.xfb && a2_load->gs_batch.draws &&
+           !a2_load->gs_batch.stages[HK_GS_STAGE_XFB]);
+      hk_tess_batch_flush(a2_load);
+      n = decode(a2_load_pre, r, MAX_RECORDS, &link_ok);
+      const uint32_t exp_a2_load[] = {
+         LAUNCH | (0u << 4) | HK_GS_STAGE_VS, STRONG,
+      };
+      T("AGX2 transform feedback: a counter load alone is flushed",
+        link_ok && n == ARRAY_SIZE(exp_a2_load) &&
+           memcmp(r, exp_a2_load, sizeof(exp_a2_load)) == 0 &&
+           !a2_load->gs_batch.xfb && !a2_load->gs_batch.draws);
+      hk_tess_batch_reset(a2_load);
 
       /* DGC dgc_patch_pending stays deferred during tess/GS/mesh_cons recording
        * and flushes once + materializes its visibility barrier before stage 0. */
