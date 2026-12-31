@@ -21793,6 +21793,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       compile_ns += os_time_get_nano() - compile_start;
       compiles++;
       nir = NULL; /* consumed */
+      /* A cooperatively cancelled background compile is not a refusal of
+       * this key. Don't retry it or persist a negative cache entry. */
+      if (agx_compile_should_abort())
+         HK_MONO_FAIL("cancelled");
       backend_refused = !compiled;
       check = !compiled        ? "backend"
               : uniform_blend  ? "uniform blend launch"
@@ -22331,11 +22335,14 @@ hk_fs_mono_part(struct hk_device *dev, struct hk_shader *shader,
                 const BITSET_WORD *partitions, bool uniform_blend,
                 struct hk_host_unif_prog *host, bool *defer_compile)
 {
+   if (agx_compile_should_abort())
+      return NULL;
    const uint64_t zero_flat = hk_fast_link_key_zero_flat(key);
    struct agx_shader_part *part = hk_g17p_inline_epilog_part(
       dev, shader, &key->epilog, partitions, uniform_blend, zero_flat, host,
       defer_compile);
-   if (part || !zero_flat || (defer_compile && *defer_compile))
+   if (part || !zero_flat || (defer_compile && *defer_compile) ||
+       agx_compile_should_abort())
       return part;
 
    return hk_g17p_inline_epilog_part(dev, shader, &key->epilog, partitions,
@@ -22451,8 +22458,11 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
          /* The compile reads only what the shader holds since its creation, so
           * it runs without the shader's lock; draws of the shader keep linking.
           * A refusal keeps the split variant (and is cached as before). */
+         struct agx_compile_abort_scope abort_scope;
+         agx_compile_abort_push(&abort_scope, hk_fs_mono_job_cancelled, job);
          mono = hk_fs_mono_part(dev, shader, key, partitions,
                                 job->uniform_blend, &host, NULL);
+         agx_compile_abort_pop(&abort_scope);
       }
       hk_device_bg_compile_release(dev);
       if (!mono)
@@ -22460,6 +22470,12 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    }
 
    simple_mtx_lock(&shader->linked.lock);
+   if (hk_fs_mono_job_cancelled(job)) {
+      simple_mtx_unlock(&shader->linked.lock);
+      free(mono->binary);
+      ralloc_free(mono);
+      return;
+   }
    struct hk_linked_shader *mono_linked =
       hk_fs_mono_link(dev, shader, key, NULL, mono, job->uniform_blend, &host);
    if (mono_linked)
