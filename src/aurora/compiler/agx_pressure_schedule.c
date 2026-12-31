@@ -17,6 +17,7 @@
 #include "agx_compiler.h"
 #include "agx_shader_profile.h"
 #include "agx3_fixed_dependencies.h"
+#include "agx3_pack.h"
 #include "agx_opcodes.h"
 
 struct sched_use_entry {
@@ -32,7 +33,7 @@ struct sched_ctx {
    /* Heap of ready instructions for large blocks. */
    struct sched_node **ready;
    unsigned nr_ready, next_ready;
-   bool lifo_collect, tex_slice;
+   bool lifo_collect, tex_slice, slice_batch_loads;
 
    /* Dense live set for the current block */
    BITSET_WORD *live;
@@ -76,8 +77,16 @@ struct sched_node {
       READY_VARY,
    } priority;
 
-   /* Texture-slice rank for topological texture-slice pressure scheduling */
+   /* Slice rank for topological texture/load-slice pressure scheduling */
    int32_t tex_slice;
+   bool slice_anchor;
+};
+
+enum pressure_slice_mode {
+   PRESSURE_SLICE_NONE = 0,
+   PRESSURE_SLICE_TEX,
+   PRESSURE_SLICE_DEV_LOAD_BATCH,
+   PRESSURE_SLICE_DEV_LOAD,
 };
 
 static inline bool
@@ -86,6 +95,14 @@ is_pressure_tex_read(const agx_instr *I)
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD ||
           I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+static inline bool
+is_pressure_wide_dev_load(const agx_instr *I, unsigned min_width16)
+{
+   return I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+          I->nr_dests == 1 && !agx_is_null(I->dest[0]) &&
+          agx_index_size_16(I->dest[0]) >= min_width16;
 }
 
 struct tex_slice_key {
@@ -315,9 +332,10 @@ is_early_vary_block(const agx_context *ctx, const agx_block *block)
 }
 
 static struct dag *
-create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniforms,
-           struct util_dynarray *all_nodes, struct sched_dag_state *state,
-           bool reorder_loads, bool reorder_indep_loads)
+create_dag_ex(agx_context *ctx, agx_block *block, void *memctx,
+              bool native_uniforms, struct util_dynarray *all_nodes,
+              struct sched_dag_state *state, bool reorder_loads,
+              bool reorder_indep_loads, bool cross_subgroup_shared)
 {
    /* Only the current block's current scheduling attempt needs its DAG.
     * last_write and the pressure scheduler's def/use tables clear touched
@@ -356,10 +374,13 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
     * serialize all spaces. */
    struct sched_node *memory_load[SCHED_MEM_NUM] = {NULL};
    struct sched_node *memory_store[SCHED_MEM_NUM] = {NULL};
+   struct sched_node *real_device_barrier = NULL;
    struct util_dynarray pending_loads[SCHED_MEM_NUM];
+   struct util_dynarray pending_reorder_dev_loads;
    if (reorder_indep_loads) {
       for (unsigned sp = 0; sp < SCHED_MEM_NUM; ++sp)
          util_dynarray_init(&pending_loads[sp], memctx);
+      util_dynarray_init(&pending_reorder_dev_loads, memctx);
    }
 
    /* Last unified-vertex-store write, to keep UVS writeout in program order.
@@ -446,6 +467,18 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
          dep = AGX_SCHEDULE_CLASS_NONE;
 
       bool barrier = dep == AGX_SCHEDULE_CLASS_BARRIER;
+      /* Compiler-only subgroup shared-memory barrier orders local memory
+       * accesses without emitting a hardware rendezvous or touching device
+       * memory. Non-reorderable device loads stay ordered across it, while
+       * memory_can_reorder non-coherent device loads may cross it when
+       * spill-rescue load reordering is enabled. Ordering against real
+       * barriers and ordered SCHED_MEM_DEVICE ops (DEVICE_STORE, ATOMIC,
+       * IMAGE_WRITE, coherent loads, etc.) is still tracked via
+       * real_device_barrier and pending_reorder_dev_loads. */
+      const bool subgroup_shared_barrier =
+         cross_subgroup_shared &&
+         I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+         I->imm == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED;
       bool discards =
          I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT ||
          I->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
@@ -461,6 +494,14 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
             serialize(node, &memory_load[sp]);
             serialize(node, &memory_store[sp]);
          }
+         if (reorder_indep_loads && cross_subgroup_shared &&
+             !subgroup_shared_barrier) {
+            util_dynarray_foreach(&pending_reorder_dev_loads,
+                                  struct sched_node *, l)
+               add_dep(node, *l);
+            util_dynarray_clear(&pending_reorder_dev_loads);
+            real_device_barrier = node;
+         }
       } else {
          const enum sched_mem_space sp = instr_mem_space(I);
 
@@ -469,8 +510,14 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
           * while allowing outer loads in two-level indirect chains to issue
           * ahead of inner dependent loads. Stores, atomics, barriers, and
           * coherent loads still flush pending_loads to preserve WAR/RAW. */
-         if (reorder_indep_loads && dep == AGX_SCHEDULE_CLASS_LOAD &&
-             independent_load_candidate(I)) {
+         if (reorder_indep_loads && cross_subgroup_shared &&
+             dep == AGX_SCHEDULE_CLASS_LOAD &&
+             I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_can_reorder &&
+             !I->coherent) {
+            add_dep(node, real_device_barrier);
+            util_dynarray_append(&pending_reorder_dev_loads, node);
+         } else if (reorder_indep_loads && dep == AGX_SCHEDULE_CLASS_LOAD &&
+                    independent_load_candidate(I)) {
             add_dep(node, memory_store[sp]);
             util_dynarray_append(&pending_loads[sp], node);
          } else {
@@ -481,6 +528,13 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
                util_dynarray_foreach(&pending_loads[sp], struct sched_node *, l)
                   add_dep(node, *l);
                util_dynarray_clear(&pending_loads[sp]);
+               if (cross_subgroup_shared && sp == SCHED_MEM_DEVICE) {
+                  util_dynarray_foreach(&pending_reorder_dev_loads,
+                                        struct sched_node *, l)
+                     add_dep(node, *l);
+                  util_dynarray_clear(&pending_reorder_dev_loads);
+                  real_device_barrier = node;
+               }
             }
 
             if (dep == AGX_SCHEDULE_CLASS_STORE)
@@ -546,6 +600,16 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    if (native_uniforms && !add_uniform_dependencies(all_nodes, memctx))
       return NULL;
    return dag;
+}
+
+static struct dag *
+create_dag(agx_context *ctx, agx_block *block, void *memctx,
+           bool native_uniforms, struct util_dynarray *all_nodes,
+           struct sched_dag_state *state, bool reorder_loads,
+           bool reorder_indep_loads)
+{
+   return create_dag_ex(ctx, block, memctx, native_uniforms, all_nodes, state,
+                        reorder_loads, reorder_indep_loads, false);
 }
 
 /*
@@ -650,11 +714,22 @@ ready_before(const struct sched_ctx *s, const struct sched_node *a,
    }
 
    if (s->tex_slice) {
-      /* Drain pressure reductions across all slices first, newest on ties. */
-      if (a->delta < 0 || b->delta < 0)
+      /* Drain pressure reductions across all slices first, newest on ties.
+       * When batching anchor device loads per slice, hold anchor loads until
+       * their slice's consumers finish so all loads in one slice issue
+       * back-to-back in forward order (preserving MLP) before the next slice
+       * opens. */
+      const bool a_drain = a->delta < 0 && !(s->slice_batch_loads && a->slice_anchor);
+      const bool b_drain = b->delta < 0 && !(s->slice_batch_loads && b->slice_anchor);
+      if (a_drain || b_drain) {
+         if (a_drain != b_drain)
+            return a_drain;
          return a->delta != b->delta ? a->delta < b->delta : newer;
+      }
       if (a->tex_slice != b->tex_slice)
          return a->tex_slice > b->tex_slice;
+      if (s->slice_batch_loads && a->slice_anchor != b->slice_anchor)
+         return !a->slice_anchor;
    }
 
    if (s->lifo_collect) {
@@ -962,7 +1037,8 @@ static enum pressure_result
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
                         signed spill_budget, bool lifo_collect,
-                        bool defer_live_in, bool tex_slice,
+                        bool defer_live_in,
+                        enum pressure_slice_mode slice_mode,
                         bool defer_vary_store, signed *out_peak)
 {
    const unsigned nr_dag =
@@ -1149,30 +1225,54 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       free(kill_in);
    }
 
+   bool tex_slice = slice_mode != PRESSURE_SLICE_NONE;
+   bool slice_batch_loads = slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH;
+   const bool dev_load_slice =
+      slice_mode == PRESSURE_SLICE_DEV_LOAD ||
+      slice_mode == PRESSURE_SLICE_DEV_LOAD_BATCH;
    if (tex_slice) {
-      /* Topological texture-slice assignment (zero reassociation):
-       * 1. Walk SSA edges in reverse to compute each texture read's deepest
+      /* Topological texture/wide-load slice assignment (zero reassociation):
+       * 1. Walk SSA edges in reverse to compute each anchor read's deepest
        *    distance from a sink (`dist`) and latest reachable SSA sink
-       *    (`max_sink`). Sorting textures by (max_sink ASC, dist DESC,
-       *    index ASC) recovers the true reduction order even when texture
-       *    reads were hoisted out of order, while keeping disjoint store
-       *    phases from interleaving.
-       * 2. Propagate the highest reachable texture rank forward across all DAG
+       *    (`max_sink`). Sorting anchors by (max_sink ASC, dist DESC,
+       *    index ASC) recovers the true reduction order even when reads were
+       *    hoisted out of order, while keeping disjoint store phases from
+       *    interleaving. For wide device loads, exclude high-fanout broadcast
+       *    loads (e.g. A-row weights feeding all columns) so per-column wide
+       *    loads (e.g. B-tile vectors) form the slices.
+       * 2. Propagate the highest reachable anchor rank forward across all DAG
        *    edges so every consumer slice finishes all parallel output chains
-       *    for texture k (and kills texture k) before opening texture k - 1.
-       * 3. Pull pure non-texture producers (coords, weights) into the lowest
+       *    for slice k (and kills anchor k) before opening slice k - 1.
+       * 3. Pull pure non-anchor producers (coords, weights) into the lowest
        *    slice of their consumers so they schedule right before their use. */
       struct sched_node **nodes = all_nodes->data;
       unsigned nr_tex = 0;
-      for (unsigned u = 0; u < nr_dag; ++u) {
-         nodes[u]->tex_slice = -1;
-         if (is_pressure_tex_read(nodes[u]->instr))
-            nr_tex++;
+      unsigned min_dev_width16 = 0;
+      if (slice_mode == PRESSURE_SLICE_TEX) {
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            nodes[u]->tex_slice = -1;
+            nodes[u]->slice_anchor = false;
+            if (is_pressure_tex_read(nodes[u]->instr))
+               nr_tex++;
+         }
+      } else {
+         unsigned nr_w8 = 0, nr_w4 = 0;
+         for (unsigned u = 0; u < nr_dag; ++u) {
+            nodes[u]->tex_slice = -1;
+            nodes[u]->slice_anchor = false;
+            if (is_pressure_wide_dev_load(nodes[u]->instr, 8))
+               nr_w8++;
+            if (is_pressure_wide_dev_load(nodes[u]->instr, 4))
+               nr_w4++;
+         }
+         min_dev_width16 = nr_w8 >= 4 ? 8 : (nr_w4 >= 4 ? 4 : 0);
+         nr_tex = min_dev_width16 == 8 ? nr_w8 : (min_dev_width16 == 4 ? nr_w4 : 0);
       }
 
       if (nr_tex >= 4) {
          uint32_t stack_dist[256];
          uint32_t stack_sink[256];
+         uint64_t stack_sink_bits[256];
          struct tex_slice_key stack_keys[64];
          bool stack_nontex[256];
          uint32_t *dist =
@@ -1183,6 +1283,12 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             nr_dag <= ARRAY_SIZE(stack_sink)
                ? stack_sink
                : malloc(nr_dag * sizeof(*max_sink));
+         uint64_t *sink_bits =
+            dev_load_slice
+               ? (nr_dag <= ARRAY_SIZE(stack_sink_bits)
+                     ? stack_sink_bits
+                     : calloc(nr_dag, sizeof(*stack_sink_bits)))
+               : NULL;
          struct tex_slice_key *keys =
             nr_tex <= ARRAY_SIZE(stack_keys)
                ? stack_keys
@@ -1192,19 +1298,26 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                ? stack_nontex
                : calloc(nr_dag, sizeof(*is_nontex));
 
-         if (dist && max_sink && keys && is_nontex) {
+         if (dist && max_sink && keys && is_nontex &&
+             (!dev_load_slice || sink_bits)) {
             if (dist == stack_dist)
                memset(stack_dist, 0, nr_dag * sizeof(*dist));
+            if (sink_bits == stack_sink_bits)
+               memset(stack_sink_bits, 0, nr_dag * sizeof(*sink_bits));
             if (is_nontex == stack_nontex)
                memset(stack_nontex, 0, nr_dag * sizeof(*is_nontex));
             for (unsigned u = 0; u < nr_dag; ++u)
                max_sink[u] = u;
 
+            unsigned sink_id = 0;
             for (unsigned u = nr_dag; u > 0; --u) {
                const unsigned idx = u - 1;
                const agx_instr *I = nodes[idx]->instr;
                const uint32_t du = dist[idx] + 1;
                const uint32_t ms = max_sink[idx];
+               if (sink_bits && sink_bits[idx] == 0)
+                  sink_bits[idx] = BITFIELD64_BIT(sink_id++ & 63u);
+               const uint64_t sb = sink_bits ? sink_bits[idx] : 0;
                agx_foreach_ssa_src(I, src) {
                   const unsigned v = I->src[src].value;
                   struct sched_node *def = s->def_node[v];
@@ -1214,13 +1327,41 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         dist[vi] = du;
                      if (ms > max_sink[vi])
                         max_sink[vi] = ms;
+                     if (sink_bits)
+                        sink_bits[vi] |= sb;
+                  }
+               }
+            }
+
+            unsigned fanout_limit = UINT_MAX;
+            if (dev_load_slice) {
+               unsigned hist[65] = {0};
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  if (is_pressure_wide_dev_load(nodes[u]->instr, min_dev_width16)) {
+                     unsigned fo = util_bitcount64(sink_bits[u]);
+                     if (fo > 0)
+                        hist[MIN2(fo, 64u)]++;
+                  }
+               }
+               unsigned acc = 0;
+               for (unsigned fo = 1; fo <= 64; ++fo) {
+                  acc += hist[fo];
+                  if (acc >= 4) {
+                     fanout_limit = fo;
+                     break;
                   }
                }
             }
 
             unsigned k = 0;
             for (unsigned u = 0; u < nr_dag; ++u) {
-               if (is_pressure_tex_read(nodes[u]->instr)) {
+               const bool anchor =
+                  slice_mode == PRESSURE_SLICE_TEX
+                     ? is_pressure_tex_read(nodes[u]->instr)
+                     : (is_pressure_wide_dev_load(nodes[u]->instr, min_dev_width16) &&
+                        util_bitcount64(sink_bits[u]) <= fanout_limit);
+               if (anchor) {
+                  nodes[u]->slice_anchor = true;
                   keys[k++] = (struct tex_slice_key){
                      .max_sink = max_sink[u],
                      .dist = dist[u],
@@ -1228,34 +1369,50 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                   };
                }
             }
-            qsort(keys, nr_tex, sizeof(*keys), cmp_tex_slice_key);
-            for (unsigned r = 0; r < nr_tex; ++r)
-               nodes[keys[r].node_index]->tex_slice = (int32_t)r;
-
-            for (unsigned u = 0; u < nr_dag; ++u) {
-               struct sched_node *nu = nodes[u];
-               int32_t su = nu->tex_slice;
-               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
-                  struct sched_node *nv = (struct sched_node *)e->child;
-                  if (nv->index < nr_dag && nv->tex_slice > su)
-                     su = nv->tex_slice;
+            if (k >= 4) {
+               qsort(keys, k, sizeof(*keys), cmp_tex_slice_key);
+               if (slice_batch_loads) {
+                  int32_t group_rank = 0;
+                  for (unsigned r = 0; r < k; ++r) {
+                     if (r > 0 &&
+                         (keys[r].max_sink != keys[r - 1].max_sink ||
+                          sink_bits[keys[r].node_index] !=
+                             sink_bits[keys[r - 1].node_index]))
+                        group_rank++;
+                     nodes[keys[r].node_index]->tex_slice = group_rank;
+                  }
+               } else {
+                  for (unsigned r = 0; r < k; ++r)
+                     nodes[keys[r].node_index]->tex_slice = (int32_t)r;
                }
-               nu->tex_slice = su;
-               is_nontex[u] = su < 0;
-            }
 
-            for (unsigned u = nr_dag; u > 0; --u) {
-               struct sched_node *nu = nodes[u - 1];
-               const int32_t su = nu->tex_slice;
-               if (su < 0)
-                  continue;
-               util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
-                  struct sched_node *nv = (struct sched_node *)e->child;
-                  if (nv->index < nr_dag && is_nontex[nv->index] &&
-                      (nv->tex_slice < 0 || su < nv->tex_slice)) {
-                     nv->tex_slice = su;
+               for (unsigned u = 0; u < nr_dag; ++u) {
+                  struct sched_node *nu = nodes[u];
+                  int32_t su = nu->tex_slice;
+                  util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                     struct sched_node *nv = (struct sched_node *)e->child;
+                     if (nv->index < nr_dag && nv->tex_slice > su)
+                        su = nv->tex_slice;
+                  }
+                  nu->tex_slice = su;
+                  is_nontex[u] = su < 0;
+               }
+
+               for (unsigned u = nr_dag; u > 0; --u) {
+                  struct sched_node *nu = nodes[u - 1];
+                  const int32_t su = nu->tex_slice;
+                  if (su < 0)
+                     continue;
+                  util_dynarray_foreach(&nu->dag.edges, struct dag_edge, e) {
+                     struct sched_node *nv = (struct sched_node *)e->child;
+                     if (nv->index < nr_dag && is_nontex[nv->index] &&
+                         (nv->tex_slice < 0 || su < nv->tex_slice)) {
+                        nv->tex_slice = su;
+                     }
                   }
                }
+            } else {
+               tex_slice = false;
             }
          } else {
             complete = false;
@@ -1266,6 +1423,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
             free(is_nontex);
          if (keys != stack_keys)
             free(keys);
+         if (sink_bits && sink_bits != stack_sink_bits)
+            free(sink_bits);
          if (max_sink != stack_sink)
             free(max_sink);
          if (dist != stack_dist)
@@ -1294,6 +1453,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    s->nr_ready = s->next_ready = 0;
    s->lifo_collect = lifo_collect;
    s->tex_slice = tex_slice;
+   s->slice_batch_loads = tex_slice && slice_batch_loads;
 
    while (s->nr_ready || !list_is_empty(&s->dag->heads)) {
       struct sched_node *node = choose_instr(s);
@@ -1629,7 +1789,7 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                        early_budget, early_modes[m].lifo, false,
-                                       false, true, &tmp_peak);
+                                       PRESSURE_SLICE_NONE, true, &tmp_peak);
                const signed cand_ra =
                   ilp_block_ra_demand_live(ctx, block, ra_size16, live);
                const signed cand_remat =
@@ -1676,8 +1836,8 @@ agx_pressure_schedule(agx_context *ctx)
       const bool break_peak_ties = is_agx3;
       const enum pressure_result initial =
          pressure_schedule_block(ctx, block, &sctx, &all_nodes, break_peak_ties,
-                                 pressure_budget, false, false, false, false,
-                                 &block_peak);
+                                 pressure_budget, false, false,
+                                 PRESSURE_SLICE_NONE, false, &block_peak);
       bool same_deps = false;
       bool retry_reorder = !has_matmad;
 
@@ -1691,8 +1851,8 @@ agx_pressure_schedule(agx_context *ctx)
          if (sctx.dag) {
             const enum pressure_result lifo =
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       pressure_budget, true, false, false,
-                                       false, &block_peak);
+                                       pressure_budget, true, false,
+                                       PRESSURE_SLICE_NONE, false, &block_peak);
 
             /* Without independent loads, the pending lists stay empty and
              * reordering cannot change an edge. Both retries would repeat
@@ -1713,15 +1873,15 @@ agx_pressure_schedule(agx_context *ctx)
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    pressure_budget, false, false, false, false,
-                                    &block_peak);
+                                    pressure_budget, false, false,
+                                    PRESSURE_SLICE_NONE, false, &block_peak);
          if (block_peak > pressure_budget) {
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       pressure_budget, true, false, false,
-                                       false, &block_peak);
+                                       pressure_budget, true, false,
+                                       PRESSURE_SLICE_NONE, false, &block_peak);
          }
       }
 
@@ -1772,8 +1932,9 @@ agx_pressure_schedule(agx_context *ctx)
                signed tmp_peak = 0;
                const enum pressure_result remat =
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                          pressure_budget, false, true, false,
-                                          false, &tmp_peak);
+                                          pressure_budget, false, true,
+                                          PRESSURE_SLICE_NONE, false,
+                                          &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                const int64_t cand_excess = block_remat_excess(
@@ -1803,11 +1964,14 @@ agx_pressure_schedule(agx_context *ctx)
 
             if (best_remat > pressure_budget) {
                unsigned nr_tex = 0;
+               unsigned nr_wide_dev = 0;
                agx_foreach_instr_in_block(block, I) {
                   if (instr_after_logical_end(I))
                      break;
-                  if (is_pressure_tex_read(I) && ++nr_tex >= 4)
-                     break;
+                  if (is_pressure_tex_read(I))
+                     nr_tex++;
+                  else if (is_pressure_wide_dev_load(I, 4))
+                     nr_wide_dev++;
                }
                if (nr_tex >= 4) {
                   restore_block_order(block, orig_order, nr_orig);
@@ -1817,7 +1981,55 @@ agx_pressure_schedule(agx_context *ctx)
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                              true, pressure_budget, true, false,
-                                             true, false, &tmp_peak);
+                                             PRESSURE_SLICE_TEX, false,
+                                             &tmp_peak);
+                     const signed cand_remat =
+                        ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+                     const int64_t cand_excess = block_remat_excess(
+                        ctx, block, remat_size16, pressure_budget, live);
+                     const signed cand_ra =
+                        ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+                     if (cand_remat < best_remat ||
+                         (cand_remat == best_remat &&
+                          (cand_excess < best_excess ||
+                           (cand_excess == best_excess && cand_ra < best_ra)))) {
+                        free(best_order);
+                        best_order = save_block_order(block, &best_nr);
+                        best_remat = cand_remat;
+                        best_excess = cand_excess;
+                        best_ra = cand_ra;
+                        best_peak = tmp_peak;
+                     }
+                  }
+               }
+               /* Wide device-load slicing serializes independent output columns
+                * to collapse peak pressure, so only invoke it when non-remat
+                * demand exceeds pressure_budget by more than the 24-half
+                * window that agx_remat_high_pressure_chains() and RA can
+                * absorb without spilling. First try column-batched slicing so
+                * all loads feeding one reduction group issue back-to-back
+                * (preserving memory-level parallelism), falling back to
+                * per-load slicing only if column batching still exceeds
+                * budget. */
+               if (best_remat > pressure_budget + 24 &&
+                   ctx->stage == MESA_SHADER_COMPUTE && nr_wide_dev >= 4) {
+                  const enum pressure_slice_mode dev_modes[2] = {
+                     PRESSURE_SLICE_DEV_LOAD_BATCH,
+                     PRESSURE_SLICE_DEV_LOAD,
+                  };
+                  for (unsigned dm = 0;
+                       dm < ARRAY_SIZE(dev_modes) && best_remat > pressure_budget;
+                       ++dm) {
+                     restore_block_order(block, orig_order, nr_orig);
+                     sctx.dag = create_dag_ex(ctx, block, memctx,
+                                              native_uniforms, &all_nodes,
+                                              &dag_state, false, true, true);
+                     if (!sctx.dag)
+                        continue;
+                     signed tmp_peak = 0;
+                     pressure_schedule_block(ctx, block, &sctx, &all_nodes,
+                                             true, pressure_budget, true, false,
+                                             dev_modes[dm], false, &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
@@ -1856,7 +2068,8 @@ agx_pressure_schedule(agx_context *ctx)
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                              true, pressure_budget, true, false,
-                                             false, true, &tmp_peak);
+                                             PRESSURE_SLICE_NONE, true,
+                                             &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
@@ -2078,8 +2291,8 @@ agx_pressure_schedule(agx_context *ctx)
                         signed tmp_peak = 0;
                         pressure_schedule_block(
                            ctx, block, &sctx, &all_nodes, true, target_tier,
-                           modes[m].lifo_collect, modes[m].defer_live_in, false,
-                           early_vary, &tmp_peak);
+                           modes[m].lifo_collect, modes[m].defer_live_in,
+                           PRESSURE_SLICE_NONE, early_vary, &tmp_peak);
                         const signed cand_ra = ilp_block_ra_demand_live(
                            ctx, block, ra_size16, live);
                         const signed cand_remat = ilp_block_ra_demand_live(
@@ -2129,7 +2342,8 @@ agx_pressure_schedule(agx_context *ctx)
                            pressure_schedule_block(ctx, block, &sctx,
                                                    &all_nodes, true,
                                                    target_tier, true, false,
-                                                   true, false, &tmp_peak);
+                                                   PRESSURE_SLICE_TEX, false,
+                                                   &tmp_peak);
                            const signed cand_ra = ilp_block_ra_demand_live(
                               ctx, block, ra_size16, live);
                            const signed cand_remat = ilp_block_ra_demand_live(
