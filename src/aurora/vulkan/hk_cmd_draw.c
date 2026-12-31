@@ -37693,6 +37693,7 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
    } else {
       if (hk_root_dirty(desc)) {
          desc->root_change.desc_rebind_launched = true;
+         desc->root_change.other_sets_dynbuf_dirty = false;
          hk_root_mark_fs_bypass_launched(desc);
       }
       if (fast->is_native_agx3) {

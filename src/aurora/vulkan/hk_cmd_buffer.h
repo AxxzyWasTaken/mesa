@@ -1087,6 +1087,7 @@ struct hk_descriptor_state {
       bool blend_const_launched;
       bool desc_rebind_launched;
       bool other_non_sets_dirty;
+      bool other_sets_dynbuf_dirty;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
       /* Dynamic-buffer slots and push dwords mutated since the running
@@ -1596,16 +1597,30 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
 
 /* Root changed only in descriptor set pointers/tables (root.sets[],
  * root.dynamic_buffers[], and/or root.set_dynamic_buffer_start[]), leaving
- * push constants, vertex attributes, and blend constants untouched. */
+ * push constants, vertex attributes, and blend constants untouched.
+ * When dynbuf_changed is false, root.dynamic_buffers[],
+ * root.set_dynamic_buffer_start[], and dynamic_buffer_sizes[] are proven
+ * unchanged and uab_sets_mask gained no new bits since the last launch/upload
+ * (push-descriptor flushes may clear a UAB bit, which is the safe direction). */
 static inline void
-hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
+hk_root_mark_sets_dirty_ex(struct hk_descriptor_state *desc,
+                           bool dynbuf_changed)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_OTHER;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
-   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   if (dynbuf_changed) {
+      desc->root_change.other_sets_dynbuf_dirty = true;
+      desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   }
    desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
+}
+
+static inline void
+hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
+{
+   hk_root_mark_sets_dirty_ex(desc, true);
 }
 
 /* Root changed only in draw.blend_constant[4]. */
@@ -1710,6 +1725,7 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
    desc->root_change.other_non_sets_dirty = false;
+   desc->root_change.other_sets_dynbuf_dirty = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
    desc->root_change.fs_dynbuf_dirty_mask = 0;

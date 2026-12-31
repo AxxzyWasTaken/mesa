@@ -7016,9 +7016,11 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
       pipeline_layout->dynamic_descriptor_offset[first_set];
 
    bool non_dynbuf_root_changed = false;
+   bool dynbuf_layout_changed = false;
    uint64_t dynbuf_changed_mask = 0;
    bool binding_changed = false;
    bool set_updated = false;
+   const uint16_t prev_uab_sets_mask = desc->uab_sets_mask;
    uint32_t next_dyn_offset = 0;
    const uint32_t push_or_buf_active = desc->push_active | desc->buffer_active;
    const uint32_t push_or_buf_any = push_or_buf_active | desc->push_dirty;
@@ -7120,6 +7122,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
 
       if (unlikely(desc->root.set_dynamic_buffer_start[s] != dyn_buffer_start)) {
          non_dynbuf_root_changed = true;
+         dynbuf_layout_changed = true;
          desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
          set_dynbufs_unchanged = false;
       }
@@ -7170,6 +7173,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
                      desc->root.dynamic_buffer_sizes[dyn_buffer_start + j] =
                         new_size64;
                      non_dynbuf_root_changed = true;
+                     dynbuf_layout_changed = true;
                   }
                }
                /* Writing dynamic_buffers[] under a new set or layout could
@@ -7191,7 +7195,11 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
    }
    assert(dyn_buffer_start <= HK_MAX_DYNAMIC_BUFFERS);
    assert(next_dyn_offset <= dynamic_offset_count);
-   non_dynbuf_root_changed |= desc->dynamic_buffer_end < dyn_buffer_start;
+   if (desc->dynamic_buffer_end < dyn_buffer_start) {
+      non_dynbuf_root_changed = true;
+      dynbuf_layout_changed = true;
+   }
+   dynbuf_layout_changed |= desc->uab_sets_mask != prev_uab_sets_mask;
    desc->dynamic_buffer_end = MAX2(desc->dynamic_buffer_end, dyn_buffer_start);
 
    hk_upload_stat(cmd, descriptor_binds, 1);
@@ -7214,8 +7222,11 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
 
    /* CPU-decoded descriptor programs retain their conservative invalidation:
     * their inputs can change in set memory without changing its address. */
-   if (!retain_root)
-      hk_root_mark_sets_dirty(desc);
+   if (!retain_root) {
+      hk_root_mark_sets_dirty_ex(desc,
+                                 dynbuf_changed_mask != 0 ||
+                                    dynbuf_layout_changed);
+   }
    desc->generation++;
    desc->non_push_generation++;
    desc->non_dynbuf_generation++;
@@ -8216,7 +8227,7 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
    }
 
    if (root_changed) {
-      hk_root_mark_sets_dirty(desc);
+      hk_root_mark_sets_dirty_ex(desc, false);
       desc->generation++;
       desc->non_push_generation++;
       desc->non_dynbuf_generation++;
@@ -17264,8 +17275,6 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
 
    const uint8_t eff_dirty = desc->root_change.dirty_mask;
    const bool other_non_sets = desc->root_change.other_non_sets_dirty;
-   const bool sets_only_other =
-      (eff_dirty & HK_ROOT_DIRTY_OTHER) != 0 && !other_non_sets;
    const uint8_t non_general_dirty =
       eff_dirty & (other_non_sets ? 0xffu : (uint8_t)~HK_ROOT_DIRTY_OTHER);
    bool need_root_upload;
@@ -17299,8 +17308,8 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
                          ((vs_late_lazy || fs_late_lazy) && hk_root_dirty(desc));
       const uint16_t dirty_sets = desc->fast_sets_dirty | desc->uab_sets_mask;
       const bool dynbuf_may_change =
-         (eff_dirty & HK_ROOT_DIRTY_DYNBUF) != 0 || sets_only_other ||
-         other_non_sets;
+         (eff_dirty & HK_ROOT_DIRTY_DYNBUF) != 0 ||
+         desc->root_change.other_sets_dynbuf_dirty || other_non_sets;
       vs_need_update =
          vs_launch->recheck_ranges ||
          (need_root_upload && vs_launch->root_dirty_deps != 0) ||

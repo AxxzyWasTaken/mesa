@@ -3906,6 +3906,172 @@ test_bind_descriptor_sets2_fast_and_primary_dispatch(void)
    printf("PASS test_bind_descriptor_sets2_fast_and_primary_dispatch\n");
 }
 
+static void
+test_static_set_rebind_skips_vs_dynbuf_replay_and_tracks_dynbuf_changes(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   /* Give set 0 one dynamic buffer so VS reads dynamic_buffers[0] directly
+    * (vs_launch->reads_dynbuf == true, vs_launch->set_mask == 0,
+    * vs_launch->root_dirty_deps == 0), while FS reads static set 1. */
+   f.dsl0.vk.dynamic_descriptor_count = 1;
+   f.pl.dynamic_descriptor_offset[0] = 0;
+   f.pl.dynamic_descriptor_offset[1] = 1;
+   f.set0_a->dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x52000000),
+      .size = 4096,
+   };
+   f.set0_b->dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x52010000),
+      .size = 4096,
+   };
+
+   hw_vs->info.agx3_uses_root = false;
+   hw_vs->info.set_count = 2;
+   hw_vs->info.vs.attribs_read = 0;
+   BITSET_ZERO(hw_vs->info.vs.attrib_components_read);
+   hw_vs->b.info.agx3_uniform_halfs[0] = 0;
+   hw_vs->b.info.agx3_uniform_dma_count = 1;
+   hw_vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = hw_vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 0,
+      .dest = 32,
+      .halfs = 8,
+   };
+
+   VkDescriptorSet init_sets[2] = {
+      hk_descriptor_set_to_handle(f.set0_a),
+      hk_descriptor_set_to_handle(f.set1_a),
+   };
+   uint32_t dyn_off = 0;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 2,
+                            init_sets, 1, &dyn_off);
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(desc);
+
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &f.linked_vs);
+   const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+   CHECK(vs_prog0 != 0 && fs_prog0 != 0);
+   f.cs.g17p_bind_tail.fs_program = fs_prog0;
+   gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = gfx->root;
+   gfx->g17p_bind_tail.fragment_program = fs_prog0;
+   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+
+   struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
+      .indexed = true,
+      .index_size = AGX_INDEX_SIZE_U16,
+      .index_buffer = gfx->index.buffer.addr,
+      .index_buffer_range_B = gfx->index.buffer.range,
+   };
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
+   CHECK(fast->valid && fast->desc_rebind_ready);
+
+   const unsigned vs_slot = hk_ioto_launch_find_slot(gfx, 0, &f.linked_vs, NULL);
+   CHECK(gfx->g17p_launch[0][vs_slot].reads_dynbuf);
+   CHECK(gfx->g17p_launch[0][vs_slot].set_mask == 0);
+   CHECK(gfx->g17p_launch[0][vs_slot].root_dirty_deps == 0);
+
+   /* 1. Static FS set 1 rebind leaves dynamic buffers untouched:
+    *    other_sets_dynbuf_dirty stays false and VS replay is skipped
+    *    completely (sentinel history_miss_streak is untouched). */
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(!desc->root_change.other_non_sets_dirty);
+   CHECK(!desc->root_change.other_sets_dynbuf_dirty);
+
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   gfx->g17p_ioto[0].history_miss_streak = 7;
+   uint8_t *vdm_before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - vdm_before ==
+         AGX_VDM_PPP_STATE_CORE_LENGTH + 28);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(fast->last_vs_program == vs_prog0);
+   CHECK(gfx->g17p_ioto[0].history_miss_streak == 7);
+   CHECK(f.cs.g17p_bind_tail.fs_program != fs_prog0);
+
+   /* 2. Rebinding set 0 to a different set with a new dynamic buffer sets
+    *    other_sets_dynbuf_dirty, forcing VS replay to update the dynbuf
+    *    address, and clears other_sets_dynbuf_dirty once launched. */
+   VkDescriptorSet s0b = hk_descriptor_set_to_handle(f.set0_b);
+   dyn_off = 256;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0b, 1,
+                            &dyn_off);
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_OTHER);
+   CHECK(desc->root_change.other_sets_dynbuf_dirty);
+
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(fast->last_vs_program != vs_prog0);
+   CHECK(gfx->g17p_ioto[0].history_miss_streak == 8);
+   CHECK(gfx->g17p_ioto[0].loader_ranges[0].address == UINT64_C(0x52010100));
+   CHECK(!desc->root_change.other_sets_dynbuf_dirty);
+   const uint64_t vs_prog1 = fast->last_vs_program;
+
+   /* 3. Subsequent static FS set 1 rebind (while gfx->root is still dirty)
+    *    keeps other_sets_dynbuf_dirty false and again skips VS replay. */
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+   CHECK(!desc->root_change.other_sets_dynbuf_dirty);
+   gfx->g17p_ioto[0].history_miss_streak = 5;
+   vdm_before = f.cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK((uint8_t *)f.cs.current - vdm_before ==
+         AGX_VDM_PPP_STATE_CORE_LENGTH + 28);
+   CHECK(fast->last_vs_program == vs_prog1);
+   CHECK(gfx->g17p_ioto[0].history_miss_streak == 5);
+
+   /* 4. Push-descriptor flush writes only root.sets[], keeping
+    *    other_sets_dynbuf_dirty false. */
+   struct hk_push_descriptor_set push_set = {0};
+   push_set.size = 32;
+   push_set.data_dirty = true;
+   desc->push[1] = &push_set;
+   desc->push_active = BITFIELD_BIT(1);
+   desc->push_dirty = BITFIELD_BIT(1);
+   hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+   CHECK(!desc->root_change.other_sets_dynbuf_dirty);
+   desc->push[1] = NULL;
+   desc->push_active = 0;
+
+   /* 5. Transitioning uab_sets_mask sets other_sets_dynbuf_dirty so
+    *    HK_IOTO_LAUNCH_ROOT_SET static-binding proofs re-check on replay. */
+   f.dsl1.has_update_after_bind = true;
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(desc->uab_sets_mask == BITFIELD_BIT(1));
+   CHECK(desc->root_change.other_sets_dynbuf_dirty);
+
+   fixture_fini(&f);
+   printf("PASS test_static_set_rebind_skips_vs_dynbuf_replay_and_tracks_dynbuf_changes\n");
+}
+
 int
 main(void)
 {
@@ -3933,5 +4099,6 @@ main(void)
    test_fast_single_set_dynbuf_bind();
    test_agx3d_fs_bypass_layout_and_fs_dirty_mask();
    test_bind_descriptor_sets2_fast_and_primary_dispatch();
+   test_static_set_rebind_skips_vs_dynbuf_replay_and_tracks_dynbuf_changes();
    return 0;
 }
