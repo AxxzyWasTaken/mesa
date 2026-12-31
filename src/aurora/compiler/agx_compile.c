@@ -43672,6 +43672,24 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          nir_divergence_analysis(nir);
       }
 
+      if (!key->fast_compile && !key->no_coalesce_uniform_ifs &&
+          key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+         for (unsigned round = 0; round < 3; round++) {
+            bool round_prog = false;
+            NIR_PASS(round_prog, nir, agx_nir_opt_coalesce_uniform_ifs);
+            if (!round_prog)
+               break;
+            NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+            NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_remove_phis);
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_dead_cf);
+            nir_divergence_analysis(nir);
+         }
+      }
+
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
       /* Addresses are lowered by now, so that whole chains match. */

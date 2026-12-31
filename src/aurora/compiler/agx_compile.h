@@ -938,6 +938,9 @@ struct agx_shader_key {
     * pipeline creation latency while a background worker compiles Tier 1. */
    bool fast_compile;
 
+   /* Skip agx_nir_opt_coalesce_uniform_ifs() (used for A/B compiler tests). */
+   bool no_coalesce_uniform_ifs;
+
    /* Clamp the radicand of fsqrt(1 - x*x - y*y) to >= 0 in compute shaders
     * when x and y decode 16-bit unsigned normalized components via
     * u * (2/65535) - 1 (enabled per-application via driconf). */
