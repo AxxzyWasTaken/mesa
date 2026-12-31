@@ -2540,6 +2540,89 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
+      /* On G18G compute, wide multi-column blocks that barely fit below the
+       * 248-half spill ceiling can still land in the lowest 384-thread
+       * occupancy tier (> 232 halves) by holding all independent columns live
+       * at once. Try column-batched wide device-load slicing (preserving full
+       * intra-column MLP), and if still > 232 halves, K-paired slicing, and
+       * adopt it only when it drops RA demand out of the 384-thread tier
+       * (<= 232 halves). */
+      if (has_spill_budget && ctx->key && agx_is_agx3d(&ctx->key->dev) &&
+          !ctx->is_preamble && !ctx->key->is_helper && !ctx->key->fast_compile &&
+          ctx->stage == MESA_SHADER_COMPUTE && !has_matmad &&
+          block_peak > 232) {
+         unsigned nr_wide_dev = 0;
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (is_pressure_wide_dev_load(I, 4) && ++nr_wide_dev >= 4)
+               break;
+         }
+         if (nr_wide_dev >= 4) {
+            if (!ra_size16 && ctx->alloc > 0) {
+               ra_size16 = calloc(ctx->alloc, sizeof(*ra_size16));
+               if (ra_size16) {
+                  agx_foreach_instr_global(ctx, I) {
+                     agx_foreach_ssa_dest(I, d) {
+                        const unsigned v = I->dest[d].value;
+                        if (v < ctx->alloc) {
+                           ra_size16[v] = util_next_power_of_two(
+                              agx_index_size_16(I->dest[d]));
+                        }
+                     }
+                  }
+               }
+            }
+            if (ra_size16) {
+               const signed cur_ra =
+                  ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+               if (cur_ra > 232) {
+                  unsigned nr_orig = 0;
+                  agx_instr **orig_order = save_block_order(block, &nr_orig);
+                  if (orig_order) {
+                     const enum pressure_slice_mode rescue_modes[2] = {
+                        PRESSURE_SLICE_DEV_LOAD_BATCH,
+                        PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+                     };
+                     bool accepted = false;
+                     for (unsigned rm = 0; rm < ARRAY_SIZE(rescue_modes); ++rm) {
+                        if (rm == 0 && block->dev_load_sliced)
+                           continue;
+                        restore_block_order(block, orig_order, nr_orig);
+                        sctx.dag = create_dag_ex(ctx, block, memctx,
+                                                 native_uniforms, &all_nodes,
+                                                 &dag_state, false, true, false);
+                        if (!sctx.dag)
+                           continue;
+                        signed tmp_peak = 0;
+                        pressure_schedule_block(ctx, block, &sctx, &all_nodes,
+                                                true, pressure_budget, true,
+                                                false, rescue_modes[rm], false,
+                                                &tmp_peak);
+                        const signed cand_ra = ilp_block_ra_demand_live(
+                           ctx, block, ra_size16, live);
+                        /* Column-batched slicing preserves intra-column cache
+                         * locality, so any escape out of the 384-thread tier
+                         * (<= 232 halves) pays off. K-paired slicing scatters
+                         * column accesses across cache lines, so require at
+                         * least a two-tier jump into >= 512 threads (<= 208). */
+                        const signed target_ra = rm == 0 ? 232 : 208;
+                        if (cand_ra <= target_ra) {
+                           block_peak = MIN2(block_peak, tmp_peak);
+                           block->dev_load_sliced = true;
+                           accepted = true;
+                           break;
+                        }
+                     }
+                     if (!accepted)
+                        restore_block_order(block, orig_order, nr_orig);
+                     free(orig_order);
+                  }
+               }
+            }
+         }
+      }
+
       program_peak = MAX2(program_peak, block_peak);
    }
 
