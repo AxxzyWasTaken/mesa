@@ -307,20 +307,18 @@ TEST(DivergentLastUse, ReuseNoMaskedThreadNeedsIsMarked)
    EXPECT_TRUE(u_read->src[0].discard);
 }
 
-/* The rule follows the instruction set: AGX3B, AGX3C, and AGX3D mark
- * the last use of ReuseNoMaskedThreadNeedsIsMarked from physical liveness,
- * while AGX2 keeps no hints in divergent control flow. */
-TEST(DivergentLastUse, FollowsTheInstructionSet)
+/* All instruction sets mark the last use of ReuseNoMaskedThreadNeedsIsMarked
+ * from physical liveness. Not with r0, whose low half AGX2 never releases. */
+TEST(DivergentLastUse, IsMarkedOnAllInstructionSets)
 {
    const struct {
       enum agx_isa_encoding encoding;
       bool emit_agx3d;
-      bool marked;
    } cases[] = {
-      {AGX_ISA_ENCODING_AGX3B, false, true},
-      {AGX_ISA_ENCODING_AGX3C, false, true},
-      {AGX_ISA_ENCODING_AGX3C, true, true},
-      {AGX_ISA_ENCODING_AGX2, false, false},
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+      {AGX_ISA_ENCODING_AGX2, false},
    };
 
    for (const auto &c : cases) {
@@ -339,10 +337,10 @@ TEST(DivergentLastUse, FollowsTheInstructionSet)
       then_->cf_divergent = else_->cf_divergent = true;
 
       b->cursor = agx_after_block(then_);
-      agx_mov_imm_to(b, reg(0), 3);
-      agx_instr *u_read = agx_iadd_to(b, reg(2), reg(0), agx_immediate(1), 0);
-      agx_mov_imm_to(b, reg(0), 5);
-      agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+      agx_mov_imm_to(b, reg(6), 3);
+      agx_instr *u_read = agx_iadd_to(b, reg(2), reg(6), agx_immediate(1), 0);
+      agx_mov_imm_to(b, reg(6), 5);
+      agx_iadd_to(b, reg(4), reg(6), reg(2), 0);
 
       b->cursor = agx_after_block(else_);
       agx_mov_imm_to(b, reg(4), 1);
@@ -352,7 +350,7 @@ TEST(DivergentLastUse, FollowsTheInstructionSet)
 
       agx_opt_register_cache(b->shader);
 
-      EXPECT_EQ(u_read->src[0].discard, c.marked)
+      EXPECT_TRUE(u_read->src[0].discard)
          << "encoding " << c.encoding << " emit_agx3d " << c.emit_agx3d;
    }
 }
@@ -2204,5 +2202,52 @@ TEST(RegisterCache, DeadRaStackStoreSkipsAgx2AndRespectsFusedBreakTarget)
 
       EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
       EXPECT_EQ(b->shader->scratch_size_B, 4u);
+   }
+}
+
+/* A register that is only read again far away does not stay in the cache. */
+TEST(RegisterCacheWindow, DistantReadIsNotCachedOnAgx2)
+{
+   for (unsigned between : {2u, 20u}) {
+      Shader s(AGX_ISA_ENCODING_AGX2);
+      agx_builder *b = s.b;
+      agx_start_block(b->shader);
+
+      agx_instr *first = agx_iadd_to(b, reg(2), reg(0), agx_immediate(1), 0);
+      for (unsigned i = 0; i < between; ++i)
+         agx_iadd_to(b, reg(4), reg(6), agx_immediate(i), 0);
+      agx_iadd_to(b, reg(8), reg(0), agx_immediate(1), 0);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(first->src[0].cache, between < 8) << between;
+   }
+}
+
+/* r0l counts nested control flow on AGX2. Nothing reads it by name after a break
+ * out of several levels, but control flow still needs it. */
+TEST(DivergentLastUse, KeepsNestingCounterOnAgx2)
+{
+   for (bool any_cf : {true, false}) {
+      Shader s(AGX_ISA_ENCODING_AGX2);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *then_ = agx_test_block(b->shader);
+      agx_block *merge = agx_test_block(b->shader);
+      agx_block_add_successor(entry, then_);
+      agx_block_add_successor(entry, merge);
+      agx_block_add_successor(then_, merge);
+      then_->cf_divergent = true;
+      b->shader->any_cf = any_cf;
+
+      b->cursor = agx_after_block(then_);
+      agx_index r0l = agx_register(0, AGX_SIZE_16);
+      agx_instr *sel =
+         agx_icmpsel_to(b, r0l, agx_register(4, AGX_SIZE_16), agx_zero(),
+                        agx_immediate(2), r0l, AGX_ICOND_UEQ);
+      b->cursor = agx_after_block(merge);
+      agx_unit_test(b, reg(8));
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(sel->src[3].discard, !any_cf);
    }
 }

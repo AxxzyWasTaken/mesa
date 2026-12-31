@@ -2085,12 +2085,17 @@ simulate_shader_licm(nir_shader *shader, enum agx_isa_encoding encoding,
 
       /* Speculative direct-body hoisting leaves explicit backend RA headroom
        * below the 64-half max-occupancy cliff: <=48 NIR halves for general
-       * pure ALU hoisting and <=56 NIR halves for targeted SFU-chain hoisting. */
-      const unsigned effective_limit =
-         spec_mode == LICM_SPEC_ALL
-            ? MIN2(impl_limit, 48u)
-            : (spec_mode == LICM_SPEC_SFU_CHAIN ? MIN2(impl_limit, 56u)
-                                                : impl_limit);
+       * pure ALU hoisting and <=56 NIR halves for targeted SFU-chain hoisting.
+       * AGX2 has the cliff at 104 halves, and pays for a load that stays in the
+       * loop with a round trip in every iteration. */
+      unsigned spec_limit = impl_limit;
+      if (spec_mode == LICM_SPEC_ALL || spec_mode == LICM_SPEC_SFU_CHAIN) {
+         if (eff_encoding == AGX_ISA_ENCODING_AGX2)
+            spec_limit = agx_max_registers_for_occupancy(1024) - est.occ_margin;
+         else
+            spec_limit = spec_mode == LICM_SPEC_ALL ? 48u : 56u;
+      }
+      const unsigned effective_limit = MIN2(impl_limit, spec_limit);
 
       struct sim_block *blocks =
          rzalloc_array(mem_ctx, struct sim_block, impl->num_blocks);
