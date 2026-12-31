@@ -49,7 +49,7 @@ jobs:
       CHIPS: g13g,g14g,g15g,g16g,g17p,g17c,g18g
       MESA_CI_IMAGE: ghcr.io/aurora-silicon/mesa-ci:fedora44
       TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      TLA2TOOLS_SHA256: 660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
+      TLA2TOOLS_SHA256: 649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf
     steps:
       - name: Check deploy key configuration
         id: deploy_key
@@ -340,9 +340,12 @@ jobs:
           mkdir -p "$HOME/.local/share/tla" "$RUNNER_TEMP/bin"
           jar="$HOME/.local/share/tla/tla2tools.jar"
           if [[ ! -f "$jar" ]]; then
-            curl -fsSL "$TLA2TOOLS_URL" -o "$jar"
+            curl -fsSL --retry 3 --retry-all-errors "$TLA2TOOLS_URL" -o "$jar.tmp"
+            printf '%s  %s\n' "$TLA2TOOLS_SHA256" "$jar.tmp" | sha256sum -c -
+            mv "$jar.tmp" "$jar"
+          else
+            printf '%s  %s\n' "$TLA2TOOLS_SHA256" "$jar" | sha256sum -c -
           fi
-          printf '%s  %s\n' "$TLA2TOOLS_SHA256" "$jar" | sha256sum -c -
           cat > "$RUNNER_TEMP/bin/mise" <<'EOF'
           #!/usr/bin/env bash
           if [[ "${1:-}" == "where" && "${2:-}" == java@* ]]; then
