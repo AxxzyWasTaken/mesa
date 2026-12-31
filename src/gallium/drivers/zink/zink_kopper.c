@@ -204,11 +204,11 @@ prune_old_swapchains(struct zink_screen *screen, struct kopper_displaytarget *cd
       }
       struct zink_batch_usage *u = cswap->batch_uses;
       if (!zink_screen_usage_check_completion(screen, u)) {
-         /* these can't ever be pruned */
-         if (!wait || zink_batch_usage_is_unflushed(u))
+         if (!wait)
             return;
-
-         zink_screen_timeline_wait(screen, u->usage, UINT64_MAX);
+         /* deinit: no batch holds the resource, so an unflushed one only acquired an image */
+         if (!zink_batch_usage_is_unflushed(u))
+            zink_screen_timeline_wait(screen, u->usage, UINT64_MAX);
          cswap->batch_uses = NULL;
       }
       if (cswap->present_batch) {
