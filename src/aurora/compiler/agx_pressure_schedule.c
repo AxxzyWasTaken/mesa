@@ -1716,6 +1716,7 @@ agx_pressure_schedule(agx_context *ctx)
    signed program_peak = 0;
 
    agx_foreach_block(ctx, block) {
+      block->dev_load_sliced = false;
       if (list_is_empty(&block->instructions) ||
           list_is_singular(&block->instructions))
          continue;
@@ -2046,6 +2047,8 @@ agx_pressure_schedule(agx_context *ctx)
                         best_excess = cand_excess;
                         best_ra = cand_ra;
                         best_peak = tmp_peak;
+                        block->dev_load_sliced =
+                           dev_modes[dm] == PRESSURE_SLICE_DEV_LOAD_BATCH;
                      }
                   }
                }
@@ -4199,6 +4202,103 @@ agx_count_pure_load_stream_overlaps(const agx_context *ctx)
    return overlapping_blocks;
 }
 
+/* Count simultaneous in-flight DEVICE_LOAD overlaps across an instruction order
+ * (ignoring SPLIT/COLLECT plumbing), mirroring agx_measure_sample_overlaps().
+ * Used to ensure ILP rescheduling does not break batched wide device-load
+ * groups produced by spill rescue. */
+static unsigned
+ilp_order_dev_load_overlaps(const agx_context *ctx,
+                            struct sched_node *const *arr, unsigned n)
+{
+   if (!ctx->alloc || n < 2)
+      return 0;
+
+   unsigned nmem = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      if (arr[i]->instr->op == AGX_OPCODE_DEVICE_LOAD)
+         nmem++;
+   }
+   if (nmem < 2)
+      return 0;
+
+   int *mem_id = malloc(ctx->alloc * sizeof(*mem_id));
+   const agx_instr **mem_collect = calloc(ctx->alloc, sizeof(*mem_collect));
+   bool *consumed = calloc(nmem, sizeof(*consumed));
+   if (!mem_id || !mem_collect || !consumed) {
+      free(mem_id);
+      free(mem_collect);
+      free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      mem_id[v] = -1;
+
+   unsigned mid = 0, in_flight = 0, overlaps = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      const agx_instr *I = arr[i]->instr;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (mem_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_id[I->dest[d].value] = mem_id[sv];
+            } else if (mem_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  mem_collect[I->dest[d].value] = mem_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_m = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (mem_id[sv] >= 0 || mem_collect[sv])) {
+               from_m = true;
+               break;
+            }
+         }
+         if (from_m) {
+            agx_foreach_ssa_dest(I, d)
+               mem_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv >= ctx->alloc)
+            continue;
+         if (mem_id[sv] >= 0 && !consumed[mem_id[sv]]) {
+            consumed[mem_id[sv]] = true;
+            in_flight--;
+         } else if (mem_collect[sv]) {
+            const agx_instr *col = mem_collect[sv];
+            agx_foreach_ssa_src(col, ci) {
+               const unsigned cv = col->src[ci].value;
+               if (cv < ctx->alloc && mem_id[cv] >= 0 && !consumed[mem_id[cv]]) {
+                  consumed[mem_id[cv]] = true;
+                  in_flight--;
+               }
+            }
+         }
+      }
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         overlaps += in_flight;
+         agx_foreach_ssa_dest(I, d)
+            mem_id[I->dest[d].value] = (int)mid;
+         mid++;
+         in_flight++;
+      }
+   }
+
+   free(mem_id);
+   free(mem_collect);
+   free(consumed);
+   return overlaps;
+}
+
 static bool
 ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
                               bool native_uniforms, unsigned alu_latency,
@@ -5497,6 +5597,11 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
 
    if (ilp_tile_store_bank_overflows(ctx, nodes, order, n, live_end, scratch,
                                      memctx, dag_state))
+      return false;
+
+   if (block->dev_load_sliced &&
+       ilp_order_dev_load_overlaps(ctx, order, n) <
+          ilp_order_dev_load_overlaps(ctx, nodes, n))
       return false;
 
    for (unsigned i = 0; i < n; ++i)

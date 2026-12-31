@@ -4665,3 +4665,138 @@ TEST_F(Agx3bComputeOccupancySchedule,
       run_case(kind, false);
    }
 }
+
+/* Column-batched wide DEVICE_LOAD spill rescue sets block->dev_load_sliced so
+ * agx_ilp_schedule() (including width-capped pure-load trials) must not tear
+ * apart the batched loads into serialized load->use sequences with lower
+ * simultaneous in-flight DEVICE_LOAD overlap. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       WideDevLoadBatchOverlapPreservedByIlpSchedule)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   constexpr unsigned NR_ROWS = 2;
+   constexpr unsigned NR_COLS = 8;
+   constexpr unsigned NR_VECS = 8; /* 8x vec2 = 32 halves per column, 256 total */
+   agx_index acc_in[NR_ROWS][NR_COLS];
+   for (unsigned r = 0; r < NR_ROWS; ++r) {
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         acc_in[r][c] =
+            agx_preload(b, agx_register(10 + (r * NR_COLS + c) * 2, AGX_SIZE_32));
+      }
+   }
+
+   b->cursor = agx_after_block(loop);
+   agx_index a_w[NR_ROWS][NR_VECS];
+   agx_index scale[NR_ROWS];
+   for (unsigned v = 0; v < NR_VECS; ++v) {
+      agx_index off = agx_iadd(b, iv, agx_immediate(v * 4), 0);
+      a_w[0][v] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *L = agx_device_load_to(b, a_w[0][v], base_a, off, AGX_FORMAT_I32,
+                                        0x1, 0, false);
+      L->memory_can_reorder = true;
+   }
+   {
+      agx_index off = agx_iadd(b, iv, agx_immediate(32), 0);
+      scale[0] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *L = agx_device_load_to(b, scale[0], base_a, off, AGX_FORMAT_I32,
+                                        0x1, 0, false);
+      L->memory_can_reorder = true;
+   }
+
+   agx_index b_elems[NR_COLS][NR_VECS][2];
+   agx_index acc[NR_ROWS][NR_COLS];
+   for (unsigned c = 0; c < NR_COLS; ++c) {
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned v = 0; v < NR_VECS; ++v) {
+         agx_index off =
+            agx_iadd(b, iv, agx_immediate((c * NR_VECS + v) * 2), 0);
+         agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_instr *L = agx_device_load_to(b, vec, base_b, off, AGX_FORMAT_I32,
+                                           0x3, 0, false);
+         L->memory_can_reorder = true;
+         agx_instr *sp = agx_split(b, 2, vec);
+         for (unsigned k = 0; k < 2; ++k) {
+            sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+            b_elems[c][v][k] = sp->dest[k];
+            sum = agx_ffma(b, b_elems[c][v][k], a_w[0][v], sum);
+         }
+      }
+      acc[0][c] = agx_ffma(b, sum, scale[0], acc_in[0][c]);
+   }
+   for (unsigned v = 0; v < NR_VECS; ++v) {
+      agx_index off = agx_iadd(b, iv, agx_immediate((NR_VECS + v) * 4 + 4), 0);
+      a_w[1][v] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *L = agx_device_load_to(b, a_w[1][v], base_a, off, AGX_FORMAT_I32,
+                                        0x1, 0, false);
+      L->memory_can_reorder = true;
+   }
+   {
+      agx_index off = agx_iadd(b, iv, agx_immediate(68), 0);
+      scale[1] = agx_temp(ctx, AGX_SIZE_32);
+      agx_instr *L = agx_device_load_to(b, scale[1], base_a, off, AGX_FORMAT_I32,
+                                        0x1, 0, false);
+      L->memory_can_reorder = true;
+   }
+   for (unsigned c = 0; c < NR_COLS; ++c) {
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned v = NR_VECS; v > 0; --v) {
+         const unsigned vi = v - 1;
+         for (unsigned k = 0; k < 2; ++k)
+            sum = agx_ffma(b, b_elems[c][vi][k], a_w[1][vi], sum);
+      }
+      acc[1][c] = agx_ffma(b, sum, scale[1], acc_in[1][c]);
+   }
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned r = 0; r < 2; ++r)
+      for (unsigned c = 0; c < NR_COLS; ++c)
+         agx_unit_test(b, acc[r][c]);
+
+   agx_validate(ctx, "before dev_load_sliced ILP overlap test");
+   ASSERT_GT(block_peak_halves(ctx, loop), 272);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after pressure schedule");
+   EXPECT_TRUE(loop->dev_load_sliced);
+   EXPECT_LE(block_peak_halves(ctx, loop), 248);
+
+   struct agx_sample_overlap_stats ov_before = {0};
+   agx_measure_sample_overlaps(ctx, &ov_before);
+   ASSERT_GT(ov_before.loop_mem_overlaps, 0u);
+
+   /* Both default ILP and a tight m5_load_width_budget=16 trial must preserve
+    * at least the column-batched device-load overlap. */
+   ctx->m5_load_width_budget = 16;
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after width-capped ILP schedule");
+
+   struct agx_sample_overlap_stats ov_after_wb = {0};
+   agx_measure_sample_overlaps(ctx, &ov_after_wb);
+   EXPECT_GE(ov_after_wb.loop_mem_overlaps, ov_before.loop_mem_overlaps);
+
+   ctx->m5_load_width_budget = 0;
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after default ILP schedule");
+
+   struct agx_sample_overlap_stats ov_after_def = {0};
+   agx_measure_sample_overlaps(ctx, &ov_after_def);
+   EXPECT_GE(ov_after_def.loop_mem_overlaps, ov_before.loop_mem_overlaps);
+}
