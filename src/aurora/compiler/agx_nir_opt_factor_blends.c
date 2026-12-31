@@ -459,9 +459,27 @@ dag_fused_cost(const struct closed_dag *dag)
    return cost;
 }
 
+struct factor_blend_scratch {
+   struct lin_expr e;
+   struct lin_expr best_inner;
+   struct lin_expr best_outer;
+   struct lin_expr inner;
+   struct lin_expr outer;
+   struct lin_expr unit;
+   struct lin_expr expand_tmp[13][2];
+   struct lin_expr simp_expanded;
+   struct lin_expr simp_folded;
+   struct lin_expr sub_repl;
+   struct lin_expr sub_cur;
+   struct lin_expr sub_prod;
+   nir_scalar cands[MAX_LIN_TERMS * MAX_LIN_FACTORS];
+   nir_scalar simp_seen[MAX_LIN_TERMS * MAX_LIN_FACTORS];
+};
+
 static bool
 expand_dag_scalar(const struct closed_dag *dag, nir_scalar s,
-                  struct lin_expr *out, unsigned depth)
+                  struct lin_expr *out, unsigned depth,
+                  struct factor_blend_scratch *sc)
 {
    if (depth > 12)
       return false;
@@ -474,7 +492,7 @@ expand_dag_scalar(const struct closed_dag *dag, nir_scalar s,
    /* Always look through fast-math fneg (free operand modifier). */
    nir_alu_instr *alu = fast_f32_alu(s.def);
    if (alu && alu->op == nir_op_fneg) {
-      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), out, depth + 1))
+      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), out, depth + 1, sc))
          return false;
       for (unsigned i = 0; i < out->n; ++i)
          out->t[i].coeff = -out->t[i].coeff;
@@ -486,34 +504,30 @@ expand_dag_scalar(const struct closed_dag *dag, nir_scalar s,
       return true;
    }
 
+   struct lin_expr *a = &sc->expand_tmp[depth][0];
+   struct lin_expr *b = &sc->expand_tmp[depth][1];
+
    switch (alu->op) {
    case nir_op_fadd:
-   case nir_op_fsub: {
-      struct lin_expr a, b;
-      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), &a, depth + 1) ||
-          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), &b, depth + 1))
+   case nir_op_fsub:
+      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), out, depth + 1, sc) ||
+          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), a, depth + 1, sc))
          return false;
-      *out = a;
-      return lin_expr_add(out, &b, alu->op == nir_op_fsub ? -1.0f : 1.0f);
-   }
-   case nir_op_fmul: {
-      struct lin_expr a, b;
-      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), &a, depth + 1) ||
-          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), &b, depth + 1))
+      return lin_expr_add(out, a, alu->op == nir_op_fsub ? -1.0f : 1.0f);
+   case nir_op_fmul:
+      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), a, depth + 1, sc) ||
+          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), b, depth + 1, sc))
          return false;
-      return lin_expr_mul(&a, &b, out);
-   }
-   case nir_op_ffma: {
-      struct lin_expr a, b, c, prod;
-      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), &a, depth + 1) ||
-          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), &b, depth + 1) ||
-          !expand_dag_scalar(dag, alu_src_scalar(alu, 2), &c, depth + 1))
+      return lin_expr_mul(a, b, out);
+   case nir_op_ffma:
+      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 0), a, depth + 1, sc) ||
+          !expand_dag_scalar(dag, alu_src_scalar(alu, 1), b, depth + 1, sc))
          return false;
-      if (!lin_expr_mul(&a, &b, &prod))
+      if (!lin_expr_mul(a, b, out))
          return false;
-      *out = prod;
-      return lin_expr_add(out, &c, 1.0f);
-   }
+      if (!expand_dag_scalar(dag, alu_src_scalar(alu, 2), a, depth + 1, sc))
+         return false;
+      return lin_expr_add(out, a, 1.0f);
    default:
       lin_expr_from_scalar(out, s);
       return true;
@@ -523,16 +537,13 @@ expand_dag_scalar(const struct closed_dag *dag, nir_scalar s,
 /* Substitute f -> sgn * (1.0 - a) in `in` -> `out`. */
 static bool
 substitute_one_minus(const struct lin_expr *in, nir_scalar f, nir_scalar a,
-                     float sgn, struct lin_expr *out)
+                     float sgn, struct lin_expr *out,
+                     struct factor_blend_scratch *sc)
 {
-   struct lin_expr repl = {
-      .n = 2,
-      .t =
-         {
-            {.coeff = sgn, .n = 0},
-            {.coeff = -sgn, .f = {a}, .n = 1},
-         },
-   };
+   struct lin_expr *repl = &sc->sub_repl;
+   repl->n = 2;
+   repl->t[0] = (struct lin_term){.coeff = sgn, .n = 0};
+   repl->t[1] = (struct lin_term){.coeff = -sgn, .f = {a}, .n = 1};
 
    out->n = 0;
    for (unsigned i = 0; i < in->n; ++i) {
@@ -552,11 +563,13 @@ substitute_one_minus(const struct lin_expr *in, nir_scalar f, nir_scalar a,
       if (count > 1)
          return false;
 
-      struct lin_expr cur = {.n = 1, .t = {base}};
-      struct lin_expr prod;
-      if (!lin_expr_mul(&cur, &repl, &prod))
+      struct lin_expr *cur = &sc->sub_cur;
+      cur->n = 1;
+      cur->t[0] = base;
+      struct lin_expr *prod = &sc->sub_prod;
+      if (!lin_expr_mul(cur, repl, prod))
          return false;
-      if (!lin_expr_add(out, &prod, 1.0f))
+      if (!lin_expr_add(out, prod, 1.0f))
          return false;
    }
    return true;
@@ -565,13 +578,13 @@ substitute_one_minus(const struct lin_expr *in, nir_scalar f, nir_scalar a,
 /* Simplify 1 - a cancellations inside a coefficient expression `c`.
  * Returns true if any 1 - a cancellation reduced the expression. */
 static bool
-simplify_coeff_expr(struct lin_expr *c)
+simplify_coeff_expr(struct lin_expr *c, struct factor_blend_scratch *sc)
 {
    bool simplified = false;
 
    for (unsigned pass = 0; pass < 2; ++pass) {
       bool changed = false;
-      nir_scalar seen[MAX_LIN_TERMS * MAX_LIN_FACTORS];
+      nir_scalar *seen = sc->simp_seen;
       unsigned n_seen = 0;
 
       for (unsigned i = 0; i < c->n && !changed; ++i) {
@@ -593,37 +606,38 @@ simplify_coeff_expr(struct lin_expr *c)
             if (!match_one_minus(f, &a, &sgn))
                continue;
 
-            struct lin_expr expanded;
-            if (!substitute_one_minus(c, f, a, sgn, &expanded))
+            struct lin_expr *expanded = &sc->simp_expanded;
+            if (!substitute_one_minus(c, f, a, sgn, expanded, sc))
                continue;
 
             /* Re-collapse bare (+c - c*a) back to (+c * f) when it shrinks the
              * term count (e.g. c*(1 - a) + c*t - c*t*(1 - a) -> c - c*a + c*t*a
              * -> c*f + c*t*a). */
             int idx_const = -1, idx_a = -1;
-            for (unsigned t = 0; t < expanded.n; ++t) {
-               if (expanded.t[t].n == 0)
+            for (unsigned t = 0; t < expanded->n; ++t) {
+               if (expanded->t[t].n == 0)
                   idx_const = (int)t;
-               else if (expanded.t[t].n == 1 &&
-                        nir_scalar_equal(expanded.t[t].f[0], a))
+               else if (expanded->t[t].n == 1 &&
+                        nir_scalar_equal(expanded->t[t].f[0], a))
                   idx_a = (int)t;
             }
             if (idx_const >= 0 && idx_a >= 0 &&
-                expanded.t[idx_const].coeff == -expanded.t[idx_a].coeff) {
-               const float f_coeff = expanded.t[idx_const].coeff * sgn;
-               struct lin_expr folded = {.n = 0};
-               for (unsigned t = 0; t < expanded.n; ++t) {
+                expanded->t[idx_const].coeff == -expanded->t[idx_a].coeff) {
+               const float f_coeff = expanded->t[idx_const].coeff * sgn;
+               struct lin_expr *folded = &sc->simp_folded;
+               folded->n = 0;
+               for (unsigned t = 0; t < expanded->n; ++t) {
                   if ((int)t == idx_const || (int)t == idx_a)
                      continue;
-                  lin_expr_add_term(&folded, expanded.t[t]);
+                  lin_expr_add_term(folded, expanded->t[t]);
                }
                struct lin_term ft = {.coeff = f_coeff, .f = {f}, .n = 1};
-               if (lin_expr_add_term(&folded, ft) && folded.n < expanded.n)
-                  expanded = folded;
+               if (lin_expr_add_term(folded, ft) && folded->n < expanded->n)
+                  *expanded = *folded;
             }
 
-            if (expanded.n < c->n) {
-               *c = expanded;
+            if (expanded->n < c->n) {
+               *c = *expanded;
                simplified = true;
                changed = true;
             }
@@ -877,20 +891,27 @@ expr_has_bare_const_term(const struct lin_expr *e)
 /* Phase 1: Try to factor a self-linear or partially self-linear expression
  * rooted at `root`. */
 static bool
-try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
+try_factor_self_linear(nir_builder *b, nir_alu_instr *root,
+                       struct factor_blend_scratch **sc_slot)
 {
    struct closed_dag dag;
    if (!collect_closed_dag(root, &dag))
       return false;
 
-   struct lin_expr e;
-   if (!expand_dag_scalar(&dag, nir_get_scalar(&root->def, 0), &e, 0))
+   if (!*sc_slot) {
+      *sc_slot = malloc(sizeof(**sc_slot));
+      if (!*sc_slot)
+         return false;
+   }
+   struct factor_blend_scratch *sc = *sc_slot;
+
+   if (!expand_dag_scalar(&dag, nir_get_scalar(&root->def, 0), &sc->e, 0, sc))
       return false;
 
-   if (e.n < 2) {
+   if (sc->e.n < 2) {
       /* Expansion alone collapsed the entire sum (e.g. a + b - a -> b). */
       b->cursor = nir_before_instr(&root->instr);
-      nir_def *repl = emit_lin_expr(b, &e, 0);
+      nir_def *repl = emit_lin_expr(b, &sc->e, 0);
       nir_def_rewrite_uses(&root->def, repl);
       return true;
    }
@@ -898,11 +919,11 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
    const unsigned orig_cost = dag_fused_cost(&dag);
 
    /* Collect unique non-constant factors appearing in >= 2 terms. */
-   nir_scalar cands[MAX_LIN_TERMS * MAX_LIN_FACTORS];
+   nir_scalar *cands = sc->cands;
    unsigned n_cands = 0;
-   for (unsigned i = 0; i < e.n; ++i) {
-      for (unsigned j = 0; j < e.t[i].n; ++j) {
-         nir_scalar s = e.t[i].f[j];
+   for (unsigned i = 0; i < sc->e.n; ++i) {
+      for (unsigned j = 0; j < sc->e.t[i].n; ++j) {
+         nir_scalar s = sc->e.t[i].f[j];
          bool dup = false;
          for (unsigned k = 0; k < n_cands; ++k) {
             if (nir_scalar_equal(cands[k], s)) {
@@ -917,7 +938,8 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
 
    bool found = false;
    nir_scalar best_x = {0};
-   struct lin_expr best_inner = {0}, best_outer = {0};
+   sc->best_inner.n = 0;
+   sc->best_outer.n = 0;
    float best_scale = 1.0f;
    unsigned best_cost = UINT32_MAX;
    bool best_full = false;
@@ -926,35 +948,36 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
    for (unsigned i = 0; i < n_cands; ++i) {
       nir_scalar x = cands[i];
       unsigned cnt = 0;
-      for (unsigned k = 0; k < e.n; ++k) {
-         if (term_has_factor(&e.t[k], x, NULL))
+      for (unsigned k = 0; k < sc->e.n; ++k) {
+         if (term_has_factor(&sc->e.t[k], x, NULL))
             cnt++;
       }
       if (cnt < 2)
          continue;
 
-      struct lin_expr inner, outer;
-      split_expr_by_factor(&e, x, &inner, &outer);
-      const bool full = (outer.n == 0);
-      const bool has_unit = expr_has_bare_const_term(&inner);
-      const bool simp = simplify_coeff_expr(&inner);
+      struct lin_expr *inner = &sc->inner;
+      struct lin_expr *outer = &sc->outer;
+      split_expr_by_factor(&sc->e, x, inner, outer);
+      const bool full = (outer->n == 0);
+      const bool has_unit = expr_has_bare_const_term(inner);
+      const bool simp = simplify_coeff_expr(inner, sc);
       float scale = 1.0f;
-      const bool has_scale = extract_uniform_scale(&inner, &scale);
+      const bool has_scale = extract_uniform_scale(inner, &scale);
 
       /* Compute fused op cost of emitting x * (scale * inner) + outer. */
       unsigned new_cost;
-      if (inner.n == 0) {
-         new_cost = lin_expr_fused_cost(&outer, 0);
-      } else if (inner.n == 1 && inner.t[0].n == 0 &&
-                 fabsf(inner.t[0].coeff) == 1.0f) {
+      if (inner->n == 0) {
+         new_cost = lin_expr_fused_cost(outer, 0);
+      } else if (inner->n == 1 && inner->t[0].n == 0 &&
+                 fabsf(inner->t[0].coeff) == 1.0f) {
          /* x * (+/-1) + outer */
-         new_cost = full ? 0 : lin_expr_fused_cost(&outer, 0) + 1;
+         new_cost = full ? 0 : lin_expr_fused_cost(outer, 0) + 1;
       } else if (full) {
-         new_cost = lin_expr_fused_cost(&inner, 0) + (has_scale ? 1 : 0) + 1;
+         new_cost = lin_expr_fused_cost(inner, 0) + (has_scale ? 1 : 0) + 1;
       } else {
          /* x * inner + outer: the product fuses into the outer fadd. */
-         new_cost = lin_expr_fused_cost(&inner, 0) + (has_scale ? 1 : 0) +
-                    lin_expr_fused_cost(&outer, 0) + 1;
+         new_cost = lin_expr_fused_cost(inner, 0) + (has_scale ? 1 : 0) +
+                    lin_expr_fused_cost(outer, 0) + 1;
       }
 
       bool accept = false;
@@ -994,8 +1017,8 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
       if (better) {
          found = true;
          best_x = x;
-         best_inner = inner;
-         best_outer = outer;
+         sc->best_inner = *inner;
+         sc->best_outer = *outer;
          best_scale = scale;
          best_cost = new_cost;
          best_full = full;
@@ -1007,14 +1030,15 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
     * entire sum (e.g. mix(a * 2^-24, b * 2^-24, t) -> (a + t * (b - a)) *
     * 2^-24, which drops 4 fused ops down to 3). */
    {
-      struct lin_expr unit = e;
+      struct lin_expr *unit = &sc->unit;
+      *unit = sc->e;
       float scale = 1.0f;
-      if (extract_uniform_scale(&unit, &scale)) {
-         simplify_coeff_expr(&unit);
-         const unsigned unit_cost = lin_expr_fused_cost(&unit, 0) + 1;
+      if (extract_uniform_scale(unit, &scale)) {
+         simplify_coeff_expr(unit, sc);
+         const unsigned unit_cost = lin_expr_fused_cost(unit, 0) + 1;
          if (unit_cost < orig_cost && (!found || unit_cost < best_cost)) {
             b->cursor = nir_before_instr(&root->instr);
-            nir_def *u_val = emit_lin_expr(b, &unit, 0);
+            nir_def *u_val = emit_lin_expr(b, unit, 0);
             nir_def *repl = nir_fmul_imm(b, u_val, scale);
             nir_def_rewrite_uses(&root->def, repl);
             return true;
@@ -1033,23 +1057,23 @@ try_factor_self_linear(nir_builder *b, nir_alu_instr *root)
     * x * c_val directly. */
    nir_def *x_val = nir_channel(b, best_x.def, best_x.comp);
    nir_def *prod = NULL;
-   if (best_inner.n == 0) {
+   if (sc->best_inner.n == 0) {
       prod = NULL;
-   } else if (best_inner.n == 1 && best_inner.t[0].n == 0 &&
-              fabsf(best_inner.t[0].coeff) == 1.0f) {
-      prod = best_inner.t[0].coeff < 0.0f ? nir_fneg(b, x_val) : x_val;
+   } else if (sc->best_inner.n == 1 && sc->best_inner.t[0].n == 0 &&
+              fabsf(sc->best_inner.t[0].coeff) == 1.0f) {
+      prod = sc->best_inner.t[0].coeff < 0.0f ? nir_fneg(b, x_val) : x_val;
    } else {
-      nir_def *c_val = emit_lin_expr(b, &best_inner, 0);
+      nir_def *c_val = emit_lin_expr(b, &sc->best_inner, 0);
       if (best_scale != 1.0f)
          c_val = nir_fmul_imm(b, c_val, best_scale);
       prod = nir_fmul(b, x_val, c_val);
    }
 
    nir_def *repl;
-   if (best_outer.n == 0) {
+   if (sc->best_outer.n == 0) {
       repl = prod ? prod : nir_imm_float(b, 0.0f);
    } else {
-      nir_def *out_val = emit_lin_expr(b, &best_outer, 0);
+      nir_def *out_val = emit_lin_expr(b, &sc->best_outer, 0);
       repl = prod ? nir_fadd(b, prod, out_val) : out_val;
    }
 
@@ -1062,6 +1086,7 @@ opt_self_linear_impl(nir_function_impl *impl)
 {
    bool progress = false;
    nir_builder b = nir_builder_create(impl);
+   struct factor_blend_scratch *sc = NULL;
 
    nir_index_ssa_defs(impl);
 
@@ -1074,11 +1099,12 @@ opt_self_linear_impl(nir_function_impl *impl)
             continue;
          if (list_is_empty(&alu->def.uses))
             continue;
-         if (try_factor_self_linear(&b, alu))
+         if (try_factor_self_linear(&b, alu, &sc))
             progress = true;
       }
    }
 
+   free(sc);
    return progress;
 }
 

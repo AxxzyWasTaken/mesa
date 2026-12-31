@@ -704,7 +704,7 @@ agx3c_fold_constant_lods(agx_context *ctx)
    if (!has_candidate)
       return;
 
-   agx_instr *stack_defs[1024];
+   agx_instr *stack_defs[128];
    agx_instr **defs = ctx->alloc <= ARRAY_SIZE(stack_defs)
                          ? stack_defs
                          : calloc(ctx->alloc, sizeof(*defs));
@@ -772,7 +772,7 @@ agx3_lower_m5_live_scalar_lods(agx_context *ctx)
    agx_compute_liveness(ctx);
 
    const unsigned alloc = ctx->alloc;
-   unsigned stack_uses[1024];
+   unsigned stack_uses[128];
    unsigned *uses = alloc <= ARRAY_SIZE(stack_uses)
                        ? stack_uses
                        : calloc(alloc, sizeof(*uses));
@@ -2332,7 +2332,7 @@ agx_lower_uniform_sources(agx_context *ctx)
    }
 
    const unsigned nr_widened = ctx->alloc;
-   agx_index stack_widened[1024];
+   agx_index stack_widened[64];
    agx_index *widened = NULL;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) && nr_widened) {
       if (nr_widened <= ARRAY_SIZE(stack_widened)) {
@@ -2345,9 +2345,9 @@ agx_lower_uniform_sources(agx_context *ctx)
    const bool m5_widen_fsel =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->is_preamble && nr_widened > 0;
-   agx_instr *stack_defs[1024];
-   uint32_t stack_uses[1024];
-   bool stack_need_wide[1024];
+   agx_instr *stack_defs[64];
+   uint32_t stack_uses[64];
+   bool stack_need_wide[64];
    agx_instr **defs = NULL;
    uint32_t *uses = NULL;
    bool *need_wide = NULL;

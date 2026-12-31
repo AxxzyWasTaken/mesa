@@ -2373,7 +2373,7 @@ chunk_can_flatten_guarded(nir_block *cur_hoist, const struct chain_step *steps,
  * guard so adjacent flattened 4-txf chunks never coalesce into an 8-txf block,
  * zero txfs stay live across any CF boundary, and lanes with all chunk weights
  * disabled skip the entire chunk dynamically. */
-static nir_if *
+static ATTRIBUTE_NOINLINE nir_if *
 apply_guarded_flattened_chunk(struct batch_state *st, nir_block *cur_hoist,
                               const struct chain_step *steps, unsigned take,
                               const struct util_dynarray *hoist_order)
@@ -2776,23 +2776,41 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
                                 : NULL;
 
       /* First try to match a chain of consecutive guarded txf ifs starting at
-       * `first_if`. */
-      struct chain_step steps[AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS];
+       * `first_if`. Keep large scratch arrays off the recursive stack frame. */
+      void *chain_tmp = NULL;
+      struct chain_step *steps = NULL;
       unsigned n_steps = 0;
 
       if (hoist_blk && !nir_block_ends_in_jump(hoist_blk)) {
-         nir_cf_node *cur = node;
-         while (cur && cur->type == nir_cf_node_if &&
-                n_steps < AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS) {
-            nir_if *cif = nir_cf_node_as_if(cur);
-            if (!match_guarded_if(st, cif, hoist_blk, in_tight_outer_if,
-                                  &steps[n_steps]))
-               break;
-            n_steps++;
-            nir_block *mid = steps[n_steps - 1].mid_blk;
-            if (!mid_block_is_side_effect_free(mid))
-               break;
-            cur = nir_cf_node_next(&mid->cf_node);
+         struct chain_step first_step;
+         if (match_guarded_if(st, first_if, hoist_blk, in_tight_outer_if,
+                              &first_step)) {
+            nir_block *mid0 = first_step.mid_blk;
+            nir_cf_node *cur = mid_block_is_side_effect_free(mid0)
+                                  ? nir_cf_node_next(&mid0->cf_node)
+                                  : NULL;
+            if (cur && cur->type == nir_cf_node_if) {
+               chain_tmp = ralloc_context(NULL);
+               if (chain_tmp)
+                  steps = ralloc_array(chain_tmp, struct chain_step,
+                                       AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS);
+               if (steps) {
+                  steps[n_steps++] = first_step;
+                  while (cur && cur->type == nir_cf_node_if &&
+                         n_steps < AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS) {
+                     nir_if *cif = nir_cf_node_as_if(cur);
+                     if (!match_guarded_if(st, cif, hoist_blk,
+                                           in_tight_outer_if,
+                                           &steps[n_steps]))
+                        break;
+                     n_steps++;
+                     nir_block *mid = steps[n_steps - 1].mid_blk;
+                     if (!mid_block_is_side_effect_free(mid))
+                        break;
+                     cur = nir_cf_node_next(&mid->cf_node);
+                  }
+               }
+            }
          }
       }
 
@@ -2812,9 +2830,13 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
             struct common_sfu_group common_sfus[AGX_BATCH_GUARDED_TXF_MAX_COMMON_SFU];
             unsigned num_common_sfus;
          };
-         struct chunk_plan chunks[AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS];
+         struct chunk_plan *chunks = ralloc_array(
+            chain_tmp, struct chunk_plan, AGX_BATCH_GUARDED_TXF_MAX_CHAIN_STEPS);
+         if (!chunks) {
+            ralloc_free(chain_tmp);
+            return progress;
+         }
          unsigned num_chunks = 0;
-         void *chain_tmp = ralloc_context(NULL);
 
          unsigned pos = 0;
          while (pos + 1 < n_steps) {
@@ -3137,6 +3159,7 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
          node = after_chain;
          continue;
       }
+      ralloc_free(chain_tmp);
 
       /* Otherwise recurse into first_if's arms, noting whether first_if is a
        * tight single-sided divergent outer guard around a guarded txf chain. */

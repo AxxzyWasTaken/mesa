@@ -1684,8 +1684,11 @@ analyze_static_group(const struct tile_state *st, struct wg_ctx *wg_ctx,
 
    /* Find the largest subset matching the same clamp + uniform origin (handles
     * shaders that have 1 unclamped center fetch plus a clamped 3x3 stencil). */
-   struct static_tap parsed[MAX_GROUP_TAPS];
+   struct static_tap *parsed = calloc(num_raw, sizeof(*parsed));
+   if (!parsed)
+      return false;
    bool valid[MAX_GROUP_TAPS];
+   bool result = false;
    for (unsigned i = 0; i < num_raw; i++) {
       parsed[i].info = raw_taps[i];
       parsed[i].px = peel_clamp(raw_taps[i].cx, wg_ctx);
@@ -1723,7 +1726,7 @@ analyze_static_group(const struct tile_state *st, struct wg_ctx *wg_ctx,
    }
 
    if (best_cnt < MIN_STATIC_TAPS || best_seed == UINT_MAX)
-      return false;
+      goto out;
 
    int32_t min_x = INT32_MAX, max_x = INT32_MIN;
    int32_t min_y = INT32_MAX, max_y = INT32_MIN;
@@ -1754,25 +1757,25 @@ analyze_static_group(const struct tile_state *st, struct wg_ctx *wg_ctx,
    }
 
    if (used_mask == 0 || min_x > max_x || min_y > max_y)
-      return false;
+      goto out;
 
    unsigned tw = (unsigned)(max_x - min_x + 1);
    unsigned th = (unsigned)(max_y - min_y + 1);
    if (tw > 32 || th > 32)
-      return false;
+      goto out;
 
    unsigned texels = tw * th;
    /* Profitability: require at least 2x fewer txf ops and >= 3 saved per lane. */
    if (texels * 2u > out->count * st->wg_size)
-      return false;
+      goto out;
    unsigned load_iters = DIV_ROUND_UP(texels, st->wg_size);
    if (out->count < load_iters + 3u)
-      return false;
+      goto out;
 
    unsigned used_comps = util_bitcount(used_mask);
    unsigned bytes = align(texels * used_comps * 4u, 16u);
    if (bytes > phase_tile_budget_bytes(st, out->count, false))
-      return false;
+      goto out;
 
    out->used_mask = used_mask;
    out->used_comps = used_comps;
@@ -1784,7 +1787,11 @@ analyze_static_group(const struct tile_state *st, struct wg_ctx *wg_ctx,
    out->tile_h = th;
    out->tile_texels = texels;
    out->tile_bytes = bytes;
-   return true;
+   result = true;
+
+out:
+   free(parsed);
+   return result;
 }
 
 static bool

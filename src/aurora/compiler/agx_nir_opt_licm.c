@@ -8990,13 +8990,14 @@ static unsigned
 hoist_reassoc_fadd_before_node(nir_shader *shader, nir_function_impl *impl,
                                nir_block *before_node, nir_block *after_node)
 {
-   struct {
+   struct hoist_add_root {
       nir_alu_instr *root;
       struct hoist_add_term terms[MAX_ADD_TERMS];
       unsigned n_terms;
       unsigned n_indep;
       unsigned n_dep;
-   } roots[MAX_ADD_ROOTS];
+   };
+   struct hoist_add_root *roots = NULL;
    unsigned n_roots = 0;
 
    struct set *cone_set = _mesa_pointer_set_create(NULL);
@@ -9082,6 +9083,15 @@ hoist_reassoc_fadd_before_node(nir_shader *shader, nir_function_impl *impl,
 
       if (n_dep >= 1 &&
           (n_indep >= 2 || (n_indep == 1 && r_list.size > 0))) {
+         if (!roots) {
+            roots = calloc(MAX_ADD_ROOTS, sizeof(*roots));
+            if (!roots) {
+               util_dynarray_fini(&r_list);
+               _mesa_set_destroy(r_cone, NULL);
+               _mesa_set_destroy(r_ext, NULL);
+               break;
+            }
+         }
          roots[n_roots].root = alu;
          memcpy(roots[n_roots].terms, terms, n_terms * sizeof(terms[0]));
          roots[n_roots].n_terms = n_terms;
@@ -9277,6 +9287,7 @@ hoist_reassoc_fadd_before_node(nir_shader *shader, nir_function_impl *impl,
       _mesa_set_destroy(vanished, NULL);
    }
 
+   free(roots);
    util_dynarray_fini(&cone_list);
    _mesa_set_destroy(cone_set, NULL);
    _mesa_set_destroy(ext_inputs, NULL);

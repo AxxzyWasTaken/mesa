@@ -228,10 +228,11 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
    const unsigned tile_limit =
       is_agx3b ? agx3_tile_store_bank((agx_context *)ctx) : UINT16_MAX;
 
-   unsigned stack_split[1024];
-   unsigned *split_source =
-      alloc <= 1024 ? stack_split : calloc(alloc, sizeof(*split_source));
-   if (alloc <= 1024)
+   unsigned stack_split[128];
+   unsigned *split_source = alloc <= ARRAY_SIZE(stack_split)
+                               ? stack_split
+                               : calloc(alloc, sizeof(*split_source));
+   if (split_source == stack_split)
       memset(split_source, 0, alloc * sizeof(*split_source));
 
    bool any = false;
@@ -633,7 +634,7 @@ struct licm_local_live {
    unsigned nr_dirty;
    unsigned nA;
    unsigned words;
-   BITSET_WORD stack_buf[512];
+   BITSET_WORD stack_buf[128];
    BITSET_WORD *buf;
    BITSET_WORD *old_in;
    BITSET_WORD *old_out;
@@ -985,7 +986,7 @@ licm_local_live_apply(struct licm_analysis *an,
 
    /* Transient solver arrays: gen, kill, tmp, old_prop, new_prop. */
    const size_t work_words = 2 * grid_words + 3 * words;
-   BITSET_WORD stack_work[512];
+   BITSET_WORD stack_work[128];
    BITSET_WORD *work = work_words <= ARRAY_SIZE(stack_work)
                           ? stack_work
                           : calloc(work_words, sizeof(BITSET_WORD));
@@ -1738,8 +1739,8 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    if (!has_loop)
       return false;
 
-   agx_block *stack_blocks[128];
-   struct licm_loop stack_loops[128];
+   agx_block *stack_blocks[32];
+   struct licm_loop stack_loops[32];
    const unsigned blk_sz = MAX2(nr_blocks, 1u);
    agx_block **blocks = blk_sz <= ARRAY_SIZE(stack_blocks)
                            ? stack_blocks
@@ -1805,19 +1806,19 @@ agx_opt_licm(agx_context *ctx, unsigned max_demand, unsigned file_regs)
    qsort(loops, nr_loops, sizeof(*loops), cmp_loop_size);
 
    const unsigned alloc_sz = MAX2(ctx->alloc, 1u);
-   agx_index stack_replace[1024];
-   unsigned stack_def_block_idx[1024];
-   BITSET_DECLARE(stack_pinned, 1024);
-   BITSET_DECLARE(stack_cand_ssa, 1024);
+   agx_index stack_replace[128];
+   unsigned stack_def_block_idx[128];
+   BITSET_DECLARE(stack_pinned, 256);
+   BITSET_DECLARE(stack_cand_ssa, 256);
    agx_index *replace = alloc_sz <= ARRAY_SIZE(stack_replace)
                            ? stack_replace
                            : calloc(alloc_sz, sizeof(*replace));
    unsigned *def_block_idx = alloc_sz <= ARRAY_SIZE(stack_def_block_idx)
                                 ? stack_def_block_idx
                                 : malloc(alloc_sz * sizeof(*def_block_idx));
-   BITSET_WORD *pinned = alloc_sz <= 1024 ? stack_pinned : BITSET_CALLOC(alloc_sz);
+   BITSET_WORD *pinned = alloc_sz <= 256 ? stack_pinned : BITSET_CALLOC(alloc_sz);
    BITSET_WORD *cand_ssa =
-      alloc_sz <= 1024 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
+      alloc_sz <= 256 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
    if (!replace || !def_block_idx || !pinned || !cand_ssa)
       goto out_alloc;
    if (replace == stack_replace)
@@ -2753,16 +2754,16 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       return false;
 
    const unsigned alloc_sz = MAX2(ctx->alloc, 1u);
-   agx_block *stack_blocks[128];
-   struct licm_loop stack_loops[128];
-   BITSET_DECLARE(stack_pinned, 1024);
-   unsigned stack_rpo_order[128];
-   unsigned stack_rpo_pos[128];
-   unsigned stack_idom[128];
-   unsigned stack_dom_first[128];
-   unsigned stack_dom_next[128];
-   unsigned stack_dfs_stack[128];
-   uint8_t stack_dfs_state[128];
+   agx_block *stack_blocks[32];
+   struct licm_loop stack_loops[32];
+   BITSET_DECLARE(stack_pinned, 256);
+   unsigned stack_rpo_order[32];
+   unsigned stack_rpo_pos[32];
+   unsigned stack_idom[32];
+   unsigned stack_dom_first[32];
+   unsigned stack_dom_next[32];
+   unsigned stack_dfs_stack[32];
+   uint8_t stack_dfs_state[32];
 
    agx_block **blocks = nr_blocks <= ARRAY_SIZE(stack_blocks)
                            ? stack_blocks
@@ -2772,7 +2773,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                 : (nr_blocks <= ARRAY_SIZE(stack_loops)
                       ? stack_loops
                       : calloc(nr_blocks, sizeof(*loops)));
-   BITSET_WORD *pinned = alloc_sz <= 1024 ? stack_pinned : BITSET_CALLOC(alloc_sz);
+   BITSET_WORD *pinned = alloc_sz <= 256 ? stack_pinned : BITSET_CALLOC(alloc_sz);
    unsigned *rpo_order = nr_blocks <= ARRAY_SIZE(stack_rpo_order)
                             ? stack_rpo_order
                             : malloc(nr_blocks * sizeof(*rpo_order));
@@ -2929,10 +2930,10 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       util_dynarray_num_elements(&groups, struct dom_cse_group);
    if (nr_groups > 0 &&
        (ctx->has_spill_pcopy_reserved || file_regs >= max_width)) {
-      unsigned stack_block_width[128];
-      unsigned stack_orig_demand[128];
-      agx_index stack_replace[1024];
-      BITSET_DECLARE(stack_cand_ssa, 1024);
+      unsigned stack_block_width[32];
+      unsigned stack_orig_demand[32];
+      agx_index stack_replace[64];
+      BITSET_DECLARE(stack_cand_ssa, 256);
 
       unsigned *block_width = nr_blocks <= ARRAY_SIZE(stack_block_width)
                                  ? stack_block_width
@@ -2944,7 +2945,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                               ? stack_replace
                               : calloc(alloc_sz, sizeof(*replace));
       BITSET_WORD *cand_ssa =
-         alloc_sz <= 1024 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
+         alloc_sz <= 256 ? stack_cand_ssa : BITSET_CALLOC(alloc_sz);
 
       bool alloc_ok = block_width && orig_demand && replace && cand_ssa;
       if (alloc_ok) {
@@ -3664,9 +3665,9 @@ agx_opt_sink_immediates(agx_context *ctx)
    if (nr_blocks <= 1 || (!has_mov_imm && !has_sr_def))
       return false;
 
-   agx_block *stack_blocks[128];
-   struct licm_loop stack_loops[128];
-   unsigned stack_loop_depth[128];
+   agx_block *stack_blocks[32];
+   struct licm_loop stack_loops[32];
+   unsigned stack_loop_depth[32];
    agx_block **blocks = NULL;
    struct licm_loop *loops = NULL;
    unsigned *loop_depth = NULL;
@@ -3724,14 +3725,14 @@ agx_opt_sink_immediates(agx_context *ctx)
    }
 
    const unsigned orig_alloc = ctx->alloc;
-   agx_instr *stack_def_instr[1024];
-   agx_instr *stack_sr_defs[1024];
-   agx_instr *stack_remat_sr_def[1024];
-   int8_t stack_remat_sr_idx[1024];
-   agx_block *stack_def_block[1024];
-   agx_block *stack_use_block[1024];
-   agx_instr *stack_first_use[1024];
-   uint8_t stack_ssa_size16[1024];
+   agx_instr *stack_def_instr[64];
+   agx_instr *stack_sr_defs[64];
+   agx_instr *stack_remat_sr_def[64];
+   int8_t stack_remat_sr_idx[64];
+   agx_block *stack_def_block[64];
+   agx_block *stack_use_block[64];
+   agx_instr *stack_first_use[64];
+   uint8_t stack_ssa_size16[64];
 
    agx_instr **def_instr = orig_alloc <= ARRAY_SIZE(stack_def_instr)
                               ? stack_def_instr
