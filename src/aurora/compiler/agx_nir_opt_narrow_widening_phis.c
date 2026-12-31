@@ -567,8 +567,16 @@ narrow_widening_phis_impl(nir_function_impl *impl, bool allow_float, bool rtz32,
    const unsigned ssa_alloc = impl->ssa_alloc;
 
    void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return false;
+
    struct phi_cand *cands = rzalloc_array(mem_ctx, struct phi_cand, num_phis);
    int *def_to_cand = ralloc_array(mem_ctx, int, ssa_alloc);
+   if (!cands || !def_to_cand) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
    for (unsigned i = 0; i < ssa_alloc; ++i)
       def_to_cand[i] = -1;
 
@@ -918,6 +926,10 @@ agx_nir_opt_narrow_widening_phis(nir_shader *shader, bool allow_float)
       nir_metadata_require(impl, nir_metadata_block_index);
       unsigned *block_loop_depth =
          rzalloc_array(NULL, unsigned, impl->num_blocks);
+      if (!block_loop_depth) {
+         nir_no_progress(impl);
+         continue;
+      }
       compute_block_loop_depths_list(&impl->body, 0, block_loop_depth);
 
       /* Narrow bcsels first so a narrowed bcsel feeding a merge phi can also
