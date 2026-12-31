@@ -4211,6 +4211,7 @@ agx_compile_variant(struct agx_device *dev,
          } else {
             NIR_PASS(_, nir, agx_nir_lower_point_size, true);
          }
+         NIR_PASS(_, nir, agx_nir_lower_position_inf);
          NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
          if (key->viewport_remap)
             NIR_PASS(_, nir, agx_nir_lower_viewport_remap,
@@ -4708,6 +4709,7 @@ agx_compile_variant(struct agx_device *dev,
        */
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
+      NIR_PASS(_, gs_copy, agx_nir_lower_position_inf);
       NIR_PASS(_, gs_copy, agx_nir_lower_clip_m1_1);
       if (key_->gs.viewport_remap)
          NIR_PASS(_, gs_copy, agx_nir_lower_viewport_remap,

@@ -17511,6 +17511,8 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
                nir_metadata_control_flow, NULL);
    }
 
+   NIR_PASS(_, nir, agx_nir_lower_position_inf);
+
    if (clip_m1_1)
       NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
 
@@ -30872,6 +30874,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
 
       NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, agx_nir_lower_position_inf);
       const bool sw_task = agx_chip_gen1_mesh(dev->dev.chip) &&
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
       if (agx_chip_agx3bc_path(dev->dev.chip))
