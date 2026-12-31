@@ -1058,6 +1058,7 @@ bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 /* The slots of the PerVertexKHR inputs. */
 uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 
+bool agx_nir_lower_position_inf(struct nir_shader *s);
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
 
