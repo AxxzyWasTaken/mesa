@@ -731,6 +731,12 @@ struct vtn_builder {
    /* memory model specified by OpMemoryModel */
    unsigned mem_model;
 
+   /* Track whether a Vulkan-memory-model shader actually distinguishes private
+    * from non-private PhysicalStorageBuffer accesses.
+    */
+   bool has_private_phys_ssbo_access;
+   bool has_nonprivate_phys_ssbo_access;
+
    /* Shader hash stored by dxvk/vkd3d-proton in OpString */
    enum shader_info_hash_type shader_hash_type;
    uint64_t shader_hash;
@@ -1119,6 +1125,20 @@ bool vtn_get_mem_operands(struct vtn_builder *b, const uint32_t *w, unsigned cou
                           SpvScope *dest_scope, SpvScope *src_scope);
 enum gl_access_qualifier
 vtn_access_from_spirv(SpvMemoryAccessMask access);
+
+static inline void
+vtn_record_phys_ssbo_nonprivate(struct vtn_builder *b,
+                                const struct vtn_pointer *ptr,
+                                SpvMemoryAccessMask access)
+{
+   if (b->options->mark_private_physical_access &&
+       b->mem_model == SpvMemoryModelVulkan &&
+       ptr->mode == vtn_variable_mode_phys_ssbo &&
+       (access & (SpvMemoryAccessNonPrivatePointerMask |
+                  SpvMemoryAccessMakePointerAvailableMask |
+                  SpvMemoryAccessMakePointerVisibleMask)))
+      b->has_nonprivate_phys_ssbo_access = true;
+}
 void vtn_emit_make_visible_barrier(struct vtn_builder *b, SpvMemoryAccessMask access,
                                    SpvScope scope, enum vtn_variable_mode mode);
 void vtn_emit_make_available_barrier(struct vtn_builder *b, SpvMemoryAccessMask access,

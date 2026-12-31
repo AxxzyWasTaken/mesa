@@ -708,3 +708,150 @@ TEST_F(AvailabilityVisibility, private_physical_pointer)
       shader = nullptr;
    }
 }
+
+
+TEST_F(AvailabilityVisibility, unannotated_vulkan_physical_pointer)
+{
+   /*
+      OpCapability Shader
+      OpCapability Int64
+      OpCapability PhysicalStorageBufferAddresses
+      OpCapability VulkanMemoryModel
+      OpCapability VulkanMemoryModelDeviceScope
+      OpMemoryModel PhysicalStorageBuffer64 Vulkan
+      OpEntryPoint GLCompute %main "main"
+      OpExecutionMode %main LocalSize 1 1 1
+      %void = OpTypeVoid
+      %fn = OpTypeFunction %void
+      %u = OpTypeInt 32 0
+      %u64 = OpTypeInt 64 0
+      %ptr = OpTypePointer PhysicalStorageBuffer %u
+      %dev = OpConstant %u 1
+      %sem = OpConstant %u 24648
+      %a = OpConstant %u64 4096
+      %main = OpFunction %void None %fn
+      %entry = OpLabel
+      %p = OpConvertUToPtr %ptr %a
+      OpStore %p %dev Aligned 4
+      OpMemoryBarrier %dev %sem
+      %v = OpLoad %u %p Aligned 4
+      OpStore %p %v Aligned 4
+      OpReturn
+      OpFunctionEnd
+   */
+   static const uint32_t words[] = {
+      0x07230203, 0x00010500, 0x00070000, 0x0000000d, 0x00000000, 0x00020011,
+      0x00000001, 0x00020011, 0x0000000b, 0x00020011, 0x000014e3, 0x00020011,
+      0x000014e1, 0x00020011, 0x000014e2, 0x0003000e, 0x000014e4, 0x00000003,
+      0x0005000f, 0x00000005, 0x00000001, 0x6e69616d, 0x00000000, 0x00060010,
+      0x00000001, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00020013,
+      0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000004,
+      0x00000020, 0x00000000, 0x00040015, 0x00000005, 0x00000040, 0x00000000,
+      0x00040020, 0x00000006, 0x000014e5, 0x00000004, 0x0004002b, 0x00000004,
+      0x00000007, 0x00000001, 0x0004002b, 0x00000004, 0x00000008, 0x00006048,
+      0x0005002b, 0x00000005, 0x00000009, 0x00001000, 0x00000000, 0x00050036,
+      0x00000002, 0x00000001, 0x00000000, 0x00000003, 0x000200f8, 0x0000000a,
+      0x00040078, 0x00000006, 0x0000000b, 0x00000009, 0x0005003e, 0x0000000b,
+      0x00000007, 0x00000002, 0x00000004, 0x000300e1, 0x00000007, 0x00000008,
+      0x0006003d, 0x00000004, 0x0000000c, 0x0000000b, 0x00000002, 0x00000004,
+      0x0005003e, 0x0000000b, 0x0000000c, 0x00000002, 0x00000004, 0x000100fd,
+      0x00010038,
+   };
+
+   spirv_caps.Int64 = true;
+   spirv_caps.PhysicalStorageBufferAddresses = true;
+   spirv_caps.VulkanMemoryModel = true;
+   spirv_caps.VulkanMemoryModelDeviceScope = true;
+   for (bool opt_in : { false, true }) {
+      spirv_options.mark_private_physical_access = opt_in;
+      get_nir(ARRAY_SIZE(words), words);
+      ASSERT_NE(shader, nullptr);
+      auto *pre_load = find_intrinsic(nir_intrinsic_load_deref, 0);
+      auto *pre_store = find_intrinsic(nir_intrinsic_store_deref, 0);
+      ASSERT_NE(pre_load, nullptr);
+      ASSERT_NE(pre_store, nullptr);
+      EXPECT_EQ(nir_intrinsic_access(pre_load) & ACCESS_VULKAN_PRIVATE, 0);
+      EXPECT_EQ(nir_intrinsic_access(pre_store) & ACCESS_VULKAN_PRIVATE, 0);
+      nir_lower_memory_model(shader);
+      EXPECT_TRUE(nir_intrinsic_access(pre_load) & ACCESS_COHERENT);
+      EXPECT_TRUE(nir_intrinsic_access(pre_store) & ACCESS_COHERENT);
+      ralloc_free(shader);
+      shader = nullptr;
+   }
+}
+
+TEST_F(AvailabilityVisibility, private_physical_pointer_with_explicit_vis)
+{
+   /*
+      OpCapability Shader
+      OpCapability Int64
+      OpCapability PhysicalStorageBufferAddresses
+      OpCapability VulkanMemoryModel
+      OpMemoryModel PhysicalStorageBuffer64 Vulkan
+      OpEntryPoint GLCompute %main "main"
+      OpExecutionMode %main LocalSize 1 1 1
+      %void = OpTypeVoid
+      %fn = OpTypeFunction %void
+      %u = OpTypeInt 32 0
+      %u64 = OpTypeInt 64 0
+      %ptr = OpTypePointer PhysicalStorageBuffer %u
+      %queue = OpConstant %u 5
+      %sem = OpConstant %u 24648
+      %a = OpConstant %u64 4096
+      %b = OpConstant %u64 8192
+      %main = OpFunction %void None %fn
+      %entry = OpLabel
+      %p = OpConvertUToPtr %ptr %a
+      %q = OpConvertUToPtr %ptr %b
+      OpStore %p %queue Aligned 4
+      OpStore %q %queue Aligned|MakePointerAvailable|NonPrivatePointer 4 %queue
+      OpMemoryBarrier %queue %sem
+      %v = OpLoad %u %p Aligned 4
+      %w = OpLoad %u %q Aligned|MakePointerVisible|NonPrivatePointer 4 %queue
+      OpStore %p %v Aligned 4
+      OpStore %q %w Aligned|MakePointerAvailable|NonPrivatePointer 4 %queue
+      OpReturn
+      OpFunctionEnd
+   */
+   static const uint32_t words[] = {
+      0x07230203, 0x00010500, 0x00070000, 0x00000010, 0x00000000, 0x00020011,
+      0x00000001, 0x00020011, 0x0000000b, 0x00020011, 0x000014e3, 0x00020011,
+      0x000014e1, 0x0003000e, 0x000014e4, 0x00000003, 0x0005000f, 0x00000005,
+      0x00000001, 0x6e69616d, 0x00000000, 0x00060010, 0x00000001, 0x00000011,
+      0x00000001, 0x00000001, 0x00000001, 0x00020013, 0x00000002, 0x00030021,
+      0x00000003, 0x00000002, 0x00040015, 0x00000004, 0x00000020, 0x00000000,
+      0x00040015, 0x00000005, 0x00000040, 0x00000000, 0x00040020, 0x00000006,
+      0x000014e5, 0x00000004, 0x0004002b, 0x00000004, 0x00000007, 0x00000005,
+      0x0004002b, 0x00000004, 0x00000008, 0x00006048, 0x0005002b, 0x00000005,
+      0x00000009, 0x00001000, 0x00000000, 0x0005002b, 0x00000005, 0x0000000a,
+      0x00002000, 0x00000000, 0x00050036, 0x00000002, 0x00000001, 0x00000000,
+      0x00000003, 0x000200f8, 0x0000000b, 0x00040078, 0x00000006, 0x0000000c,
+      0x00000009, 0x00040078, 0x00000006, 0x0000000d, 0x0000000a, 0x0005003e,
+      0x0000000c, 0x00000007, 0x00000002, 0x00000004, 0x0006003e, 0x0000000d,
+      0x00000007, 0x0000002a, 0x00000004, 0x00000007, 0x000300e1, 0x00000007,
+      0x00000008, 0x0006003d, 0x00000004, 0x0000000e, 0x0000000c, 0x00000002,
+      0x00000004, 0x0007003d, 0x00000004, 0x0000000f, 0x0000000d, 0x00000032,
+      0x00000004, 0x00000007, 0x0005003e, 0x0000000c, 0x0000000e, 0x00000002,
+      0x00000004, 0x0006003e, 0x0000000d, 0x0000000f, 0x0000002a, 0x00000004,
+      0x00000007, 0x000100fd, 0x00010038,
+   };
+
+   spirv_caps.Int64 = true;
+   spirv_caps.PhysicalStorageBufferAddresses = true;
+   for (bool opt_in : { false, true }) {
+      spirv_options.mark_private_physical_access = opt_in;
+      get_nir(ARRAY_SIZE(words), words);
+      ASSERT_NE(shader, nullptr);
+      nir_lower_memory_model(shader);
+      for (auto op : { nir_intrinsic_load_deref, nir_intrinsic_store_deref }) {
+         auto *priv = find_intrinsic(op, 0);
+         auto *shared = find_intrinsic(op, 1);
+         ASSERT_NE(priv, nullptr);
+         ASSERT_NE(shared, nullptr);
+         EXPECT_EQ(bool(nir_intrinsic_access(priv) & ACCESS_COHERENT), !opt_in);
+         EXPECT_TRUE(nir_intrinsic_access(shared) & ACCESS_COHERENT);
+      }
+      ralloc_free(shader);
+      shader = nullptr;
+   }
+}
