@@ -6522,6 +6522,127 @@ agx_lower_m5_shifted_neg_iadd(agx_context *ctx)
    }
 }
 
+/* The 16-bit AGX3C operations that invert an operand or the result take two
+ * half registers. Only a & ~b also takes a constant.
+ */
+static bool
+agx_lower_agx3c_half_bitop(agx_builder *b, agx_instr *I)
+{
+   unsigned table = I->truth_table & 0xf;
+   const bool invert_result = table == UTIL_LUT2(~(a & b)) ||
+                              table == UTIL_LUT2(~(a | b)) ||
+                              table == UTIL_LUT2(~(a ^ b));
+   const bool invert_first =
+      table == UTIL_LUT2(~a & b) || table == UTIL_LUT2(~a | b);
+   const bool invert_second =
+      table == UTIL_LUT2(a & ~b) || table == UTIL_LUT2(a | ~b);
+   if (!invert_result && !invert_first && !invert_second)
+      return false;
+
+   if (I->src[0].type == AGX_INDEX_NORMAL && I->src[0].size == AGX_SIZE_16 &&
+       I->src[1].type == AGX_INDEX_NORMAL && I->src[1].size == AGX_SIZE_16)
+      return false;
+
+   bool progress = false;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (I->src[s].type == AGX_INDEX_NORMAL && I->src[s].size == AGX_SIZE_32) {
+         agx_index low = agx_temp(b->shader, AGX_SIZE_16);
+         agx_subdivide_to(b, low, I->src[s], 0);
+         I->src[s] = low;
+         progress = true;
+      }
+   }
+
+   if (invert_result) {
+      agx_index plain = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bitop_to(b, plain, I->src[0], I->src[1], table ^ 0xf);
+      agx_not_to(b, I->dest[0], plain);
+      agx_remove_instruction(I);
+      return true;
+   }
+
+   /* a | ~b has no immediate form. */
+   const bool is_or = table == UTIL_LUT2(~a | b) || table == UTIL_LUT2(a | ~b);
+   for (unsigned s = 0; is_or && s < 2; ++s) {
+      if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
+         I->src[s] = agx_mov_imm(b, 16, I->src[s].value & 0xffff);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+/* Split the 16-bit integer operations that AGX3 cannot encode into ones it can.
+ * agx_lower_agx3_widening_int() only covers 32-bit results. Without this, the
+ * packer refuses the whole shader for a * b - c or a - (b << 1).
+ *
+ * All of these wrap at 16 bits, so the split forms give the same result.
+ */
+static bool
+agx_lower_agx3_half_int(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return false;
+
+   const bool agx3c = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
+   const bool g18g = agx_is_agx3d(&ctx->key->dev);
+   bool progress = false;
+
+   agx_foreach_instr_global_safe(ctx, I) {
+      if ((I->op != AGX_OPCODE_IMAD && I->op != AGX_OPCODE_IADD &&
+           I->op != AGX_OPCODE_BITOP) ||
+          I->nr_dests != 1 || I->dest[0].size != AGX_SIZE_16 ||
+          agx_channels(I->dest[0]) != 1 || I->saturate)
+         continue;
+
+      /* Uniform operands have encodings of their own. */
+      bool scalar = true, half = true;
+      agx_foreach_src(I, s) {
+         const agx_index src = I->src[s];
+         if (src.type == AGX_INDEX_IMMEDIATE)
+            continue;
+         scalar &= src.type == AGX_INDEX_NORMAL && !src.memory &&
+                   src.size <= AGX_SIZE_32 && agx_channels(src) == 1;
+         half &= src.size == AGX_SIZE_16;
+      }
+      if (!scalar || (!half && I->op != AGX_OPCODE_BITOP))
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+
+      if (I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 && !I->shift &&
+          I->src[2].neg &&
+          (I->src[2].type == AGX_INDEX_NORMAL || (agx3c && !g18g))) {
+         /* a * b - c: there is no 16-bit multiply-subtract. */
+         agx_index c = I->src[2];
+         if (c.type == AGX_INDEX_IMMEDIATE)
+            c = agx_mov_imm(&b, 16, -(uint32_t)c.value & 0xffff);
+
+         agx_index product = agx_temp(ctx, AGX_SIZE_16);
+         agx_imad_to(&b, product, I->src[0], I->src[1], agx_zero(), 0);
+         agx_iadd_to(&b, I->dest[0], product, c, 0);
+         agx_remove_instruction(I);
+         progress = true;
+      } else if (I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 && I->shift &&
+                 I->src[1].type == AGX_INDEX_NORMAL && I->src[1].neg) {
+         /* a - (b << n): only 32-bit operands can be shifted and negated. */
+         agx_index src = I->src[1];
+         src.neg = false;
+         src.abs = false;
+         agx_index shifted = agx_temp(ctx, AGX_SIZE_16);
+         agx_bfi_to(&b, shifted, agx_zero(), src, agx_immediate(I->shift), 0);
+         I->src[1] = agx_neg(shifted);
+         I->shift = 0;
+         progress = true;
+      } else if (I->op == AGX_OPCODE_BITOP && I->nr_srcs == 2 && agx3c) {
+         progress |= agx_lower_agx3c_half_bitop(&b, I);
+      }
+   }
+
+   return progress;
+}
+
 static void
 agx_lower_agx3_shifted_iadd_dest(agx_context *ctx)
 {
@@ -26657,6 +26778,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* Before materialization, which lowers the SIGNEXT this introduces. */
    AGX_PASS(ctx, agx_lower_agx3_widening_int);
    agx_lower_m5_shifted_neg_iadd(ctx);
+   AGX_PASS(ctx, agx_lower_agx3_half_int);
 
    if (key->dev.encoding != AGX_ISA_ENCODING_AGX2)
       agx_materialize_agx3_alu_constants(ctx);
