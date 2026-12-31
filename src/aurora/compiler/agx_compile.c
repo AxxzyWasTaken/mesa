@@ -12025,6 +12025,12 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
             return agx_subdivide_to(b, dst, s0, 0);
          return agx_mov_to(b, dst, s0);
       }
+      if (s0.size == AGX_SIZE_32 && s0.type == AGX_INDEX_NORMAL &&
+          agx_isa_is_agx3(b->shader->key->dev.encoding)) {
+         agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+         agx_subdivide_to(b, lo, s0, 0);
+         s0 = lo;
+      }
       return agx_and_to(b, dst, s0, agx_immediate(0xFF));
 
    case nir_op_iadd_sat: {

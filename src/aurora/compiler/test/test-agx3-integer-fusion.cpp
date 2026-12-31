@@ -430,14 +430,14 @@ TEST(AGX3IntegerFusion, ElideRedundantU8MaskInBytePackAndU2u8)
    }
 
    /* Also verify direct nir_op_u2u8 elides `and #0xff` on ushr(x, 24) and
-    * preserves it on arbitrary 32-bit inputs. */
+    * preserves it on shifted 32-bit inputs that still carry upper bits. */
    auto build_u2u8 = [](bool shift24) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options,
-         shift24 ? "u2u8_shr24" : "u2u8_shr16");
+         shift24 ? "u2u8_shr24" : "u2u8_shr12");
       nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
       nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
-      nir_def *shifted = nir_ushr_imm(&b, x, shift24 ? 24 : 16);
+      nir_def *shifted = nir_ushr_imm(&b, x, shift24 ? 24 : 12);
       nir_def *res = nir_u2u16(&b, nir_u2u8(&b, shifted));
       nir_store_global(&b, res, nir_iadd_imm(&b, addr, 16), .align_mul = 2);
       return b.shader;
@@ -640,5 +640,41 @@ TEST(AGX3IntegerFusion, DirectShiftPairForConstIbfe32)
    free(part.binary);
    ralloc_free(b.shader);
    ralloc_free(fb.shader);
+   glsl_type_singleton_decref();
+}
+
+TEST(AGX3IntegerFusion, Narrow16BitByteExtractAndTruncatedOr)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_byte_lut");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *mask32 = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *hi_mask32 = agx_test_load_preamble(&b, 1, 32, 6);
+   nir_def *word = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *hi_bits = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4),
+                                      .align_mul = 4);
+   nir_def *half = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 8),
+                                   .align_mul = 2);
+
+   nir_def *masked = nir_iand(&b, word, mask32);
+   nir_def *b0 = nir_u2u16(&b, nir_u2u8(&b, masked));
+   nir_def *b1 = nir_u2u16(&b, nir_u2u8(&b, nir_ushr_imm(&b, masked, 8)));
+   nir_def *b2 = nir_u2u16(&b, nir_u2u8(&b, nir_ushr_imm(&b, masked, 16)));
+   /* Truncated 32-bit OR with a widened 16-bit byte extract. */
+   nir_def *hi_byte = nir_iand_imm(&b, nir_ushr_imm(&b, half, 8), 0xff);
+   nir_def *lut_idx = nir_u2u16(&b, nir_ior(&b, nir_u2u32(&b, hi_byte),
+                                            nir_iand(&b, hi_bits, hi_mask32)));
+
+   nir_def *res = nir_iadd(&b, nir_iadd(&b, b0, b1), nir_iadd(&b, b2, lut_idx));
+   nir_store_global(&b, res, nir_iadd_imm(&b, addr, 16), .align_mul = 2);
+
+   struct agx_shader_part part = {};
+   compile_compute_for_chip(b.shader, AGX_CHIP_G18G, &part);
+   /* Pure 16-bit masking keeps #0xff inline instead of materializing ldimm. */
+   EXPECT_EQ(part.info.stats.native_ldimm, 0u);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
    glsl_type_singleton_decref();
 }

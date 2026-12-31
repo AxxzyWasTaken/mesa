@@ -145,6 +145,24 @@ lower_pack = [
     # allocation turned into two moves per operand half.
     (('u2u16', ('u2u32', 'a@16')), a),
     (('u2u16', ('i2i32', 'a@16')), a),
+    (('u2u16', ('u2u32', 'a@8')), ('u2u16', a)),
+    (('u2u16', ('u2u8(is_used_once)', ('u2u32', 'a@16'))),
+     ('u2u16', ('u2u8', a))),
+    (('u2u16', ('u2u8(is_used_once)', ('i2i32', 'a@16'))),
+     ('u2u16', ('u2u8', a))),
+
+    # Extracting byte 1 of a 32-bit word into a 16-bit integer via
+    # u2u16(u2u8(x >> 8)) maps directly to shifting the low 16-bit half right
+    # by 8 (leaving u2f32(u2u8(...)) untouched for normflt_agx3 byte-pair
+    # unpacking).
+    (('u2u16', ('u2u8(is_used_once)', ('ushr(is_used_once)', 'a@32', 8))),
+     ('ushr', ('unpack_32_2x16_split_x', a), 8)),
+    (('iand', ('ushr', 'a@16', 8), 0xff), ('ushr', a, 8)),
+
+    # Keep 16-bit-truncated ORs with a widened 16-bit operand in 16-bit so
+    # LUT/shared-memory indices do not widen to 32-bit only to truncate back.
+    (('u2u16', ('ior(is_used_once)', ('u2u32', 'a@16'), 'b@32')),
+     ('ior', a, ('u2u16', b))),
 
     (('extract_u16', 'a@32', 0), ('u2u32', ('unpack_32_2x16_split_x', a))),
     (('extract_u16', 'a@32', 1), ('u2u32', ('unpack_32_2x16_split_y', a))),
