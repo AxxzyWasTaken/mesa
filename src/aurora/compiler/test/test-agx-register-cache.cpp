@@ -2130,3 +2130,56 @@ TEST(RegisterCache, DeadRaStackStoreCfgLivenessReusedSlot)
    EXPECT_TRUE(saw_live_st);
    EXPECT_TRUE(saw_live_ld);
 }
+
+TEST(RegisterCache, DeadRaStackStoreSkipsAgx2AndRespectsFusedBreakTarget)
+{
+   /* AGX2 runs agx_insert_waits() before agx_opt_register_cache(), so
+    * agx_opt_dead_ra_stack_stores() must not delete STACK_STORE on AGX2. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G13G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 0;
+      b->shader->scratch_size_B = 4;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      b->cursor = agx_after_block(b0);
+      agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+      EXPECT_EQ(b->shader->scratch_size_B, 4u);
+   }
+
+   /* On AGX3, a fused BREAK_IF_ICMP transfers control to I->target even without
+    * a direct CFG edge from the current block; a STACK_STORE preceding it must
+    * stay live when the break target loads that slot. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 0;
+      b->shader->scratch_size_B = 4;
+
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b_fall = agx_test_block(b->shader);
+      agx_block *b_break = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b_fall);
+
+      b->cursor = agx_after_block(b0);
+      agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_break_if_icmp(b, reg(4), reg(6), 1, false, AGX_ICOND_UEQ, b_break);
+
+      b->cursor = agx_after_block(b_fall);
+      agx_stop(b);
+
+      b->cursor = agx_after_block(b_break);
+      agx_stack_load_to(b, reg(8), agx_immediate(0), AGX_FORMAT_I32, 1);
+      agx_stop(b);
+
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+      EXPECT_EQ(b->shader->scratch_size_B, 4u);
+   }
+}

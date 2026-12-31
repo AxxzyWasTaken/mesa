@@ -2666,16 +2666,21 @@ agx_stack_bytes_any(const BITSET_WORD *bits, const agx_instr *I, unsigned rel,
 
 /*
  * Eliminate dead post-RA spill stores to static RA scratch slots
- * ([ctx->spill_base_B, ctx->scratch_size_B)) using backward CFG byte-liveness
- * dataflow (for example after agx_opt_register_cache() forwarded intra-block
- * loads from physical registers, even when another disjoint live range reuses
- * the same spill slot). On AGX3 main programs, compact surviving RA spill
- * slots to reclaim dead scratch bytes while preserving per-access alignment.
+ * ([ctx->spill_base_B, ctx->scratch_size_B)) on AGX3 using backward CFG
+ * byte-liveness dataflow (for example after agx_opt_register_cache() forwarded
+ * intra-block loads from physical registers, even when another disjoint live
+ * range reuses the same spill slot), then compact surviving RA spill slots to
+ * reclaim dead scratch bytes while preserving per-access alignment.
+ *
+ * Scoped to AGX3 (matching track_tps in agx_remove_redundant_physical_copies):
+ * on AGX2, agx_insert_waits() has already run and assigned scoreboards / WAITs
+ * for STACK_STORE instructions.
  */
 unsigned
 agx_opt_dead_ra_stack_stores(agx_context *ctx)
 {
-   if (ctx->is_preamble || ctx->scratch_size_B <= ctx->spill_base_B)
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+       ctx->is_preamble || ctx->scratch_size_B <= ctx->spill_base_B)
       return 0;
 
    const unsigned base_B = ctx->spill_base_B;
@@ -2753,6 +2758,13 @@ agx_opt_dead_ra_stack_stores(agx_context *ctx)
             }
 
             agx_foreach_instr_in_block_rev(block, I) {
+               agx_block *target = fused_break_target(I);
+               if (target && (unsigned)target->index < num_blocks) {
+                  const BITSET_WORD *t_in =
+                     &live_in[(size_t)target->index * words];
+                  for (unsigned w = 0; w < words; ++w)
+                     cur[w] |= t_in[w];
+               }
                if (I->op != AGX_OPCODE_STACK_LOAD &&
                    I->op != AGX_OPCODE_STACK_STORE)
                   continue;
@@ -2785,6 +2797,13 @@ agx_opt_dead_ra_stack_stores(agx_context *ctx)
          }
 
          agx_foreach_instr_in_block_safe_rev(block, I) {
+            agx_block *target = fused_break_target(I);
+            if (target && (unsigned)target->index < num_blocks) {
+               const BITSET_WORD *t_in =
+                  &live_in[(size_t)target->index * words];
+               for (unsigned w = 0; w < words; ++w)
+                  cur[w] |= t_in[w];
+            }
             if (I->op != AGX_OPCODE_STACK_LOAD &&
                 I->op != AGX_OPCODE_STACK_STORE)
                continue;
@@ -2846,11 +2865,9 @@ agx_opt_dead_ra_stack_stores(agx_context *ctx)
    if (!removed)
       return 0;
 
-   /* On AGX3 (no AGX_OPCODE_STACK_ADJUST), compact surviving RA spill slots so
-    * removed stores also shrink the TPS scratch frame. */
-   const bool can_compact = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
-                            !has_stack_adjust;
-   if (!can_compact)
+   /* Compact surviving AGX3 RA spill slots (when no AGX_OPCODE_STACK_ADJUST is
+    * present) so removed stores also shrink the TPS scratch frame. */
+   if (has_stack_adjust)
       return removed;
 
    BITSET_WORD *used_bytes = BITSET_CALLOC(ra_B);

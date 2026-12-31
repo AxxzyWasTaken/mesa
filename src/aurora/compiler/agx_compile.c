@@ -25430,11 +25430,12 @@ agx_tier_or_spill_gate(const struct agx_shader_info *cur)
 }
 
 /* Subset of agx_pack_gate_allows() that depends only on values that are
- * monotonically final right after agx_ra(): max_reg (and scratch_size on
- * AGX2). On AGX3, agx_opt_dead_ra_stack_stores() runs after
- * agx_opt_register_cache() and can drop dead RA stack stores and compact
- * out->scratch_size down (potentially to 0), so scratch-based rejection on
- * AGX3 is deferred until after compaction (agx_pack_gate_allows()). */
+ * monotonically final right after agx_ra(): max_reg, spill_base_B, and
+ * (on AGX2) scratch_size. On AGX3, agx_opt_dead_ra_stack_stores() runs after
+ * agx_opt_register_cache() and can drop forwarded RA stack stores and compact
+ * [spill_base_B, scratch_size_B). Allow a small bounded reclaim slack (32 B)
+ * for AGX3 RA spill scratch so near-threshold trials reach compaction while
+ * hopeless spilling trials still abort immediately after RA. */
 static bool
 agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
                              const agx_context *ctx,
@@ -25447,18 +25448,21 @@ agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
    if (gate->max_gprs && nr_gprs > gate->max_gprs)
       return false;
 
-   const bool scratch_final =
-      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2;
    const unsigned cand_scratch = out->scratch_size;
-   if (scratch_final) {
-      if (gate->require_zero_spills && cand_scratch > 0)
-         return false;
-      if (gate->require_no_more_spills && cand_scratch > gate->cur_scratch)
-         return false;
-      if (gate->require_no_more_total_spills &&
-          cand_scratch > gate->cur_scratch)
-         return false;
-   }
+   const unsigned spill_base_B = ctx->spill_base_B;
+   const unsigned reclaim_slack_B =
+      agx_isa_is_agx3(ctx->key->dev.encoding) ? 32u : 0u;
+   if (gate->require_zero_spills &&
+       (spill_base_B > 0 || cand_scratch > reclaim_slack_B))
+      return false;
+   if (gate->require_no_more_spills &&
+       (spill_base_B > gate->cur_scratch ||
+        cand_scratch > gate->cur_scratch + reclaim_slack_B))
+      return false;
+   if (gate->require_no_more_total_spills &&
+       (spill_base_B > gate->cur_scratch ||
+        cand_scratch > gate->cur_scratch + reclaim_slack_B))
+      return false;
 
    if (gate->require_occ_or_spill_win) {
       const unsigned cand_threads =
@@ -25471,7 +25475,7 @@ agx_pack_gate_allows_post_ra(const struct agx_pack_gate *gate,
       }
       const unsigned cur_ops = gate->cur_spills + gate->cur_fills;
       if (cand_threads == gate->cur_threads && !cur_ops) {
-         if (scratch_final && cand_scratch > 0)
+         if (spill_base_B > 0 || cand_scratch > reclaim_slack_B)
             return false;
          if (gate->allow_same_occ_lower_gprs && nr_gprs < gate->cur_gprs)
             return true;
@@ -27066,11 +27070,11 @@ after_schedule:
    agx_opt_register_cache(ctx);
 
    /* Forwarding STACK_LOADs from physical registers in agx_opt_register_cache()
-    * can leave RA spill slots with no remaining readers. Drop dead RA
+    * can leave RA spill slots with no remaining readers on AGX3. Drop dead RA
     * STACK_STORE instructions, compact live AGX3 RA slots, and refresh hints. */
-   if (agx_opt_dead_ra_stack_stores(ctx)) {
-      if (!ctx->is_preamble &&
-          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       agx_opt_dead_ra_stack_stores(ctx)) {
+      if (!ctx->is_preamble) {
          const unsigned align_B = agx_is_agx3d(&ctx->key->dev) ? 16u : 4u;
          out->scratch_size =
             ctx->scratch_size_B ? align(ctx->scratch_size_B, align_B) : 0u;
