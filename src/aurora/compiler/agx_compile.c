@@ -190,6 +190,23 @@ agx_trial_budget_set_compiled(unsigned instrs)
 }
 
 static inline bool
+agx_trial_budget_effective_limits(unsigned instrs, unsigned *total_cap,
+                                  unsigned *inner_cap, unsigned *outer_cap)
+{
+   if (!agx_trial_budget_limits(instrs, total_cap, inner_cap, outer_cap))
+      return false;
+
+   /* Medium-large shaders (1536..3072 instrs, e.g. looped vertex shaders) can
+    * still benefit from inner occupancy-tier retries without blowing up compile
+    * time, while outer retry layers stay strictly bounded. */
+   if (instrs <= 3072u) {
+      *inner_cap = 12u;
+      *total_cap = 24u;
+   }
+   return true;
+}
+
+static inline bool
 agx_trial_budget_inner_exhausted(void)
 {
    const struct agx_trial_budget_scope *scope = agx_trial_budget_tls;
@@ -198,7 +215,8 @@ agx_trial_budget_inner_exhausted(void)
 
    const unsigned instrs = MAX2(scope->max_instrs, scope->fn_instrs);
    unsigned total_cap, inner_cap, outer_cap;
-   if (!agx_trial_budget_limits(instrs, &total_cap, &inner_cap, &outer_cap))
+   if (!agx_trial_budget_effective_limits(instrs, &total_cap, &inner_cap,
+                                          &outer_cap))
       return false;
 
    return scope->fn_inner_trials >= inner_cap ||
@@ -215,7 +233,8 @@ agx_trial_budget_outer_exhausted(const struct agx_shader_info *info)
    const unsigned instrs =
       MAX2(scope->max_instrs, info ? info->stats.instrs : 0u);
    unsigned total_cap, inner_cap, outer_cap;
-   if (!agx_trial_budget_limits(instrs, &total_cap, &inner_cap, &outer_cap))
+   if (!agx_trial_budget_effective_limits(instrs, &total_cap, &inner_cap,
+                                          &outer_cap))
       return false;
 
    return scope->outer_retries >= outer_cap ||
