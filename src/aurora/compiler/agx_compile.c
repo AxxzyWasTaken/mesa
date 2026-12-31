@@ -1205,10 +1205,51 @@ agx_pack_normalized_agx3(agx_builder *b, const agx_index *channels,
 /* Pure 8-bit integer outputs have already been clamped and narrowed to 16-bit
  * NIR lanes. AGX3 tile traffic instead carries two adjacent bytes in each
  * 16-bit register, so explicitly reproduce that physical packing here. */
+static bool
+agx_nir_scalar_fits_u8(nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) <= 0xff;
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_umin:
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar op = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(op) && nir_scalar_as_uint(op) <= 0xff)
+            return true;
+      }
+      return false;
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(sh) && s.def->bit_size > 8 &&
+             (nir_scalar_as_uint(sh) & (s.def->bit_size - 1)) >=
+                s.def->bit_size - 8;
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      return nir_scalar_is_const(bits) && nir_scalar_as_uint(bits) <= 8;
+   }
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+      return true;
+   case nir_op_u2u16:
+   case nir_op_u2u32: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return src.def->bit_size <= 8 || agx_nir_scalar_fits_u8(src);
+   }
+   default:
+      return false;
+   }
+}
+
 static unsigned
 agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
                         unsigned nr_channels, enum agx_format format,
-                        agx_index *packed)
+                        uint8_t low_byte_clean_mask, agx_index *packed)
 {
    /* AGX3c and AGX3d pack the same way: metal-nt applegpu_g17g/g18g give an
     * RGBA8Sint output two channels per half -- bit_and 255, then the odd
@@ -1234,7 +1275,9 @@ agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
       agx_index shifted = agx_temp(b->shader, AGX_SIZE_32);
       agx_bfi_to(b, shifted, agx_immediate(0), upper,
                  agx_immediate(8), 0);
-      agx_index lower = agx_and(b, channels[i], agx_immediate(0xff));
+      agx_index lower = (low_byte_clean_mask & BITFIELD_BIT(i))
+                           ? channels[i]
+                           : agx_and(b, channels[i], agx_immediate(0xff));
       agx_index pair = agx_temp(b->shader, AGX_SIZE_16);
       agx_bitop_to(b, pair, lower, shifted, 0xe /* OR */);
       packed[n++] = pair;
@@ -1632,7 +1675,7 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
 
       if (nr_packed == 0)
          nr_packed = agx_pack_integer_8_agx3(
-            b, compacted, compact_count, format, packed);
+            b, compacted, compact_count, format, 0, packed);
    }
 
    /* Native AGX3 tile stores carry a lane width, with the f32-to-f16
@@ -2950,6 +2993,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
        * to 8 bits by device_store), so bypass a redundant u2u8 0xff mask. */
       const unsigned nr = nir_src_num_components(instr->src[0]);
       agx_index channels[4] = {agx_null()};
+      uint8_t low_byte_clean = 0;
       for (unsigned i = 0; i < nr; ++i) {
          nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
          if (nir_scalar_is_alu(sc_val) &&
@@ -2958,11 +3002,15 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
             if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
                 wide.def->num_components == 1 && wide.def->bit_size == 16) {
                channels[i] = agx_def_index(wide.def);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
                continue;
             } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
                        wide.def->num_components == 1 && wide.def->bit_size == 32) {
                channels[i] = agx_temp(b->shader, AGX_SIZE_16);
                agx_subdivide_to(b, channels[i], agx_def_index(wide.def), 0);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
                continue;
             }
          }
@@ -2971,7 +3019,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
-         agx_pack_integer_8_agx3(b, channels, nr, fmt, packed);
+         agx_pack_integer_8_agx3(b, channels, nr, fmt, low_byte_clean, packed);
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
       mask = BITFIELD_MASK(nr);
@@ -3611,7 +3659,7 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
          channels[i] = agx_extract_nir_src(b, instr->src[0], i);
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
-         agx_pack_integer_8_agx3(b, channels, nr, format, packed);
+         agx_pack_integer_8_agx3(b, channels, nr, format, 0, packed);
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
    }
@@ -3748,7 +3796,8 @@ agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
       agx_index channels[4] = {agx_null()}, packed[2] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i)
          channels[i] = agx_extract_nir_src(b, instr->src[0], i);
-      const unsigned n = agx_pack_integer_8_agx3(b, channels, nr, format, packed);
+      const unsigned n =
+         agx_pack_integer_8_agx3(b, channels, nr, format, 0, packed);
       value = agx_emit_collect(b, n, packed);
    }
    agx_stack_store(b, value, offset, format, mask)->memory_is_packed = packed_bytes;
@@ -6428,18 +6477,40 @@ agx_lower_m5_alu_operands(agx_context *ctx)
 }
 
 /* AGX3C has no shifted-subtract 32-bit IADD form (`iadd d32, s0, s1.neg, shift`).
- * Run after agx_lower_agx3_widening_int() so 16-bit negated sources widened to
- * 32-bit with a nonzero shift are legalized alongside originally 32-bit ones. */
+ * G18G (AGX3D) encodes 32-bit `a - (b << 1..4)` natively in main programs via
+ * agx3_iadd_encode_g18g (register/register) and agx3_uniform_integer_encode
+ * (one uniform operand). Run after agx_lower_agx3_widening_int() so 16-bit
+ * negated sources widened to 32-bit with a nonzero shift are legalized
+ * alongside originally 32-bit ones. */
 static void
 agx_lower_m5_shifted_neg_iadd(agx_context *ctx)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return;
 
+   const bool agx3d_main = agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble;
+
    agx_foreach_instr_global_safe(ctx, I) {
       if (I->op == AGX_OPCODE_IADD && I->shift && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32 && I->src[1].size == AGX_SIZE_32 &&
           I->src[1].neg && !I->src[1].abs) {
+         if (agx3d_main && I->shift <= 4 && I->nr_dests == 1 &&
+             I->nr_srcs == 2 && I->dest[0].type == AGX_INDEX_NORMAL &&
+             !I->dest[0].memory && agx_channels(I->dest[0]) == 1 &&
+             !I->src[0].neg && !I->src[0].abs && !I->src[0].memory &&
+             !I->src[1].memory && agx_channels(I->src[1]) == 1) {
+            if (I->src[0].type == AGX_INDEX_NORMAL &&
+                I->src[0].size == AGX_SIZE_32 &&
+                agx_channels(I->src[0]) == 1 &&
+                I->src[1].type == AGX_INDEX_NORMAL)
+               continue;
+
+            struct agx3_uniform_integer_desc d;
+            if (agx3_uniform_integer_for_encoding_ext(
+                   ctx->key->dev.encoding, ctx->key->dev.emit_agx3d, I, false,
+                   &d))
+               continue;
+         }
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
          agx_index source = I->src[1];
          source.neg = false;
@@ -9606,7 +9677,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* A negated full-width IADD source means subtraction, not signed
        * extension. Materialize the minuend so the native register ISUB can
        * implement constant - value, including the negation in udiv refinement.
-       * Shifted subtraction has already been lowered to a separate shift. */
+       * Shifted subtraction has already been lowered to a separate shift.
+       * On G18G (AGX3D) main programs, `#imm8 - r32` (agx3_iadd_encode_g18g)
+       * and `#imm8 - u32` (agx3_uniform_integer_encode) encode directly. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IADD && I->nr_dests == 1 && I->nr_srcs == 2 &&
           !I->saturate && !I->shift && I->dest[0].size == AGX_SIZE_32 &&
@@ -9614,7 +9687,23 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           !I->src[0].neg && I->src[1].size == AGX_SIZE_32 &&
           I->src[1].neg && !I->src[1].abs &&
           I->src[1].type != AGX_INDEX_IMMEDIATE) {
-         I->src[0] = agx_mov_imm(&b, 32, I->src[0].value);
+         bool agx3d_native_imm_sub = false;
+         if (agx_is_agx3d(&ctx->key->dev) && !ctx->is_preamble &&
+             I->src[0].value <= UINT8_MAX &&
+             I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+             agx_channels(I->dest[0]) == 1 && !I->src[1].memory &&
+             agx_channels(I->src[1]) == 1) {
+            if (I->src[1].type == AGX_INDEX_NORMAL) {
+               agx3d_native_imm_sub = true;
+            } else {
+               struct agx3_uniform_integer_desc d;
+               agx3d_native_imm_sub = agx3_uniform_integer_for_encoding_ext(
+                  ctx->key->dev.encoding, ctx->key->dev.emit_agx3d, I, false,
+                  &d);
+            }
+         }
+         if (!agx3d_native_imm_sub)
+            I->src[0] = agx_mov_imm(&b, 32, I->src[0].value);
       }
       /* SIGNEXT becomes a signed half IADD on AGX2. On AGX3B, a plain 16-bit
        * normal register sign-extends into a 32-bit word in a single native
@@ -11340,11 +11429,33 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * cooperative matrix lowering on AGX3C (M5 and G18G). */
       assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
-      for (unsigned i = 0; i < 4; ++i)
+      uint8_t low_byte_clean = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_scalar sc_val =
+            nir_scalar_resolved(instr->src[0].src.ssa, instr->src[0].swizzle[i]);
+         if (nir_scalar_is_alu(sc_val) &&
+             nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
+            nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
+            if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                wide.def->num_components == 1 && wide.def->bit_size == 16) {
+               ch[i] = agx_def_index(wide.def);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
+               continue;
+            } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                       wide.def->num_components == 1 && wide.def->bit_size == 32) {
+               ch[i] = agx_temp(b->shader, AGX_SIZE_16);
+               agx_subdivide_to(b, ch[i], agx_def_index(wide.def), 0);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
+               continue;
+            }
+         }
          ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);
+      }
       agx_index packed[2] = {agx_null()};
       ASSERTED unsigned n_packed =
-         agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, packed);
+         agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, low_byte_clean, packed);
       assert(n_packed == 2);
       return agx_emit_collect_to(b, agx_def_index(&instr->def), 2, packed);
    }
@@ -11623,23 +11734,28 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_imsubshl_agx:
       return agx_emit_imadshl_agx(b, instr, dst, s0, s1, agx_neg(s2), s3);
    case nir_op_isub:
-      /* The native G17P subtract form takes two registers. Do not route an
-       * immediate minuend through iadd's narrow-source sign-extension bit:
-       * that bit is not arithmetic negation and would turn `c - x` into
-       * `c + x`.
+      /* The native G17P subtract form takes two registers. On G18G (AGX3D),
+       * isub32 natively encodes `#imm8 - r32` (agx3_iadd_encode_g18g) and
+       * `#imm8 - u32` (agx3_uniform_integer_encode) in main programs. Do not
+       * route an immediate minuend through iadd's narrow-source sign-extension
+       * bit on other AGX3 targets.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          sz == 32 && s0.type == AGX_INDEX_IMMEDIATE)
+          sz == 32 && s0.type == AGX_INDEX_IMMEDIATE &&
+          !(agx_is_agx3d(&b->shader->key->dev) && !b->shader->is_preamble &&
+            s0.value <= 0xff && !s0.abs && !s0.neg &&
+            s1.type != AGX_INDEX_IMMEDIATE))
          s0 = agx_mov_imm(b, 32, s0.value);
       return agx_iadd_to(b, dst, s0, agx_neg(s1), 0);
    case nir_op_ineg:
       /* G17P's iadd operand modifier is a narrow-source sign extension, not
-       * an arithmetic negate. Materialize the zero minuend so post-RA
-       * instruction selection reaches the native register-register isub
-       * form instead of silently encoding `0 + x`.
+       * an arithmetic negate. On G18G (AGX3D), isub32 natively encodes
+       * `#0 - r32` and `#0 - u32` in main programs.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          sz == 32) {
+          sz == 32 &&
+          !(agx_is_agx3d(&b->shader->key->dev) && !b->shader->is_preamble &&
+            s0.type != AGX_INDEX_IMMEDIATE)) {
          agx_index zero = agx_mov_imm(b, 32, 0);
          return agx_iadd_to(b, dst, zero, agx_neg(s0), 0);
       }
@@ -11902,6 +12018,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_u2u8:
    case nir_op_i2i8:
       assert(s0.size != AGX_SIZE_64 && "64-bit u2u8/i2i8 must be lowered");
+      if (instr->op == nir_op_u2u8 && s0.type == AGX_INDEX_NORMAL &&
+          agx_nir_scalar_fits_u8(
+             nir_scalar_resolved(instr->src[0].src.ssa, instr->src[0].swizzle[0]))) {
+         if (s0.size == AGX_SIZE_32)
+            return agx_subdivide_to(b, dst, s0, 0);
+         return agx_mov_to(b, dst, s0);
+      }
       return agx_and_to(b, dst, s0, agx_immediate(0xFF));
 
    case nir_op_iadd_sat: {
@@ -16861,9 +16984,14 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
 /* Fuse a SCIB shift-left `t = imadshl_agx(0, 1, val, s)` (1 <= s <= 4) into
  * every consumer when ALL consumers are iadd, isub (subtrahend), or unshifted
  * imadshl_agx/imsubshl_agx. Eliminates `t` completely (net -1 SCIB op, 0 extra
- * IC ops, and frees a potentially long-lived register across consumers). */
+ * IC ops, and frees a potentially long-lived register across consumers).
+ *
+ * On AGX3, imadshl_agx/imsubshl_agx with src[1] != 1 has no shifted-imad
+ * encoding and splits into two instructions (imad + shifted iadd), which would
+ * expand 1 + N instructions into 2 * N. Keep `t` shared when any consumer is a
+ * true multiply-add on AGX3. */
 static bool
-agx_nir_fuse_all_shift_adds(nir_shader *nir)
+agx_nir_fuse_all_shift_adds(nir_shader *nir, bool agx3)
 {
    bool progress = false;
 
@@ -16888,7 +17016,8 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
             if (s < 1 || s > 4)
                continue;
             nir_def *val = t->src[2].src.ssa;
-            if (val->num_components != 1 || val->bit_size != t->def.bit_size)
+            const uint8_t val_comp = t->src[2].swizzle[0];
+            if (val->bit_size != t->def.bit_size)
                continue;
 
             unsigned uses = 0;
@@ -16932,7 +17061,9 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
                       u->src[0].src.ssa == &t->def ||
                       u->src[1].src.ssa == &t->def ||
                       !nir_src_is_const(u->src[3].src) ||
-                      nir_alu_src_as_uint(u->src[3]) != 0) {
+                      nir_alu_src_as_uint(u->src[3]) != 0 ||
+                      (agx3 && (!nir_src_is_const(u->src[1].src) ||
+                                nir_alu_src_as_uint(u->src[1]) != 1))) {
                      ok = false;
                      break;
                   }
@@ -16954,21 +17085,230 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir)
                   unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
                   nir_def *other = u->src[other_idx].src.ssa;
                   nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
-                  nir_def *rep = nir_imadshl_agx(&b, other, one, val, imm_s);
+                  nir_def *v = nir_channel(&b, val, val_comp);
+                  nir_def *rep = nir_imadshl_agx(&b, other, one, v, imm_s);
                   nir_def_replace(&u->def, rep);
                } else if (u->op == nir_op_isub) {
                   nir_def *other = u->src[0].src.ssa;
                   nir_def *one = nir_imm_intN_t(&b, 1, t->def.bit_size);
-                  nir_def *rep = nir_imsubshl_agx(&b, other, one, val, imm_s);
+                  nir_def *v = nir_channel(&b, val, val_comp);
+                  nir_def *rep = nir_imsubshl_agx(&b, other, one, v, imm_s);
                   nir_def_replace(&u->def, rep);
                } else {
                   nir_src_rewrite(&u->src[2].src, val);
-                  u->src[2].swizzle[0] = 0;
+                  u->src[2].swizzle[0] = val_comp;
                   nir_src_rewrite(&u->src[3].src, imm_s);
                   u->src[3].swizzle[0] = 0;
                }
             }
             nir_instr_remove(&t->instr);
+            impl_progress = true;
+         }
+      }
+
+      if (impl_progress)
+         progress = true;
+      nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
+/* On AGX3C (M5/G18G), imadd32 has no subtract-product form (imsub), so each
+ * `base - (x * #k)` (1 <= k <= 255) lowers to two instructions (imad + isub),
+ * as does `base - (uniform_x << s)` (bfi + isub). When a block has >= 2 such
+ * subtractions sharing the same scalar 32-bit factor `x`, negate `x` once and
+ * fuse every tap into a single `imadshl_agx(-x, #k, base, 0)` (exact mod 2^32,
+ * saving N - 1 instructions). Runs after late algebraic fusion so
+ * nir_opt_algebraic cannot undo the negation. */
+struct agx_neg_sub_tap {
+   nir_alu_instr *sub;
+   nir_alu_instr *ishl_def;
+   nir_def *x_def;
+   uint8_t x_comp;
+   nir_def *base_def;
+   uint8_t base_comp;
+   uint32_t k;
+};
+
+static bool
+agx_ishl_all_uses_add_sub(nir_alu_instr *sh, nir_block *block)
+{
+   nir_foreach_use_including_if(src, &sh->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu || use->block != block)
+         return false;
+      nir_alu_instr *u = nir_instr_as_alu(use);
+      if (u->def.num_components != 1 || u->def.bit_size != 32)
+         return false;
+      if (u->op == nir_op_iadd) {
+         unsigned other_idx = (&u->src[0].src == src) ? 1 : 0;
+         if (u->src[other_idx].src.ssa == &sh->def ||
+             nir_src_is_const(u->src[other_idx].src))
+            return false;
+      } else if (u->op == nir_op_isub) {
+         if (&u->src[1].src != src || u->src[0].src.ssa == &sh->def ||
+             nir_src_is_const(u->src[0].src))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+agx_nir_fuse_neg_imul_subs(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         struct agx_neg_sub_tap taps[64];
+         unsigned nr_taps = 0;
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu || nr_taps >= ARRAY_SIZE(taps))
+               continue;
+            nir_alu_instr *u = nir_instr_as_alu(instr);
+            if (u->def.num_components != 1 || u->def.bit_size != 32)
+               continue;
+
+            if (u->op == nir_op_isub) {
+               if (nir_src_is_const(u->src[0].src))
+                  continue;
+               nir_def *rhs = u->src[1].src.ssa;
+               if (rhs->num_components != 1 || rhs->bit_size != 32)
+                  continue;
+               nir_instr *ri = nir_def_instr(rhs);
+               if (ri->type != nir_instr_type_alu || ri->block != block)
+                  continue;
+               nir_alu_instr *mul = nir_instr_as_alu(ri);
+
+               if (mul->op == nir_op_imul && list_is_singular(&rhs->uses)) {
+                  unsigned c_idx = 2;
+                  if (nir_src_is_const(mul->src[0].src) &&
+                      !nir_src_is_const(mul->src[1].src))
+                     c_idx = 0;
+                  else if (nir_src_is_const(mul->src[1].src) &&
+                           !nir_src_is_const(mul->src[0].src))
+                     c_idx = 1;
+                  else
+                     continue;
+
+                  uint32_t k = (uint32_t)nir_alu_src_as_uint(mul->src[c_idx]);
+                  if (k < 1u || k > 255u)
+                     continue;
+
+                  taps[nr_taps++] = (struct agx_neg_sub_tap){
+                     .sub = u,
+                     .x_def = mul->src[1 - c_idx].src.ssa,
+                     .x_comp = mul->src[1 - c_idx].swizzle[0],
+                     .base_def = u->src[0].src.ssa,
+                     .base_comp = u->src[0].swizzle[0],
+                     .k = k,
+                  };
+               } else if (mul->op == nir_op_ishl &&
+                          !nir_src_is_const(mul->src[0].src) &&
+                          nir_src_is_const(mul->src[1].src)) {
+                  unsigned s = nir_alu_src_as_uint(mul->src[1]);
+                  if (s >= 5u && s <= 7u &&
+                      agx_ishl_all_uses_add_sub(mul, block)) {
+                     taps[nr_taps++] = (struct agx_neg_sub_tap){
+                        .sub = u,
+                        .ishl_def = mul,
+                        .x_def = mul->src[0].src.ssa,
+                        .x_comp = mul->src[0].swizzle[0],
+                        .base_def = u->src[0].src.ssa,
+                        .base_comp = u->src[0].swizzle[0],
+                        .k = 1u << s,
+                     };
+                  }
+               }
+            } else if (u->op == nir_op_imsubshl_agx) {
+               if (nir_src_is_const(u->src[0].src) ||
+                   !nir_src_is_const(u->src[1].src) ||
+                   nir_alu_src_as_uint(u->src[1]) != 1 ||
+                   nir_src_is_const(u->src[2].src) ||
+                   u->src[2].src.ssa->divergent ||
+                   !nir_src_is_const(u->src[3].src))
+                  continue;
+               unsigned s = nir_alu_src_as_uint(u->src[3]);
+               if (s < 1u || s > 4u)
+                  continue;
+
+               taps[nr_taps++] = (struct agx_neg_sub_tap){
+                  .sub = u,
+                  .x_def = u->src[2].src.ssa,
+                  .x_comp = u->src[2].swizzle[0],
+                  .base_def = u->src[0].src.ssa,
+                  .base_comp = u->src[0].swizzle[0],
+                  .k = 1u << s,
+               };
+            }
+         }
+
+         if (nr_taps < 2)
+            continue;
+
+         bool used[64] = {false};
+         for (unsigned i = 0; i < nr_taps; ++i) {
+            if (used[i])
+               continue;
+
+            unsigned count = 0;
+            for (unsigned j = i; j < nr_taps; ++j) {
+               if (!used[j] && taps[j].x_def == taps[i].x_def &&
+                   taps[j].x_comp == taps[i].x_comp)
+                  count++;
+            }
+            if (count < 2)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_before_instr(&taps[i].sub->instr));
+            nir_def *x_val = nir_channel(&b, taps[i].x_def, taps[i].x_comp);
+            nir_def *neg_x = nir_ineg(&b, x_val);
+            neg_x->divergent = taps[i].x_def->divergent;
+
+            for (unsigned j = i; j < nr_taps; ++j) {
+               if (used[j] || taps[j].x_def != taps[i].x_def ||
+                   taps[j].x_comp != taps[i].x_comp)
+                  continue;
+               used[j] = true;
+               b.cursor = nir_before_instr(&taps[j].sub->instr);
+               nir_def *base =
+                  nir_channel(&b, taps[j].base_def, taps[j].base_comp);
+               nir_def *rep = nir_imadshl_agx(
+                  &b, neg_x, nir_imm_int(&b, taps[j].k), base, nir_imm_int(&b, 0));
+               rep->divergent = taps[j].sub->def.divergent;
+               nir_def_replace(&taps[j].sub->def, rep);
+
+               /* Rewrite sibling iadd(base, shl) uses of a shared ishl(x, 5..7)
+                * into imadshl_agx(x, 1<<s, base, 0) so the shift becomes dead. */
+               if (taps[j].ishl_def) {
+                  nir_alu_instr *sh = taps[j].ishl_def;
+                  nir_foreach_use_safe(src, &sh->def) {
+                     nir_alu_instr *use =
+                        nir_instr_as_alu(nir_src_use_instr(src));
+                     if (use->op != nir_op_iadd)
+                        continue;
+                     unsigned other_idx = (&use->src[0].src == src) ? 1 : 0;
+                     b.cursor = nir_before_instr(&use->instr);
+                     nir_def *other = nir_channel(
+                        &b, use->src[other_idx].src.ssa,
+                        use->src[other_idx].swizzle[0]);
+                     nir_def *add_rep = nir_imadshl_agx(
+                        &b, x_val, nir_imm_int(&b, taps[j].k), other,
+                        nir_imm_int(&b, 0));
+                     add_rep->divergent = use->def.divergent;
+                     nir_def_replace(&use->def, add_rep);
+                  }
+               }
+            }
             impl_progress = true;
          }
       }
@@ -19099,7 +19439,7 @@ pre_preamble_resumed:
       NIR_PASS(fused_imuls, nir, agx_nir_fuse_all_imul_adds);
       progress |= fused_imuls;
       NIR_PASS(progress, nir, agx_nir_fuse_algebraic_late);
-      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds);
+      NIR_PASS(progress, nir, agx_nir_fuse_all_shift_adds, byte_indices || m5);
       bool fused_imuls_late = false;
       NIR_PASS(fused_imuls_late, nir, agx_nir_fuse_all_imul_adds);
       fused_imuls |= fused_imuls_late;
@@ -19116,6 +19456,12 @@ pre_preamble_resumed:
          NIR_PASS(_, nir, nir_opt_cse);
       }
    } while (progress);
+
+   if (m5 && agx_nir_fuse_neg_imul_subs(nir)) {
+      late_progress = true;
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
 
    /* After fusion has formed the bitfield extracts. Exact, and built from
     * and/or/fadd that every generation has: see agx_nir_lower_bitfield_u2f.c
