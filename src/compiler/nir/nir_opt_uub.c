@@ -74,6 +74,21 @@ op_is_add_or(nir_op op)
    return op == nir_op_iadd || op == nir_op_ior || op == nir_op_ixor;
 }
 
+/* Whether op, which is an addition or alike, has the same bits from #bit up
+ * without the addend.
+ */
+static bool
+is_addend_below(opt_uub_state *state, nir_op op, nir_scalar addend,
+                nir_scalar other, unsigned bit)
+{
+   const uint32_t max = uub(state, addend);
+   if (max > BITFIELD64_MASK(bit))
+      return false;
+
+   /* There is no carry if the addend fits in the low zeros of the other. */
+   return op != nir_op_iadd || util_last_bit(max) <= num_lsb_zero(state, other);
+}
+
 static bool
 get_disjoint_add_src(opt_uub_state *state, nir_scalar *src, unsigned constant)
 {
@@ -463,14 +478,56 @@ opt_uub_shr(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    };
 
    for (unsigned i = 0; i < 2; i++) {
-      if (uub(state, iadd_src[i]) > BITFIELD64_MASK(cshift))
-         continue;
-
-      if (op == nir_op_iadd && num_lsb_zero(state, iadd_src[!i]) < cshift)
+      if (!is_addend_below(state, op, iadd_src[i], iadd_src[!i], cshift))
          continue;
 
       nir_src_rewrite(&alu->src[0].src, iadd_src[!i].def);
       alu->src[0].swizzle[0] = iadd_src[!i].comp;
+      return true;
+   }
+
+   return false;
+}
+
+/* {u,i}bitfield_extract(iadd(src0, src1), #off, bits) ->
+ * {u,i}bitfield_extract(src0, #off, bits) if src1 only reaches the bits below
+ * the field.
+ *
+ * The result depends only on the bits of the source from off up, for every
+ * value of bits.
+ */
+static bool
+opt_uub_bitfield_extract(nir_alu_instr *alu, opt_uub_state *state)
+{
+   assert(alu->op == nir_op_ubitfield_extract ||
+          alu->op == nir_op_ibitfield_extract);
+
+   nir_scalar srcs[3];
+   get_srcs(alu, srcs);
+
+   if (!nir_scalar_is_const(srcs[1]) || !nir_scalar_is_alu(srcs[0]))
+      return false;
+
+   /* An offset past the end, which includes negative ones, is undefined. */
+   const uint32_t off = nir_scalar_as_uint(srcs[1]);
+   if (off == 0 || off >= alu->def.bit_size)
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(srcs[0]);
+   if (!op_is_add_or(op))
+      return false;
+
+   nir_scalar add_src[2] = {
+      nir_scalar_chase_alu_src(srcs[0], 0),
+      nir_scalar_chase_alu_src(srcs[0], 1),
+   };
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (!is_addend_below(state, op, add_src[i], add_src[!i], off))
+         continue;
+
+      nir_src_rewrite(&alu->src[0].src, add_src[!i].def);
+      alu->src[0].swizzle[0] = add_src[!i].comp;
       return true;
    }
 
@@ -800,6 +857,9 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
       return opt_uub_i2i32(b, alu, state);
    case nir_op_iabs:
       return alu->def.bit_size <= 32 && opt_uub_iabs(b, alu, state);
+   case nir_op_ubitfield_extract:
+   case nir_op_ibitfield_extract:
+      return alu->def.bit_size <= 32 && opt_uub_bitfield_extract(alu, state);
    default:
       return false;
    }

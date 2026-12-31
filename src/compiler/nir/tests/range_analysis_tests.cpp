@@ -585,6 +585,184 @@ TEST_F(num_lsb_zero_test, cache_matches_hash_table)
    nir_num_lsb_cache_fini(&cache);
 }
 
+TEST_F(unsigned_upper_bound_test, ubitfield_extract)
+{
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+   b->shader->info.min_subgroup_size = 32;
+   b->shader->info.max_subgroup_size = 32;
+
+   nir_def *lid = nir_load_local_invocation_index(b);    /* [0, 63] */
+   nir_def *lane = nir_load_subgroup_invocation(b);      /* [0, 31] */
+   nir_def *any = nir_channel(b, nir_load_workgroup_id(b), 0);
+
+   struct {
+      nir_def *value, *offset, *bits;
+      uint32_t expected;
+   } cases[] = {
+      /* Bounded by the source, by the width, and by both. */
+      {lid, nir_imm_int(b, 5), nir_imm_int(b, 27), 1},
+      {any, nir_imm_int(b, 5), nir_imm_int(b, 3), 7},
+      {lid, nir_imm_int(b, 2), nir_imm_int(b, 3), 7},
+      {lid, nir_imm_int(b, 0), nir_imm_int(b, 32), 63},
+      /* An unknown offset may be zero. */
+      {lid, lane, nir_imm_int(b, 32), 63},
+      {lid, lane, nir_imm_int(b, 4), 15},
+      /* An unknown width may take the rest of the source. */
+      {lid, nir_imm_int(b, 4), any, 3},
+      {any, nir_imm_int(b, 4), any, UINT32_MAX >> 4},
+   };
+
+   struct hash_table *ht = _mesa_pointer_hash_table_create(NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_def *def = nir_ubitfield_extract(b, cases[i].value, cases[i].offset,
+                                           cases[i].bits);
+      EXPECT_EQ(nir_unsigned_upper_bound(b->shader, ht, nir_get_scalar(def, 0)),
+                cases[i].expected) << i;
+   }
+   _mesa_hash_table_destroy(ht, NULL);
+}
+
+TEST_F(unsigned_upper_bound_test, opt_uub_bitfield_extract)
+{
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+   b->shader->info.min_subgroup_size = 32;
+   b->shader->info.max_subgroup_size = 32;
+
+   nir_def *lane = nir_load_subgroup_invocation(b);      /* [0, 31] */
+   nir_def *lid = nir_load_local_invocation_index(b);    /* [0, 63] */
+   nir_def *any = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *base = nir_ishl_imm(b, any, 5);
+   nir_def *odd = nir_iadd_imm(b, base, 1);
+   nir_def *wave = nir_ishl_imm(b, nir_load_subgroup_id(b), 5);
+
+   nir_def *sum = nir_iadd(b, base, lane);
+   nir_def *rev = nir_iadd(b, lane, base);
+   nir_def *flat = nir_iadd(b, wave, lane);
+   nir_def *any_or = nir_ior(b, any, lane);
+   nir_def *any_xor = nir_ixor(b, lane, any);
+   nir_def *carry = nir_iadd(b, any, lane);
+   nir_def *odd_sum = nir_iadd(b, odd, lane);
+   nir_def *wide = nir_iadd(b, base, lid);
+   nir_def *close = nir_iadd(b, nir_ishl_imm(b, any, 4), lane);
+
+   nir_def *base16 = nir_ishl_imm(b, nir_u2u16(b, any), 5);
+   nir_def *sum16 = nir_iadd(b, base16, nir_u2u16(b, lane));
+
+   nir_def *one = nir_imm_int(b, 1);
+
+   struct {
+      nir_def *value, *offset, *bits;
+      nir_def *expected;
+      const char *name;
+   } cases[] = {
+      {sum, nir_imm_int(b, 5), one, base, "iadd"},
+      {rev, nir_imm_int(b, 5), one, base, "iadd, swapped"},
+      {sum, nir_imm_int(b, 5), nir_imm_int(b, 27), base, "rest of the word"},
+      {sum, nir_imm_int(b, 5), lid, base, "variable width"},
+      {flat, nir_imm_int(b, 5), one, wave, "subgroup_id * 32 + lane"},
+      {any_or, nir_imm_int(b, 5), one, any, "ior never carries"},
+      {any_xor, nir_imm_int(b, 5), one, any, "ixor never carries"},
+      {any_or, nir_imm_int(b, 31), one, any, "last bit"},
+      {sum, nir_imm_int(b, 6), one, base, "stays below bit 5"},
+      {sum16, nir_imm_int(b, 5), one, base16, "16-bit"},
+
+      {sum, nir_imm_int(b, 4), one, sum, "addend reaches the field"},
+      {any_or, nir_imm_int(b, 4), one, any_or, "ior reaches the field"},
+      {wide, nir_imm_int(b, 5), one, wide, "addend is too wide"},
+      {carry, nir_imm_int(b, 5), one, carry, "may carry"},
+      {odd_sum, nir_imm_int(b, 5), one, odd_sum, "may carry from bit 0"},
+      {close, nir_imm_int(b, 5), one, close, "may carry from bit 4"},
+      {close, nir_imm_int(b, 6), one, close, "may carry from bit 4 to 6"},
+      {sum, lid, one, sum, "variable offset"},
+      {sum, nir_imm_int(b, 0), nir_imm_int(b, 5), sum, "offset 0"},
+      {sum, nir_imm_int(b, 32), one, sum, "offset past the end"},
+      {sum, nir_imm_int(b, -27), one, sum, "negative offset"},
+      {sum16, nir_imm_int(b, 16), one, sum16, "offset past 16 bits"},
+   };
+
+   nir_intrinsic_instr *stores[ARRAY_SIZE(cases)][2];
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      for (unsigned is_signed = 0; is_signed < 2; is_signed++) {
+         nir_def *def =
+            is_signed ? nir_ibitfield_extract(b, cases[i].value, cases[i].offset,
+                                              cases[i].bits)
+                      : nir_ubitfield_extract(b, cases[i].value, cases[i].offset,
+                                              cases[i].bits);
+         stores[i][is_signed] =
+            nir_store_global(b, def, nir_imm_int64(b, i * 8 + is_signed * 4));
+      }
+   }
+
+   const nir_opt_uub_options opts = {};
+   EXPECT_TRUE(nir_opt_uub(b->shader, &opts));
+   nir_validate_shader(b->shader, "opt_uub_bitfield_extract");
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      for (unsigned is_signed = 0; is_signed < 2; is_signed++) {
+         nir_alu_instr *alu = nir_def_as_alu(stores[i][is_signed]->src[0].ssa);
+         ASSERT_NE(alu, nullptr) << cases[i].name;
+         EXPECT_EQ(alu->op, is_signed ? nir_op_ibitfield_extract
+                                      : nir_op_ubitfield_extract) << cases[i].name;
+         EXPECT_TRUE(nir_scalar_equal(
+            nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]),
+            nir_scalar_resolved(cases[i].expected, 0))) << cases[i].name;
+         EXPECT_EQ(alu->src[1].src.ssa, cases[i].offset) << cases[i].name;
+         EXPECT_EQ(alu->src[2].src.ssa, cases[i].bits) << cases[i].name;
+      }
+   }
+}
+
+/* Neither the index of a 64-wide wave nor the bit that tells its two halves
+ * apart depend on the lane. For the latter, the extract and the shift cancel out
+ * with the addend gone.
+ */
+TEST_F(unsigned_upper_bound_test, opt_uub_bitfield_extract_subgroup_uniform)
+{
+   b->shader->info.workgroup_size[0] = 128;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+   b->shader->info.min_subgroup_size = 32;
+   b->shader->info.max_subgroup_size = 32;
+
+   nir_def *sgid = nir_load_subgroup_id(b);
+   nir_def *flat = nir_iadd(b, nir_ishl_imm(b, sgid, 5),
+                            nir_load_subgroup_invocation(b));
+   nir_def *half =
+      nir_ubitfield_extract(b, flat, nir_imm_int(b, 5), nir_imm_int(b, 1));
+   nir_def *wave = nir_ushr_imm(b, flat, 6);
+   nir_intrinsic_instr *store = nir_store_global(b, half, nir_imm_int64(b, 0));
+   nir_intrinsic_instr *store_wave =
+      nir_store_global(b, wave, nir_imm_int64(b, 4));
+
+   nir_divergence_analysis(b->shader);
+   EXPECT_TRUE(half->divergent);
+   EXPECT_TRUE(wave->divergent);
+
+   const nir_opt_uub_options opts = {};
+   EXPECT_TRUE(nir_opt_uub(b->shader, &opts));
+   EXPECT_TRUE(nir_opt_algebraic(b->shader));
+   nir_opt_constant_folding(b->shader);
+   nir_opt_copy_prop(b->shader);
+   nir_opt_dce(b->shader);
+   nir_validate_shader(b->shader, "opt_uub_bitfield_extract_subgroup_uniform");
+
+   nir_scalar val = nir_scalar_resolved(store->src[0].ssa, 0);
+   ASSERT_TRUE(nir_scalar_is_alu(val));
+   ASSERT_EQ(nir_scalar_alu_op(val), nir_op_iand);
+   EXPECT_EQ(nir_scalar_chase_alu_src(val, 0).def, sgid);
+   nir_scalar mask = nir_scalar_chase_alu_src(val, 1);
+   ASSERT_TRUE(nir_scalar_is_const(mask));
+   EXPECT_EQ(nir_scalar_as_uint(mask), 1u);
+
+   nir_divergence_analysis(b->shader);
+   EXPECT_FALSE(store->src[0].ssa->divergent);
+   EXPECT_FALSE(store_wave->src[0].ssa->divergent);
+}
+
 TEST_F(unsigned_upper_bound_test, opt_uub_cmp_signed_range_bounds)
 {
    b->shader->info.stage = MESA_SHADER_COMPUTE;
