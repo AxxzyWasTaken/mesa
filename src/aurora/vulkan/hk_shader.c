@@ -24446,6 +24446,7 @@ static int
 hk_tier1_reopt_cold_resume_thread(void *data)
 {
    struct hk_device *dev = data;
+   hk_device_bg_compile_apply_low_priority();
    u_thread_setname("hk:reopt-idle");
 
    mtx_lock(&dev->reopt.pause_mtx);
@@ -26032,6 +26033,7 @@ hk_tier1_reopt_acquire_cancel(void *data)
 static void
 hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
 {
+   hk_device_bg_compile_apply_thread_placement();
    struct hk_tier1_reopt *requeue = NULL;
    bool token_consumed = false;
    bool requeue_was_promoted = false;

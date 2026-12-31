@@ -1691,3 +1691,9 @@ bool hk_device_bg_compile_acquire(struct hk_device *dev,
                                   bool (*cancel_fn)(void *),
                                   void *cancel_data);
 void hk_device_bg_compile_release(struct hk_device *dev);
+bool hk_bg_compile_build_small_cpu_mask(const uint64_t *caps, unsigned num_cpus,
+                                        const uint32_t *initial_mask,
+                                        unsigned mask_bits,
+                                        uint32_t *out_mask);
+void hk_device_bg_compile_apply_thread_placement(void);
+void hk_device_bg_compile_apply_low_priority(void);

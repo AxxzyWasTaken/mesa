@@ -43,9 +43,11 @@
 #endif
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "util/os_file.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
+#include "util/u_call_once.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 #include "util/u_memory.h"
@@ -65,6 +67,11 @@
 
 #include <errno.h>
 #include <stdio.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <fcntl.h>
 #include <xf86drm.h>
@@ -2198,7 +2205,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const unsigned mono_threads = MAX2(util_get_cpu_caps()->nr_cpus / 4, 1);
    dev->fs_mono_queue_ok = util_queue_init(
       &dev->fs_mono_queue, "hk_fs_mono", 64, mono_threads,
-      UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+      UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+         UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
       NULL);
    dev->fs_mono_at_creation =
       HK_PERF(dev, PRELINKFS) ||
@@ -2246,7 +2254,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
+                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                                   UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY;
       const bool queue_ok = util_queue_init(&dev->reopt.queue, "hk:reopt",
                                             HK_REOPT_MAX_PENDING_JOBS,
                                             reopt_threads, reopt_flags, NULL);
@@ -2576,9 +2585,12 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_free(&dev->vk.alloc, dev);
 }
 
+static void hk_bg_compile_ensure_small_cpu_mask(void);
+
 void
 hk_device_bg_compile_init(struct hk_device *dev)
 {
+   hk_bg_compile_ensure_small_cpu_mask();
    const unsigned nr_cpus = MAX2(util_get_cpu_caps()->nr_cpus, 1u);
    const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
    const unsigned recover_threads = MAX2(reopt_threads / 2u, 1u);
@@ -2721,4 +2733,133 @@ hk_device_bg_compile_release(struct hk_device *dev)
    __atomic_sub_fetch(&dev->bg_compile.active, 1, __ATOMIC_RELAXED);
    u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
    mtx_unlock(&dev->bg_compile.lock);
+}
+
+bool
+hk_bg_compile_build_small_cpu_mask(const uint64_t *caps, unsigned num_cpus,
+                                   const uint32_t *initial_mask,
+                                   unsigned mask_bits, uint32_t *out_mask)
+{
+   if (!caps || !num_cpus || !out_mask || mask_bits < 32u)
+      return false;
+
+   const unsigned words = mask_bits / 32u;
+   memset(out_mask, 0, words * sizeof(uint32_t));
+
+   uint64_t min_cap = caps[0];
+   uint64_t max_cap = caps[0];
+   for (unsigned i = 1; i < num_cpus; ++i) {
+      min_cap = MIN2(min_cap, caps[i]);
+      max_cap = MAX2(max_cap, caps[i]);
+   }
+   if (min_cap >= max_cap)
+      return false;
+
+   const unsigned limit = MIN2(num_cpus, words * 32u);
+   bool any = false;
+   for (unsigned i = 0; i < limit; ++i) {
+      if (caps[i] >= max_cap)
+         continue;
+      if (initial_mask && !(initial_mask[i / 32u] & (1u << (i % 32u))))
+         continue;
+      out_mask[i / 32u] |= 1u << (i % 32u);
+      any = true;
+   }
+   return any;
+}
+
+#if defined(__linux__)
+static once_flag hk_bg_small_cpu_once = ONCE_FLAG_INIT;
+static uint32_t hk_bg_small_cpu_mask[UTIL_MAX_CPUS / 32u];
+static unsigned hk_bg_small_cpu_mask_bits;
+static bool hk_bg_has_small_cpu_mask;
+
+static void
+hk_bg_compile_init_small_cpu_mask(void)
+{
+   const struct util_cpu_caps_t *cpu_caps = util_get_cpu_caps();
+   if (!cpu_caps->min_cpu_capacity || !cpu_caps->max_cpus)
+      return;
+
+   const unsigned max_cpus = MIN2((unsigned)cpu_caps->max_cpus, UTIL_MAX_CPUS);
+   const unsigned mask_bits =
+      MIN2((unsigned)cpu_caps->num_cpu_mask_bits, UTIL_MAX_CPUS);
+   uint64_t *caps = malloc(sizeof(*caps) * max_cpus);
+   if (!caps)
+      return;
+
+   bool ok = true;
+   for (unsigned i = 0; i < max_cpus; ++i) {
+      char path[PATH_MAX];
+      snprintf(path, sizeof(path),
+               "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+      size_t size = 0;
+      char *text = os_read_file(path, &size);
+      if (!text) {
+         ok = false;
+         break;
+      }
+      errno = 0;
+      caps[i] = strtoull(text, NULL, 10);
+      free(text);
+      if (errno || !caps[i]) {
+         ok = false;
+         break;
+      }
+   }
+
+   if (ok &&
+       hk_bg_compile_build_small_cpu_mask(caps, max_cpus,
+                                          cpu_caps->initial_affinity_mask,
+                                          mask_bits, hk_bg_small_cpu_mask)) {
+      hk_bg_small_cpu_mask_bits = mask_bits;
+      hk_bg_has_small_cpu_mask = true;
+   }
+   free(caps);
+}
+#endif
+
+static void
+hk_bg_compile_ensure_small_cpu_mask(void)
+{
+#if defined(__linux__)
+   call_once(&hk_bg_small_cpu_once, hk_bg_compile_init_small_cpu_mask);
+#endif
+}
+
+/* Keep continuous background shader compiler workers (hk:recover, hk:reopt,
+ * hk_fs_mono) on efficiency CPUs when heterogeneous capacities exist.
+ * uclamp.max alone only guides EAS wakeup placement and does not prevent CFS
+ * from pulling busy background threads onto idle performance cores under
+ * non-EAS governors (such as performance). */
+void
+hk_device_bg_compile_apply_thread_placement(void)
+{
+#if defined(__linux__)
+   static _Thread_local bool applied = false;
+   if (likely(applied))
+      return;
+   applied = true;
+
+   hk_bg_compile_ensure_small_cpu_mask();
+   if (hk_bg_has_small_cpu_mask) {
+      util_set_current_thread_affinity(hk_bg_small_cpu_mask, NULL,
+                                       hk_bg_small_cpu_mask_bits);
+   }
+#endif
+}
+
+void
+hk_device_bg_compile_apply_low_priority(void)
+{
+#if defined(__linux__)
+   util_set_current_thread_initial_affinity();
+#if defined(SCHED_BATCH)
+   struct sched_param sched_param = {0};
+   sched_setscheduler(0, SCHED_BATCH, &sched_param);
+#endif
+   setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
+   util_thread_lower_max_util_clamp(util_get_cpu_caps()->min_cpu_capacity);
+#endif
+   hk_device_bg_compile_apply_thread_placement();
 }
