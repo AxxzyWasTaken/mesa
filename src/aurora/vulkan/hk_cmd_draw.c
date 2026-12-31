@@ -13893,8 +13893,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
          render->unstored_clears = 0;
       } else {
          cmd->in_begin_rendering_clear = true;
+         cmd->in_begin_rendering_opaque_clear =
+            !incomplete_render_area && clear_wide_multisample && !clear_spills &&
+            !(render->flags & VK_RENDERING_RESUMING_BIT) &&
+            cs->stats.cmds == 0 && !cs->vdm_has_non_translucent;
          hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                                 clear_att, 1, &clear_rect);
+         cmd->in_begin_rendering_opaque_clear = false;
          cmd->in_begin_rendering_clear = false;
          /* The draw gives geometry to every tile that needs a clear, so no tile
           * misses what the background program and the depth hardware clear. */
@@ -30342,7 +30347,8 @@ hk_update_effective_fragment_pass_type(struct hk_cmd_buffer *cmd,
 
    gfx->effective_fragment_pass_type = hk_partial_mrt_hsr_select_pass_type(
       linked_pass, linked_fs->partial_mrt_opaque_eligible, tag_write_disable,
-      hk_rast_discard(cmd), cmd->in_clear_attachments,
+      hk_rast_discard(cmd),
+      cmd->in_clear_attachments && !cmd->in_begin_rendering_opaque_clear,
       promote_pt_for_full_quads, color_written, preserved_color_mask,
       &cs->opaque_color_written);
    if (gfx->effective_fragment_pass_type != AGX_PASS_TYPE_TRANSLUCENT)

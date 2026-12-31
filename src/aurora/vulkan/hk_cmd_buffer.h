@@ -7940,6 +7940,12 @@ struct hk_cmd_buffer {
    /* True while hk_begin_rendering() records its pass-start clear draw. */
    bool in_begin_rendering_clear;
 
+   /* True when hk_begin_rendering()'s pass-start clear draw covers the full
+    * resident tilebuffer of a fresh stream with no prior draws, so ISP HSR
+    * can keep it OPAQUE (skipping the redundant background clear and letting
+    * later opaque draws cull the clear on covered pixels). */
+   bool in_begin_rendering_opaque_clear;
+
    /* Depth layers that hold one value (struct hk_zclear_state). */
    struct hk_zclear_state zclear;
    /* Colour images that hold one value (hk_cclear.h). */

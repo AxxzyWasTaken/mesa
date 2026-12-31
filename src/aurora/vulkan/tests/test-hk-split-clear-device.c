@@ -649,6 +649,158 @@ check_dropped_store(VkCommandPool pool, VkSampleCountFlagBits samples,
    destroy_target(&zs);
 }
 
+/* On chips with the uncovered-tile wide-MSAA defect, a full-area pass-start
+ * clear draw on a resident tilebuffer should stay OPAQUE for ISP HSR (skipping
+ * the redundant background clear and allowing subsequent opaque draws to cull
+ * the clear), while sub-rect clears, mid-pass vkCmdClearAttachments, and
+ * mixed LOAD_OP_CLEAR + LOAD_OP_LOAD passes must stay TRANSLUCENT. */
+static void
+check_wide_ms_clear_hsr(VkCommandPool pool)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   if (!agx_chip_uncovered_tile_ms_defect(chip))
+      return;
+
+   /* Case 1: 4x MSAA 5-MRT deferred layout (24 B/sample, all LOAD_OP_CLEAR,
+    * full render area) -> pass-start clear draw stays OPAQUE. */
+   {
+      const VkFormat fmts[5] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R32_SFLOAT,
+         VK_FORMAT_R8G8B8A8_UNORM,
+      };
+      struct target targets[5];
+      VkRenderingAttachmentInfo atts[5];
+      for (unsigned i = 0; i < 5; ++i) {
+         targets[i] = create_target(fmts[i], VK_SAMPLE_COUNT_4_BIT, 1);
+         atts[i] = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = targets[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = i == 4 ? VK_ATTACHMENT_STORE_OP_STORE
+                              : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .clearValue.color.float32 = {0.0f, 0.0f, 0.0f, 0.0f},
+         };
+      }
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 5,
+         .pColorAttachments = atts,
+      };
+
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      CHECK(cs && cs->stats.cmds != 0);
+      const bool full_opaque =
+         cs->vdm_has_non_translucent && cs->opaque_color_written == 0x1f;
+      printf("%s 4x wide-MSAA full-area clear: non_translucent=%u opq=0x%x%s\n",
+             agx_chip_name(chip), cs->vdm_has_non_translucent,
+             cs->opaque_color_written, full_opaque ? "" : "   WRONG");
+      failures += !full_opaque;
+
+      /* Contrasting mid-pass vkCmdClearAttachments must flush as TRANSLUCENT. */
+      const VkClearAttachment mid_att = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .colorAttachment = 0,
+         .clearValue.color.float32 = {1.0f, 0.0f, 0.0f, 1.0f},
+      };
+      const VkClearRect mid_rect = {
+         .rect = {{0, 0}, {SIZE, SIZE}},
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      };
+      PROC(CmdClearAttachments)(cb, 1, &mid_att, 1, &mid_rect);
+      const bool mid_flushed = cs->opaque_color_written == 0;
+      printf("%s 4x mid-pass CmdClearAttachments: opq=0x%x%s\n",
+             agx_chip_name(chip), cs->opaque_color_written,
+             mid_flushed ? "" : "   WRONG");
+      failures += !mid_flushed;
+
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+      /* Contrasting sub-rect (incomplete_render_area) clear must stay
+       * TRANSLUCENT so background reloads outside renderArea are preserved. */
+      VkRenderingInfo sub_info = info;
+      sub_info.renderArea = (VkRect2D){{0, 0}, {SIZE / 2, SIZE / 2}};
+      cb = begin_command_buffer(pool);
+      cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdBeginRendering)(cb, &sub_info);
+      cs = cmd->current_cs.gfx;
+      CHECK(cs && cs->stats.cmds != 0);
+      const bool sub_translucent =
+         !cs->vdm_has_non_translucent && cs->opaque_color_written == 0;
+      printf("%s 4x wide-MSAA sub-rect clear: non_translucent=%u opq=0x%x%s\n",
+             agx_chip_name(chip), cs->vdm_has_non_translucent,
+             cs->opaque_color_written, sub_translucent ? "" : "   WRONG");
+      failures += !sub_translucent;
+
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+      for (unsigned i = 0; i < 5; ++i)
+         destroy_target(&targets[i]);
+   }
+
+   /* Case 2: 2x MSAA mixed LOAD_OP_CLEAR (16 B) + LOAD_OP_LOAD (4 B) must stay
+    * TRANSLUCENT so the loaded attachment is preserved in tile memory. */
+   {
+      struct target t0 =
+         create_target(VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_2_BIT, 1);
+      struct target t1 =
+         create_target(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_2_BIT, 1);
+      VkRenderingAttachmentInfo atts[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = t0.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f},
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = t1.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      const VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = atts,
+      };
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      PROC(CmdBeginRendering)(cb, &info);
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      CHECK(cs && cs->stats.cmds != 0);
+      const bool mixed_translucent =
+         !cs->vdm_has_non_translucent && cs->opaque_color_written == 0;
+      printf("%s 2x mixed CLEAR+LOAD: non_translucent=%u opq=0x%x%s\n",
+             agx_chip_name(chip), cs->vdm_has_non_translucent,
+             cs->opaque_color_written, mixed_translucent ? "" : "   WRONG");
+      failures += !mixed_translucent;
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      destroy_target(&t0);
+      destroy_target(&t1);
+   }
+}
+
 int
 main(void)
 {
@@ -732,6 +884,9 @@ main(void)
       check_dropped_store(pool, samples, Z);
       check_dropped_store(pool, samples, S);
    }
+
+   context = "wide-ms clear HSR";
+   check_wide_ms_clear_hsr(pool);
 
    context = "teardown";
    PROC(DestroyQueryPool)(device, query_pool, NULL);
