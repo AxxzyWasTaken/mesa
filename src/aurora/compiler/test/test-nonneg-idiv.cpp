@@ -87,7 +87,9 @@ TEST(NonnegIdiv, RangesStayInTheirImpl)
    };
 
    division main = build(&b, 0x7fffffff);
-   division preamble = build(&p, UINT32_MAX);
+   /* A full-width mask would be folded by nir_iand_imm, losing the
+    * SSA index collision. Preserve the sign bit with a nontrivial mask. */
+   division preamble = build(&p, 0x800000ff);
    ASSERT_EQ(main.dividend->index, preamble.dividend->index);
 
    /* Independently verify the premise with distinct caches. */
