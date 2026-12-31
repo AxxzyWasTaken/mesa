@@ -2202,6 +2202,7 @@ struct agx_outer_retry_counts {
 void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 
 unsigned agx_spill_min_registers(const agx_context *ctx);
+unsigned agx_readonly_local_load_remat_halves(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_spill_sink_fills(agx_context *ctx);
