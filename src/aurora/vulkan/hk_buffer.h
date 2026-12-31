@@ -129,20 +129,26 @@ struct hk_buffer {
 
 /* Tracked direct bindings keep their memory link until destruction/free.
  * An untracked or alternate VA poisons the entire allocation at bind time. */
-static inline void
+static ALWAYS_INLINE void
 hk_cover_buffer_write_range(const struct hk_buffer *buffer, uint64_t offset,
                             uint64_t size, enum hk_cover_write_cause cause)
 {
    if (!buffer || !buffer->va_bind_mem)
       return;
    struct hk_device_memory *mem = buffer->va_bind_mem;
-   if (offset >= buffer->vk.size || offset > UINT64_MAX - buffer->va_bind_lo) {
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return;
+   if (unlikely(offset >= buffer->vk.size ||
+                offset > UINT64_MAX - buffer->va_bind_lo)) {
       hk_cover_note_write(mem, cause);
       return;
    }
    if (size == VK_WHOLE_SIZE)
       size = buffer->vk.size - offset;
-   hk_cover_note_range(mem, buffer->va_bind_lo + offset, size, cause);
+   const uint64_t mem_off = buffer->va_bind_lo + offset;
+   if (likely(hk_cover_range_fast_skip(mem, mem_off, size, cause)))
+      return;
+   hk_cover_note_range(mem, mem_off, size, cause);
 }
 
 static inline void

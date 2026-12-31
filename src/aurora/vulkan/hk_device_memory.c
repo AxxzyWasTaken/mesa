@@ -1554,7 +1554,7 @@ hk_cover_addressable_rejected(const struct hk_device *dev)
    return p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes;
 }
 
-void
+ATTRIBUTE_NOINLINE void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                     uint64_t size, enum hk_cover_write_cause cause)
 {
@@ -1619,6 +1619,12 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
       mem->cover_writes_gen++;
    }
    ranges[first] = (struct hk_cover_write){offset, hi, cause, {0}};
+   const uint64_t fseq = __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(1), __ATOMIC_RELAXED);
+   __atomic_thread_fence(__ATOMIC_RELEASE);
+   __atomic_store_n(&mem->cover_fast_lo, offset, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_hi, hi, __ATOMIC_RELAXED);
+   __atomic_store_n(&mem->cover_fast_seq, fseq + UINT64_C(2), __ATOMIC_RELEASE);
    simple_mtx_unlock(&mem->shader_reach.lock);
 }
 
