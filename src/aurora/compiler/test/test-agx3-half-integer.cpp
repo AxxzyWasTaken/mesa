@@ -33,8 +33,14 @@ const target targets[] = {
 typedef std::function<nir_def *(nir_builder *, nir_def *, nir_def *, nir_def *)>
    expression;
 
+/* Which of the three operands come from uniforms, such as 16-bit push constants,
+ * instead of registers.
+ */
+enum { X = 1, Y = 2, Z = 4 };
+
 bool
-compiles(agx_chip chip, const expression &build)
+compiles(agx_chip chip, const expression &build, unsigned uniforms = 0,
+         unsigned *instrs = nullptr)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "half");
@@ -50,7 +56,9 @@ compiles(agx_chip chip, const expression &build)
 
    nir_def *half[3];
    for (unsigned i = 0; i < 3; ++i)
-      half[i] = nir_u2u16(&b, nir_channel(&b, in, i));
+      half[i] = (uniforms & (1u << i))
+                   ? agx_test_load_preamble(&b, 1, 16, 4 + i)
+                   : nir_u2u16(&b, nir_channel(&b, in, i));
 
    nir_def *result = build(&b, half[0], half[1], half[2]);
    nir_intrinsic_instr *store =
@@ -65,6 +73,8 @@ compiles(agx_chip chip, const expression &build)
 
    agx_shader_part part = {};
    const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+   if (instrs)
+      *instrs = part.info.stats.instrs;
    free(part.binary);
    ralloc_free(b.shader);
    return ok;
@@ -73,8 +83,23 @@ compiles(agx_chip chip, const expression &build)
 void
 check(const std::string &name, const expression &build)
 {
-   for (const target &t : targets)
-      EXPECT_TRUE(compiles(t.chip, build)) << name << " on " << t.name;
+   for (const target &t : targets) {
+      for (unsigned uniforms = 0; uniforms < 8; ++uniforms) {
+         EXPECT_TRUE(compiles(t.chip, build, uniforms))
+            << name << " on " << t.name << " with uniforms " << uniforms;
+      }
+   }
+}
+
+/* The two expressions have to need the same number of instructions. */
+void
+check_same_cost(agx_chip chip, const std::string &name, const expression &build,
+                const expression &reference)
+{
+   unsigned instrs = 0, expected = 0;
+   ASSERT_TRUE(compiles(chip, build, 0, &instrs)) << name;
+   ASSERT_TRUE(compiles(chip, reference, 0, &expected)) << name;
+   EXPECT_EQ(instrs, expected) << name << " on chip " << chip;
 }
 
 } /* namespace */
@@ -169,5 +194,45 @@ TEST(AGX3HalfInteger, InvertedBitwise)
                                   nir_imm_intN_t(b, k, 16));
                });
       }
+   }
+}
+
+/* M5 and M6 have single instructions for these, so they must stay whole. */
+TEST(AGX3HalfInteger, InvertedBitwiseSingle)
+{
+   for (agx_chip chip : {AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      /* The optimizer turns the large constant into ~k. */
+      for (unsigned k : {1u, 100u, 130u, 255u}) {
+         check_same_cost(
+            chip, "a | ~" + std::to_string(k),
+            [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *) {
+               return nir_ior(b, nir_imul(b, x, y),
+                              nir_imm_intN_t(b, k ^ 0xffff, 16));
+            },
+            [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *) {
+               return nir_ior(b, nir_imul(b, x, y), nir_imm_intN_t(b, k, 16));
+            });
+      }
+
+      /* One source is the low half of a 32-bit value. */
+      const auto low_half = [](nir_builder *b, nir_def *x, nir_def *y) {
+         return nir_u2u16(b, nir_imul(b, nir_u2u32(b, x), nir_u2u32(b, y)));
+      };
+      check_same_cost(
+         chip, "~(a & b) with a 32-bit source",
+         [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *z) {
+            return nir_inot(b, nir_iand(b, low_half(b, x, y), z));
+         },
+         [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *z) {
+            return nir_iand(b, low_half(b, x, y), z);
+         });
+      check_same_cost(
+         chip, "~(a ^ b) with a 32-bit source",
+         [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *z) {
+            return nir_inot(b, nir_ixor(b, low_half(b, x, y), z));
+         },
+         [=](nir_builder *b, nir_def *x, nir_def *y, nir_def *z) {
+            return nir_ixor(b, low_half(b, x, y), z);
+         });
    }
 }
