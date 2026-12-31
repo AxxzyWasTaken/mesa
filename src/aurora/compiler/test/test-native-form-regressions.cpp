@@ -16931,3 +16931,55 @@ TEST(NativeForms, M5FoldsCfBarrierPackSmpirAndInterpWaits)
       ralloc_free(mem);
    }
 }
+
+/* An enclosing condition can prove a select constant after the multiply-adds
+ * are formed: `if (x < 8) y = (x < 16 ? 255 : z) * 32 + w` leaves a
+ * multiply-add with two constant factors, which AGX3 cannot encode. */
+TEST(NativeForms, GuardedConstantSelectTimesConstantCompiles)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G14X, AGX_CHIP_G15G, AGX_CHIP_G16S,
+         AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guarded select times 32");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *in = nir_load_global_constant(
+         &b, 3, 32,
+         nir_iadd(&b, base,
+                  nir_u2u64(&b, nir_imul_imm(
+                                   &b, nir_load_local_invocation_index(&b),
+                                   16))),
+         .align_mul = 16);
+      nir_def *x = nir_channel(&b, in, 0);
+      nir_def *z = nir_channel(&b, in, 1);
+      nir_def *w = nir_channel(&b, in, 2);
+
+      nir_push_if(&b, nir_ult_imm(&b, x, 8));
+      nir_def *factor = nir_bcsel(&b, nir_ult_imm(&b, x, 16),
+                                  nir_imm_int(&b, 255), z);
+      nir_def *y = nir_iadd(&b, nir_imul_imm(&b, factor, 32), w);
+      nir_push_else(&b, NULL);
+      nir_def *other = nir_ixor(&b, z, w);
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_if_phi(&b, y, other),
+                       nir_load_preamble(&b, 1, 64, .base = 4),
+                       .align_mul = 4);
+      nir_validate_shader(b.shader, "guarded select times 32");
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(compiled) << agx_last_compile_refusal();
+      if (compiled)
+         free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
