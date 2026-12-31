@@ -14,6 +14,10 @@
  *    and disk-cache round-trips preserve lazy semantics without recompiling.
  *  - Shader binary serialize/deserialize handles both deferred source and
  *    compiled trailers, shader_binary_cache cloning, and corrupt trailers.
+ *  - Pipeline cache size queries and shader binary reads stay consistent when a
+ *    fan draw replaces the deferred source with the larger compiled form.
+ *  - Pipeline cache size queries also stay consistent when a sample variant is
+ *    built for a shader without a fan form.
  *  - Concurrent draw-time publication compiles first_fan_variant exactly once.
  *  - Dynamic sample-count fragment shaders defer first_fan_variant per sample
  *    variant.
@@ -39,6 +43,7 @@
 #include "util/disk_cache.h"
 #include "vulkan/runtime/vk_graphics_state.h"
 #include "vulkan/runtime/vk_shader.h"
+#include "vk_common_entrypoints.h"
 
 #define CHECK(cond)                                                            \
    do {                                                                        \
@@ -208,6 +213,33 @@ static const uint32_t smooth_fs_spv[] = {
    0x00000009u, 0x0000000cu, 0x000100fdu, 0x00010038u,
 };
 
+/* smooth_fs_spv with: if (v_smooth.x < 0.0) discard; */
+static const uint32_t discard_fs_spv[] = {
+   0x07230203u, 0x00010000u, 0x0008000bu, 0x00000018u, 0x00000000u, 0x00020011u,
+   0x00000001u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+   0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000016u, 0x00030010u,
+   0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u,
+   0x00000004u, 0x6e69616du, 0x00000000u, 0x00050005u, 0x00000009u, 0x6d735f76u,
+   0x68746f6fu, 0x00000000u, 0x00040005u, 0x00000016u, 0x6f6c6f63u, 0x00000072u,
+   0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000016u,
+   0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u,
+   0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u,
+   0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000001u, 0x00000007u,
+   0x0004003bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x00040015u, 0x0000000au,
+   0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000au, 0x0000000bu, 0x00000000u,
+   0x00040020u, 0x0000000cu, 0x00000001u, 0x00000006u, 0x0004002bu, 0x00000006u,
+   0x0000000fu, 0x00000000u, 0x00020014u, 0x00000010u, 0x00040020u, 0x00000015u,
+   0x00000003u, 0x00000007u, 0x0004003bu, 0x00000015u, 0x00000016u, 0x00000003u,
+   0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+   0x00000005u, 0x00050041u, 0x0000000cu, 0x0000000du, 0x00000009u, 0x0000000bu,
+   0x0004003du, 0x00000006u, 0x0000000eu, 0x0000000du, 0x000500b8u, 0x00000010u,
+   0x00000011u, 0x0000000eu, 0x0000000fu, 0x000300f7u, 0x00000013u, 0x00000000u,
+   0x000400fau, 0x00000011u, 0x00000012u, 0x00000013u, 0x000200f8u, 0x00000012u,
+   0x000100fcu, 0x000200f8u, 0x00000013u, 0x0004003du, 0x00000007u, 0x00000017u,
+   0x00000009u, 0x0003003eu, 0x00000016u, 0x00000017u, 0x000100fdu, 0x00010038u,
+};
+
 static struct {
    VkInstance instance;
    VkDevice device;
@@ -216,7 +248,7 @@ static struct {
    VkCommandPool pool;
    VkCommandBuffer cmd;
    VkPipelineLayout layout;
-   VkShaderModule vs, flat_fs, smooth_fs;
+   VkShaderModule vs, flat_fs, smooth_fs, discard_fs;
    VkImage color_img;
    VkDeviceMemory color_mem;
    VkImageView color_view;
@@ -239,8 +271,8 @@ create_module(const uint32_t *code, size_t size)
 
 static VkPipeline
 create_pipeline(VkShaderModule fs_mod, bool dynamic_topo,
-                bool dynamic_provoking, VkPipelineCache cache,
-                VkPipelineCreateFlags flags)
+                bool dynamic_provoking, bool dynamic_samples,
+                VkPipelineCache cache, VkPipelineCreateFlags flags)
 {
    const VkPipelineShaderStageCreateInfo stages[2] = {
       {
@@ -295,12 +327,14 @@ create_pipeline(VkShaderModule fs_mod, bool dynamic_topo,
       .attachmentCount = 1,
       .pAttachments = &att,
    };
-   VkDynamicState dyn_states[2];
+   VkDynamicState dyn_states[3];
    uint32_t dyn_count = 0;
    if (dynamic_topo)
       dyn_states[dyn_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
    if (dynamic_provoking)
       dyn_states[dyn_count++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
+   if (dynamic_samples)
+      dyn_states[dyn_count++] = VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT;
    const VkPipelineDynamicStateCreateInfo dyn = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
       .dynamicStateCount = dyn_count,
@@ -445,6 +479,119 @@ compile_nir_flat_fs(bool dynamic_samples, float salt)
    return fs;
 }
 
+/* The size query must be large enough for the fill call that follows it. */
+static void *
+get_cache_data(VkPipelineCache cache, size_t *size)
+{
+   size_t queried = 0;
+   CHECK(PROC(GetPipelineCacheData)(ctx.device, cache, &queried, NULL) ==
+         VK_SUCCESS);
+   void *data = malloc(queried);
+   CHECK(data != NULL);
+   *size = queried;
+   CHECK(PROC(GetPipelineCacheData)(ctx.device, cache, size, data) ==
+         VK_SUCCESS);
+   CHECK(*size == queried);
+   return data;
+}
+
+static VkPipelineCache
+create_cache(const void *data, size_t size)
+{
+   const VkPipelineCacheCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = size,
+      .pInitialData = data,
+   };
+   VkPipelineCache cache = VK_NULL_HANDLE;
+   CHECK(PROC(CreatePipelineCache)(ctx.device, &ci, NULL, &cache) ==
+         VK_SUCCESS);
+   return cache;
+}
+
+/* Grow a shader that is already in a pipeline cache, once compiled and once
+ * loaded from another cache: with a fan draw, or with multisample by building
+ * the 4x variant as the first 4x draw does. */
+static void
+check_cache_size(VkShaderModule fs_mod, bool multisample)
+{
+   VkPipelineCache compiled = create_cache(NULL, 0);
+   VkPipeline pipe =
+      create_pipeline(fs_mod, true, true, multisample, compiled, 0);
+   size_t source_size = 0;
+   void *source_data = get_cache_data(compiled, &source_size);
+   VkPipelineCache loaded = create_cache(source_data, source_size);
+   free(source_data);
+   VkPipeline loaded_pipe = create_pipeline(
+      fs_mod, true, true, multisample, loaded,
+      VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+
+   const struct {
+      const char *step;
+      VkPipelineCache cache;
+      VkPipeline pipe;
+   } cases[] = {
+      { multisample ? "cache_size_after_sample_variant_compiled"
+                    : "cache_size_after_fan_draw_compiled", compiled, pipe },
+      { multisample ? "cache_size_after_sample_variant_loaded"
+                    : "cache_size_after_fan_draw_loaded", loaded, loaded_pipe },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      step = cases[i].step;
+      struct hk_api_shader *fs = pipeline_fs(cases[i].pipe);
+      CHECK((fs->sample_source != NULL) == multisample);
+      CHECK((fs->variants[0].first_fan_source != NULL) == !multisample);
+      CHECK(fs->variants[0].first_fan_variant == NULL);
+
+      /* This makes the runtime remember the size before the change. */
+      size_t old_size = 0;
+      free(get_cache_data(cases[i].cache, &old_size));
+      if (multisample) {
+         CHECK(!hk_fs_sample_variant_ready(fs, 2));
+         CHECK(hk_fs_build_sample_variant(ctx.dev, fs, 4) == VK_SUCCESS);
+      } else {
+         record_draw(cases[i].pipe, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+                     VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT, true);
+      }
+
+      size_t size = 0;
+      void *data = get_cache_data(cases[i].cache, &size);
+      CHECK(size != old_size);
+
+      /* The data holds the form that was just built. */
+      VkPipelineCache copy = create_cache(data, size);
+      free(data);
+      VkPipeline copy_pipe = create_pipeline(
+         fs_mod, true, true, multisample, copy,
+         VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+      struct hk_api_shader *copy_fs = pipeline_fs(copy_pipe);
+      CHECK(multisample ? hk_fs_sample_variant_ready(copy_fs, 2)
+                        : copy_fs->variants[0].first_fan_variant != NULL);
+      PROC(DestroyPipeline)(ctx.device, copy_pipe, NULL);
+      PROC(DestroyPipelineCache)(ctx.device, copy, NULL);
+   }
+
+   PROC(DestroyPipeline)(ctx.device, loaded_pipe, NULL);
+   PROC(DestroyPipeline)(ctx.device, pipe, NULL);
+   PROC(DestroyPipelineCache)(ctx.device, loaded, NULL);
+   PROC(DestroyPipelineCache)(ctx.device, compiled, NULL);
+}
+
+/* Publish the fan form right after a serialization, where a draw on another
+ * thread could. */
+static const struct vk_shader_ops *real_shader_ops;
+
+static bool
+serialize_then_publish_fan(struct vk_device *device,
+                           const struct vk_shader *shader, struct blob *blob)
+{
+   const bool ok = real_shader_ops->serialize(device, shader, blob);
+   struct hk_api_shader *fs = container_of(shader, struct hk_api_shader, vk);
+   CHECK(hk_fs_build_first_fan_variant(ctx.dev, &fs->variants[0]) ==
+         VK_SUCCESS);
+   return ok;
+}
+
 struct race_ctx {
    pthread_barrier_t barrier;
    struct hk_shader *main;
@@ -506,6 +653,7 @@ setup_device(void)
    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
       .extendedDynamicState3ProvokingVertexMode = VK_TRUE,
+      .extendedDynamicState3RasterizationSamples = VK_TRUE,
    };
    VkPhysicalDeviceVulkan13Features vk13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -554,6 +702,7 @@ setup_device(void)
    ctx.vs = create_module(flat_vs_spv, sizeof(flat_vs_spv));
    ctx.flat_fs = create_module(flat_fs_spv, sizeof(flat_fs_spv));
    ctx.smooth_fs = create_module(smooth_fs_spv, sizeof(smooth_fs_spv));
+   ctx.discard_fs = create_module(discard_fs_spv, sizeof(discard_fs_spv));
 
    const VkImageCreateInfo img_ci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -599,6 +748,7 @@ teardown_device(void)
    PROC(DestroyShaderModule)(ctx.device, ctx.vs, NULL);
    PROC(DestroyShaderModule)(ctx.device, ctx.flat_fs, NULL);
    PROC(DestroyShaderModule)(ctx.device, ctx.smooth_fs, NULL);
+   PROC(DestroyShaderModule)(ctx.device, ctx.discard_fs, NULL);
    PROC(DestroyPipelineLayout)(ctx.device, ctx.layout, NULL);
    PROC(DestroyCommandPool)(ctx.device, ctx.pool, NULL);
    PROC(DestroyDevice)(ctx.device, NULL);
@@ -618,7 +768,7 @@ main(void)
    {
       p_atomic_set(&fs_compiles, 0);
       VkPipeline static_pipe =
-         create_pipeline(ctx.flat_fs, false, false, VK_NULL_HANDLE, 0);
+         create_pipeline(ctx.flat_fs, false, false, false, VK_NULL_HANDLE, 0);
       CHECK(p_atomic_read(&fs_compiles) == 1);
       struct hk_api_shader *s_fs = pipeline_fs(static_pipe);
       CHECK(!s_fs->variants[0].info.fs.needs_first_fan_variant);
@@ -628,7 +778,7 @@ main(void)
 
       p_atomic_set(&fs_compiles, 0);
       VkPipeline smooth_pipe =
-         create_pipeline(ctx.smooth_fs, true, true, VK_NULL_HANDLE, 0);
+         create_pipeline(ctx.smooth_fs, true, true, false, VK_NULL_HANDLE, 0);
       CHECK(p_atomic_read(&fs_compiles) == 1);
       struct hk_api_shader *sm_fs = pipeline_fs(smooth_pipe);
       CHECK(!sm_fs->variants[0].info.fs.needs_first_fan_variant);
@@ -650,7 +800,8 @@ main(void)
             VK_SUCCESS);
 
       p_atomic_set(&fs_compiles, 0);
-      VkPipeline pipe1 = create_pipeline(ctx.flat_fs, true, true, cache1, 0);
+      VkPipeline pipe1 =
+         create_pipeline(ctx.flat_fs, true, true, false, cache1, 0);
       CHECK(p_atomic_read(&fs_compiles) == 1);
       struct hk_api_shader *fs1 = pipeline_fs(pipe1);
       struct hk_shader *main1 = &fs1->variants[0];
@@ -681,7 +832,7 @@ main(void)
 
       p_atomic_set(&fs_compiles, 0);
       VkPipeline pipe2 = create_pipeline(
-         ctx.flat_fs, true, true, cache2,
+         ctx.flat_fs, true, true, false, cache2,
          VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
       CHECK(p_atomic_read(&fs_compiles) == 0);
       struct hk_api_shader *fs2 = pipeline_fs(pipe2);
@@ -859,7 +1010,68 @@ main(void)
       hk_api_shader_destroy(&ctx.dev->vk, &orig->vk, &ctx.dev->vk.alloc);
    }
 
-   /* 4. Concurrent draw-time publication: 8 threads race on the same shader
+   /* 4. A fan draw or a new sample variant changes the size of a shader that is
+    * already in a pipeline cache. */
+   step = "cache_size";
+   {
+      /* Another generator word gives a new shader: the device may still hold
+       * the one of step 2, whose fan form is built. */
+      uint32_t spv[ARRAY_SIZE(flat_fs_spv)];
+      memcpy(spv, flat_fs_spv, sizeof(spv));
+      spv[2] ^= 1;
+      VkShaderModule fs_mod = create_module(spv, sizeof(spv));
+      check_cache_size(fs_mod, false);
+      PROC(DestroyShaderModule)(ctx.device, fs_mod, NULL);
+
+      check_cache_size(ctx.discard_fs, true);
+   }
+
+   /* 5. vkGetShaderBinaryDataEXT() serializes once, so a fan draw on another
+    * thread cannot change the size between its check and its write. */
+   step = "shader_binary_single_snapshot";
+   {
+      struct hk_api_shader *orig = compile_nir_flat_fs(false, 5.25f);
+      struct blob blob;
+      blob_init(&blob);
+      CHECK(orig->vk.ops->serialize(&ctx.dev->vk, &orig->vk, &blob));
+      CHECK(!blob.out_of_memory);
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      struct vk_shader *vk = NULL;
+      CHECK(hk_device_shader_ops.deserialize(
+               &ctx.dev->vk, &reader,
+               hk_shader_binary_version(ctx.dev->dev.chip),
+               &ctx.dev->vk.alloc, &vk) == VK_SUCCESS);
+      blob_finish(&blob);
+      struct hk_api_shader *fs = container_of(vk, struct hk_api_shader, vk);
+      CHECK(fs->variants[0].first_fan_source != NULL);
+
+      const VkShaderEXT handle = vk_shader_to_handle(vk);
+      size_t queried = 0;
+      CHECK(vk_common_GetShaderBinaryDataEXT(ctx.device, handle, &queried,
+                                             NULL) == VK_SUCCESS);
+      void *data = malloc(queried);
+      CHECK(data != NULL);
+
+      real_shader_ops = vk->ops;
+      struct vk_shader_ops ops = *real_shader_ops;
+      ops.serialize = serialize_then_publish_fan;
+      vk->ops = &ops;
+      size_t size = queried;
+      const VkResult result =
+         vk_common_GetShaderBinaryDataEXT(ctx.device, handle, &size, data);
+      vk->ops = real_shader_ops;
+
+      CHECK(result == VK_SUCCESS);
+      CHECK(size == queried);
+      CHECK(fs->variants[0].first_fan_variant != NULL);
+      free(data);
+
+      hk_api_shader_destroy(&ctx.dev->vk, vk, &ctx.dev->vk.alloc);
+      hk_api_shader_destroy(&ctx.dev->vk, &orig->vk, &ctx.dev->vk.alloc);
+   }
+
+   /* 6. Concurrent draw-time publication: 8 threads race on the same shader
     * and compile first_fan_variant exactly once. */
    step = "concurrent_publication";
    {
@@ -889,7 +1101,7 @@ main(void)
       hk_api_shader_destroy(&ctx.dev->vk, &fs->vk, &ctx.dev->vk.alloc);
    }
 
-   /* 5. Dynamic sample-count FS: both 1x and 4x sample variants defer
+   /* 7. Dynamic sample-count FS: both 1x and 4x sample variants defer
     * first_fan_variant until requested. */
    step = "dynamic_sample_variants";
    {
