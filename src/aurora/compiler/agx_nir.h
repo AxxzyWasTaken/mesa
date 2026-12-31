@@ -250,6 +250,10 @@ bool agx_nir_opt_sink_fanout_across_ifs(struct nir_shader *shader,
                                         enum agx_isa_encoding encoding);
 bool agx_nir_opt_sink_fanout_into_loops(struct nir_shader *shader,
                                         enum agx_isa_encoding encoding);
+bool agx_nir_opt_sink_fanout_into_loops_ex(struct nir_shader *shader,
+                                           enum agx_isa_encoding encoding,
+                                           bool sink_const_loads,
+                                           bool *sunk_const_out);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,

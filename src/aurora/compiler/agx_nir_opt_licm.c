@@ -7017,6 +7017,51 @@ fanout_loop_alu_ok(const nir_instr *instr, const struct licm_estimate *est)
    }
 }
 
+static bool
+fanout_loop_const_load_ok(const nir_instr *instr, const struct licm_estimate *est)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_constant_agx ||
+       intr->def.divergent)
+      return false;
+   if (intr->def.index >= est->ssa_alloc || est->halves[intr->def.index] == 0)
+      return false;
+   if (intr->def.num_components > 4 || intr->def.bit_size > 32)
+      return false;
+
+   const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+   return (acc & ACCESS_NON_WRITEABLE) && (acc & ACCESS_CAN_REORDER) &&
+          (acc & ACCESS_CAN_SPECULATE) &&
+          !(acc & (ACCESS_VOLATILE | ACCESS_COHERENT));
+}
+
+static bool
+fanout_loop_instr_ok(const nir_instr *instr, const struct licm_estimate *est,
+                     bool sink_const_loads)
+{
+   return fanout_loop_alu_ok(instr, est) ||
+          (sink_const_loads && fanout_loop_const_load_ok(instr, est));
+}
+
+static unsigned
+loop_fanout_instr_num_srcs(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu)
+      return nir_op_infos[nir_instr_as_alu(instr)->op].num_inputs;
+   return nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].num_srcs;
+}
+
+static nir_def *
+loop_fanout_instr_src_ssa(const nir_instr *instr, unsigned s)
+{
+   if (instr->type == nir_instr_type_alu)
+      return nir_instr_as_alu(instr)->src[s].src.ssa;
+   return nir_instr_as_intrinsic(instr)->src[s].ssa;
+}
+
 static unsigned
 loop_fanout_uf_find(struct loop_fanout_cand *cands, unsigned x)
 {
@@ -7079,10 +7124,9 @@ loop_fanout_clone_into_block(nir_shader *shader, unsigned idx,
    if (blk_clones[idx])
       return blk_clones[idx];
 
-   const nir_alu_instr *alu = nir_instr_as_alu(cands[idx].instr);
-   const unsigned nr_srcs = nir_op_infos[alu->op].num_inputs;
+   const unsigned nr_srcs = loop_fanout_instr_num_srcs(cands[idx].instr);
    for (unsigned s = 0; s < nr_srcs; ++s) {
-      unsigned si = alu->src[s].src.ssa->index;
+      unsigned si = loop_fanout_instr_src_ssa(cands[idx].instr, s)->index;
       if (si < ssa_alloc) {
          int32_t ci = def_to_cand[si];
          if (ci >= 0 && cands[ci].keep) {
@@ -7110,6 +7154,7 @@ static bool
 sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
                              nir_loop *loop, const struct licm_estimate *est,
                              const unsigned *block_peaks, unsigned file_limit,
+                             bool sink_const_loads, bool *sunk_const_out,
                              void *mem_ctx)
 {
    nir_block *hdr = nir_loop_first_block(loop);
@@ -7144,7 +7189,8 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
       }
    }
 
-   /* 1. Collect live-in cheap pure ALU defs crossing into `loop`. */
+   /* 1. Collect live-in cheap pure ALU (and optionally uniform readonly
+    *    constant load) defs crossing into `loop`. */
    U_SPARSE_BITSET_FOREACH_SET(&hdr->live_in, lv) {
       if (lv >= est->ssa_alloc || num_cands >= MAX_FANOUT_LOOP_CANDS)
          continue;
@@ -7152,8 +7198,12 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
       if (!d)
          continue;
       nir_instr *di = nir_def_instr(d);
-      if (di->block->index >= hdr_idx || !fanout_loop_alu_ok(di, est))
+      if (di->block->index >= hdr_idx ||
+          !fanout_loop_instr_ok(di, est, sink_const_loads))
          continue;
+
+      const unsigned max_ublks =
+         di->type == nir_instr_type_intrinsic ? 2u : MAX_FANOUT_LOOP_USE_BLKS;
 
       /* Require at least one use inside the loop and bounded distinct use
        * blocks at or after `hdr`. */
@@ -7177,7 +7227,7 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
             }
          }
          if (!seen) {
-            if (n_ublks >= MAX_FANOUT_LOOP_USE_BLKS) {
+            if (n_ublks >= max_ublks) {
                too_many = true;
                break;
             }
@@ -7203,16 +7253,14 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
       return false;
    }
 
-   /* 2. Expand backward up to depth 2 through non-live-in pure ALU producers
-    *    defined before `hdr` so 2-step fan-out cones like convert(fmul(u, uv))
-    *    expose their shared parent `uv`. */
+   /* 2. Expand backward up to depth 2 through non-live-in producers defined
+    *    before `hdr` so 2-step fan-out cones expose their shared parent. */
    for (unsigned depth = 0; depth < 2u; ++depth) {
       const unsigned cur_n = num_cands;
       for (unsigned i = 0; i < cur_n && num_cands < MAX_FANOUT_LOOP_CANDS; ++i) {
-         nir_alu_instr *alu = nir_instr_as_alu(cands[i].instr);
-         const unsigned nr_srcs = nir_op_infos[alu->op].num_inputs;
+         const unsigned nr_srcs = loop_fanout_instr_num_srcs(cands[i].instr);
          for (unsigned s = 0; s < nr_srcs && num_cands < MAX_FANOUT_LOOP_CANDS; ++s) {
-            nir_def *sd = alu->src[s].src.ssa;
+            nir_def *sd = loop_fanout_instr_src_ssa(cands[i].instr, s);
             if (sd->index >= est->ssa_alloc || def_to_cand[sd->index] >= 0)
                continue;
             if (u_sparse_bitset_test(&hdr->live_in, sd->index))
@@ -7220,7 +7268,7 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
             nir_instr *si = nir_def_instr(sd);
             if (si->block->index >= hdr_idx ||
                 is_zero_reg_remat_leaf(si, false) ||
-                !fanout_loop_alu_ok(si, est))
+                !fanout_loop_instr_ok(si, est, sink_const_loads))
                continue;
             def_to_cand[sd->index] = (int32_t)num_cands;
             cands[num_cands] = (struct loop_fanout_cand){
@@ -7241,10 +7289,9 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
    memset(ext_owner, -1, est->ssa_alloc * sizeof(int32_t));
 
    for (unsigned i = 0; i < num_cands; ++i) {
-      nir_alu_instr *alu = nir_instr_as_alu(cands[i].instr);
-      const unsigned nr_srcs = nir_op_infos[alu->op].num_inputs;
+      const unsigned nr_srcs = loop_fanout_instr_num_srcs(cands[i].instr);
       for (unsigned s = 0; s < nr_srcs; ++s) {
-         nir_def *sd = alu->src[s].src.ssa;
+         nir_def *sd = loop_fanout_instr_src_ssa(cands[i].instr, s);
          if (sd->index >= est->ssa_alloc)
             continue;
          int32_t ci = def_to_cand[sd->index];
@@ -7276,24 +7323,59 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
 
       unsigned comp_size = 0;
       unsigned saved_halves = 0;
+      bool has_const_load = false;
       for (unsigned i = 0; i < num_cands; ++i) {
          if (loop_fanout_uf_find(cands, i) != r)
             continue;
          comp_size++;
+         if (cands[i].instr->type == nir_instr_type_intrinsic)
+            has_const_load = true;
          if (cands[i].is_live_in)
             saved_halves += est->halves[cands[i].def->index];
       }
       if (saved_halves < 2u || comp_size > 48u)
          continue;
 
+      if (has_const_load) {
+         nir_block *comp_ublks[3];
+         unsigned n_comp_ublks = 0;
+         bool too_many_load_clones = false;
+         for (unsigned i = 0; i < num_cands && !too_many_load_clones; ++i) {
+            if (loop_fanout_uf_find(cands, i) != r || !cands[i].is_live_in)
+               continue;
+            nir_foreach_use_including_if(use, cands[i].def) {
+               if (loop_fanout_use_is_preheader_phi(use, hdr))
+                  continue;
+               nir_block *ub = src_use_block_for_dom(use);
+               if (nir_block_is_unreachable(ub) || ub->index < hdr_idx)
+                  continue;
+               bool seen = false;
+               for (unsigned k = 0; k < n_comp_ublks; ++k) {
+                  if (comp_ublks[k] == ub) {
+                     seen = true;
+                     break;
+                  }
+               }
+               if (!seen) {
+                  if (n_comp_ublks >= 3u) {
+                     too_many_load_clones = true;
+                     break;
+                  }
+                  comp_ublks[n_comp_ublks++] = ub;
+               }
+            }
+         }
+         if (too_many_load_clones)
+            continue;
+      }
+
       util_dynarray_clear(&comp_exts);
       for (unsigned i = 0; i < num_cands; ++i) {
          if (loop_fanout_uf_find(cands, i) != r)
             continue;
-         nir_alu_instr *alu = nir_instr_as_alu(cands[i].instr);
-         const unsigned nr_srcs = nir_op_infos[alu->op].num_inputs;
+         const unsigned nr_srcs = loop_fanout_instr_num_srcs(cands[i].instr);
          for (unsigned s = 0; s < nr_srcs; ++s) {
-            nir_def *sd = alu->src[s].src.ssa;
+            nir_def *sd = loop_fanout_instr_src_ssa(cands[i].instr, s);
             if (sd->index >= est->ssa_alloc || def_to_cand[sd->index] >= 0)
                continue;
             if (u_sparse_bitset_test(&hdr->live_in, sd->index) ||
@@ -7302,13 +7384,17 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
             uint16_t mask = 0;
             if (sd->num_components <= 1) {
                mask = 1u;
-            } else {
-               const unsigned read_comps = nir_ssa_alu_instr_src_components(alu, s);
+            } else if (cands[i].instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(cands[i].instr);
+               const unsigned read_comps =
+                  nir_ssa_alu_instr_src_components(alu, s);
                for (unsigned c = 0; c < read_comps; ++c) {
                   unsigned sw = alu->src[s].swizzle[c];
                   if (sw < 16u)
                      mask |= (uint16_t)(1u << sw);
                }
+            } else {
+               mask = (uint16_t)BITFIELD_MASK(sd->num_components);
             }
             if (ext_chan_mask[sd->index] == 0) {
                ext_defs[sd->index] = sd;
@@ -7396,6 +7482,13 @@ sink_fanout_into_single_loop(nir_shader *shader, nir_function_impl *impl,
             changed = true;
          }
       }
+      if (sunk_const_out) {
+         for (unsigned i = 0; i < num_cands; ++i) {
+            if (blk_clones[i] &&
+                cands[i].instr->type == nir_instr_type_intrinsic)
+               *sunk_const_out = true;
+         }
+      }
    }
 
    util_dynarray_fini(&use_blks);
@@ -7408,26 +7501,31 @@ sink_fanout_into_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                                   struct exec_list *cf_list,
                                   const struct licm_estimate *est,
                                   const unsigned *block_peaks,
-                                  unsigned file_limit, void *mem_ctx)
+                                  unsigned file_limit, bool sink_const_loads,
+                                  bool *sunk_const_out, void *mem_ctx)
 {
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
       if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          if (sink_fanout_into_loops_in_cf_list(shader, impl, &nif->then_list,
                                                est, block_peaks, file_limit,
+                                               sink_const_loads, sunk_const_out,
                                                mem_ctx))
             return true;
          if (sink_fanout_into_loops_in_cf_list(shader, impl, &nif->else_list,
                                                est, block_peaks, file_limit,
+                                               sink_const_loads, sunk_const_out,
                                                mem_ctx))
             return true;
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
          if (sink_fanout_into_single_loop(shader, impl, loop, est, block_peaks,
-                                          file_limit, mem_ctx))
+                                          file_limit, sink_const_loads,
+                                          sunk_const_out, mem_ctx))
             return true;
          if (sink_fanout_into_loops_in_cf_list(shader, impl, &loop->body, est,
                                                block_peaks, file_limit,
+                                               sink_const_loads, sunk_const_out,
                                                mem_ctx))
             return true;
       }
@@ -7436,10 +7534,14 @@ sink_fanout_into_loops_in_cf_list(nir_shader *shader, nir_function_impl *impl,
 }
 
 bool
-agx_nir_opt_sink_fanout_into_loops(nir_shader *shader,
-                                   enum agx_isa_encoding encoding)
+agx_nir_opt_sink_fanout_into_loops_ex(nir_shader *shader,
+                                      enum agx_isa_encoding encoding,
+                                      bool sink_const_loads,
+                                      bool *sunk_const_out)
 {
    bool progress = false;
+   if (sunk_const_out)
+      *sunk_const_out = false;
 
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble || !cf_list_has_loop(&impl->body)) {
@@ -7449,9 +7551,11 @@ agx_nir_opt_sink_fanout_into_loops(nir_shader *shader,
 
       bool impl_progress = false;
       for (unsigned iter = 0; iter < 4u; ++iter) {
-         nir_metadata_require(impl, nir_metadata_block_index |
-                                       nir_metadata_dominance |
-                                       nir_metadata_live_defs);
+         nir_metadata req = nir_metadata_block_index | nir_metadata_dominance |
+                            nir_metadata_live_defs;
+         if (sink_const_loads)
+            req |= nir_metadata_divergence;
+         nir_metadata_require(impl, req);
 
          void *mem_ctx = ralloc_context(NULL);
          BITSET_DECLARE(stack_live, 4096);
@@ -7486,7 +7590,8 @@ agx_nir_opt_sink_fanout_into_loops(nir_shader *shader,
          util_dynarray_fini(&tmp_instrs);
 
          bool changed = sink_fanout_into_loops_in_cf_list(
-            shader, impl, &impl->body, &est, block_peaks, file_limit, mem_ctx);
+            shader, impl, &impl->body, &est, block_peaks, file_limit,
+            sink_const_loads, sunk_const_out, mem_ctx);
          ralloc_free(mem_ctx);
 
          if (!changed)
@@ -7502,6 +7607,13 @@ agx_nir_opt_sink_fanout_into_loops(nir_shader *shader,
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_sink_fanout_into_loops(nir_shader *shader,
+                                   enum agx_isa_encoding encoding)
+{
+   return agx_nir_opt_sink_fanout_into_loops_ex(shader, encoding, false, NULL);
 }
 
 bool

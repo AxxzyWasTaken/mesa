@@ -37388,6 +37388,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
       NIR_PRESSURE_SINK_FANOUT_IFS,
       NIR_PRESSURE_SINK_LOOPS,
       NIR_PRESSURE_SINK_FANOUT_LOOPS,
+      NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST,
       NIR_PRESSURE_COUNT,
    };
    nir_shader *phi_loads_nir = NULL;
@@ -37398,17 +37399,19 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    nir_shader *sink_fanout_if_nir = NULL;
    nir_shader *sink_loop_nir = NULL;
    nir_shader *sink_fanout_loop_nir = NULL;
+   nir_shader *sink_fanout_loop_const_nir = NULL;
    nir_shader *vtx_fallback_nir = NULL;
    struct agx_pre_ilp_snapshot vtx_fallback_snap = {0};
    bool vtx_fallback_spilling = false;
    bool vtx_lca_unchanged = false;
    bool lca_split_applied = false;
    bool nir_pressure_improved = false;
+   bool fanout_loop_alu_rejected = false;
    if (agx3_main && impl->function->is_entrypoint) {
       nir_shader **owned[NIR_PRESSURE_COUNT] = {
-         &phi_loads_nir,      &pack_phis_nir,    &lca_const_split_nir,
-         &lca_nir,            &hoist_nir,        &sink_fanout_if_nir,
-         &sink_loop_nir,      &sink_fanout_loop_nir,
+         &phi_loads_nir,      &pack_phis_nir,         &lca_const_split_nir,
+         &lca_nir,            &hoist_nir,             &sink_fanout_if_nir,
+         &sink_loop_nir,      &sink_fanout_loop_nir,  &sink_fanout_loop_const_nir,
       };
 
       for (unsigned pi = 0; pi < NIR_PRESSURE_COUNT; ++pi) {
@@ -37472,7 +37475,8 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          } else if (pi == NIR_PRESSURE_SINK_FANOUT_IFS) {
             if (impl->num_blocks < 5 || !agx_nir_has_loop(nir))
                continue;
-         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS) {
+         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
+                    pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
             if (!is_spilling || !agx_nir_has_loop(nir))
                continue;
          } else {
@@ -37529,9 +37533,18 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                agx_nir_opt_sink_fanout_across_ifs(cand_nir, key->dev.encoding);
             if (changed)
                nir_opt_dce(cand_nir);
-         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS) {
-            changed =
-               agx_nir_opt_sink_fanout_into_loops(cand_nir, key->dev.encoding);
+         } else if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
+                    pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
+            bool sunk_const = false;
+            changed = agx_nir_opt_sink_fanout_into_loops_ex(
+               cand_nir, key->dev.encoding,
+               pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST, &sunk_const);
+            /* If the ALU-only fan-out trial just ran and was rejected on the
+             * same NIR, skip compiling an identical ALU-only candidate again
+             * when no uniform constant load was actually sunk. */
+            if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST &&
+                fanout_loop_alu_rejected && !sunk_const)
+               changed = false;
             if (changed)
                nir_opt_dce(cand_nir);
          } else {
@@ -38001,15 +38014,36 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                      agx_weighted_waits(out) + (base_spills - cand_spills) / 8u;
                const bool cand_clean =
                   !agx_spill_ops(&info.stats) && !agx_effective_scratch_B(&info);
-               const bool fanout_loop_ok =
-                  pi != NIR_PRESSURE_SINK_FANOUT_LOOPS ||
-                  (info.device_loads <= out->device_loads &&
-                   info.shared_loads <= out->shared_loads &&
-                   info.stats.cf_drains <= out->stats.cf_drains &&
-                   info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
-                   agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
-                   agx_trial_loop_carriers(&info) <=
-                      agx_trial_loop_carriers(out));
+               bool fanout_loop_ok = true;
+               if (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS ||
+                   pi == NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST) {
+                  const unsigned added_loads =
+                     info.device_loads > out->device_loads
+                        ? info.device_loads - out->device_loads
+                        : 0u;
+                  const unsigned saved_spills =
+                     base_spills > cand_spills ? base_spills - cand_spills : 0u;
+                  const unsigned cand_threads =
+                     info.nr_gprs
+                        ? agx_occupancy_for_register_count(info.nr_gprs)
+                             .max_threads
+                        : 0u;
+                  const bool loads_ok =
+                     info.shared_loads <= out->shared_loads &&
+                     (pi == NIR_PRESSURE_SINK_FANOUT_LOOPS
+                         ? info.device_loads <= out->device_loads
+                         : (added_loads == 0u ||
+                            (added_loads <= 4u &&
+                             (cand_threads > cur_threads ||
+                              saved_spills >= added_loads * 4u))));
+                  fanout_loop_ok =
+                     loads_ok &&
+                     info.stats.cf_drains <= out->stats.cf_drains &&
+                     info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                     agx_trial_carriers(&info) <= agx_trial_carriers(out) &&
+                     agx_trial_loop_carriers(&info) <=
+                        agx_trial_loop_carriers(out);
+               }
                take =
                   (pi != NIR_PRESSURE_SINK_LCA_CONST_SPLIT || cand_clean) &&
                   fanout_loop_ok &&
@@ -38020,6 +38054,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                     (pi != NIR_PRESSURE_SINK_LOOPS ||
                      agx_frag_sink_retry_better(out, &info))) ||
                    (pi != NIR_PRESSURE_SINK_FANOUT_LOOPS &&
+                    pi != NIR_PRESSURE_SINK_FANOUT_LOOPS_CONST &&
                     agx_same_spills_but_shorter(out, &info)));
             } else {
                const bool cand_clean =
@@ -38206,6 +38241,9 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
                util_dynarray_fini(&unhoist_trial);
             }
          }
+
+         if (!take && pi == NIR_PRESSURE_SINK_FANOUT_LOOPS)
+            fanout_loop_alu_rejected = true;
 
          if (take) {
             util_dynarray_fini(binary);
@@ -40654,6 +40692,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
    ralloc_free(phi_snap.ctx);
    ralloc_free(phi_vary_nir);
    ralloc_free(snap.ctx);
+   ralloc_free(sink_fanout_loop_const_nir);
    ralloc_free(sink_fanout_loop_nir);
    ralloc_free(sink_loop_nir);
    ralloc_free(sink_fanout_if_nir);

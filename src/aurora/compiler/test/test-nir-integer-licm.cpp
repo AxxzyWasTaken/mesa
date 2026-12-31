@@ -3371,3 +3371,92 @@ TEST(NirIntegerLICM, SinkFanoutIntoLoopsSkipsSfu)
 
    ralloc_free(b.shader);
 }
+
+TEST(NirIntegerLICM, SinkFanoutIntoLoopsUniformConstLoad)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "sink-fanout-into-loops-const");
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   const enum gl_access_qualifier ro_acc =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                 ACCESS_CAN_SPECULATE);
+   const enum gl_access_qualifier coh_acc =
+      (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                 ACCESS_CAN_SPECULATE | ACCESS_COHERENT);
+
+   /* Uniform readonly|reorderable|speculatable load_constant_agx (zero-reg
+    * preamble+imm inputs) must sink when sink_const_loads=true, not false. */
+   nir_def *u_ok = nir_load_constant_agx(&b, 2, 32, base, nir_imm_int(&b, 4),
+                                         .access = ro_acc, .base = 0,
+                                         .format = PIPE_FORMAT_R32_UINT);
+   /* Divergent or coherent load_constant_agx must stay hoisted. */
+   nir_def *d_bad = nir_load_constant_agx(&b, 2, 32, base, gid,
+                                          .access = ro_acc, .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT);
+   nir_def *c_bad = nir_load_constant_agx(&b, 2, 32, base, nir_imm_int(&b, 8),
+                                          .access = coh_acc, .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_def *hot = emit_high_vec4_pressure_chain(&b, base, gid, 20);
+   nir_def *sum = nir_iadd(
+      &b, nir_iadd(&b, nir_channel(&b, u_ok, 0), nir_channel(&b, u_ok, 1)),
+      nir_iadd(&b, nir_channel(&b, d_bad, 0), nir_channel(&b, c_bad, 0)));
+   nir_store_global(&b, nir_fadd(&b, hot, nir_u2f32(&b, sum)), base,
+                    .align_mul = 4);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before");
+
+   /* Clone without running nir_divergence_analysis() beforehand to mirror
+    * agx_compile_function_core()'s cand_nir = nir_shader_clone() path, where
+    * cloned defs start divergent with valid_metadata == 0. */
+   nir_shader *cloned = nir_shader_clone(NULL, b.shader);
+   ASSERT_NE(cloned, nullptr);
+   cloned->options = b.shader->options;
+
+   bool sunk_const = false;
+   EXPECT_FALSE(agx_nir_opt_sink_fanout_into_loops_ex(
+      cloned, AGX_ISA_ENCODING_AGX3B, false, &sunk_const));
+   EXPECT_FALSE(sunk_const);
+   EXPECT_TRUE(agx_nir_opt_sink_fanout_into_loops_ex(
+      cloned, AGX_ISA_ENCODING_AGX3B, true, &sunk_const));
+   EXPECT_TRUE(sunk_const);
+   nir_opt_dce(cloned);
+   nir_validate_shader(cloned, "after");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(cloned);
+   nir_metadata_require(impl, nir_metadata_block_index);
+   nir_block *cloned_hdr = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop) {
+         cloned_hdr = nir_loop_first_block(nir_cf_node_as_loop(node));
+         break;
+      }
+   }
+   ASSERT_NE(cloned_hdr, nullptr);
+
+   unsigned pre_const = 0, loop_const = 0;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_constant_agx) {
+            if (blk->index < cloned_hdr->index)
+               pre_const++;
+            else
+               loop_const++;
+         }
+      }
+   }
+   /* Only u_ok moved into the loop; d_bad and c_bad stayed in the preheader. */
+   EXPECT_EQ(pre_const, 2u);
+   EXPECT_EQ(loop_const, 1u);
+
+   ralloc_free(cloned);
+   ralloc_free(b.shader);
+}
