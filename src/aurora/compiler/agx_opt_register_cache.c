@@ -1152,6 +1152,9 @@ agx_register_cache_window(const agx_context *ctx)
       return 8;
    case AGX_ISA_ENCODING_AGX3B:
       return 16;
+   case AGX_ISA_ENCODING_AGX3C:
+      /* The AGX3D encoder shares the AGX3C IR. Not measured there. */
+      return ctx->key->dev.emit_agx3d ? 0 : 16;
    default:
       return 0;
    }
