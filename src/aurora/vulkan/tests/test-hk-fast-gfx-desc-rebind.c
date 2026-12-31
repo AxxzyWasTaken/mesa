@@ -55,6 +55,7 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_cmd_queue.h"
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 
@@ -3773,6 +3774,138 @@ test_agx3d_fs_bypass_layout_and_fs_dirty_mask(void)
    printf("PASS test_agx3d_fs_bypass_layout_and_fs_dirty_mask\n");
 }
 
+static bool test_defer_cmd_should_defer;
+static unsigned test_defer_cmd_calls;
+
+static bool
+test_defer_cmd_cb(struct vk_command_buffer *cmd_buffer, enum vk_cmd_type type)
+{
+   (void)cmd_buffer;
+   (void)type;
+   test_defer_cmd_calls++;
+   return test_defer_cmd_should_defer;
+}
+
+static void
+test_bind_descriptor_sets2_fast_and_primary_dispatch(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   f.dev.cmd_dispatch.CmdBindDescriptorSets = hk_CmdBindDescriptorSets;
+   f.dev.cmd_dispatch.CmdBindDescriptorSets2 = hk_CmdBindDescriptorSets2KHR;
+   f.dev.vk.command_dispatch_table = &f.dev.cmd_dispatch;
+   f.pl.ref_cnt = 1;
+
+   f.dsl0.vk.dynamic_descriptor_count = 2;
+   f.pl.dynamic_descriptor_offset[0] = 0;
+   f.pl.dynamic_descriptor_offset[1] = 2;
+   f.set0_a->dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x72000000),
+      .size = 512,
+   };
+   f.set0_a->dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x73000000),
+      .size = 512,
+   };
+
+   VkDescriptorSet s0 = hk_descriptor_set_to_handle(f.set0_a);
+   uint32_t offs[2] = {0, 64};
+   VkBindDescriptorSetsInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &s0,
+      .dynamicOffsetCount = 2,
+      .pDynamicOffsets = offs,
+   };
+
+   /* Initial bind establishes steady state. */
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.defer_cmd = NULL;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000000));
+   CHECK(desc->root.dynamic_buffers[1].base_addr == UINT64_C(0x73000040));
+
+   hk_root_mark_clean(desc);
+   gfx->shaders_dirty = 0;
+   fast->valid = true;
+   fast->can_retain_desc_root = true;
+   fast->fs_api = f.fs_api;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+   cmd->current_cs.gfx = &f.cs;
+
+   /* 1. Primary hk_primary_CmdBindDescriptorSets2KHR steady-state fast path. */
+   const uint64_t nd0 = desc->non_dynbuf_generation;
+   offs[0] = 128;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000080));
+   CHECK(desc->root.dynamic_buffers[1].base_addr == UINT64_C(0x73000040));
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(0));
+   CHECK(desc->non_dynbuf_generation == nd0);
+
+   /* 2. Slow fallback when stageFlags includes COMPUTE_BIT: also updates
+    *    compute descriptor state. */
+   offs[0] = 192;
+   info.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x720000c0));
+   CHECK(cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr ==
+         UINT64_C(0x720000c0));
+   info.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
+
+   /* 3. Primary CB with defer_cmd returning false runs via dev->cmd_dispatch
+    *    without recursion. */
+   hk_root_mark_clean(desc);
+   test_defer_cmd_calls = 0;
+   test_defer_cmd_should_defer = false;
+   cmd->vk.defer_cmd = test_defer_cmd_cb;
+   offs[0] = 256;
+   hk_primary_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                    &s0, 2, offs);
+   CHECK(test_defer_cmd_calls == 1);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+
+   /* 4. Primary CB with defer_cmd returning true enqueues into cmd_queue
+    *    instead of mutating live state. */
+   vk_cmd_queue_init(&cmd->vk.cmd_queue);
+   test_defer_cmd_calls = 0;
+   test_defer_cmd_should_defer = true;
+   offs[0] = 320;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(test_defer_cmd_calls == 1);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   /* 5. Secondary CB enqueues into cmd_queue without calling defer_cmd or
+    *    mutating live state. */
+   vk_cmd_queue_reset(&cmd->vk.cmd_queue);
+   cmd->vk.defer_cmd = NULL;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   offs[0] = 384;
+   hk_primary_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                    &s0, 2, offs);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   vk_cmd_queue_finish(&cmd->vk.cmd_queue);
+   memset(&cmd->vk.cmd_queue, 0, sizeof(cmd->vk.cmd_queue));
+   fixture_fini(&f);
+   printf("PASS test_bind_descriptor_sets2_fast_and_primary_dispatch\n");
+}
+
 int
 main(void)
 {
@@ -3799,5 +3932,6 @@ main(void)
    test_can_retain_desc_root_fastpath();
    test_fast_single_set_dynbuf_bind();
    test_agx3d_fs_bypass_layout_and_fs_dirty_mask();
+   test_bind_descriptor_sets2_fast_and_primary_dispatch();
    return 0;
 }

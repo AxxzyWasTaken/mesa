@@ -1487,6 +1487,53 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
       dst[off] = src[off];
 }
 
+/* Copy a 64-byte-padded Ioto program (size > 0, multiple of 64) into a
+ * 64-byte-aligned Ioto arena slot without size-tail branches or extra loop
+ * register pressure in hot draw-bypass leaves. */
+static ALWAYS_INLINE void
+hk_copy_ioto_aligned64(uint8_t *restrict dst, const uint8_t *restrict src,
+                       uint32_t size)
+{
+   assert(size > 0 && (size & 63u) == 0);
+   uint32_t off = 0;
+#if defined(__ARM_NEON)
+   do {
+      const uint8x16_t v0 = vld1q_u8(src + off);
+      const uint8x16_t v1 = vld1q_u8(src + off + 16);
+      const uint8x16_t v2 = vld1q_u8(src + off + 32);
+      const uint8x16_t v3 = vld1q_u8(src + off + 48);
+      vst1q_u8(dst + off, v0);
+      vst1q_u8(dst + off + 16, v1);
+      vst1q_u8(dst + off + 32, v2);
+      vst1q_u8(dst + off + 48, v3);
+      off += 64;
+   } while (off < size);
+#elif defined(__SSE2__)
+   do {
+      const __m128i v0 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+      const __m128i v1 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+      const __m128i v2 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 32));
+      const __m128i v3 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 48));
+      _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 32), v2);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 48), v3);
+      off += 64;
+   } while (off < size);
+#else
+   do {
+      uint64_t a[8];
+      memcpy(a, src + off, sizeof(a));
+      memcpy(dst + off, a, sizeof(a));
+      off += 64;
+   } while (off < size);
+#endif
+}
+
 /* Whether root differs from the last uploaded root. */
 static inline bool
 hk_root_dirty(const struct hk_descriptor_state *desc)

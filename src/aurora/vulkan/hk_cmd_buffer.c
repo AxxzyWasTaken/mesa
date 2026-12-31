@@ -7240,10 +7240,7 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
 
    const uint32_t bit = BITFIELD_BIT(first_set);
    if (unlikely(!set || desc->sets[first_set] != set ||
-                ((desc->push_active | desc->buffer_active |
-                  desc->push_dirty) & bit) != 0 ||
                 (desc->dynbuf_valid_mask & bit) == 0 ||
-                desc->push[first_set] != NULL ||
                 __atomic_load_n(&set->has_alias_fd, __ATOMIC_RELAXED) ||
                 desc->set_update_seq[first_set] !=
                    p_atomic_read_relaxed(&set->update_seq) ||
@@ -7258,6 +7255,12 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
                  unlikely(p_atomic_read_relaxed(
                     &fast->fs_api->any_variant_combined_sampler)))))
       return false;
+
+   /* dynbuf_valid_mask is only set after clearing push/buffer descriptor state
+    * and resetting any push upload on this slot, and cleared on any push or
+    * buffer descriptor bind. */
+   assert(((desc->push_active | desc->buffer_active | desc->push_dirty) & bit) ==
+          0);
 
    const uint8_t dyn_buffer_start =
       pipeline_layout->dynamic_descriptor_offset[first_set];
@@ -7284,7 +7287,7 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
       uint64_t new_addr0 = src_dyn[0].base_addr;
       if (likely(src_dyn[0].size))
          new_addr0 += dynamic_offsets[0];
-      if (dst_dyn[0].base_addr != new_addr0) {
+      if (likely(dst_dyn[0].base_addr != new_addr0)) {
          dynbuf_changed_mask = BITFIELD64_BIT(dyn_buffer_start);
          dst_dyn[0].base_addr = new_addr0;
       }
@@ -7292,7 +7295,7 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
          uint64_t new_addr1 = src_dyn[1].base_addr;
          if (likely(src_dyn[1].size))
             new_addr1 += dynamic_offsets[1];
-         if (dst_dyn[1].base_addr != new_addr1) {
+         if (unlikely(dst_dyn[1].base_addr != new_addr1)) {
             dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + 1);
             dst_dyn[1].base_addr = new_addr1;
          }
@@ -7309,12 +7312,13 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
       }
    }
 
-   hk_upload_stat(cmd, descriptor_binds, 1);
    if (unlikely(!dynbuf_changed_mask)) {
+      hk_upload_stat(cmd, descriptor_binds, 1);
       hk_upload_stat(cmd, descriptor_noops, 1);
       return true;
    }
 
+   hk_upload_stat(cmd, descriptor_binds, 1);
    hk_root_mark_dynbuf_dirty(desc, dynbuf_changed_mask);
    desc->generation++;
    desc->root_value_gen++;
@@ -7405,12 +7409,11 @@ hk_primary_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
                             dynamicOffsetCount, pDynamicOffsets);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-hk_CmdBindDescriptorSets2KHR(
-   VkCommandBuffer commandBuffer,
+static ATTRIBUTE_NOINLINE void
+hk_cmd_bind_descriptor_sets2_slow(
+   struct hk_cmd_buffer *cmd,
    const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
 {
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
    if (stage_flags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                       VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -7445,6 +7448,36 @@ hk_CmdBindDescriptorSets2KHR(
       hk_bind_descriptor_sets(cmd, &cmd->rt.descriptors, layout, first_set,
                               set_count, sets, dyn_count, dyn_offsets);
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindDescriptorSets2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_ALL_GRAPHICS |
+                                         VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT;
+   const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
+   if (likely((stage_flags & ~gfx_stages) == 0 && stage_flags != 0 &&
+              pBindDescriptorSetsInfo->descriptorSetCount == 1 &&
+              pBindDescriptorSetsInfo->dynamicOffsetCount > 0 &&
+              cmd->used_gfx &&
+              !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear)) {
+      struct hk_cs *cs = cmd->current_cs.gfx;
+      if (likely(!cs || likely(!cs->m5_ordered_needs_att_split) ||
+                 cs->m5_layout_proof) &&
+          likely(hk_bind_gfx_dynbuf_only_fast(
+             cmd, pBindDescriptorSetsInfo->layout,
+             pBindDescriptorSetsInfo->firstSet,
+             pBindDescriptorSetsInfo->pDescriptorSets[0],
+             pBindDescriptorSetsInfo->dynamicOffsetCount,
+             pBindDescriptorSetsInfo->pDynamicOffsets)))
+         return;
+   }
+
+   hk_cmd_bind_descriptor_sets2_slow(cmd, pBindDescriptorSetsInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -14123,6 +14156,9 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
           il->length && il->length <= sizeof(fast->ioto_bytes) &&
           cached->loader_linked == linked && cached->loader_program) {
          memcpy(fast->ioto_bytes, il->bytes, il->length);
+         const uint32_t pad = align(il->length, 64) - il->length;
+         if (pad)
+            memset(fast->ioto_bytes + il->length, 0, pad);
          fast->loader = NULL;
          fast->arm_loader = NULL;
          fast->inline_push_loader = il;
@@ -14622,6 +14658,9 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    /* Bake all static relocations once into the template bytes. */
    memcpy(fast->ioto_bytes, hk_ioto_gfx_loader_bytes(l), l->length);
+   const uint32_t pad = align(l->length, 64) - l->length;
+   if (pad)
+      memset(fast->ioto_bytes + l->length, 0, pad);
    if (l->inline_imm_mask) {
       const uint64_t non_inline_mask =
          BITFIELD64_MASK(l->range_count) & ~l->inline_imm_mask;
@@ -14756,6 +14795,9 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
          return;
       }
       memcpy(fast->ioto_bytes, hk_ioto_gfx_loader_bytes(l), fast->ioto_length);
+      const uint32_t pad = align(fast->ioto_length, 64) - fast->ioto_length;
+      if (pad)
+         memset(fast->ioto_bytes + fast->ioto_length, 0, pad);
       hk_ioto_gfx_loader_apply_delta(l, cached->loader_ranges, non_inline_mask,
                                      fast->ioto_bytes);
       if (!hk_agx3_fast_bake_mixed_inline(&cmd->state.gfx.descriptors, fast)) {
@@ -14780,6 +14822,9 @@ hk_agx3_fast_sync_vs_template(struct hk_cmd_buffer *cmd,
    }
 
    memcpy(fast->ioto_bytes, hk_ioto_gfx_loader_bytes(l), fast->ioto_length);
+   const uint32_t pad = align(fast->ioto_length, 64) - fast->ioto_length;
+   if (pad)
+      memset(fast->ioto_bytes + fast->ioto_length, 0, pad);
    hk_ioto_gfx_loader_apply(l, cached->loader_ranges, fast->ioto_bytes);
    fast->arm_loader = cached->loader;
 }
