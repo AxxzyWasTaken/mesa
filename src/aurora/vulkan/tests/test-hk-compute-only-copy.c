@@ -7535,7 +7535,7 @@ test_g17p_block_blit_image(void)
    /* Verify blit region planner math (normal scale, DRS upscale, Y-flip,
     * reversed dst flip, sub-rect, and rejection of unaligned/invalid bounds). */
    {
-      struct hk_g17p_block_blit_region_plan plan;
+      struct hk_blit_region_plan plan;
 
       /* 720p -> 1080p DRS upscale (non-exact height 1080 % 32 != 0). */
       const VkImageBlit2 drs_up = {
@@ -7549,7 +7549,6 @@ test_g17p_block_blit_image(void)
                                             &plan));
       assert(plan.dst_x0 == 0 && plan.dst_y0 == 0);
       assert(plan.width == 1920 && plan.height == 1080);
-      assert(!plan.exact_tile);
       assert(plan.x_off == 0.0f && plan.y_off == 0.0f);
       assert(plan.x_scale > 0.0f && plan.y_scale > 0.0f);
 
@@ -7565,7 +7564,6 @@ test_g17p_block_blit_image(void)
                                             &plan));
       assert(plan.dst_x0 == 0 && plan.dst_y0 == 0);
       assert(plan.width == 256 && plan.height == 256);
-      assert(plan.exact_tile);
       assert(plan.y_scale < 0.0f && plan.y_off == 1.0f);
 
       /* Unaligned sub-rect rejected. */
@@ -7574,6 +7572,10 @@ test_g17p_block_blit_image(void)
       bad.dstOffsets[1].x = 144;
       assert(!hk_g17p_block_blit_plan_region(&bad, 1280, 720, 1920, 1080,
                                              &plan));
+
+      /* The same sub-rect is a valid region for blits without a tile rule. */
+      assert(hk_blit_plan_region(&bad, 1280, 720, 1920, 1080, &plan));
+      assert(plan.dst_x0 == 16 && plan.width == 128);
 
       /* 3D Z slice span rejected. */
       bad = y_flip;
@@ -7843,8 +7845,8 @@ test_g17p_block_blit_image(void)
       free(pdev);
    }
 
-   /* Non-native-AGX3B chips (AGX2, Gen10) stay on graphics for scaled HDR
-    * blits. */
+   /* Non-native-AGX3B chips stay on graphics for large scaled HDR blits (AGX2
+    * for all of them, Gen10 above its pixel cap). */
    const enum agx_chip other_chips[] = { AGX_CHIP_G14G, AGX_CHIP_G17S };
    for (unsigned c = 0; c < ARRAY_SIZE(other_chips); ++c) {
       struct hk_instance instance = {0};
@@ -7861,6 +7863,10 @@ test_g17p_block_blit_image(void)
       vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
       pdev->vk.instance = &instance.vk;
       pdev->dev.chip = other_chips[c];
+      pdev->queue_families[0].queue_flags =
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      pdev->queue_families[0].queue_count = 1;
+      pdev->queue_family_count = 1;
       pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
       pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
       pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
@@ -7949,6 +7955,271 @@ test_g17p_block_blit_image(void)
    }
 }
 
+struct gen10_blit_test_image {
+   VkFormat format;
+   uint32_t width, height, levels, layers;
+   bool compressed;
+   bool linear;
+};
+
+static void
+init_gen10_blit_image(struct hk_image *img, enum agx_chip chip, unsigned slot,
+                      const struct gen10_blit_test_image *t)
+{
+   *img = (struct hk_image){0};
+   img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img->vk.format = t->format;
+   img->vk.image_type = VK_IMAGE_TYPE_2D;
+   img->vk.extent = (VkExtent3D){ t->width, t->height, 1 };
+   img->vk.mip_levels = t->levels;
+   img->vk.array_layers = t->layers;
+   img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img->vk.tiling =
+      t->linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+   img->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   img->vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   img->plane_count = 1;
+   img->planes[0].layout = (struct ail_layout){
+      .width_px = t->width,
+      .height_px = t->height,
+      .depth_px = t->layers,
+      .levels = t->levels,
+      .sample_count_sa = 1,
+      .tiling = t->linear ? AIL_TILING_LINEAR : AIL_TILING_GPU,
+      .compressed = t->compressed,
+      .renderable = t->compressed,
+      .policy = ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(chip)),
+      .g18g = agx_chip_is_agx3d(chip),
+      .format = hk_format_to_pipe_format(t->format),
+   };
+   ail_make_miptree(&img->planes[0].layout);
+   assert(img->planes[0].layout.compressed == t->compressed);
+   img->planes[0].addr = UINT64_C(0x40000000) * (slot + 1);
+}
+
+static void
+gen10_blit(struct hk_cmd_buffer *cmd, struct hk_cmd_pool *pool,
+           struct hk_device *dev, struct hk_image *src, struct hk_image *dst,
+           const VkImageBlit2 *regions, uint32_t count, VkFilter filter)
+{
+   const VkBlitImageInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(src),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(dst),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = count,
+      .pRegions = regions,
+      .filter = filter,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdBlitImage2(hk_cmd_buffer_to_handle(cmd), &info);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+}
+
+/* Scaled, flipped, filtered and format-converting blits on Gen10 write through
+ * the compressed storage PBE from compute, up to the pixel count where the tile
+ * renderer is faster. */
+static void
+test_agx3_gen10_blit_image(void)
+{
+   const enum agx_chip chips[] = { AGX_CHIP_G17G, AGX_CHIP_G17S,
+                                   AGX_CHIP_G18G };
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      assert(pdev && dev && pool && cmd);
+
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+      pdev->dev.chip = chip;
+      pdev->dev.params.num_clusters_total = 1;
+      pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+      pdev->queue_families[0].queue_flags =
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      pdev->queue_families[0].queue_count = 1;
+      pdev->queue_family_count = 1;
+
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+      dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushDescriptorSetKHR =
+         stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+      dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+      dev->vk.dispatch_table.CmdPipelineBarrier2 = stub_cmd_pipeline_barrier2;
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      vk_object_base_init(&dev->vk, &pool->vk.base,
+                          VK_OBJECT_TYPE_COMMAND_POOL);
+      assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+      const VkFormat HDR = VK_FORMAT_R16G16B16A16_SFLOAT;
+      const struct {
+         struct gen10_blit_test_image src, dst;
+         VkOffset2D s0, s1, d0, d1;
+         VkFilter filter;
+         uint32_t groups_x, groups_y;
+      } cases[] = {
+         /* Bloom chain step, the size rounded down. */
+         { { HDR, 641, 361, 1, 1, true }, { HDR, 320, 180, 1, 1, true },
+           { 0, 0 }, { 641, 361 }, { 0, 0 }, { 320, 180 }, VK_FILTER_LINEAR,
+           20, 12 },
+         /* Upscale with conversion to sRGB. */
+         { { HDR, 320, 180, 1, 1, true },
+           { VK_FORMAT_B8G8R8A8_SRGB, 480, 270, 1, 1, true },
+           { 0, 0 }, { 320, 180 }, { 0, 0 }, { 480, 270 }, VK_FILTER_LINEAR,
+           30, 17 },
+         /* Flipped in both axes, into an unaligned rectangle: x 24..104 and
+          * y 8..40 touch six by three blocks. */
+         { { HDR, 256, 256, 1, 1, true },
+           { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 256, 256, 1, 1, true },
+           { 0, 0 }, { 256, 256 }, { 104, 40 }, { 24, 8 }, VK_FILTER_NEAREST,
+           6, 3 },
+         /* Layers, and a destination without compression. */
+         { { VK_FORMAT_R16G16_SFLOAT, 256, 256, 1, 3, true },
+           { VK_FORMAT_R16G16_SFLOAT, 128, 128, 1, 3, false },
+           { 0, 0 }, { 256, 256 }, { 0, 0 }, { 128, 128 }, VK_FILTER_LINEAR,
+           8, 8 },
+         /* Linear source. */
+         { { VK_FORMAT_R8G8B8A8_UNORM, 128, 128, 1, 1, false, true },
+           { VK_FORMAT_A2B10G10R10_UNORM_PACK32, 200, 100, 1, 1, true },
+           { 0, 0 }, { 128, 128 }, { 0, 0 }, { 200, 100 }, VK_FILTER_LINEAR,
+           13, 7 },
+      };
+
+      struct hk_image src, dst;
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         init_gen10_blit_image(&src, chip, 0, &cases[i].src);
+         init_gen10_blit_image(&dst, chip, 1, &cases[i].dst);
+         const uint32_t layers = cases[i].src.layers;
+         const VkImageBlit2 region = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers },
+            .srcOffsets = { { cases[i].s0.x, cases[i].s0.y, 0 },
+                            { cases[i].s1.x, cases[i].s1.y, 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers },
+            .dstOffsets = { { cases[i].d0.x, cases[i].d0.y, 0 },
+                            { cases[i].d1.x, cases[i].d1.y, 1 } },
+         };
+         gen10_blit(cmd, pool, dev, &src, &dst, &region, 1, cases[i].filter);
+         assert(vk_meta_blit_calls == 0);
+         assert(precomp_dispatches == 0);
+         assert(agx2_compute_dispatches == layers);
+         assert(stub_pipeline_barrier_calls == 0);
+         assert(last_meta_key_equals(
+            cases[i].filter == VK_FILTER_LINEAR
+               ? "hk-agx3-gen10-blit-image-layout-linear"
+               : "hk-agx3-gen10-blit-image-layout-nearest"));
+         assert(last_dispatch_groups[0] == cases[i].groups_x);
+         assert(last_dispatch_groups[1] == cases[i].groups_y);
+         assert(last_dispatch_groups[2] == 1);
+      }
+
+      /* At the pixel cap of the tile renderer, one row more, and the same row
+       * on a queue without a tile renderer. */
+      const uint32_t cap = (uint32_t)hk_fs2cs_max_pixels(chip);
+      const uint32_t cap_h = cap / 512;
+      const struct gen10_blit_test_image big = { HDR, 1024, 2048, 1, 1, true };
+      init_gen10_blit_image(&src, chip, 0, &big);
+      init_gen10_blit_image(&dst, chip, 1, &big);
+      VkImageBlit2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .srcOffsets = { { 0, 0, 0 }, { 1024, 2048, 1 } },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .dstOffsets = { { 0, 0, 0 }, { 512, (int32_t)cap_h, 1 } },
+      };
+      gen10_blit(cmd, pool, dev, &src, &dst, &region, 1, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 0 && agx2_compute_dispatches == 1);
+      region.dstOffsets[1].y = (int32_t)cap_h + 1;
+      gen10_blit(cmd, pool, dev, &src, &dst, &region, 1, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 1 && agx2_compute_dispatches == 0);
+      pdev->queue_families[0].queue_flags =
+         VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      gen10_blit(cmd, pool, dev, &src, &dst, &region, 1, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 0 && agx2_compute_dispatches == 1);
+      pdev->queue_families[0].queue_flags |= VK_QUEUE_GRAPHICS_BIT;
+
+      /* Two regions in one 16x16 block need a barrier, two in different blocks
+       * do not. */
+      VkImageBlit2 pair[2] = { region, region };
+      pair[0].dstOffsets[0] = (VkOffset3D){ 0, 0, 0 };
+      pair[0].dstOffsets[1] = (VkOffset3D){ 40, 32, 1 };
+      pair[1].dstOffsets[0] = (VkOffset3D){ 40, 0, 0 };
+      pair[1].dstOffsets[1] = (VkOffset3D){ 80, 32, 1 };
+      gen10_blit(cmd, pool, dev, &src, &dst, pair, 2, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 0 && agx2_compute_dispatches == 2);
+      assert(stub_pipeline_barrier_calls == 1);
+      pair[1].dstOffsets[0].x = 48;
+      gen10_blit(cmd, pool, dev, &src, &dst, pair, 2, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 0 && agx2_compute_dispatches == 2);
+      assert(stub_pipeline_barrier_calls == 0);
+
+      /* Another image on the same memory keeps the graphics path. */
+      dst.has_va_alias = 1;
+      gen10_blit(cmd, pool, dev, &src, &dst, pair, 2, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 1 && agx2_compute_dispatches == 0);
+      dst.has_va_alias = 0;
+
+      /* HDR mipmaps within one image. Each level reads the one above it. Both
+       * levels in one command would read what the other region writes. */
+      const struct gen10_blit_test_image chain = { HDR, 512, 512, 4, 1, true };
+      init_gen10_blit_image(&dst, chip, 1, &chain);
+      VkImageBlit2 mips[2];
+      for (unsigned l = 0; l < 2; ++l) {
+         mips[l] = (VkImageBlit2){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1 },
+            .srcOffsets = { { 0, 0, 0 }, { 512 >> l, 512 >> l, 1 } },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l + 1, 0, 1 },
+            .dstOffsets = { { 0, 0, 0 }, { 256 >> l, 256 >> l, 1 } },
+         };
+         gen10_blit(cmd, pool, dev, &dst, &dst, &mips[l], 1, VK_FILTER_LINEAR);
+         assert(vk_meta_blit_calls == 0 && agx2_compute_dispatches == 1);
+      }
+      gen10_blit(cmd, pool, dev, &dst, &dst, mips, 2, VK_FILTER_LINEAR);
+      assert(vk_meta_blit_calls == 1 && agx2_compute_dispatches == 0);
+
+      /* Integer blits keep the graphics path. */
+      const struct gen10_blit_test_image integer = { VK_FORMAT_R16G16_UINT, 256,
+                                                     256, 1, 1, true };
+      init_gen10_blit_image(&src, chip, 0, &integer);
+      init_gen10_blit_image(&dst, chip, 1, &integer);
+      region.srcOffsets[1] = (VkOffset3D){ 256, 256, 1 };
+      region.dstOffsets[1] = (VkOffset3D){ 100, 100, 1 };
+      gen10_blit(cmd, pool, dev, &src, &dst, &region, 1, VK_FILTER_NEAREST);
+      assert(vk_meta_blit_calls == 1 && agx2_compute_dispatches == 0);
+
+      vk_meta_device_finish(&dev->vk, &dev->meta);
+      vk_object_base_finish(&cmd->vk.base);
+      vk_object_base_finish(&pool->vk.base);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(cmd);
+      free(pool);
+      free(dev);
+      free(pdev);
+   }
+}
+
 int
 main(void)
 {
@@ -7989,6 +8260,7 @@ main(void)
    test_g17p_block_copy_image();
    test_g17p_block_resolve_image();
    test_g17p_block_blit_image();
+   test_agx3_gen10_blit_image();
    test_gen10_compressed_transfer_pixel_crossover();
    test_explicit_barriers_blit_and_resolve();
    test_explicit_barriers_agx2_copy_and_fill();

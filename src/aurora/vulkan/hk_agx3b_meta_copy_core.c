@@ -907,6 +907,43 @@ hk_agx3_gen10_copy_view_format_supported(VkFormat view_format)
 }
 
 bool
+hk_agx3_gen10_blit_dst_format_supported(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SNORM:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R8G8_SNORM:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16_SNORM:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16_SNORM:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_R16G16B16A16_SNORM:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
 hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
                              uint32_t height, uint32_t max_groups_x,
                              uint32_t max_groups_y,
@@ -1672,10 +1709,9 @@ hk_g17p_block_xfer_format_info(VkFormat format,
 }
 
 bool
-hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
-                               uint32_t src_mip_h, uint32_t dst_mip_w,
-                               uint32_t dst_mip_h,
-                               struct hk_g17p_block_blit_region_plan *plan)
+hk_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                    uint32_t src_mip_h, uint32_t dst_mip_w, uint32_t dst_mip_h,
+                    struct hk_blit_region_plan *plan)
 {
    if (!region || !plan || !src_mip_w || !src_mip_h || !dst_mip_w || !dst_mip_h)
       return false;
@@ -1724,9 +1760,6 @@ hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
 
    const uint32_t width = dx1 - dx0;
    const uint32_t height = dy1 - dy0;
-   if (!hk_g17p_block_upload_region_aligned(dst_mip_w, dst_mip_h, (int32_t)dx0,
-                                            (int32_t)dy0, width, height))
-      return false;
 
    const double x_src_size = (double)sx1 - (double)sx0;
    const double x_dst_size = (double)width;
@@ -1738,7 +1771,7 @@ hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
    const double y_scale = y_src_size / ((double)src_mip_h * y_dst_size);
    const double y_off = (double)sy0 / (double)src_mip_h - (double)dy0 * y_scale;
 
-   *plan = (struct hk_g17p_block_blit_region_plan){
+   *plan = (struct hk_blit_region_plan){
       .dst_x0 = dx0,
       .dst_y0 = dy0,
       .width = width,
@@ -1747,7 +1780,19 @@ hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
       .y_off = (float)y_off,
       .x_scale = (float)x_scale,
       .y_scale = (float)y_scale,
-      .exact_tile = (width & 31u) == 0 && (height & 31u) == 0,
    };
    return true;
+}
+
+bool
+hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                               uint32_t src_mip_h, uint32_t dst_mip_w,
+                               uint32_t dst_mip_h,
+                               struct hk_blit_region_plan *plan)
+{
+   return hk_blit_plan_region(region, src_mip_w, src_mip_h, dst_mip_w,
+                              dst_mip_h, plan) &&
+          hk_g17p_block_upload_region_aligned(
+             dst_mip_w, dst_mip_h, (int32_t)plan->dst_x0,
+             (int32_t)plan->dst_y0, plan->width, plan->height);
 }

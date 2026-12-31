@@ -493,6 +493,11 @@ struct hk_agx3_gen10_copy_grid {
  * AGX3 Gen10 compressed-destination compute image copy. */
 bool hk_agx3_gen10_copy_view_format_supported(VkFormat view_format);
 
+/* Whether the AGX3 Gen10 compute blit can write this destination format. The
+ * storage PBE converts the shader's float vector to the format, sRGB encoding
+ * included, as the end-of-tile PBE does for a render target. */
+bool hk_agx3_gen10_blit_dst_format_supported(VkFormat format);
+
 bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
                                   uint32_t height, uint32_t max_groups_x,
                                   uint32_t max_groups_y,
@@ -679,7 +684,7 @@ struct hk_g17p_block_xfer_format_desc {
 bool hk_g17p_block_xfer_format_info(VkFormat format,
                                     struct hk_g17p_block_xfer_format_desc *out);
 
-struct hk_g17p_block_blit_region_plan {
+struct hk_blit_region_plan {
    uint32_t dst_x0;
    uint32_t dst_y0;
    uint32_t width;
@@ -688,13 +693,20 @@ struct hk_g17p_block_blit_region_plan {
    float y_off;
    float x_scale;
    float y_scale;
-   bool exact_tile;
 };
 
-/* Validate and normalize one 2D/2D-array blit region for AGX3B 32x32 compute
- * imageblock + imgwblk compressed blits. Computes normalized source UV scale
- * and offset in double precision matching vk_meta_blit_resolve.c. */
-bool hk_g17p_block_blit_plan_region(
-   const VkImageBlit2 *region, uint32_t src_mip_w, uint32_t src_mip_h,
-   uint32_t dst_mip_w, uint32_t dst_mip_h,
-   struct hk_g17p_block_blit_region_plan *plan);
+/* Validate and normalize one 2D/2D-array blit region for a compute blit.
+ * Flips move into the source scale, so the destination rectangle is always
+ * positive. Computes normalized source UV scale and offset in double precision
+ * matching vk_meta_blit_resolve.c. */
+bool hk_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                         uint32_t src_mip_h, uint32_t dst_mip_w,
+                         uint32_t dst_mip_h, struct hk_blit_region_plan *plan);
+
+/* hk_blit_plan_region() for AGX3B 32x32 compute imageblock + imgwblk
+ * compressed blits: the destination rectangle must consist of whole 32x32
+ * tiles, or reach the edge of the mip level. */
+bool hk_g17p_block_blit_plan_region(const VkImageBlit2 *region,
+                                    uint32_t src_mip_w, uint32_t src_mip_h,
+                                    uint32_t dst_mip_w, uint32_t dst_mip_h,
+                                    struct hk_blit_region_plan *plan);

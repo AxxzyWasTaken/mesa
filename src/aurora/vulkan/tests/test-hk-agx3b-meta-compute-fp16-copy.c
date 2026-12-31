@@ -28,6 +28,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "compiler/nir/nir.h"
+#include "hk_agx3b_compression.h"
 #include "hk_agx3b_meta_copy_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -102,6 +103,20 @@ struct gen10_copy_push_mirror {
    uint32_t pad;
 };
 static_assert(sizeof(struct gen10_copy_push_mirror) == 40, "no padding");
+
+struct gen10_blit_push_mirror {
+   float x_off;
+   float y_off;
+   float x_scale;
+   float y_scale;
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+};
+static_assert(sizeof(struct gen10_blit_push_mirror) == 40, "no padding");
 
 /* Fake BO storage for real AGX3B shader compilation via hk_compile_shader(). */
 struct fake_code_bo {
@@ -1740,7 +1755,8 @@ test_non_native_agx3_chips_decline(enum agx_chip chip)
    compile_captured_shaders = false;
 
    /* FP16 compressed mip blit must not take the G17P compute path on AGX2 or
-    * Gen10/M5. */
+    * Gen10/M5. Gen10 has a compute path of its own, which writes through the
+    * PBE and never sees the G17P push layout. */
    struct hk_image *fp16_img =
       make_image(env.dev, VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, 64,
                  64, 1, 2, 1, false, true, 0x700000000ull);
@@ -1764,8 +1780,25 @@ test_non_native_agx3_chips_decline(enum agx_chip chip)
    reset_cmd(&env);
    reset_counters();
    hk_CmdBlitImage2(hk_cmd_buffer_to_handle(env.cmd), &blit);
-   CHECK(vk_meta_blit_calls == 1);
-   CHECK(compute_dispatches == 0);
+   if (hk_chip_supports_compressed_storage_pbe(chip)) {
+      CHECK(vk_meta_blit_calls == 0);
+      CHECK(compute_dispatches == 1);
+      CHECK(last_dispatch_groups[0] == 2 && last_dispatch_groups[1] == 2 &&
+            last_dispatch_groups[2] == 1);
+      CHECK(last_view_info.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+
+      struct gen10_blit_push_mirror push;
+      CHECK(last_push_size == sizeof(push));
+      memcpy(&push, last_push_bytes, sizeof(push));
+      CHECK(push.x_off == 0.0f && push.y_off == 0.0f);
+      CHECK(push.x_scale == 1.0f / 32.0f && push.y_scale == 1.0f / 32.0f);
+      CHECK(push.tile_x0 == 0 && push.tile_y0 == 0);
+      CHECK(push.dst_x0 == 0 && push.dst_y0 == 0);
+      CHECK(push.width == 32 && push.height == 32);
+   } else {
+      CHECK(vk_meta_blit_calls == 1);
+      CHECK(compute_dispatches == 0);
+   }
 
    /* Compressed-src -> uncompressed-dst compute copy is native AGX3 only. */
    struct hk_image *dst_plain =
