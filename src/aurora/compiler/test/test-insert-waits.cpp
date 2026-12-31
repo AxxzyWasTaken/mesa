@@ -695,3 +695,240 @@ TEST_F(InsertWaits, ReadsOfOwnDepthAreWaitedForBeforeZsAndCoverage)
       }
    }
 }
+
+static unsigned
+count_waits(agx_block *block)
+{
+   return count_waits_before(block, NULL);
+}
+
+TEST_F(InsertWaits, LoadStaysInFlightAcrossBranch)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *then_b = agx_test_block(ctx), *else_b = agx_test_block(ctx);
+   agx_block *merge = agx_test_block(ctx);
+   agx_block_add_successor(start, then_b);
+   agx_block_add_successor(start, else_b);
+   agx_block_add_successor(then_b, merge);
+   agx_block_add_successor(else_b, merge);
+
+   emit_reg_load(b, 10);
+
+   b->cursor = agx_after_block(then_b);
+   agx_iadd_to(b, agx_register(20, AGX_SIZE_32), agx_register(22, AGX_SIZE_32),
+               agx_immediate(1), 0);
+
+   b->cursor = agx_after_block(merge);
+   agx_instr *use = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                agx_register(10, AGX_SIZE_32),
+                                agx_immediate(1), 0);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits(start), 0u);
+   EXPECT_EQ(count_waits(then_b), 0u);
+   EXPECT_EQ(count_waits(else_b), 0u);
+   EXPECT_EQ(count_waits_before(merge, use), 1u);
+}
+
+/* Lanes that skip the first arm run the second one while the message of the
+ * first is in flight. It counts against the limit, and must not be forgotten
+ * by the merge just because one arm waited. */
+TEST_F(InsertWaits, WaitInOneArmDoesNotCoverTheOther)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *then_b = agx_test_block(ctx), *else_b = agx_test_block(ctx);
+   agx_block *merge = agx_test_block(ctx);
+   agx_block_add_successor(start, then_b);
+   agx_block_add_successor(start, else_b);
+   agx_block_add_successor(then_b, merge);
+   agx_block_add_successor(else_b, merge);
+
+   emit_reg_load(b, 10);
+
+   b->cursor = agx_after_block(then_b);
+   agx_instr *early = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                  agx_register(10, AGX_SIZE_32),
+                                  agx_immediate(1), 0);
+   b->cursor = agx_after_block(merge);
+   agx_instr *use = agx_iadd_to(b, agx_register(24, AGX_SIZE_32),
+                                agx_register(10, AGX_SIZE_32),
+                                agx_immediate(1), 0);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits_before(then_b, early), 1u);
+   EXPECT_EQ(count_waits_before(merge, use), 1u);
+}
+
+/* The read at the top of the body meets the load at its bottom in the next
+ * iteration. */
+TEST_F(InsertWaits, LoadIsWaitedForAcrossBackEdge)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *body = agx_test_block(ctx), *exit = agx_test_block(ctx);
+   agx_block_add_successor(start, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(body);
+   agx_instr *use = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                agx_register(10, AGX_SIZE_32),
+                                agx_immediate(1), 0);
+   emit_reg_load(b, 10);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits(start), 0u);
+   EXPECT_EQ(count_waits_before(body, use), 1u);
+   EXPECT_EQ(count_waits(body), 1u);
+}
+
+/* No more than 8 messages may be pending on a slot, wherever they are from */
+TEST_F(InsertWaits, PendingLimitHoldsAcrossBlocks)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *prev = agx_start_block(ctx);
+
+   for (unsigned i = 0; i < 40; ++i) {
+      emit_reg_load(b, 10 + i * 2);
+      agx_block *next = agx_test_block(ctx);
+      agx_block_add_successor(prev, next);
+      b->cursor = agx_after_block(next);
+      prev = next;
+   }
+   agx_insert_waits(ctx);
+
+   unsigned pending[2] = {0, 0};
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_WAIT)
+            pending[I->scoreboard] = 0;
+         else if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            EXPECT_LE(++pending[I->scoreboard], 8u);
+      }
+   }
+}
+
+/* Threads leave the loop one after the other through the block that loads. The
+ * others keep iterating, and the block runs again with the load in flight. */
+TEST_F(InsertWaits, LoadInBreakBlockIsInFlightInTheLoop)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *header = agx_test_block(ctx), *brk = agx_test_block(ctx);
+   agx_block *cont = agx_test_block(ctx), *exit = agx_test_block(ctx);
+   agx_block_add_successor(start, header);
+   agx_block_add_successor(header, cont);
+   agx_block_add_successor(header, brk);
+   agx_block_add_successor(cont, header);
+   agx_block_add_successor(brk, exit);
+
+   b->cursor = agx_after_block(cont);
+   agx_instr *barrier = agx_memory_barrier(b);
+   b->cursor = agx_after_block(brk);
+   agx_instr *load = emit_reg_load(b, 10);
+   b->cursor = agx_after_block(exit);
+   agx_iadd_to(b, agx_register(20, AGX_SIZE_32), agx_register(10, AGX_SIZE_32),
+               agx_immediate(1), 0);
+   agx_insert_waits(ctx);
+
+   EXPECT_GE(count_waits_before(cont, barrier), 1u);
+   EXPECT_GE(count_waits_before(brk, load), 1u);
+}
+
+/* If all threads of the first arm jump away, the block that waits is skipped
+ * and the other arm runs with the load in flight. */
+TEST_F(InsertWaits, SkippedWaitDoesNotCount)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *arm = agx_test_block(ctx), *jump = agx_test_block(ctx);
+   agx_block *rest = agx_test_block(ctx), *other = agx_test_block(ctx);
+   agx_block *merge = agx_test_block(ctx);
+   agx_block_add_successor(start, arm);
+   agx_block_add_successor(start, other);
+   agx_block_add_successor(arm, jump);
+   agx_block_add_successor(arm, rest);
+   agx_block_add_successor(jump, merge);
+   agx_block_add_successor(rest, merge);
+   agx_block_add_successor(other, merge);
+
+   b->cursor = agx_after_block(arm);
+   emit_reg_load(b, 10);
+   b->cursor = agx_after_block(rest);
+   agx_instr *use = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                agx_register(10, AGX_SIZE_32),
+                                agx_immediate(1), 0);
+   b->cursor = agx_after_block(other);
+   agx_instr *write = agx_mov_imm_to(b, agx_register(10, AGX_SIZE_32), 1);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits_before(rest, use), 1u);
+   EXPECT_EQ(count_waits_before(other, write), 1u);
+}
+
+/* The same with the break block last. It has no logical edge to the header, but
+ * it contains the jump that runs the loop again. */
+TEST_F(InsertWaits, LoadInLastBlockOfLoopIsInFlightInTheLoop)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *header = agx_test_block(ctx), *cont = agx_test_block(ctx);
+   agx_block *brk = agx_test_block(ctx), *exit = agx_test_block(ctx);
+   agx_block_add_successor(start, header);
+   agx_block_add_successor(header, cont);
+   agx_block_add_successor(header, brk);
+   agx_block_add_successor(cont, header);
+   agx_block_add_successor(brk, exit);
+
+   b->cursor = agx_after_block(cont);
+   agx_instr *barrier = agx_memory_barrier(b);
+   b->cursor = agx_after_block(brk);
+   agx_instr *load = emit_reg_load(b, 10);
+   agx_jmp_exec_any(b, header);
+   b->cursor = agx_after_block(exit);
+   agx_iadd_to(b, agx_register(20, AGX_SIZE_32), agx_register(10, AGX_SIZE_32),
+               agx_immediate(1), 0);
+   agx_insert_waits(ctx);
+
+   EXPECT_GE(count_waits_before(cont, barrier), 1u);
+   EXPECT_GE(count_waits_before(brk, load), 1u);
+}
+
+/* Threads that end leave their messages behind. The wait in the next block does
+ * not count, as it is skipped if no thread is left in that arm. */
+TEST_F(InsertWaits, MessagesOfEndedThreadsStayInFlight)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *start = agx_start_block(ctx);
+   agx_block *arm = agx_test_block(ctx), *halt = agx_test_block(ctx);
+   agx_block *rest = agx_test_block(ctx), *other = agx_test_block(ctx);
+   agx_block *merge = agx_test_block(ctx);
+   agx_block_add_successor(start, arm);
+   agx_block_add_successor(start, other);
+   agx_block_add_successor(arm, halt);
+   agx_block_add_successor(arm, rest);
+   agx_block_add_successor(rest, merge);
+   agx_block_add_successor(other, merge);
+
+   b->cursor = agx_after_block(halt);
+   emit_reg_load(b, 10);
+   agx_stop(b);
+   b->cursor = agx_after_block(rest);
+   agx_iadd_to(b, agx_register(20, AGX_SIZE_32), agx_register(10, AGX_SIZE_32),
+               agx_immediate(1), 0);
+   b->cursor = agx_after_block(other);
+   agx_instr *write = agx_mov_imm_to(b, agx_register(10, AGX_SIZE_32), 1);
+   agx_insert_waits(ctx);
+
+   EXPECT_EQ(count_waits_before(other, write), 1u);
+}
