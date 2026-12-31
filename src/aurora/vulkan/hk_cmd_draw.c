@@ -19299,7 +19299,6 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
       if (shader && unlikely(shader->tier0_origin))
          shader = shader->tier0_origin;
-      tier0_orig = shader;
 
       if (shader) {
          const struct hk_physical_device *phys = hk_device_physical(dev);
@@ -19319,7 +19318,9 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          }
       }
 
-      if (shader && shader == tier0_orig &&
+      tier0_orig = shader;
+
+      if (shader &&
           unlikely(__atomic_load_n(&shader->tier1_reopt, __ATOMIC_ACQUIRE) ||
                    shader->tier1_recover_deferred)) {
          struct hk_api_shader *opt =

@@ -11,12 +11,20 @@
 #include <ftw.h>
 #include <string.h>
 #include <unistd.h>
+#include "util/blob.h"
 #include "util/disk_cache.h"
 #include "util/os_time.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
+#include "vulkan/runtime/vk_graphics_state.h"
+#include "vulkan/runtime/vk_pipeline.h"
 #include "vulkan/runtime/vk_shader.h"
 #include "compiler/agx_compile.h"
 #include "hk_agx3_vdm_decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -251,15 +259,22 @@ begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT,
       .pNext = &identifier, .pipelineRobustness = VK_TRUE,
    };
+   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
+      .pNext = &robustness, .graphicsPipelineLibrary = VK_TRUE,
+   };
    const char *extensions[] = {
       VK_EXT_SHADER_OBJECT_EXTENSION_NAME,
       VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
       VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
       VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME,
       VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+      VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+      VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
    };
    const VkDeviceCreateInfo device_info = {
-      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &robustness,
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &gpl,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
       .enabledExtensionCount = ARRAY_SIZE(extensions),
       .ppEnabledExtensionNames = extensions,
@@ -2639,6 +2654,467 @@ bg_compile_cancelled_high_wakes_low(void)
    end_run();
 }
 
+/* Large dynamic-sample-count GPL fragment shaders (state == NULL with discard)
+ * must take Tier-0 fast compile for their 1x variant, publish a Tier-1 twin
+ * with an independent cloned sample_source for lazy MSAA builds, and round-trip
+ * through shader binary serialize/deserialize (both cold background recovery
+ * and warm disk-cache upgrade). */
+static void
+sample_variants_gpl_tier0_reopt(void)
+{
+   step = "sample_variants GPL Tier-0 + reopt";
+   new_cache_dir();
+   begin_run(INTERRUPTED, NULL, 0);
+   if (!agx_chip_agx3_path(run.dev->dev.chip)) {
+      end_run();
+      return;
+   }
+
+   const nir_shader_compiler_options *nir_opts = hk_get_nir_options(
+      run.dev->vk.physical, MESA_SHADER_FRAGMENT, &vk_robustness_disabled);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, nir_opts, "gpl_sample_variants_tier0");
+   b.shader->info.internal = false;
+   nir_variable *in =
+      nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in0");
+   in->data.location = VARYING_SLOT_VAR0;
+   in->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out0");
+   out->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *val = nir_load_var(&b, in);
+   for (unsigned k = 0; k < 280; ++k) {
+      val = nir_ffma(&b, val, nir_imm_float(&b, 1.0001f + k * 0.0001f),
+                     nir_imm_float(&b, 0.001f * k));
+   }
+   nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, val, 0), 0.0f));
+   nir_store_var(&b, out, val, 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *fs = NULL;
+   p_atomic_set(&app_compiles, 0);
+   p_atomic_set(&app_full_compiles, 0);
+   CHECK(hk_compile_shader(run.dev, &info, NULL, &run.dev->vk.enabled_features,
+                           &run.dev->vk.alloc, &fs) == VK_SUCCESS);
+   CHECK(fs != NULL);
+   CHECK(fs->g17p_sample_variants >= 3);
+   CHECK(fs->sample_source != NULL);
+   CHECK(hk_fs_sample_variant_ready(fs, 0));
+   CHECK(!hk_fs_sample_variant_ready(fs, 2));
+   CHECK(is_fast(fs, true));
+   CHECK(fs->vk.variable_binary_size);
+   CHECK(p_atomic_read(&app_compiles) > 0);
+   CHECK(p_atomic_read(&app_full_compiles) == 0);
+
+   struct blob tier0_blob;
+   blob_init(&tier0_blob);
+   CHECK(fs->vk.ops->serialize(&run.dev->vk, &fs->vk, &tier0_blob));
+   CHECK(!tier0_blob.out_of_memory);
+   hk_api_shader_destroy(&run.dev->vk, &fs->vk, &run.dev->vk.alloc);
+   end_run();
+
+   /* Cold deserialize recovers Tier-1 twin in background and clones
+    * sample_source cleanly so lazy 4x MSAA builds work on the twin. */
+   step = "sample_variants GPL Tier-0 cold recovery";
+   begin_run(NORMAL, NULL, 0);
+   const uint32_t ver = hk_shader_binary_version(run.dev->dev.chip);
+   struct blob_reader r1;
+   blob_reader_init(&r1, tier0_blob.data, tier0_blob.size);
+   struct vk_shader *vk_rec = NULL;
+   p_atomic_set(&app_compiles, 0);
+   p_atomic_set(&other_compiles, 0);
+   CHECK(hk_device_shader_ops.deserialize(&run.dev->vk, &r1, ver,
+                                          &run.dev->vk.alloc, &vk_rec) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&app_compiles) == 0);
+   struct hk_api_shader *rec = container_of(vk_rec, struct hk_api_shader, vk);
+   CHECK(rec->g17p_sample_variants >= 3 && rec->sample_source != NULL);
+   CHECK(hk_fs_sample_variant_ready(rec, 0));
+
+   finish_background();
+   CHECK(is_recovered(rec));
+   CHECK(p_atomic_read(&other_compiles) > 0);
+   struct hk_api_shader *twin = p_atomic_read(&rec->tier1_twin);
+   CHECK(twin != NULL && twin->g17p_sample_variants == rec->g17p_sample_variants);
+   CHECK(twin->sample_source != NULL && twin->sample_source != rec->sample_source);
+   CHECK(hk_fs_sample_variant_ready(twin, 0));
+   CHECK(!hk_fs_sample_variant_ready(twin, 2));
+
+   CHECK(hk_fs_build_sample_variant(run.dev, twin, 4) == VK_SUCCESS);
+   CHECK(hk_fs_sample_variant_ready(twin, 2));
+   CHECK(!hk_fs_sample_variant_ready(rec, 2));
+   hk_api_shader_destroy(&run.dev->vk, &rec->vk, &run.dev->vk.alloc);
+
+   /* Warm deserialize upgrades variants[0] directly from disk cache without
+    * compiling, and keeps sample_source intact for lazy 4x MSAA builds. */
+   step = "sample_variants GPL Tier-0 warm upgrade";
+   disk_cache_wait_for_idle(run.dev->vk.physical->disk_cache);
+   struct blob_reader r2;
+   blob_reader_init(&r2, tier0_blob.data, tier0_blob.size);
+   struct vk_shader *vk_warm = NULL;
+   p_atomic_set(&app_compiles, 0);
+   CHECK(hk_device_shader_ops.deserialize(&run.dev->vk, &r2, ver,
+                                          &run.dev->vk.alloc, &vk_warm) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&app_compiles) == 0);
+   struct hk_api_shader *warm = container_of(vk_warm, struct hk_api_shader, vk);
+   CHECK(!warm->is_tier0 && !warm->tier1_reopt);
+   CHECK(warm->g17p_sample_variants >= 3 && warm->sample_source != NULL);
+   CHECK(hk_fs_sample_variant_ready(warm, 0));
+   CHECK(hk_fs_build_sample_variant(run.dev, warm, 4) == VK_SUCCESS);
+   CHECK(hk_fs_sample_variant_ready(warm, 2));
+   hk_api_shader_destroy(&run.dev->vk, &warm->vk, &run.dev->vk.alloc);
+
+   blob_finish(&tier0_blob);
+   end_run();
+}
+
+/* Large compute shaders with texture loops must take Tier-0 fast compile on
+ * all admitted chips (including AGX3C) and upgrade to Tier-1 in the
+ * background instead of stalling pipeline creation on synchronous Tier-1. */
+static void
+agx3c_compute_texture_loop_tier0_reopt(void)
+{
+   step = "compute texture loop Tier-0 + reopt";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   CHECK(PROC(CreateDescriptorSetLayout)(run.device, &dsl_info, NULL, &dsl) ==
+         VK_SUCCESS);
+   struct vk_descriptor_set_layout *vk_dsl =
+      vk_descriptor_set_layout_from_handle(dsl);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "compute_tex_loop_tier0");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "tex0");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+   nir_deref_instr *deref = nir_build_deref_var(&b, tex);
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *out_addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                              .base = 0, .range = 12);
+   nir_def *trip = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8),
+                                          .base = 0, .range = 12);
+
+   nir_variable *var_i =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *var_acc =
+      nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+   nir_store_var(&b, var_i, nir_imm_int(&b, 0), 0x1);
+   nir_store_var(&b, var_acc, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, var_i);
+      nir_push_if(&b, nir_uge(&b, i, trip));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *fi = nir_u2f32(&b, i);
+      nir_def *fx = nir_u2f32(&b, nir_channel(&b, gid, 0));
+      nir_def *uv0 = nir_vec2(&b, fx, fi);
+      nir_def *uv1 = nir_vec2(&b, nir_fadd_imm(&b, fx, 0.5f), fi);
+
+      nir_tex_instr *t0 = nir_tex_instr_create(b.shader, 4);
+      t0->op = nir_texop_txl;
+      t0->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t0->coord_components = 2;
+      t0->dest_type = nir_type_float32;
+      t0->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      t0->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      t0->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv0);
+      t0->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&t0->instr, &t0->def, 4, 32);
+      nir_builder_instr_insert(&b, &t0->instr);
+
+      nir_tex_instr *t1 = nir_tex_instr_create(b.shader, 4);
+      t1->op = nir_texop_txl;
+      t1->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      t1->coord_components = 2;
+      t1->dest_type = nir_type_float32;
+      t1->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      t1->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      t1->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv1);
+      t1->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&t1->instr, &t1->def, 4, 32);
+      nir_builder_instr_insert(&b, &t1->instr);
+
+      nir_def *acc = nir_fadd(&b, nir_load_var(&b, var_acc),
+                              nir_fadd(&b, &t0->def, &t1->def));
+      for (unsigned k = 0; k < 280; ++k) {
+         acc = nir_ffma(&b, acc, nir_imm_float(&b, 1.0001f + k * 0.0001f),
+                        nir_imm_float(&b, 0.001f * k));
+      }
+      nir_store_var(&b, var_acc, acc, 0xf);
+      nir_store_var(&b, var_i, nir_iadd_imm(&b, i, 1), 0x1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *res = nir_load_var(&b, var_acc);
+   nir_def *dst = nir_iadd(
+      &b, out_addr,
+      nir_u2u64(&b, nir_imul_imm(&b, nir_channel(&b, gid, 0), 16)));
+   nir_store_global(&b, res, dst, .write_mask = 0xf, .align_mul = 16);
+   nir_shader_gather_info(b.shader, b.impl);
+   CHECK(hk_compute_has_texture_loop(b.shader));
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_COMPUTE,
+      .nir = b.shader,
+      .set_layout_count = 1,
+      .set_layouts = &vk_dsl,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *cs = NULL;
+   p_atomic_set(&app_compiles, 0);
+   p_atomic_set(&app_full_compiles, 0);
+   p_atomic_set(&other_compiles, 0);
+   CHECK(hk_compile_shader(run.dev, &info, NULL, &run.dev->vk.enabled_features,
+                           &run.dev->vk.alloc, &cs) == VK_SUCCESS);
+   CHECK(cs != NULL);
+   CHECK(cs->is_tier0);
+   CHECK(p_atomic_read(&app_compiles) > 0);
+   CHECK(p_atomic_read(&app_full_compiles) == 0);
+
+   finish_background();
+   CHECK(is_recovered(cs));
+   CHECK(p_atomic_read(&other_compiles) > 0);
+
+   hk_api_shader_destroy(&run.dev->vk, &cs->vk, &run.dev->vk.alloc);
+   PROC(DestroyDescriptorSetLayout)(run.device, dsl, NULL);
+   end_run();
+}
+
+/* Verify vk_graphics_pipeline_library_get_state() and the GPL is_gpl_link path
+ * in hk_prelink_promoted_graphics_pipeline(): linking 4 GPL libraries merges
+ * library states, resolves already-published tier1_twin shaders, and prelinks
+ * the Tier-1 fragment epilog on the pipeline-creation thread. */
+static void
+gpl_link_prelinks_promoted_shaders(void)
+{
+   step = "gpl link prelinks promoted shaders";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   CHECK(vk_graphics_pipeline_library_get_state(NULL) == NULL);
+
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .scissorCount = 1,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cb_att = {
+      .colorWriteMask = 0xf,
+   };
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &cb_att,
+   };
+   const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+   const VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2, .pDynamicStates = dynamic,
+   };
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_vi = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
+   };
+   VkPipeline lib_vi = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_vi,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .pVertexInputState = &vi,
+               .pInputAssemblyState = &ia,
+               .layout = run.layout,
+            },
+            NULL, &lib_vi) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_pre = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+   };
+   const VkPipelineShaderStageCreateInfo vs_stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_VERTEX_BIT,
+      .module = run.vs,
+      .pName = "main",
+   };
+   VkPipeline lib_pre = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_pre,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .stageCount = 1,
+               .pStages = &vs_stage,
+               .pViewportState = &vp,
+               .pRasterizationState = &rs,
+               .pDynamicState = &dyn,
+               .layout = run.layout,
+            },
+            NULL, &lib_pre) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_fs = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+   };
+   const VkPipelineShaderStageCreateInfo fs_stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .module = run.fs,
+      .pName = "main",
+      .pSpecializationInfo = SPEC(FS_SEED),
+   };
+   VkPipeline lib_fs = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &gpl_fs,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .stageCount = 1,
+               .pStages = &fs_stage,
+               .pMultisampleState = &ms,
+               .layout = run.layout,
+            },
+            NULL, &lib_fs) == VK_SUCCESS);
+
+   const VkGraphicsPipelineLibraryCreateInfoEXT gpl_out = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+      .flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
+   };
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .pNext = &gpl_out,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   VkPipeline lib_out = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &rendering,
+               .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+               .pMultisampleState = &ms,
+               .pColorBlendState = &cb,
+               .layout = run.layout,
+            },
+            NULL, &lib_out) == VK_SUCCESS);
+
+   const struct vk_graphics_pipeline_state *st_vi =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_vi));
+   const struct vk_graphics_pipeline_state *st_pre =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_pre));
+   const struct vk_graphics_pipeline_state *st_fs =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_fs));
+   const struct vk_graphics_pipeline_state *st_out =
+      vk_graphics_pipeline_library_get_state(vk_pipeline_from_handle(lib_out));
+   CHECK(st_vi && st_vi->vi && st_vi->ia);
+   CHECK(st_pre && st_pre->rs);
+   CHECK(st_fs && st_fs->ms);
+   CHECK(st_out && st_out->rp && st_out->cb && st_out->ms);
+
+   struct vk_shader *vk_vs =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(lib_pre),
+                             MESA_SHADER_VERTEX);
+   struct vk_shader *vk_fs =
+      vk_pipeline_get_shader(vk_pipeline_from_handle(lib_fs),
+                             MESA_SHADER_FRAGMENT);
+   CHECK(vk_vs && vk_fs);
+   struct hk_api_shader *vs_t0 = container_of(vk_vs, struct hk_api_shader, vk);
+   struct hk_api_shader *fs_t0 = container_of(vk_fs, struct hk_api_shader, vk);
+   CHECK(is_fast(fs_t0, true));
+
+   finish_background();
+   CHECK(is_recovered(fs_t0));
+   struct hk_api_shader *fs_t1 = p_atomic_read(&fs_t0->tier1_twin);
+   CHECK(fs_t1 != NULL);
+   CHECK(fs_t1->variants[0].linked.ht == NULL);
+
+   /* Clear prelink_pending so only is_gpl_link drives prelinking below. */
+   p_atomic_set(&vs_t0->prelink_pending, 0);
+   p_atomic_set(&fs_t0->prelink_pending, 0);
+
+   const VkPipeline libs[] = {lib_vi, lib_pre, lib_fs, lib_out};
+   const VkPipelineLibraryCreateInfoKHR link_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .libraryCount = ARRAY_SIZE(libs),
+      .pLibraries = libs,
+   };
+   VkPipeline linked = VK_NULL_HANDLE;
+   CHECK(PROC(CreateGraphicsPipelines)(
+            run.device, run.cache, 1,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &link_info,
+               .layout = run.layout,
+            },
+            NULL, &linked) == VK_SUCCESS);
+
+   CHECK(vk_graphics_pipeline_library_get_state(
+            vk_pipeline_from_handle(linked)) == NULL);
+   if (agx_chip_agx3_path(run.dev->dev.chip)) {
+      CHECK(fs_t1->variants[0].linked.ht != NULL);
+      CHECK(_mesa_hash_table_num_entries(fs_t1->variants[0].linked.ht) > 0);
+   }
+
+   destroy(linked);
+   destroy(lib_out);
+   destroy(lib_fs);
+   destroy(lib_pre);
+   destroy(lib_vi);
+   end_run();
+}
+
 int
 main(void)
 {
@@ -2674,6 +3150,9 @@ main(void)
    started_hot_not_aborted_when_epoch_advances();
    bg_compile_active_render_cap_and_idle_resume();
    bg_compile_cancelled_high_wakes_low();
+   sample_variants_gpl_tier0_reopt();
+   agx3c_compute_texture_loop_tier0_reopt();
+   gpl_link_prelinks_promoted_shaders();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);

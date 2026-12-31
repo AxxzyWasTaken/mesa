@@ -340,7 +340,8 @@ test_reopt_priority_ranking(void)
    CHECK(hk_reopt_outranks(&cold_small_earlier, &cold_small, cur_epoch));
    CHECK(!hk_reopt_outranks(&cold_small, &cold_small_earlier, cur_epoch));
 
-   /* Inside HOT, cost-efficiency uses / max(nir_size, 8 KiB) governs ranking
+   /* Inside HOT, expected work (use_count * work_weight) governs ranking so
+    * hot heavy compute/RT/loop/spilling shaders upgrade ahead of tiny shaders
     * without uint64_t overflow at extreme values. */
    const struct hk_reopt_prio_key hot_eff_hi = {
       .use_count = 80,
@@ -357,6 +358,42 @@ test_reopt_priority_ranking(void)
    CHECK(hk_reopt_outranks(&hot_eff_hi, &hot_eff_lo, cur_epoch));
    CHECK(!hk_reopt_outranks(&hot_eff_lo, &hot_eff_hi, cur_epoch));
 
+   /* A hot heavy compute/RT shader with loops and spills outranks a tiny
+    * shader even when the tiny shader has a much higher draw count. */
+   const struct hk_reopt_prio_key hot_heavy_rt = {
+      .use_count = HK_REOPT_HOT_USES,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 2u << 20,
+      .seq = 99,
+      .work_flags = HK_REOPT_WORK_COMPUTE_OR_RT | HK_REOPT_WORK_HAS_LOOPS |
+                    HK_REOPT_WORK_SPILLS,
+   };
+   const struct hk_reopt_prio_key hot_tiny = {
+      .use_count = 400,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 4096,
+      .seq = 1,
+   };
+   CHECK(hk_reopt_outranks(&hot_heavy_rt, &hot_tiny, cur_epoch));
+   CHECK(!hk_reopt_outranks(&hot_tiny, &hot_heavy_rt, cur_epoch));
+
+   /* At equal size and use count, compute/RT + loops outranks a plain shader. */
+   const struct hk_reopt_prio_key hot_plain_same = {
+      .use_count = 32,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 64u << 10,
+      .seq = 1,
+   };
+   const struct hk_reopt_prio_key hot_heavy_same = {
+      .use_count = 32,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 64u << 10,
+      .seq = 50,
+      .work_flags = HK_REOPT_WORK_COMPUTE_OR_RT | HK_REOPT_WORK_HAS_LOOPS,
+   };
+   CHECK(hk_reopt_outranks(&hot_heavy_same, &hot_plain_same, cur_epoch));
+   CHECK(!hk_reopt_outranks(&hot_plain_same, &hot_heavy_same, cur_epoch));
+
    const struct hk_reopt_prio_key hot_max_small = {
       .use_count = UINT32_MAX,
       .last_use_epoch = recent_epoch,
@@ -368,9 +405,15 @@ test_reopt_priority_ranking(void)
       .last_use_epoch = recent_epoch,
       .nir_size = 1ull << 31,
       .seq = 1,
+      .work_flags = HK_REOPT_WORK_COMPUTE_OR_RT | HK_REOPT_WORK_HAS_LOOPS |
+                    HK_REOPT_WORK_SPILLS,
    };
-   CHECK(hk_reopt_outranks(&hot_max_small, &hot_max_huge, cur_epoch));
-   CHECK(!hk_reopt_outranks(&hot_max_huge, &hot_max_small, cur_epoch));
+   CHECK(hk_reopt_outranks(&hot_max_huge, &hot_max_small, cur_epoch));
+   CHECK(!hk_reopt_outranks(&hot_max_small, &hot_max_huge, cur_epoch));
+
+   /* Irreflexivity on identical keys. */
+   CHECK(!hk_reopt_outranks(&hot_heavy_rt, &hot_heavy_rt, cur_epoch));
+   CHECK(!hk_reopt_outranks(&cold_small, &cold_small, cur_epoch));
 }
 
 struct abort_probe {

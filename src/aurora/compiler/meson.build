@@ -1088,6 +1088,7 @@ if with_tests
          'test/test-rt-register-pressure.cpp',
          'test/test-sampled-compute-register-cap.cpp',
          'test/test-trial-pack-gate.cpp',
+         'test/test-tier1-trial-budget.cpp',
          'test/test-early-vertex-outputs.cpp',
          'test/test-uniform-remat.cpp',
          'test/test-lower-pseudo.cpp',

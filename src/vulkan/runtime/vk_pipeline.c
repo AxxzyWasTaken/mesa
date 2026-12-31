@@ -2940,6 +2940,18 @@ static const struct vk_pipeline_ops vk_graphics_pipeline_ops = {
    .get_shader = vk_graphics_pipeline_get_shader,
 };
 
+const struct vk_graphics_pipeline_state *
+vk_graphics_pipeline_library_get_state(const struct vk_pipeline *pipeline)
+{
+   if (!pipeline || pipeline->ops != &vk_graphics_pipeline_ops ||
+       !(pipeline->flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR))
+      return NULL;
+
+   const struct vk_graphics_pipeline *gfx_pipeline =
+      container_of(pipeline, struct vk_graphics_pipeline, base);
+   return &gfx_pipeline->lib.state;
+}
+
 static VkResult
 vk_create_graphics_pipeline(struct vk_device *device,
                             struct vk_pipeline_cache *cache,

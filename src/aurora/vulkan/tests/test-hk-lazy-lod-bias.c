@@ -129,7 +129,7 @@ alloc_fake_bo(struct agx_device *dev, size_t size)
 }
 
 struct agx_bo *__wrap_hk_code_alloc(struct hk_device *dev, size_t size,
-                                    uint64_t *offset_out);
+                                    uint32_t *offset_out);
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, unsigned size,
                                     unsigned align, enum agx_bo_flags flags,
                                     const char *label);
@@ -141,7 +141,7 @@ void __wrap_hk_sampler_heap_remove(struct hk_device *dev,
                                    struct hk_rc_sampler *rc);
 
 struct agx_bo *
-__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint64_t *offset_out)
+__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset_out)
 {
    *offset_out = 0;
    return alloc_fake_bo(&dev->dev, size);
@@ -299,7 +299,7 @@ static void
 destroy_fake_device(struct hk_instance *instance,
                     struct hk_physical_device *pdev, struct hk_device *dev)
 {
-   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, false);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free(dev);
    free(pdev);
    free(instance);
@@ -1213,6 +1213,80 @@ compile_txl_compute(struct hk_device *dev,
 }
 
 static void
+compile_sampled_graphics(struct hk_device *dev,
+                         struct vk_descriptor_set_layout *const *layouts,
+                         struct hk_api_shader **vs_out,
+                         struct hk_api_shader **fs_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "txl_vs");
+   b.shader->info.internal = false;
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "tex");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->op = nir_texop_txl;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vid, vid));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, vid);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos, &tex->def, 0xf);
+
+   nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_out,
+                                          glsl_vector_type(GLSL_TYPE_FLOAT, 3),
+                                          "uv");
+   uv->data.location = VARYING_SLOT_VAR0;
+   nir_store_var(&b, uv, nir_channels(&b, &tex->def, 0x7), 0x7);
+
+   nir_shader *fs_nir = build_2d_txl_fs(false, false);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, b.shader,
+                                       &dev->vk.robustness_state);
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, fs_nir,
+                                       &dev->vk.robustness_state);
+
+   struct vk_shader_compile_info infos[2] = {
+      {
+         .stage = MESA_SHADER_VERTEX,
+         .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .nir = b.shader,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      },
+      {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = fs_nir,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      },
+   };
+   struct vk_shader *vk_shaders[2] = {NULL, NULL};
+   CHECK(hk_device_shader_ops.compile(
+            &dev->vk, 2, infos, NULL, &dev->vk.enabled_features,
+            &dev->vk.alloc, vk_shaders) == VK_SUCCESS);
+   *vs_out = container_of(vk_shaders[0], struct hk_api_shader, vk);
+   *fs_out = container_of(vk_shaders[1], struct hk_api_shader, vk);
+}
+
+static void
 drain_prebuilds(struct hk_device *dev)
 {
    util_queue_finish(&dev->twin_prebuild.feeder);
@@ -1223,7 +1297,12 @@ drain_prebuilds(struct hk_device *dev)
 static void
 check_prebuilt(struct hk_device *dev, struct hk_api_shader *shader)
 {
-   CHECK(!shader->twin_prebuild);
+   const struct hk_physical_device *pdev =
+      (const struct hk_physical_device *)dev->vk.physical;
+   if (!shader->border_source || p_atomic_read(&pdev->border_emulation) != 0)
+      CHECK(!shader->twin_prebuild);
+   else if (dev->twin_prebuild.ok)
+      CHECK(shader->twin_prebuild);
    const unsigned uploads = fake_code_next;
    struct hk_api_shader *twin = hk_lod_bias_twin(dev, shader);
    CHECK(twin && twin != shader && twin->lod_bias_emulating);
@@ -1314,9 +1393,14 @@ test_twin_prebuild(enum agx_chip chip)
    check_prebuilt(dev, s[0]);
    check_prebuilt(dev, s[2]);
 
-   /* From now on shaders compile biased. */
+   /* From now on shaders compile biased, and wait silently for a future
+    * border_emulation 0 -> 1 transition without queuing work while it is 0. */
    struct hk_api_shader *biased = compile_txl_compute(dev, layouts);
-   CHECK(biased->lod_bias_emulating && !biased->twin_prebuild);
+   CHECK(biased->lod_bias_emulating && biased->border_source &&
+         biased->twin_prebuild);
+   uploads = fake_code_next;
+   drain_prebuilds(dev);
+   CHECK(fake_code_next == uploads && biased->twin_prebuild);
    destroy_shader(dev, biased);
 
    /* Loading an unbiased binary leaves the compile to the workers, or to the
@@ -1358,13 +1442,113 @@ test_twin_prebuild(enum agx_chip chip)
       check_prebuilt(dev, miss);
       disk_cache_wait_for_idle(pdev->vk.disk_cache);
       CHECK(roundtrip_shader(dev, s[0], &hit) == VK_SUCCESS);
-      CHECK(hit->lod_bias_emulating && !hit->twin_prebuild);
+      CHECK(hit->lod_bias_emulating && hit->border_source &&
+            hit->twin_prebuild);
       destroy_shader(dev, miss);
       destroy_shader(dev, hit);
       disk_cache_destroy(pdev->vk.disk_cache);
       pdev->vk.disk_cache = NULL;
    }
    nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+
+   /* Multi-stage graphics pipelines (VS + FS) also register for background
+    * twin prebuild once a biased sampler is created. */
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *gfx_vs = NULL, *gfx_fs = NULL;
+   compile_sampled_graphics(dev, layouts, &gfx_vs, &gfx_fs);
+   CHECK(gfx_vs->lod_bias_source && gfx_vs->twin_prebuild);
+   CHECK(gfx_fs->lod_bias_source && gfx_fs->twin_prebuild);
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   check_prebuilt(dev, gfx_vs);
+   check_prebuilt(dev, gfx_fs);
+   destroy_shader(dev, gfx_vs);
+   destroy_shader(dev, gfx_fs);
+
+   /* Shaders with border_source created while border_emulation == 0 register
+    * on the waiting list without queuing work, then wake and prebuild when
+    * hk_CreateSampler() transitions border_emulation 0 -> 1. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *border_waiting = compile_txl_compute(dev, layouts);
+   CHECK(border_waiting->lod_bias_emulating &&
+         !border_waiting->lod_bias_source && border_waiting->border_source &&
+         border_waiting->twin_prebuild);
+   uploads = fake_code_next;
+   drain_prebuilds(dev);
+   CHECK(fake_code_next == uploads && border_waiting->twin_prebuild);
+
+   VkSampler border_sampler = VK_NULL_HANDLE;
+   const VkSamplerCustomBorderColorCreateInfoEXT custom_border_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .customBorderColor = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } },
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+   };
+   const VkSamplerCreateInfo border_sampler_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = &custom_border_info,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &border_sampler_info, NULL,
+                          &border_sampler) == VK_SUCCESS);
+   CHECK(p_atomic_read(&pdev->border_emulation) != 0);
+   drain_prebuilds(dev);
+   CHECK(!border_waiting->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *border_waiting_twin =
+      hk_border_twin(dev, border_waiting);
+   CHECK(border_waiting_twin && border_waiting_twin != border_waiting &&
+         border_waiting_twin->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, border_waiting);
+
+   gate_set(true);
+   struct hk_api_shader *border_emu = compile_txl_compute(dev, layouts);
+   CHECK(border_emu->lod_bias_emulating && border_emu->border_source &&
+         border_emu->twin_prebuild);
+   gate_set(false);
+   drain_prebuilds(dev);
+   CHECK(!border_emu->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *border_twin = hk_border_twin(dev, border_emu);
+   CHECK(border_twin && border_twin != border_emu &&
+         border_twin->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, border_emu);
+
+   /* A shader with both border_source and lod_bias_source whose border
+    * emulation triggers first keeps its waiting node alive until a later
+    * lod_bias_emulation transition fires and prebuilds the combined twin. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *dual = compile_txl_compute(dev, layouts);
+   CHECK(dual->lod_bias_source && dual->border_source && dual->twin_prebuild);
+   p_atomic_set(&pdev->border_emulation, 1);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   CHECK(dual->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *dual_border = hk_border_twin(dev, dual);
+   CHECK(dual_border && dual_border != dual && dual_border->border_emulating &&
+         fake_code_next == uploads);
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   CHECK(!dual->twin_prebuild);
+   uploads = fake_code_next;
+   struct hk_api_shader *dual_lod = hk_lod_bias_twin(dev, dual);
+   CHECK(dual_lod && dual_lod != dual && dual_lod->lod_bias_emulating &&
+         fake_code_next == uploads);
+   struct hk_api_shader *dual_both = hk_border_twin(dev, dual_lod);
+   CHECK(dual_both && dual_both != dual_lod && dual_both->lod_bias_emulating &&
+         dual_both->border_emulating && fake_code_next == uploads);
+   destroy_shader(dev, dual);
+
+   hk_DestroySampler(hk_device_to_handle(dev), border_sampler, NULL);
+   p_atomic_set(&pdev->border_emulation, 0);
 
    /* Device teardown drops builds that did not start. Shaders in all states
     * may be destroyed after it. */

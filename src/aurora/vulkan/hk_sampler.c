@@ -577,8 +577,10 @@ hk_CreateSampler(VkDevice device,
     * scoped set checks and submit-time lazy-twin scans can stay O(1) zero
     * cost until needed. Publish before the sampler can reach a descriptor. */
    if (custom_border && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&pdev->border_emulation))
+       !p_atomic_read(&pdev->border_emulation)) {
       p_atomic_set(&pdev->border_emulation, 1);
+      hk_twin_prebuild_start(dev);
+   }
 
    /* On Gen4 samplers and AGX3 hardware-bias samplers, software LOD-bias
     * lowering is deferred until a sampler with a non-zero (or NaN) mipLodBias

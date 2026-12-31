@@ -211,38 +211,40 @@ bool hk_vs_buffer_coverage_rect(const float pos[6][4],
 bool hk_vs_buffer_coverage(const float pos[6][4], enum hk_vs_cover_shape shape,
                            enum hk_vs_cover_winding *winding);
 
+struct hk_shader_vs_info {
+   uint32_t attribs_read;
+   BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
+   bool use_prolog;
+   /* G17P/M5: the shader places the vertices of a direct draw on a
+    * triangle or convex quad covering the whole clip-space square in
+    * front of the viewer (hk_vs_analyze_coverage()). */
+   bool covers_clip_square;
+   /* Per-pipeline vertex input robustness (enum agx_robustness_level).
+    * Valid only when has_vertex_robustness is true; shader objects leave
+    * it false so draw-time prolog/index robustness derives from enabled
+    * device features. */
+   uint8_t vertex_robustness;
+   bool has_vertex_robustness;
+   /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
+    * gl_InstanceID separately: any instance read enters solely through
+    * gl_InstanceIndex (base_instance + instance_id). Consecutive
+    * indirect draws with identical vertex/index parameters and
+    * contiguous firstInstance can then coalesce into one instanced draw
+    * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
+   bool instance_index_only;
+   /* Detailed clip-space coverage shapes, independence flags and
+    * per-shape clip-space winding (struct hk_vs_cover_info). */
+   uint8_t covers_clip_mask;
+   uint8_t covers_clip_winding;
+   uint8_t covers_clip_z_mask;
+   float covers_clip_z;
+   struct hk_vs_position position;
+   struct hk_vs_position_note note;
+};
+
 struct hk_shader_info {
    union {
-      struct {
-         uint32_t attribs_read;
-         BITSET_DECLARE(attrib_components_read, AGX_MAX_ATTRIBS * 4);
-         bool use_prolog;
-         /* G17P/M5: the shader places the vertices of a direct draw on a
-          * triangle or convex quad covering the whole clip-space square in
-          * front of the viewer (hk_vs_analyze_coverage()). */
-         bool covers_clip_square;
-         /* Per-pipeline vertex input robustness (enum agx_robustness_level).
-          * Valid only when has_vertex_robustness is true; shader objects leave
-          * it false so draw-time prolog/index robustness derives from enabled
-          * device features. */
-         uint8_t vertex_robustness;
-         bool has_vertex_robustness;
-         /* The vertex shader reads neither gl_DrawID nor gl_BaseInstance or
-          * gl_InstanceID separately: any instance read enters solely through
-          * gl_InstanceIndex (base_instance + instance_id). Consecutive
-          * indirect draws with identical vertex/index parameters and
-          * contiguous firstInstance can then coalesce into one instanced draw
-          * when no vertex binding uses VK_VERTEX_INPUT_RATE_INSTANCE. */
-         bool instance_index_only;
-         /* Detailed clip-space coverage shapes, independence flags and
-          * per-shape clip-space winding (struct hk_vs_cover_info). */
-         uint8_t covers_clip_mask;
-         uint8_t covers_clip_winding;
-         uint8_t covers_clip_z_mask;
-         float covers_clip_z;
-         struct hk_vs_position position;
-         struct hk_vs_position_note note;
-      } vs;
+      struct hk_shader_vs_info vs;
 
       struct {
          struct agx_interp_info interp;
@@ -1514,11 +1516,23 @@ enum hk_reopt_tier {
    HK_REOPT_TIER_HOT = 3,
 };
 
+enum hk_reopt_work_flags {
+   /* Compute or ray-tracing stage, or ray traversal inside the shader. */
+   HK_REOPT_WORK_COMPUTE_OR_RT = 1u << 0,
+   /* Fragment stage (pixel-rate heavy). */
+   HK_REOPT_WORK_FRAGMENT      = 1u << 1,
+   /* Tier-0 shader contains at least one loop. */
+   HK_REOPT_WORK_HAS_LOOPS     = 1u << 2,
+   /* Tier-0 shader spilled registers or used scratch memory. */
+   HK_REOPT_WORK_SPILLS        = 1u << 3,
+};
+
 struct hk_reopt_prio_key {
    uint32_t use_count;
    uint32_t last_use_epoch;
    size_t nir_size;
    uint64_t seq;
+   uint8_t work_flags;
 };
 
 static inline uint32_t
@@ -1541,6 +1555,29 @@ hk_reopt_tier_for(const struct hk_reopt_prio_key *k, uint32_t cur_epoch)
    return recent ? HK_REOPT_TIER_WARM : HK_REOPT_TIER_STALE_ONCE;
 }
 
+static inline uint64_t
+hk_reopt_work_weight(const struct hk_reopt_prio_key *k)
+{
+   /* Approximate per-invocation GPU work and Tier-0 -> Tier-1 speedup
+    * headroom. Large active compute/RT/fragment shaders with loops or Tier-0
+    * spills dominate frame time and benefit most from Tier-1 re-optimization,
+    * so prioritize heavy work rather than penalizing large NIRs by dividing
+    * by nir_size. Clamped to <= 163840 (< 2^18) so use_count * weight fits
+    * safely in uint64_t (32-bit * 18-bit <= 50 bits). */
+   const uint64_t size_kib =
+      CLAMP((uint64_t)(k->nir_size >> 10), 8ull, 16384ull);
+   uint64_t mult = 1u;
+   if (k->work_flags & HK_REOPT_WORK_COMPUTE_OR_RT)
+      mult += 3u;
+   else if (k->work_flags & HK_REOPT_WORK_FRAGMENT)
+      mult += 1u;
+   if (k->work_flags & HK_REOPT_WORK_HAS_LOOPS)
+      mult += 2u;
+   if (k->work_flags & HK_REOPT_WORK_SPILLS)
+      mult += 4u;
+   return size_kib * mult;
+}
+
 /* Return true when candidate `a` should be compiled before `b`. */
 static inline bool
 hk_reopt_outranks(const struct hk_reopt_prio_key *a,
@@ -1561,16 +1598,20 @@ hk_reopt_outranks(const struct hk_reopt_prio_key *a,
    }
 
    if (ta >= HK_REOPT_TIER_WARM) {
-      /* Cost-efficiency ratio: higher use_count / max(nir_size, 8 KiB) first
-       * so hot medium-sized shaders upgrade rapidly while keeping large active
-       * kernels ahead of all lower tiers. Cross-multiplication avoids integer
-       * truncation and cannot overflow uint64_t (32-bit * 30-bit <= 62 bits). */
-      const uint64_t a_cost = CLAMP((uint64_t)a->nir_size, 8192ull, 1ull << 30);
-      const uint64_t b_cost = CLAMP((uint64_t)b->nir_size, 8192ull, 1ull << 30);
-      const uint64_t lhs = (uint64_t)a->use_count * b_cost;
-      const uint64_t rhs = (uint64_t)b->use_count * a_cost;
-      if (lhs != rhs)
-         return lhs > rhs;
+      /* Prioritize hot heavy shaders by total expected work (use_count *
+       * work_weight) so large compute/RT/loop/spilling shaders upgrade ahead
+       * of tiny low-impact shaders instead of starving at the tail. */
+      const uint64_t wa = hk_reopt_work_weight(a);
+      const uint64_t wb = hk_reopt_work_weight(b);
+      const uint64_t sa = (uint64_t)a->use_count * wa;
+      const uint64_t sb = (uint64_t)b->use_count * wb;
+      if (sa != sb)
+         return sa > sb;
+      if (wa != wb)
+         return wa > wb;
+      if (a->nir_size != b->nir_size)
+         return a->nir_size > b->nir_size;
+      return a->seq < b->seq;
    }
 
    if (a->nir_size != b->nir_size)
@@ -1747,16 +1788,17 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 
-/* Build now the LOD-bias twin that dispatching a compute shader would build
+/* Build the LOD-bias twin that binding or dispatching a shader would build
  * while recording. False if a twin it needs cannot be built. */
 bool hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj);
 
-/* The LOD-bias twin of a ray tracing kernel or a large ray-query shader takes
- * up to minutes to compile, and recording needs them one after another. So
- * once a biased sampler exists, build those of every live large compute shader
- * on dev->rt_compile_queue. Recording waits only for a twin whose build is
- * running and builds one that has not started itself. */
-#define HK_TWIN_PREBUILD_MIN_CODE_B (128u * 1024u)
+/* Compiling LOD-bias twins on the recording thread stalls frame delivery when a
+ * biased sampler arrives after shaders have already been created (both large
+ * ray-tracing/compute kernels and graphics fragment/vertex shaders). Once a
+ * biased sampler exists, prebuild twins for live shaders above this code-size
+ * threshold on dev->rt_compile_queue. Recording waits only for a twin whose
+ * build is running and builds one that has not started itself. */
+#define HK_TWIN_PREBUILD_MIN_CODE_B (2u * 1024u)
 
 void hk_twin_prebuild_init(struct hk_device *dev);
 void hk_twin_prebuild_finish(struct hk_device *dev);
