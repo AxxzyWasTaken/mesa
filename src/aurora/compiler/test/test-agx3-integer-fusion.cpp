@@ -560,3 +560,85 @@ TEST(AGX3IntegerFusion, NegatedSubTapsUseLiveDominatingSources)
       ralloc_free(b.shader);
    }
 }
+
+TEST(AGX3IntegerFusion, DirectShiftPairForConstIbfe32)
+{
+   glsl_type_singleton_init_or_ref();
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "const_ibfe32");
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+   nir_def *dyn_off = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4),
+                                      .align_mul = 4);
+
+   /* In-range middle bits: ishr(ishl(x, 22), 30), no ubitfield_extract. */
+   nir_def *mid = nir_ibitfield_extract(&b, x, nir_imm_int(&b, 8),
+                                        nir_imm_int(&b, 2));
+   /* Top bits (off + bits == 32): single ishr(x, 30). */
+   nir_def *top = nir_ibitfield_extract(&b, x, nir_imm_int(&b, 30),
+                                        nir_imm_int(&b, 2));
+   /* Full width (0, 32): folds directly to x. */
+   nir_def *full = nir_ibitfield_extract(&b, x, nir_imm_int(&b, 0),
+                                         nir_imm_int(&b, 32));
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, mid, top), full);
+   nir_store_global(&b, sum, nir_iadd_imm(&b, addr, 16), .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_lower_algebraic_late(b.shader));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_dce(b.shader);
+
+   unsigned ubfe_cnt = 0, ishl_cnt = 0, ishr_cnt = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            switch (nir_instr_as_alu(instr)->op) {
+            case nir_op_ubitfield_extract: ubfe_cnt++; break;
+            case nir_op_ishl: ishl_cnt++; break;
+            case nir_op_ishr: ishr_cnt++; break;
+            default: break;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(ubfe_cnt, 0u);
+   EXPECT_EQ(ishl_cnt, 1u);
+   EXPECT_EQ(ishr_cnt, 2u);
+
+   /* Fallback cases: dynamic offset and out-of-range offset+bits > 32 stay on
+    * the ubitfield_extract lowering and compile cleanly on G18G. */
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "const_ibfe32_fallback");
+   nir_def *faddr = agx_test_load_preamble(&fb, 1, 64, 0);
+   nir_def *fx = nir_load_global(&fb, 1, 32, faddr, .align_mul = 4);
+   nir_def *foff = nir_load_global(&fb, 1, 32, nir_iadd_imm(&fb, faddr, 4),
+                                   .align_mul = 4);
+   nir_def *fdyn = nir_ibitfield_extract(&fb, fx, foff, nir_imm_int(&fb, 4));
+   nir_def *foor = nir_ibitfield_extract(&fb, fx, nir_imm_int(&fb, 28),
+                                         nir_imm_int(&fb, 8));
+   nir_store_global(&fb, nir_iadd(&fb, fdyn, foor),
+                    nir_iadd_imm(&fb, faddr, 16), .align_mul = 4);
+   ASSERT_TRUE(agx_nir_lower_algebraic_late(fb.shader));
+   unsigned fb_ubfe = 0;
+   nir_foreach_function_impl(impl, fb.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_ubitfield_extract)
+               fb_ubfe++;
+         }
+      }
+   }
+   EXPECT_EQ(fb_ubfe, 2u);
+
+   /* End-to-end compile on G18G. */
+   (void)dyn_off;
+   struct agx_shader_part part = {};
+   compile_compute_for_chip(b.shader, AGX_CHIP_G18G, &part);
+   EXPECT_EQ(part.info.stats.spills, 0u);
+   free(part.binary);
+   ralloc_free(b.shader);
+   ralloc_free(fb.shader);
+   glsl_type_singleton_decref();
+}

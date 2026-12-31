@@ -53,8 +53,26 @@ for s in [8, 16, 32, 64]:
            0xffffffff,
            ('isub', ('ishl', 1, 'bits'), 1)))),
 
-        # At this point, bitfield extracts are constant. We can only do constant
-        # unsigned bitfield extract, so lower signed to unsigned + sign extend.
+        # At this point, bitfield extracts are constant. For constant in-range
+        # 32-bit signed extracts, shift directly into the sign bit and
+        # arithmetic-shift back (or just arithmetic-shift when extracting the
+        # top bits), avoiding an intermediate ubitfield_extract. Otherwise
+        # lower signed to unsigned + sign extend.
+        *(
+            [
+                (('ibitfield_extract', 'a@32', 0, 32), a),
+                (('ibitfield_extract(agx_is_top_const_ibfe32)', 'a@32',
+                  '#offset', '#bits'),
+                 ('ishr', a, ('isub', 32, 'bits'))),
+                (('ibitfield_extract(agx_is_in_range_const_ibfe32)', 'a@32',
+                  '#offset', '#bits'),
+                 ('ishr',
+                  ('ishl', a, ('isub', ('isub', 32, 'bits'), 'offset')),
+                  ('isub', 32, 'bits'))),
+            ]
+            if s == 32
+            else []
+        ),
         (('ibitfield_extract', f'a@{s}', b, '#bits'),
          ('ishr', ('ishl', ('ubitfield_extract', a, ('iand', b, s - 1), 'bits'), ('isub', 32, 'bits')),
           ('isub', 32, 'bits'))),
