@@ -1764,6 +1764,11 @@ agx_optimizer_not(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (I->op != AGX_OPCODE_BITOP || use->op != AGX_OPCODE_NOT)
       return false;
 
+   /* A wider not also sets the bits above a half. The remapped operation only
+    * does that if the original one clears them. */
+   if (I->dest[0].size != use->dest[0].size && (I->truth_table & 1))
+      return false;
+
    /* G17P has native word-wide NAND/NOR/XNOR, but the half-width forms
     * still need the separate complement. Do not create an unencodable
     * truth table or disable the supported word-wide fusion. */
@@ -3379,8 +3384,9 @@ agx_optimizer_bitop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       agx_index src = I->src[s];
       agx_instr *def = defs[src.value];
 
-      /* If we find a not, select new operation and fuse */
-      if (def->op == AGX_OPCODE_NOT) {
+      /* If we find a not, select new operation and fuse. A not of a half
+       * leaves the upper bits of a wider operation clear, so keep it. */
+      if (def->op == AGX_OPCODE_NOT && src.size == I->dest[0].size) {
          const unsigned truth_table =
             util_lut2_invert_source(I->truth_table, s);
          agx_index other = I->src[1 - s];

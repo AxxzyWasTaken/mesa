@@ -1070,6 +1070,32 @@ TEST_F(Optimizer, FusedNot)
    CASE32(agx_or_to(b, out, wx, agx_not(b, wy)), agx_orn2_to(b, out, wx, wy));
 }
 
+TEST_F(Optimizer, HalfNotInWideBitop)
+{
+   /* zext(~h) isn't ~zext(h) */
+   auto half_not = [&](agx_builder *b, agx_index h) {
+      agx_index tmp = agx_temp(b->shader, AGX_SIZE_16);
+      agx_not_to(b, tmp, h);
+      return tmp;
+   };
+   NEGCASE32(agx_and_to(b, out, half_not(b, hx), wy));
+   NEGCASE32(agx_or_to(b, out, wy, half_not(b, hx)));
+   NEGCASE32(agx_xor_to(b, out, half_not(b, hx), wy));
+   CASE16(agx_and_to(b, out, half_not(b, hx), hy),
+          agx_andn1_to(b, out, hx, hy));
+
+   /* ~zext(a & b) sets the upper bits like a wide nand, but ~zext(~(a & b))
+    * isn't a wide and. */
+   auto half = [&](agx_builder *b, unsigned table) {
+      agx_index tmp = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bitop_to(b, tmp, hx, hy, table);
+      return tmp;
+   };
+   CASE32(agx_not_to(b, out, half(b, UTIL_LUT2(a & b))),
+          agx_nand_to(b, out, hx, hy));
+   NEGCASE32(agx_not_to(b, out, half(b, UTIL_LUT2(~(a & b)))));
+}
+
 TEST_F(Optimizer, FmulFsatF2F16)
 {
    CASE16(
