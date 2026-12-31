@@ -11,6 +11,7 @@ extern "C" {
 #include "agx_compile.h"
 #include "agx_nir.h"
 #include "agx3_matrix_core.h"
+#include "agx3_pack.h"
 }
 
 #include <gtest/gtest.h>
@@ -4178,4 +4179,489 @@ TEST_F(Agx3bComputeOccupancySchedule,
    run_case(CASE_NO_HOIST, false);
    run_case(CASE_SINGLE_LOAD, false);
    run_case(CASE_NON_G18G, false);
+}
+
+/* Wide-load spill rescue on G18G compute loops: a batched outer-product body
+ * that loads A[0], then all 8 columns of B (4x vec4 = 32 half-regs each,
+ * 256 half-regs total), then A[1] and reuses B[0..7] overflows 248 halves
+ * under row-major scheduling. Column-batched wide device-load slicing groups
+ * all 4 vec4 loads of each column into one slice and drains both rows' uses
+ * of column c before opening column c+1, cutting peak pressure below 248
+ * halves while keeping the column's 4 vec4 loads batched together. */
+TEST_F(Agx3bComputeOccupancySchedule, DevLoadSliceSpillRescueBatchesColumns)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.has_scratch = true;
+   agx_context *ctx = b->shader;
+
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *loop = agx_test_block(ctx);
+   loop->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, loop);
+   agx_block_add_successor(loop, loop);
+   agx_block_add_successor(loop, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+   agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+   constexpr unsigned NR_ROWS = 2;
+   constexpr unsigned NR_COLS = 8;
+   constexpr unsigned NR_VECS = 4;
+   agx_index acc_in[NR_ROWS][NR_COLS];
+   for (unsigned r = 0; r < NR_ROWS; ++r) {
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         acc_in[r][c] =
+            agx_preload(b, agx_register(10 + (r * NR_COLS + c) * 2, AGX_SIZE_32));
+      }
+   }
+
+   b->cursor = agx_after_block(loop);
+
+   auto make_ro_load = [&](agx_index dst, agx_index base, agx_index idx,
+                           unsigned mask) {
+      agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                        mask, 0, false);
+      L->memory_can_reorder = true;
+      return L;
+   };
+
+   /* Row 0 narrow A loads (4 weights + 1 per-row scale). */
+   agx_index a_val[NR_ROWS][NR_VECS];
+   agx_index scale[NR_ROWS];
+   for (unsigned v = 0; v < NR_VECS; ++v) {
+      agx_index off = agx_iadd(b, iv, agx_immediate(v * 4), 0);
+      a_val[0][v] = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(a_val[0][v], base_a, off, 0x1);
+   }
+   {
+      agx_index off = agx_iadd(b, iv, agx_immediate(16), 0);
+      scale[0] = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(scale[0], base_a, off, 0x1);
+   }
+
+   /* All 8 columns of B (4x vec4 per column = 256 half-regs) + row 0 dots. */
+   agx_index b_elems[NR_COLS][NR_VECS][4];
+   agx_index acc[NR_ROWS][NR_COLS];
+   for (unsigned c = 0; c < NR_COLS; ++c) {
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned v = 0; v < NR_VECS; ++v) {
+         agx_index off = agx_iadd(b, iv, agx_immediate((c * NR_VECS + v) * 4), 0);
+         agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         make_ro_load(vec, base_b, off, 0xf);
+         agx_instr *sp = agx_split(b, 4, vec);
+         for (unsigned k = 0; k < 4; ++k) {
+            sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+            b_elems[c][v][k] = sp->dest[k];
+            sum = agx_ffma(b, b_elems[c][v][k], a_val[0][v], sum);
+         }
+      }
+      acc[0][c] = agx_ffma(b, sum, scale[0], acc_in[0][c]);
+   }
+
+   /* Row 1 narrow A loads (4 weights + 1 per-row scale) + row 1 dots reusing
+    * B[0..7]. Because scale[1] is already live across row 1's loop-carried
+    * accumulators (delta=+2) while row 0's scale[0] is not (delta=+4), greedy
+    * scheduling drains all 8 columns of row 1 first and holds all 256 halves
+    * of B[0..7] live simultaneously unless column-batched wide device-load
+    * slicing intervenes. */
+   for (unsigned v = 0; v < NR_VECS; ++v) {
+      agx_index off = agx_iadd(b, iv, agx_immediate(64 + v * 4), 0);
+      a_val[1][v] = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(a_val[1][v], base_a, off, 0x1);
+   }
+   {
+      agx_index off = agx_iadd(b, iv, agx_immediate(80), 0);
+      scale[1] = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(scale[1], base_a, off, 0x1);
+   }
+   for (unsigned c = 0; c < NR_COLS; ++c) {
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned v = NR_VECS; v > 0; --v) {
+         const unsigned vi = v - 1;
+         for (unsigned k = 0; k < 4; ++k)
+            sum = agx_ffma(b, b_elems[c][vi][k], a_val[1][vi], sum);
+      }
+      acc[1][c] = agx_ffma(b, sum, scale[1], acc_in[1][c]);
+   }
+
+   b->cursor = agx_after_block(exit);
+   for (unsigned r = 0; r < NR_ROWS; ++r)
+      for (unsigned c = 0; c < NR_COLS; ++c)
+         agx_unit_test(b, acc[r][c]);
+
+   agx_validate(ctx, "before dev load slice spill rescue");
+   const int peak_before = block_peak_halves(ctx, loop);
+   ASSERT_GT(peak_before, 248);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after dev load slice spill rescue");
+
+   const int peak_after = block_peak_halves(ctx, loop);
+   EXPECT_LE(peak_after, 144) << "before=" << peak_before << " after=" << peak_after;
+
+   /* Verify vec4 B loads are batched (consecutive runs of 4 vec4 loads with
+    * only address/split ops in between, not serialized one-by-one across
+    * every FFMA). */
+   unsigned max_ffma_gap_within_col = 0;
+   unsigned vec4_seen = 0;
+   unsigned ffmas_since_vec4 = 0;
+   agx_foreach_instr_in_block(loop, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD && agx_index_size_16(I->dest[0]) == 8) {
+         if ((vec4_seen % NR_VECS) != 0)
+            max_ffma_gap_within_col = MAX2(max_ffma_gap_within_col, ffmas_since_vec4);
+         vec4_seen++;
+         ffmas_since_vec4 = 0;
+      } else if (I->op == AGX_OPCODE_FFMA) {
+         ffmas_since_vec4++;
+      }
+   }
+   EXPECT_EQ(vec4_seen, NR_COLS * NR_VECS);
+   EXPECT_EQ(max_ffma_gap_within_col, 0u);
+}
+
+/* Subgroup shared-memory barrier (AGX3_BARRIER_SCOPE_SUBGROUP_SHARED) only
+ * orders local memory accesses. During spill rescue, provably immutable
+ * (memory_can_reorder) device loads may cross it so wide B-tile loads can be
+ * sliced across row 0 and row 1, while local_store -> barrier -> local_load
+ * ordering remains strictly preserved. Non-reorderable device loads, real
+ * workgroup barriers (AGX3_BARRIER_SCOPE_THREADGROUP), and non-spilling blocks
+ * must keep device loads strictly ordered across the barrier. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       SubgroupSharedBarrierSpillRescuePositiveAndNegative)
+{
+   enum case_kind {
+      CASE_POS_REORDERABLE_SUBGROUP_SHARED,
+      CASE_NEG_NON_REORDERABLE,
+      CASE_NEG_WORKGROUP_BARRIER,
+      CASE_NEG_NON_SPILLING,
+      CASE_NEG_REMAT_MARGIN,
+   };
+
+   auto run_case = [&](case_kind kind) {
+      struct agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index laddr = agx_preload(b, agx_register(10, AGX_SIZE_16));
+
+      b->cursor = agx_after_block(loop);
+      const unsigned nr_cols =
+         kind == CASE_NEG_NON_SPILLING ? 2u
+         : (kind == CASE_NEG_REMAT_MARGIN ? 7u : 8u);
+      constexpr unsigned NR_VECS = 4;
+      const bool reorderable = kind != CASE_NEG_NON_REORDERABLE;
+      const enum agx3_barrier_scope scope =
+         kind == CASE_NEG_WORKGROUP_BARRIER
+            ? AGX3_BARRIER_SCOPE_THREADGROUP
+            : AGX3_BARRIER_SCOPE_SUBGROUP_SHARED;
+
+      auto make_load = [&](agx_index dst, agx_index base, agx_index idx,
+                           unsigned mask) {
+         agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           mask, 0, false);
+         L->memory_can_reorder = reorderable;
+         return L;
+      };
+
+      /* Row 0: load scale -> local_store #128 -> barrier -> local_load #128 */
+      agx_index s0_in = agx_temp(ctx, AGX_SIZE_32);
+      make_load(s0_in, base_a, iv, 0x1);
+      agx_local_store(b, s0_in, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_index s0 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s0, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+
+      /* B[0..nr_cols-1] + row 0 dots */
+      agx_index b_elems[8][NR_VECS][4];
+      agx_index acc[2][8];
+      for (unsigned c = 0; c < nr_cols; ++c) {
+         agx_index sum = agx_mov_imm(b, 32, 0);
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            agx_index off =
+               agx_iadd(b, iv, agx_immediate((c * NR_VECS + v) * 4), 0);
+            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            make_load(vec, base_b, off, 0xf);
+            agx_instr *sp = agx_split(b, 4, vec);
+            for (unsigned k = 0; k < 4; ++k) {
+               sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               b_elems[c][v][k] = sp->dest[k];
+               sum = agx_ffma(b, b_elems[c][v][k], s0, sum);
+            }
+         }
+         acc[0][c] = sum;
+      }
+
+      /* Row 1: load scale -> local_store #0 -> barrier -> local_load #0 */
+      agx_index s1_off = agx_iadd(b, iv, agx_immediate(4), 0);
+      agx_index s1_in = agx_temp(ctx, AGX_SIZE_32);
+      make_load(s1_in, base_a, s1_off, 0x1);
+      agx_local_store(b, s1_in, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_index s1 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s1, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+
+      for (unsigned c = 0; c < nr_cols; ++c) {
+         agx_index sum = agx_mov_imm(b, 32, 0);
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            for (unsigned k = 0; k < 4; ++k)
+               sum = agx_ffma(b, b_elems[c][v][k], s1, sum);
+         }
+         acc[1][c] = sum;
+      }
+
+      b->cursor = agx_after_block(exit);
+      for (unsigned r = 0; r < 2; ++r)
+         for (unsigned c = 0; c < nr_cols; ++c)
+            agx_unit_test(b, acc[r][c]);
+
+      agx_validate(ctx, "before subgroup shared barrier test");
+      if (kind == CASE_NEG_REMAT_MARGIN) {
+         const int peak_before = block_peak_halves(ctx, loop);
+         ASSERT_GT(peak_before, 248);
+         ASSERT_LE(peak_before, 272);
+      }
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after subgroup shared barrier test");
+
+      /* Shared-memory and barrier sequence must always remain strictly in
+       * original program order: st0 -> bar0 -> ld0 -> st1 -> bar1 -> ld1. */
+      std::vector<enum agx_opcode> local_seq;
+      unsigned vec4_after_second_bar = 0;
+      unsigned barriers_seen = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I->op == AGX_OPCODE_LOCAL_STORE ||
+             I->op == AGX_OPCODE_LOCAL_LOAD ||
+             I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3) {
+            local_seq.push_back(I->op);
+            if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3)
+               barriers_seen++;
+         } else if (barriers_seen == 2 && I->op == AGX_OPCODE_DEVICE_LOAD &&
+                    agx_index_size_16(I->dest[0]) == 8) {
+            vec4_after_second_bar++;
+         }
+      }
+      const std::vector<enum agx_opcode> expected_seq = {
+         AGX_OPCODE_LOCAL_STORE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+         AGX_OPCODE_LOCAL_LOAD,  AGX_OPCODE_LOCAL_STORE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3, AGX_OPCODE_LOCAL_LOAD,
+      };
+      EXPECT_EQ(local_seq, expected_seq);
+
+      const int peak_after = block_peak_halves(ctx, loop);
+      if (kind == CASE_POS_REORDERABLE_SUBGROUP_SHARED) {
+         EXPECT_LE(peak_after, 144);
+         /* Column 0's 4 vec4 loads may overlap with the second subgroup shared
+          * barrier; columns 1..7 (28 vec4 loads) must cross it so each column
+          * is loaded right before both rows consume it. */
+         EXPECT_GE(vec4_after_second_bar, (nr_cols - 1) * NR_VECS);
+      } else {
+         EXPECT_EQ(vec4_after_second_bar, 0u);
+      }
+   };
+
+   run_case(CASE_POS_REORDERABLE_SUBGROUP_SHARED);
+   run_case(CASE_NEG_NON_REORDERABLE);
+   run_case(CASE_NEG_WORKGROUP_BARRIER);
+   run_case(CASE_NEG_NON_SPILLING);
+   run_case(CASE_NEG_REMAT_MARGIN);
+}
+
+/* Negative test: even during spill rescue with cross_subgroup_shared=true,
+ * memory_can_reorder && !coherent DEVICE_LOADs must stay strictly ordered
+ * with respect to SCHED_MEM_DEVICE DEVICE_STORE, ATOMIC, and coherent
+ * DEVICE_LOAD instructions (both WAR and RAW), whether the ordered device op
+ * sits before or after an AGX3_BARRIER_SCOPE_SUBGROUP_SHARED barrier. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       SubgroupSharedBarrierSpillRescueOrdersDeviceWritesAtomicsAndCoherent)
+{
+   enum mem_op_kind {
+      OP_DEVICE_STORE,
+      OP_ATOMIC,
+      OP_COHERENT_LOAD,
+   };
+
+   auto run_case = [&](mem_op_kind kind, bool op_before_bar) {
+      SCOPED_TRACE(testing::Message()
+                   << "kind=" << kind << " op_before_bar=" << op_before_bar);
+      struct agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 32);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *loop = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block *exit = agx_test_block(ctx);
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      agx_index iv = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index laddr = agx_preload(b, agx_register(10, AGX_SIZE_16));
+
+      b->cursor = agx_after_block(loop);
+      constexpr unsigned NR_COLS = 8;
+      constexpr unsigned NR_VECS = 4;
+
+      auto make_ro_load = [&](agx_index dst, agx_index base, agx_index idx,
+                              unsigned mask) {
+         agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           mask, 0, false);
+         L->memory_can_reorder = true;
+         return L;
+      };
+
+      /* Row 0 shared-memory exchange. */
+      agx_index s0_in = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(s0_in, base_a, iv, 0x1);
+      agx_local_store(b, s0_in, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED);
+      agx_index s0 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s0, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+
+      /* Pre-op B[0..7] loads (32 vec4 loads = 256 halves -> forces spill
+       * rescue with cross_subgroup_shared=true) + row 0 dots. */
+      std::vector<agx_instr *> pre_loads;
+      agx_index b_elems[NR_COLS][NR_VECS][4];
+      agx_index acc[2][NR_COLS];
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         agx_index sum = agx_mov_imm(b, 32, 0);
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            agx_index off =
+               agx_iadd(b, iv, agx_immediate((c * NR_VECS + v) * 4), 0);
+            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            pre_loads.push_back(make_ro_load(vec, base_b, off, 0xf));
+            agx_instr *sp = agx_split(b, 4, vec);
+            for (unsigned k = 0; k < 4; ++k) {
+               sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               b_elems[c][v][k] = sp->dest[k];
+               sum = agx_ffma(b, b_elems[c][v][k], s0, sum);
+            }
+         }
+         acc[0][c] = sum;
+      }
+
+      agx_instr *ordered_op = NULL;
+      agx_index ordered_val = agx_null();
+      auto emit_ordered_op = [&](agx_index val) {
+         if (kind == OP_DEVICE_STORE) {
+            ordered_op = agx_device_store(b, val, base_b, agx_immediate(0),
+                                          AGX_FORMAT_I32, 0x1, 0, false);
+         } else if (kind == OP_ATOMIC) {
+            ordered_val = agx_temp(ctx, AGX_SIZE_32);
+            ordered_op = agx_atomic_to(b, ordered_val, val, base_b,
+                                       agx_immediate(0), AGX_ATOMIC_OPC_ADD);
+         } else {
+            ordered_val = agx_temp(ctx, AGX_SIZE_32);
+            ordered_op = agx_device_load_to(b, ordered_val, base_b,
+                                            agx_immediate(0), AGX_FORMAT_I32,
+                                            0x1, 0, false);
+            ordered_op->coherent = true;
+         }
+      };
+
+      if (op_before_bar)
+         emit_ordered_op(s0);
+
+      /* Row 1 shared-memory exchange with SUBGROUP_SHARED barrier. */
+      agx_index s1_off = agx_iadd(b, iv, agx_immediate(4), 0);
+      agx_index s1_in = agx_temp(ctx, AGX_SIZE_32);
+      make_ro_load(s1_in, base_a, s1_off, 0x1);
+      agx_local_store(b, s1_in, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED);
+      agx_index s1 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s1, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+
+      if (!op_before_bar)
+         emit_ordered_op(s1);
+
+      /* Post-op memory_can_reorder && !coherent DEVICE_LOADs (after both the
+       * ordered op and a SUBGROUP_SHARED barrier). These must not hoist above
+       * ordered_op (RAW), and pre_loads must not sink below ordered_op (WAR). */
+      agx_index post_off = agx_iadd(b, iv, agx_immediate(132), 0);
+      agx_index post_vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_instr *post_load = make_ro_load(post_vec, base_b, post_off, 0xf);
+      agx_instr *post_sp = agx_split(b, 4, post_vec);
+      for (unsigned k = 0; k < 4; ++k)
+         post_sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         agx_index sum = agx_mov_imm(b, 32, 0);
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            for (unsigned k = 0; k < 4; ++k)
+               sum = agx_ffma(b, b_elems[c][v][k], s1, sum);
+         }
+         sum = agx_ffma(b, post_sp->dest[c & 3], s1, sum);
+         if (!agx_is_null(ordered_val) && c == 0)
+            sum = agx_fadd(b, sum, ordered_val);
+         acc[1][c] = sum;
+      }
+
+      b->cursor = agx_after_block(exit);
+      for (unsigned r = 0; r < 2; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            agx_unit_test(b, acc[r][c]);
+
+      agx_validate(ctx, "before device-order negative test");
+      ASSERT_GT(block_peak_halves(ctx, loop), 272);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after device-order negative test");
+
+      int ordered_pos = -1;
+      int post_pos = -1;
+      int max_pre_pos = -1;
+      int pos = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I == ordered_op)
+            ordered_pos = pos;
+         else if (I == post_load)
+            post_pos = pos;
+         else {
+            for (agx_instr *pre : pre_loads) {
+               if (I == pre)
+                  max_pre_pos = MAX2(max_pre_pos, pos);
+            }
+         }
+         pos++;
+      }
+
+      ASSERT_GE(ordered_pos, 0);
+      ASSERT_GE(max_pre_pos, 0);
+      ASSERT_GE(post_pos, 0);
+      /* WAR: every pre-op memory_can_reorder load must remain before ordered_op. */
+      EXPECT_LT(max_pre_pos, ordered_pos);
+      /* RAW: post-op memory_can_reorder load must remain after ordered_op. */
+      EXPECT_GT(post_pos, ordered_pos);
+   };
+
+   for (auto kind : {OP_DEVICE_STORE, OP_ATOMIC, OP_COHERENT_LOAD}) {
+      run_case(kind, true);
+      run_case(kind, false);
+   }
 }
