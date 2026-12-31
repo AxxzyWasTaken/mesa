@@ -1448,11 +1448,12 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
-      /* AGX3 unary integer ops read register sources only and have no
-       * immediate encoding; keep any unfolded constant in its register. */
+      /* AGX3 unary integer ops and conversions read register sources only and
+       * have no immediate encoding; keep any unfolded constant in its
+       * register. */
       if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
           (I->op == AGX_OPCODE_POPCOUNT || I->op == AGX_OPCODE_BITREV ||
-           I->op == AGX_OPCODE_FFS))
+           I->op == AGX_OPCODE_FFS || I->op == AGX_OPCODE_CONVERT))
          continue;
 
       /* G17P's native subtraction takes two registers. Instruction selection
