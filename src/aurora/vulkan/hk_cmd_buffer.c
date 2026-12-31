@@ -7246,9 +7246,9 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
                 p_atomic_read_relaxed(
                    &gfx->shaders[MESA_SHADER_VERTEX]
                        ->any_variant_combined_sampler) ||
-                (fast->fs_api &&
-                 p_atomic_read_relaxed(
-                    &fast->fs_api->any_variant_combined_sampler))))
+                (likely(fast->fs_api != NULL) &&
+                 unlikely(p_atomic_read_relaxed(
+                    &fast->fs_api->any_variant_combined_sampler)))))
       return false;
 
    const uint8_t dyn_buffer_start =
@@ -7272,13 +7272,32 @@ hk_bind_gfx_dynbuf_only_fast(struct hk_cmd_buffer *cmd,
    struct hk_buffer_address *dst_dyn =
       &desc->root.dynamic_buffers[dyn_buffer_start];
    uint64_t dynbuf_changed_mask = 0;
-   for (uint32_t j = 0; j < dyn_count; ++j) {
-      uint64_t new_addr = src_dyn[j].base_addr;
-      if (likely(src_dyn[j].size))
-         new_addr += dynamic_offsets[j];
-      if (dst_dyn[j].base_addr != new_addr) {
-         dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + j);
-         dst_dyn[j].base_addr = new_addr;
+   if (likely(dyn_count <= 2)) {
+      uint64_t new_addr0 = src_dyn[0].base_addr;
+      if (likely(src_dyn[0].size))
+         new_addr0 += dynamic_offsets[0];
+      if (dst_dyn[0].base_addr != new_addr0) {
+         dynbuf_changed_mask = BITFIELD64_BIT(dyn_buffer_start);
+         dst_dyn[0].base_addr = new_addr0;
+      }
+      if (dyn_count == 2) {
+         uint64_t new_addr1 = src_dyn[1].base_addr;
+         if (likely(src_dyn[1].size))
+            new_addr1 += dynamic_offsets[1];
+         if (dst_dyn[1].base_addr != new_addr1) {
+            dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + 1);
+            dst_dyn[1].base_addr = new_addr1;
+         }
+      }
+   } else {
+      for (uint32_t j = 0; j < dyn_count; ++j) {
+         uint64_t new_addr = src_dyn[j].base_addr;
+         if (likely(src_dyn[j].size))
+            new_addr += dynamic_offsets[j];
+         if (dst_dyn[j].base_addr != new_addr) {
+            dynbuf_changed_mask |= BITFIELD64_BIT(dyn_buffer_start + j);
+            dst_dyn[j].base_addr = new_addr;
+         }
       }
    }
 
@@ -7342,8 +7361,8 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
               cmd->used_gfx &&
               !cmd->state.fs2cs.pending && !cmd->state.fs2cs.pending_clear)) {
       struct hk_cs *cs = cmd->current_cs.gfx;
-      if (likely(!(cs && unlikely(cs->m5_ordered_needs_att_split &&
-                                  !cs->m5_layout_proof))) &&
+      if (likely(!cs || likely(!cs->m5_ordered_needs_att_split) ||
+                 cs->m5_layout_proof) &&
           likely(hk_bind_gfx_dynbuf_only_fast(cmd, layout, firstSet,
                                               pDescriptorSets[0],
                                               dynamicOffsetCount,
