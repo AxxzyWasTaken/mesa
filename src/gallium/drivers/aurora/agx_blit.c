@@ -1519,6 +1519,14 @@ agx_m5_copy_sampleable(struct agx_context *ctx,
 }
 
 static bool
+agx_copy_layers_exist(const struct pipe_resource *rsrc, unsigned level,
+                      const struct pipe_box *box)
+{
+   return level <= rsrc->last_level && box->z >= 0 && box->depth > 0 &&
+          (uint64_t)box->z + box->depth <= util_num_layers(rsrc, level);
+}
+
+static bool
 try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
                   unsigned dst_level, unsigned dstx, unsigned dsty,
                   unsigned dstz, struct pipe_resource *src, unsigned src_level,
@@ -1569,10 +1577,16 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
 
    /* The CPU fallback of the caller cannot copy a multisampled image. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       util_res_sample_count(src) <= 1 &&
-       (!agx_m5_copy_sampleable(ctx, &info) ||
-        !agx_m5_copy_storable(ctx, &info)))
-      return false;
+       util_res_sample_count(src) <= 1) {
+      /* Nothing to copy. The fallback would write outside the image. */
+      if (!agx_copy_layers_exist(src, src_level, &info.src.box) ||
+          !agx_copy_layers_exist(dst, dst_level, &info.dst.box))
+         return true;
+
+      if (!agx_m5_copy_sampleable(ctx, &info) ||
+          !agx_m5_copy_storable(ctx, &info))
+         return false;
+   }
 
    agx_blit(pctx, &info);
    return true;

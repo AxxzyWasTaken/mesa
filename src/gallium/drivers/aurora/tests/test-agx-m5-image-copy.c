@@ -352,6 +352,18 @@ check_mapped(struct pipe_context *pipe)
       fill(pipe, dst, data, 8 * 4, 8);
       copy_mapped(pipe, src, 4, dst, 4, data);
       pipe_resource_reference(&dst, NULL);
+
+      /* A level or a layer that the image does not have is not touched */
+      dst = create(pipe->screen, templ);
+      maps = draws = 0;
+      u_box_3d(0, 0, 0, 4, 8, 1, &box);
+      pipe->resource_copy_region(pipe, dst, 1, 0, 0, 0, src, 0, &box);
+      pipe->resource_copy_region(pipe, dst, 0, 0, 0, 1, src, 0, &box);
+      pipe->resource_copy_region(pipe, dst, 0, 0, 0, 0, src, 1, &box);
+      box.z = 1;
+      pipe->resource_copy_region(pipe, dst, 0, 0, 0, 0, src, 0, &box);
+      CHECK(maps == 0 && draws == 0);
+      pipe_resource_reference(&dst, NULL);
       pipe_resource_reference(&other, NULL);
       pipe_resource_reference(&src, NULL);
       import_fd = -1;
