@@ -622,30 +622,32 @@ util_queue_add_job_locked(struct util_queue *queue,
          struct util_queue_job *jobs =
             (struct util_queue_job*)calloc(new_max_jobs,
                                            sizeof(struct util_queue_job));
-         assert(jobs);
 
-         /* Copy all queued jobs into the new list. */
-         unsigned num_jobs = 0;
-         unsigned i = queue->read_idx;
+         if (jobs) {
+            /* Copy all queued jobs into the new list. */
+            unsigned num_jobs = 0;
+            unsigned i = queue->read_idx;
 
-         do {
-            jobs[num_jobs++] = queue->jobs[i];
-            i = (i + 1) % queue->max_jobs;
-         } while (i != queue->write_idx);
+            do {
+               jobs[num_jobs++] = queue->jobs[i];
+               i = (i + 1) % queue->max_jobs;
+            } while (i != queue->write_idx);
 
-         assert(num_jobs == queue->num_queued);
+            assert(num_jobs == queue->num_queued);
 
-         free(queue->jobs);
-         queue->jobs = jobs;
-         queue->read_idx = 0;
-         queue->write_idx = num_jobs;
-         queue->max_jobs = new_max_jobs;
-      } else {
-         /* Wait until there is a free slot. */
-         while (queue->num_queued == queue->max_jobs) {
-            util_perfetto_thread_flush();
-            cnd_wait(&queue->has_space_cond, &queue->lock);
+            free(queue->jobs);
+            queue->jobs = jobs;
+            queue->read_idx = 0;
+            queue->write_idx = num_jobs;
+            queue->max_jobs = new_max_jobs;
          }
+      }
+
+      /* A failed resize uses the same backpressure as a fixed-size queue. */
+      /* Wait until there is a free slot. */
+      while (queue->num_queued == queue->max_jobs) {
+         util_perfetto_thread_flush();
+         cnd_wait(&queue->has_space_cond, &queue->lock);
       }
    }
 
