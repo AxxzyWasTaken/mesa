@@ -2297,7 +2297,8 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
  * through it.
  *
  * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
- * colour. Gen10 has no in-place decompression in Gallium.
+ * colour. M5 does it for shared colour images only: a private one is still
+ * reallocated. G18G has no in-place decompression in Gallium.
  */
 static inline bool
 agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
@@ -2306,12 +2307,16 @@ agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
        (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image)))
       return false;
 
-   const enum agx_descriptor_generation generation =
-      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+   const enum agx_chip chip = agx_device(rsrc->base.b.screen)->chip;
 
-   return agx_gallium_shared_compression_supported(generation) ||
-          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
-           !util_format_is_depth_or_stencil(rsrc->layout.format));
+   if (agx_gallium_shared_compression_supported(
+          agx_chip_descriptor_generation(chip)))
+      return true;
+
+   return agx_gallium_shared_color_decompress_supported(chip) &&
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          (agx_chip_gen9_color_compression(chip) ||
+           agx_resource_is_shared(rsrc));
 }
 
 static inline bool

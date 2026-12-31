@@ -2117,9 +2117,9 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     * `ctx->framebuffer`. Reallocating private targets uncompressed here avoids
     * re-entering with the spilling framebuffer when the blitter restores
     * `ctx->framebuffer` and avoids an extra per-batch CDM decompress pass.
-    * Shared Gen9 GPU_TILED_COMPRESSED spilled targets instead decompress in
-    * place via libagx_agx3_decompress in agx_batch_init_state() without
-    * swapping rsrc->bo, while Gen10 and Interchange remain fail-closed.
+    * Shared Gen9 and M5 GPU_TILED_COMPRESSED spilled targets instead
+    * decompress in place via libagx_agx3_decompress in agx_batch_init_state()
+    * without swapping rsrc->bo, while G18G and Interchange remain fail-closed.
     */
    const struct agx_device *dev = agx_device(pctx->screen);
    if (!agx_gallium_shared_compression_supported(
@@ -2965,7 +2965,8 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
     * last eight bytes. A buffer's word is zero; a multisampled image is a
     * linear window and has no atomic addressing yet. */
    if (packed && agx_chip_g17_m5(dev->chip) && descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 &&
-       !block_access && !emrt && tex->layout.writeable_image &&
+       !block_access && !cfg.extended &&
+       (tex->layout.writeable_image || emrt) &&
        util_res_sample_count(&tex->base.b) <= 1) {
       uint64_t sw = 0;
       if (!is_buffer && tex->layout.tiling != AIL_TILING_LINEAR) {
@@ -14025,6 +14026,24 @@ agx_m5_precomp_buffer_ops(enum libagx_program program)
    }
 }
 
+/* In-place decompression of a shared colour image (agx_decompress_inplace()),
+ * as Borealis runs it on M5 (hk_agx3_decompress_layout_level_rect()). */
+static bool
+agx_m5_precomp_decompress(enum libagx_program program)
+{
+   switch (program) {
+   case LIBAGX_AGX3_DECOMPRESS_0:
+   case LIBAGX_AGX3_DECOMPRESS_1:
+   case LIBAGX_AGX3_DECOMPRESS_2:
+   case LIBAGX_AGX3_DECOMPRESS_3:
+   case LIBAGX_AGX3_DECOMPRESS_4:
+   case LIBAGX_AGX3_DECOMPRESS_5:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 {
@@ -14211,6 +14230,7 @@ agx_precomp_launchable(struct agx_context *ctx, enum libagx_program program)
 
    if (agx_chip_g17_m5(dev->chip) &&
        !agx_m5_precomp_buffer_ops(program) &&
+       !agx_m5_precomp_decompress(program) &&
        !(agx_m5_gpu_tess(ctx) &&
          agx_m5_precomp_admitted(program, ctx->in_tess)))
       return false;
@@ -14390,14 +14410,16 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   /* M5 launches AVD video decode and statistics kernels (independent of GPU
-    * tessellation) and the tessellation/geometry kernels (as hk does), refusing
+   /* M5 launches AVD video decode, statistics, buffer copy and image
+    * decompression kernels (independent of GPU tessellation) and the
+    * tessellation/geometry kernels (as hk does), refusing
     * the batch for every other one instead of dereferencing a missing program
     * on the AGX2 path below. */
    if (agx_chip_g17_m5(dev->chip)) {
       if (cs && (agx_m5_precomp_video_decode(program) ||
                  agx_m5_precomp_statistics(program) ||
                  agx_m5_precomp_buffer_ops(program) ||
+                 agx_m5_precomp_decompress(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
          agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
@@ -15271,10 +15293,10 @@ agx_build_native_g17g_mrt_bg_eot(struct agx_batch *batch,
             const struct pipe_surface *surf = &batch->key.cbufs[rt];
             struct pipe_sampler_view sampler_view =
                sampler_view_for_surface(surf);
-            if (!agx_pack_texture(AGX_DESCRIPTOR_GENERATION_10,
-                                  &textures[2 * rt],
-                                  agx_resource(surf->texture), surf->format,
-                                  &sampler_view))
+            if (!agx_pack_texture_internal(
+                   AGX_DESCRIPTOR_GENERATION_10, &textures[2 * rt],
+                   agx_resource(surf->texture), surf->format, &sampler_view,
+                   agx_attachment_reads_uncompressed(batch, rt)))
                return agx_reject_g17g_tile(batch, "M5 reload texture");
          }
          const uint64_t pointers[2] = {
@@ -15461,9 +15483,10 @@ agx_build_native_g17g_bg_eot(struct agx_batch *batch, struct agx_bg_eot_key *key
       struct agx_ptr texture = agx_pool_alloc_aligned(
          &batch->pool, sizeof(struct agx_gallium_texture_descriptor), 32);
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
-      if (!agx_pack_texture(AGX_DESCRIPTOR_GENERATION_10, texture.cpu,
-                            agx_resource(surf->texture), surf->format,
-                            &sampler_view))
+      if (!agx_pack_texture_internal(
+             AGX_DESCRIPTOR_GENERATION_10, texture.cpu,
+             agx_resource(surf->texture), surf->format, &sampler_view,
+             agx_attachment_reads_uncompressed(batch, 0)))
          return agx_reject_g17g_tile(batch, "M5 reload texture");
       const uint64_t pointers[2] = {texture.gpu,
                                     agx_m5_upload_txf_sampler(batch)};
@@ -16737,6 +16760,14 @@ agx_batch_init_state(struct agx_batch *batch)
              agx_resource_is_shared(rsrc) ||
              agx_resource_decompresses_in_place(rsrc)) {
             agx_decompress_inplace(batch, surf, "Render target spilled");
+
+            /* Its fragments write it uncompressed, so they and the tile
+             * programs have to read it so, too. AGX2 reads it through the
+             * metadata, which says the same.
+             */
+            if (!agx_gallium_shared_compression_supported(
+                   agx_chip_descriptor_generation(dev->chip)))
+               batch->feedback |= PIPE_CLEAR_COLOR0 << i;
          } else {
             /* agx_set_framebuffer_state() pre-decompresses spilling private
              * compressed targets on AGX3 before copying ctx->framebuffer so
@@ -21296,10 +21327,16 @@ agx_g17g_mrt_spills_encodable(struct agx_context *ctx)
       struct pipe_sampler_view sampler_view = sampler_view_for_surface(surf);
       sampler_view.target = PIPE_TEXTURE_2D_ARRAY;
 
+      /* Attachment 0 stays in the tilebuffer. The others are decompressed
+       * before the render (agx_batch_init_state).
+       */
       struct agx_resource *rsrc = agx_resource(surf->texture);
+      const bool spilled =
+         rt > 0 &&
+         ail_is_level_logically_compressed(&rsrc->layout, surf->level);
       const bool no_compress =
          agx_resource_decompresses_in_place(rsrc) &&
-         !ail_is_view_compatible(&rsrc->layout, surf->format);
+         (spilled || !ail_is_view_compatible(&rsrc->layout, surf->format));
       if (!agx_pack_texture_internal(generation, &texture, rsrc, surf->format,
                                      &sampler_view, no_compress) ||
           !agx_batch_upload_pbe_internal(&scratch, &pbe, &view, false, false,
@@ -25929,7 +25966,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
 
    perf_debug(dev, "Decompressing in-place due to: %s", reason);
 
-   if (descriptor_generation == AGX_DESCRIPTOR_GENERATION_9) {
+   if (agx_gallium_shared_color_decompress_supported(dev->chip)) {
       if (layout->tiling != AIL_TILING_GPU ||
           util_format_is_depth_or_stencil(layout->format) ||
           (rsrc->base.b.target == PIPE_TEXTURE_3D && layout->levels != 1) ||
@@ -26057,8 +26094,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
    }
 
    /* libagx_decompress_images is a byte-exact AGX2 24+24 ABI. Other non-AGX2
-    * generations (e.g. Gen10) stay fail-closed until their decompression path
-    * is wired.
+    * chips (G18G) stay fail-closed until their decompression path is wired.
     */
    if (!agx_gallium_descriptor_generation_is_agx2(descriptor_generation)) {
       {
