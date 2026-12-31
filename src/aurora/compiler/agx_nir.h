@@ -264,8 +264,14 @@ bool agx_nir_opt_sink_fanout_into_loops_ex(struct nir_shader *shader,
                                            bool *sunk_const_out);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
+#define AGX_REMAT_NO_DUP_LOADS 100000u
+
 bool agx_nir_opt_remat_past_loops(struct nir_shader *shader, unsigned load_cost,
                                   unsigned min_gain);
+bool agx_nir_opt_remat_past_loops_ex(struct nir_shader *shader,
+                                     unsigned load_cost, unsigned min_gain,
+                                     unsigned dup_cost_num,
+                                     unsigned dup_cost_den);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
                                    enum agx_isa_encoding encoding,
                                    unsigned budget, bool cap_rt_compute);
