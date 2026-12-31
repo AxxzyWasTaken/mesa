@@ -613,7 +613,7 @@ find_readonly_local_loads(const agx_context *ctx, void *memctx,
    unsigned ci = 0;
    agx_foreach_block(ctx, B) {
       if (B->index >= nr_blocks)
-         continue;
+         return NULL;
       blk_by_idx[B->index] = B;
       unsigned epoch = 0;
       int32_t pos = 0;
@@ -653,7 +653,7 @@ find_readonly_local_loads(const agx_context *ctx, void *memctx,
     * split components along with the block modification epoch at each use. */
    agx_foreach_block(ctx, B) {
       if (B->index >= nr_blocks)
-         continue;
+         return NULL;
       unsigned epoch = 0;
       int32_t pos = 0;
       agx_foreach_instr_in_block(B, I) {
@@ -6466,61 +6466,90 @@ agx_readonly_local_load_remat_halves(const agx_context *ctx)
    const unsigned nr_blocks = ctx->num_blocks;
    bool *blk_in_loop = rzalloc_array(memctx, bool, nr_blocks);
    uint32_t *loop_end = rzalloc_array(memctx, uint32_t, nr_blocks);
+   if (!blk_in_loop || !loop_end) {
+      ralloc_free(memctx);
+      return 0;
+   }
+
    bool has_loop = false;
    agx_foreach_block(ctx, B) {
+      if (B->index >= nr_blocks) {
+         ralloc_free(memctx);
+         return 0;
+      }
       agx_foreach_successor(B, succ) {
-         if (succ->loop_header && succ->index <= B->index &&
-             B->index < nr_blocks) {
+         if (succ->loop_header && succ->index <= B->index) {
+            if (succ->index >= nr_blocks) {
+               ralloc_free(memctx);
+               return 0;
+            }
             loop_end[succ->index] =
                MAX2(loop_end[succ->index], (uint32_t)B->index + 1u);
             has_loop = true;
          }
       }
    }
+
+   uint32_t *split_parent = ralloc_array(memctx, uint32_t, orig_alloc);
    BITSET_WORD *used_in_loop = NULL;
-   if (has_loop && blk_in_loop && loop_end) {
+   if (!split_parent) {
+      ralloc_free(memctx);
+      return 0;
+   }
+   memset(split_parent, 0xff, orig_alloc * sizeof(*split_parent));
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL &&
+          !I->src[0].memory && I->src[0].value < orig_alloc &&
+          BITSET_TEST(readonly, I->src[0].value)) {
+         const unsigned parent = I->src[0].value;
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value < orig_alloc)
+               split_parent[I->dest[d].value] = parent;
+         }
+      }
+   }
+
+   if (has_loop) {
       for (unsigned h = 0; h < nr_blocks; ++h) {
          for (unsigned i = h; i < loop_end[h]; ++i)
             blk_in_loop[i] = true;
       }
       used_in_loop =
          rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(orig_alloc));
-      if (used_in_loop) {
-         uint32_t *split_parent = ralloc_array(memctx, uint32_t, orig_alloc);
-         if (split_parent) {
-            memset(split_parent, 0xff, orig_alloc * sizeof(*split_parent));
-            agx_foreach_instr_global(ctx, I) {
-               if (I->op == AGX_OPCODE_SPLIT &&
-                   I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
-                   I->src[0].value < orig_alloc &&
-                   BITSET_TEST(readonly, I->src[0].value)) {
-                  const unsigned parent = I->src[0].value;
-                  agx_foreach_ssa_dest(I, d) {
-                     if (I->dest[d].value < orig_alloc)
-                        split_parent[I->dest[d].value] = parent;
-                  }
-               }
-            }
-            agx_foreach_block(ctx, B) {
-               if (B->index >= nr_blocks || !blk_in_loop[B->index])
+      if (!used_in_loop) {
+         ralloc_free(memctx);
+         return 0;
+      }
+      agx_foreach_block(ctx, B) {
+         if (!blk_in_loop[B->index])
+            continue;
+         agx_foreach_instr_in_block(B, I) {
+            agx_foreach_ssa_src(I, s) {
+               const unsigned sv = I->src[s].value;
+               if (sv >= orig_alloc)
                   continue;
-               agx_foreach_instr_in_block(B, I) {
-                  agx_foreach_ssa_src(I, s) {
-                     const unsigned sv = I->src[s].value;
-                     if (sv >= orig_alloc)
-                        continue;
-                     const unsigned root =
-                        split_parent[sv] != UINT32_MAX ? split_parent[sv] : sv;
-                     if (BITSET_TEST(readonly, root))
-                        BITSET_SET(used_in_loop, root);
-                  }
-               }
+               const unsigned root =
+                  split_parent[sv] != UINT32_MAX ? split_parent[sv] : sv;
+               if (BITSET_TEST(readonly, root))
+                  BITSET_SET(used_in_loop, root);
             }
          }
       }
    }
 
-   unsigned halves = 0;
+   /* Collect eligible source-free, non-loop, read-only LOCAL_LOADs (and their
+    * direct SPLIT components), then compute peak simultaneously-live halves
+    * via a backward walk from B->live_out so sequential non-overlapping loads
+    * do not inflate remat headroom. */
+   uint8_t *elig_width = rzalloc_array(memctx, uint8_t, orig_alloc);
+   BITSET_WORD *live =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(orig_alloc));
+   if (!elig_width || !live) {
+      ralloc_free(memctx);
+      return 0;
+   }
+
+   bool any_elig = false;
    agx_foreach_instr_global(ctx, I) {
       if (I->op != AGX_OPCODE_LOCAL_LOAD ||
           !can_remat_load(ctx, I, readonly, orig_alloc))
@@ -6533,12 +6562,65 @@ agx_readonly_local_load_remat_halves(const agx_context *ctx)
          has_ssa = true;
          break;
       }
-      if (!has_ssa)
-         halves += agx_index_size_16(I->dest[0]);
+      if (!has_ssa) {
+         elig_width[v] = agx_index_size_16(I->dest[0]);
+         any_elig = true;
+      }
+   }
+
+   if (!any_elig) {
+      ralloc_free(memctx);
+      return 0;
+   }
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_SPLIT || I->src[0].type != AGX_INDEX_NORMAL ||
+          I->src[0].memory || I->src[0].value >= orig_alloc ||
+          !elig_width[I->src[0].value])
+         continue;
+      agx_foreach_ssa_dest(I, d) {
+         const unsigned dv = I->dest[d].value;
+         if (dv < orig_alloc && !elig_width[dv])
+            elig_width[dv] = agx_index_size_16(I->dest[d]);
+      }
+   }
+
+   unsigned peak_halves = 0;
+   const size_t live_bytes = BITSET_WORDS(orig_alloc) * sizeof(BITSET_WORD);
+   agx_foreach_block(ctx, B) {
+      memset(live, 0, live_bytes);
+      unsigned cur = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&B->live_out, i) {
+         if (i < orig_alloc && elig_width[i]) {
+            BITSET_SET(live, i);
+            cur += elig_width[i];
+         }
+      }
+      peak_halves = MAX2(peak_halves, cur);
+
+      agx_foreach_instr_in_block_rev(B, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+         agx_foreach_ssa_dest(I, d) {
+            const unsigned v = I->dest[d].value;
+            if (v < orig_alloc && elig_width[v] && BITSET_TEST(live, v)) {
+               BITSET_CLEAR(live, v);
+               cur -= elig_width[v];
+            }
+         }
+         agx_foreach_ssa_src(I, s) {
+            const unsigned v = I->src[s].value;
+            if (v < orig_alloc && elig_width[v] && !BITSET_TEST(live, v)) {
+               BITSET_SET(live, v);
+               cur += elig_width[v];
+            }
+         }
+         peak_halves = MAX2(peak_halves, cur);
+      }
    }
 
    ralloc_free(memctx);
-   return halves;
+   return MIN2(peak_halves, 64u);
 }
 
 void

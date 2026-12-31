@@ -3969,3 +3969,56 @@ TEST_F(SpillRepeatPair, RematLocalLoadPreservesReplacedSsaIndex)
    EXPECT_GE(reloaded_with_fresh_idx, 1u);
    ralloc_free(mem);
 }
+
+TEST_F(SpillRepeatPair, ReadonlyLocalLoadRematHalvesUsesPeakLiveNotSum)
+{
+   /* 16 sequential, non-overlapping vec4 read-only local_loads total 128
+    * halves, but only 8 halves are ever live simultaneously; headroom must
+    * reflect peak simultaneously-live halves (8), not the sum (128). */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      for (unsigned i = 0; i < 16; ++i) {
+         agx_index v = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_local_load_to(b, v, agx_zero(), agx_immediate(i * 4),
+                           AGX_FORMAT_I32, 0xf);
+         agx_unit_test(b, v);
+      }
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      EXPECT_EQ(agx_readonly_local_load_remat_halves(b->shader), 8u);
+      ralloc_free(mem);
+   }
+
+   /* Two simultaneously-live vec4 read-only local_loads have peak 16 halves. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.dev.chip = AGX_CHIP_G17P;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index v0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_index v1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_local_load_to(b, v0, agx_zero(), agx_immediate(0), AGX_FORMAT_I32,
+                        0xf);
+      agx_local_load_to(b, v1, agx_zero(), agx_immediate(4), AGX_FORMAT_I32,
+                        0xf);
+      agx_unit_test(b, v0);
+      agx_unit_test(b, v1);
+      agx_stop(b);
+
+      agx_compute_liveness(b->shader);
+      EXPECT_EQ(agx_readonly_local_load_remat_halves(b->shader), 16u);
+      ralloc_free(mem);
+   }
+}
