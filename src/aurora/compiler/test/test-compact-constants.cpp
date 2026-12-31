@@ -1103,3 +1103,56 @@ TEST_F(CompactConstants, Agx3dWideCompareExemptions)
       EXPECT_EQ(fcmp->src[1].size, AGX_SIZE_32);
    }
 }
+
+TEST_F(CompactConstants, Agx3dHalfMulKeepsWordConstant)
+{
+   /* On G18G (AGX3D), fmul d32, h16, imm32 takes at most one half source;
+    * keeping the constant 32-bit lets uniform promotion match natively without
+    * materializing a 16-bit immediate + widening. */
+   for (bool constant_first : {false, true}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      agx_device_key_set_target(&key->dev, AGX_CHIP_G18G);
+      b->shader->key = key;
+
+      agx_index h16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index w32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index c_half = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index c_word = agx_mov_imm(b, 32, fui(255.0f));
+
+      agx_instr *mul_h =
+         constant_first
+            ? agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), c_half, h16)
+            : agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, c_half);
+      agx_instr *mul_w =
+         constant_first
+            ? agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), c_word, w32)
+            : agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), w32, c_word);
+      agx_unit_test(b, mul_h->dest[0]);
+      agx_unit_test(b, mul_w->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      const unsigned slot = constant_first ? 0 : 1;
+      EXPECT_EQ(mul_h->src[slot].size, AGX_SIZE_32) << constant_first;
+      EXPECT_EQ(mul_w->src[slot].size, AGX_SIZE_16) << constant_first;
+   }
+
+   /* Contrasting M5 (!agx3d): fmul d32, h16, imm32 still compacts. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      agx_shader_key *key = rzalloc(mem_ctx, agx_shader_key);
+      agx_device_key_set_target(&key->dev, AGX_CHIP_G17S);
+      b->shader->key = key;
+
+      agx_index h16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index c = agx_mov_imm(b, 32, fui(255.0f));
+      agx_instr *mul =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), h16, c);
+      agx_unit_test(b, mul->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      EXPECT_EQ(mul->src[1].size, AGX_SIZE_16);
+   }
+}

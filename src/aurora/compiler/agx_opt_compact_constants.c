@@ -104,8 +104,10 @@ agx_opt_compact_constants(agx_context *ctx)
 
       agx_foreach_ssa_src(I, s) {
          const bool half_pair =
-            agx3 && I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 &&
-            I->dest[0].size == AGX_SIZE_32 && s < 2 &&
+            agx3 &&
+            (I->op == AGX_OPCODE_FADD ||
+             (agx3d && I->op == AGX_OPCODE_FMUL)) &&
+            I->nr_srcs == 2 && I->dest[0].size == AGX_SIZE_32 && s < 2 &&
             I->src[1 - s].type == AGX_INDEX_NORMAL &&
             I->src[1 - s].size == AGX_SIZE_16;
          const bool wide_cmp_src =

@@ -79,6 +79,118 @@ eval_const_float(agx_index idx, const bool *is_mov_imm,
 }
 
 static bool
+is_const_zero_or_sign_mask(agx_index idx, const bool *is_mov_imm,
+                           const uint64_t *mov_imm_val, unsigned nalloc)
+{
+   if (idx.memory || idx.abs || idx.neg || agx_channels(idx) != 1)
+      return false;
+   if (idx.type == AGX_INDEX_IMMEDIATE)
+      return idx.value == 0;
+   if (idx.type == AGX_INDEX_NORMAL && idx.size == AGX_SIZE_32 &&
+       idx.value < nalloc && is_mov_imm[idx.value]) {
+      const uint32_t v = (uint32_t)mov_imm_val[idx.value];
+      return v == 0u || v == 0x80000000u;
+   }
+   return false;
+}
+
+static bool
+is_sign_bit_only_mask(agx_index idx, agx_instr **def_instr,
+                      const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                      unsigned nalloc)
+{
+   if (is_const_zero_or_sign_mask(idx, is_mov_imm, mov_imm_val, nalloc))
+      return true;
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.memory ||
+       idx.abs || idx.neg || agx_channels(idx) != 1 || idx.value >= nalloc)
+      return false;
+
+   const agx_instr *def = def_instr[idx.value];
+   if (!def || def->nr_dests != 1 || def->saturate)
+      return false;
+
+   if ((def->op == AGX_OPCODE_ICMPSEL || def->op == AGX_OPCODE_FCMPSEL) &&
+       def->nr_srcs == 4) {
+      return is_const_zero_or_sign_mask(def->src[2], is_mov_imm, mov_imm_val,
+                                        nalloc) &&
+             is_const_zero_or_sign_mask(def->src[3], is_mov_imm, mov_imm_val,
+                                        nalloc);
+   }
+
+   if (def->op == AGX_OPCODE_BFI && def->nr_srcs == 3 && def->bfi_mask == 0 &&
+       def->dest[0].size == AGX_SIZE_32 &&
+       agx_is_equiv(def->src[0], agx_zero()) &&
+       def->src[2].type == AGX_INDEX_IMMEDIATE && !def->src[2].abs &&
+       !def->src[2].neg && !def->src[2].memory && def->src[2].value == 31)
+      return true;
+
+   return false;
+}
+
+static bool
+extract_f16_scale_source(agx_index idx, agx_instr **def_instr, unsigned nalloc,
+                         agx_index *out_f16)
+{
+   if (idx.memory || agx_channels(idx) != 1)
+      return false;
+   if (idx.size == AGX_SIZE_16 &&
+       (idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_UNIFORM)) {
+      *out_f16 = idx;
+      return true;
+   }
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
+       idx.value >= nalloc)
+      return false;
+
+   const agx_instr *def = def_instr[idx.value];
+   if (!def || def->op != AGX_OPCODE_FADD || def->saturate ||
+       def->round_toward_zero || def->nr_dests != 1 || def->nr_srcs != 2 ||
+       !agx_is_equiv(def->src[1], agx_negzero()))
+      return false;
+
+   agx_index s = def->src[0];
+   if ((s.type != AGX_INDEX_NORMAL && s.type != AGX_INDEX_UNIFORM) ||
+       s.size != AGX_SIZE_16 || s.memory || agx_channels(s) != 1)
+      return false;
+
+   if (idx.abs) {
+      s.neg = false;
+      s.abs = true;
+   }
+   s.neg ^= idx.neg;
+   *out_f16 = s;
+   return true;
+}
+
+static bool
+is_overflow_safe_scale_factor(agx_index idx, agx_instr **def_instr,
+                              unsigned nalloc)
+{
+   if (idx.memory || agx_channels(idx) != 1)
+      return false;
+   if (idx.size == AGX_SIZE_16)
+      return idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_UNIFORM;
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 ||
+       idx.value >= nalloc)
+      return false;
+   const agx_instr *def = def_instr[idx.value];
+   if (!def || def->op != AGX_OPCODE_CONVERT || def->saturate ||
+       def->nr_srcs != 2 || def->src[0].type != AGX_INDEX_IMMEDIATE)
+      return false;
+   switch ((enum agx_convert)def->src[0].value) {
+   case AGX_CONVERT_U8_TO_F:
+   case AGX_CONVERT_S8_TO_F:
+   case AGX_CONVERT_U16_TO_F:
+   case AGX_CONVERT_S16_TO_F:
+   case AGX_CONVERT_U32_TO_F:
+   case AGX_CONVERT_S32_TO_F:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 is_const_255(agx_index idx, const bool *is_mov_imm, const uint64_t *mov_imm_val,
              unsigned nalloc)
 {
@@ -610,19 +722,75 @@ factor_normflt_dot_scale(agx_context *ctx)
             unsigned sum = (unsigned)e0 + (unsigned)e1;
             if (sum >= 1 && sum <= 2)
                scale_exp[dst] = sum;
-         } else if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2 &&
-                    !agx_is_equiv(I->src[1], agx_negzero())) {
-            uint8_t e0 = 0, e1 = 0;
-            if (I->src[0].type == AGX_INDEX_NORMAL &&
-                I->src[0].value < nalloc &&
-                def_block[I->src[0].value] == block)
-               e0 = scale_exp[I->src[0].value];
-            if (I->src[1].type == AGX_INDEX_NORMAL &&
-                I->src[1].value < nalloc &&
-                def_block[I->src[1].value] == block)
-               e1 = scale_exp[I->src[1].value];
-            if (e0 > 0 && e0 == e1)
-               scale_exp[dst] = e0;
+         } else if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
+            if (agx_is_equiv(I->src[1], agx_negzero())) {
+               /* Propagate pure fmov/fneg (`!abs`) for sign-selected dot
+                * products, while leaving `fabs` (`src[0].abs`) untouched so
+                * SAD-to-integer trees remain intact for
+                * `agx_opt_agx3_normflt_fold_sad_255()`. */
+               if (!I->src[0].abs && I->src[0].type == AGX_INDEX_NORMAL &&
+                   I->src[0].size == AGX_SIZE_32 && I->src[0].value < nalloc &&
+                   def_block[I->src[0].value] == block)
+                  scale_exp[dst] = scale_exp[I->src[0].value];
+            } else {
+               uint8_t e0 = 0, e1 = 0;
+               if (I->src[0].type == AGX_INDEX_NORMAL &&
+                   I->src[0].value < nalloc &&
+                   def_block[I->src[0].value] == block)
+                  e0 = scale_exp[I->src[0].value];
+               if (I->src[1].type == AGX_INDEX_NORMAL &&
+                   I->src[1].value < nalloc &&
+                   def_block[I->src[1].value] == block)
+                  e1 = scale_exp[I->src[1].value];
+               if (e0 > 0 && e0 == e1)
+                  scale_exp[dst] = e0;
+            }
+         } else if ((I->op == AGX_OPCODE_IADD && I->shift == 0) ||
+                    (I->op == AGX_OPCODE_BITOP &&
+                     I->truth_table == UTIL_LUT2(a ^ b))) {
+            /* Bitwise IEEE-754 sign flip (iadd/xor with 0x80000000) preserves
+             * any positive 255^k scale factor bit-exactly. */
+            if (I->nr_srcs == 2) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  const agx_index v = I->src[s];
+                  const agx_index m = I->src[1 - s];
+                  if (v.type == AGX_INDEX_NORMAL && v.size == AGX_SIZE_32 &&
+                      !v.memory && !v.abs && !v.neg && agx_channels(v) == 1 &&
+                      v.value < nalloc && def_block[v.value] == block &&
+                      scale_exp[v.value] > 0 &&
+                      is_sign_bit_only_mask(m, def_instr, is_mov_imm,
+                                            mov_imm_val, nalloc)) {
+                     scale_exp[dst] = scale_exp[v.value];
+                     break;
+                  }
+               }
+            }
+         } else if ((I->op == AGX_OPCODE_ICMPSEL ||
+                     I->op == AGX_OPCODE_FCMPSEL) &&
+                    I->nr_srcs == 4) {
+            /* Selecting between two values with the same 255^k scale factor
+             * (with unscaled comparands) preserves that scale factor. */
+            bool cond_scaled = false;
+            for (unsigned s = 0; s < 2; ++s) {
+               if (I->src[s].type == AGX_INDEX_NORMAL &&
+                   I->src[s].value < nalloc &&
+                   scale_exp[I->src[s].value] > 0)
+                  cond_scaled = true;
+            }
+            if (!cond_scaled) {
+               const agx_index a = I->src[2];
+               const agx_index b = I->src[3];
+               if (a.type == AGX_INDEX_NORMAL && b.type == AGX_INDEX_NORMAL &&
+                   a.size == AGX_SIZE_32 && b.size == AGX_SIZE_32 &&
+                   !a.memory && !b.memory && !a.abs && !a.neg &&
+                   !b.abs && !b.neg && agx_channels(a) == 1 &&
+                   agx_channels(b) == 1 && a.value < nalloc &&
+                   b.value < nalloc && def_block[a.value] == block &&
+                   def_block[b.value] == block &&
+                   scale_exp[a.value] > 0 &&
+                   scale_exp[a.value] == scale_exp[b.value])
+                  scale_exp[dst] = scale_exp[a.value];
+            }
          } else if (I->op == AGX_OPCODE_FFMA && I->nr_srcs == 3) {
             uint8_t e0 = 0, e1 = 0, e2 = 0;
             if (I->src[0].type == AGX_INDEX_NORMAL &&
@@ -884,9 +1052,128 @@ factor_normflt_dot_scale(agx_context *ctx)
    for (unsigned v = 0; v < nalloc; ++v)
       exit_rescaled[v] = agx_null();
 
-   /* 3a. Emit exit rescales (folding into an f16 partner scale `d` in F32 when
-    * overflow-safe). */
+   /* 3a. Emit exit rescales (folding into an f16 partner scale `d` or a shared
+    * `fmul(d_f16, bounded)` sub-block scale in F32 when overflow-safe). */
    bool *exit_folded_in_use = rzalloc_array(memctx, bool, nalloc);
+   uint32_t *partner_hits = rzalloc_array(memctx, uint32_t, nalloc);
+   uint8_t *partner_exp = rzalloc_array(memctx, uint8_t, nalloc);
+   bool *partner_folded = rzalloc_array(memctx, bool, nalloc);
+   bool any_partner_cand = false;
+
+   for (unsigned v = 0; v < nalloc; ++v) {
+      if (scale_exp[v] == 0 || is_leaf[v] || ext_uses[v] != 1)
+         continue;
+      if (!comp_win[uf_find(parent, v)])
+         continue;
+      agx_instr *U = sole_ext_use[v];
+      if (!U || sole_ext_blk[v] != def_block[v] ||
+          (U->op != AGX_OPCODE_FMUL && U->op != AGX_OPCODE_FFMA) ||
+          U->saturate || U->no_contraction || U->no_reassoc ||
+          U->round_toward_zero || U->nr_dests != 1 ||
+          U->dest[0].size != AGX_SIZE_32 || agx_channels(U->dest[0]) != 1)
+         continue;
+
+      unsigned hits = 0, slot = 0;
+      for (unsigned s = 0; s < 2; ++s) {
+         if (U->src[s].type == AGX_INDEX_NORMAL && U->src[s].value == v) {
+            hits++;
+            slot = s;
+         }
+      }
+      const bool in_addend =
+         U->op == AGX_OPCODE_FFMA && U->src[2].type == AGX_INDEX_NORMAL &&
+         U->src[2].value == v;
+      if (hits != 1 || in_addend)
+         continue;
+
+      const agx_index p = U->src[1 - slot];
+      if (p.type != AGX_INDEX_NORMAL || p.size != AGX_SIZE_32 || p.memory ||
+          agx_channels(p) != 1 || p.value >= nalloc || scale_exp[p.value] != 0 ||
+          def_block[p.value] != def_block[v])
+         continue;
+
+      if (partner_exp[p.value] == 0)
+         partner_exp[p.value] = scale_exp[v];
+      else if (partner_exp[p.value] != scale_exp[v])
+         partner_exp[p.value] = 0xff;
+      partner_hits[p.value]++;
+      any_partner_cand = true;
+   }
+
+   if (any_partner_cand) {
+      agx_foreach_block(ctx, block) {
+         struct {
+            agx_index d_bare;
+            uint8_t exp;
+            agx_index scaled;
+         } d_cache[16];
+         unsigned nd_cache = 0;
+
+         agx_foreach_instr_in_block(block, P) {
+            if (P->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 ||
+                P->op == AGX_OPCODE_THREADGROUP_BARRIER) {
+               nd_cache = 0;
+               continue;
+            }
+            if (P->op != AGX_OPCODE_FMUL || P->saturate || P->no_contraction ||
+                P->no_reassoc || P->round_toward_zero || P->nr_dests != 1 ||
+                P->nr_srcs != 2 || P->dest[0].type != AGX_INDEX_NORMAL ||
+                P->dest[0].size != AGX_SIZE_32 ||
+                agx_channels(P->dest[0]) != 1 || P->dest[0].value >= nalloc)
+               continue;
+
+            const unsigned pv = P->dest[0].value;
+            if (!partner_hits[pv] || partner_hits[pv] != uses[pv] ||
+                (partner_exp[pv] != 1 && partner_exp[pv] != 2))
+               continue;
+
+            int f16_slot = -1;
+            agx_index d = agx_null();
+            for (unsigned s = 0; s < 2; ++s) {
+               if (extract_f16_scale_source(P->src[s], def_instr, nalloc, &d) &&
+                   is_overflow_safe_scale_factor(P->src[1 - s], def_instr,
+                                                 nalloc)) {
+                  f16_slot = (int)s;
+                  break;
+               }
+            }
+            if (f16_slot < 0)
+               continue;
+
+            agx_index d_bare = d;
+            d_bare.abs = false;
+            d_bare.neg = false;
+
+            agx_index dK = agx_null();
+            for (unsigned c = 0; c < nd_cache; ++c) {
+               if (d_cache[c].exp == partner_exp[pv] &&
+                   cmp_agx_operand(d_cache[c].d_bare, d_bare) == 0) {
+                  dK = d_cache[c].scaled;
+                  break;
+               }
+            }
+            if (agx_is_null(dK)) {
+               const float factor =
+                  (partner_exp[pv] == 1) ? 255.0f : 65025.0f;
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(P));
+               agx_index k = agx_mov_imm(&b, 32, fui(factor));
+               dK = agx_temp(ctx, AGX_SIZE_32);
+               agx_fmul_to(&b, dK, d_bare, k);
+               if (nd_cache < ARRAY_SIZE(d_cache)) {
+                  d_cache[nd_cache].d_bare = d_bare;
+                  d_cache[nd_cache].exp = partner_exp[pv];
+                  d_cache[nd_cache].scaled = dK;
+                  nd_cache++;
+               }
+            }
+            dK.abs = d.abs;
+            dK.neg = d.neg;
+            P->src[f16_slot] = dK;
+            partner_folded[pv] = true;
+         }
+      }
+   }
+
    for (unsigned v = 0; v < nalloc; ++v) {
       if (scale_exp[v] == 0 || is_leaf[v] || ext_uses[v] == 0)
          continue;
@@ -913,8 +1200,14 @@ factor_normflt_dot_scale(agx_context *ctx)
             U->src[2].value == v;
          if (hits == 1 && !in_addend) {
             const agx_index d = U->src[1 - slot];
-            if ((d.type == AGX_INDEX_NORMAL || d.type == AGX_INDEX_UNIFORM) &&
-                d.size == AGX_SIZE_16 && !d.memory && agx_channels(d) == 1) {
+            if (d.type == AGX_INDEX_NORMAL && d.size == AGX_SIZE_32 &&
+                d.value < nalloc && partner_folded[d.value]) {
+               exit_folded_in_use[v] = true;
+               folded = true;
+            } else if ((d.type == AGX_INDEX_NORMAL ||
+                        d.type == AGX_INDEX_UNIFORM) &&
+                       d.size == AGX_SIZE_16 && !d.memory &&
+                       agx_channels(d) == 1) {
                agx_index d_bare = d;
                d_bare.abs = false;
                d_bare.neg = false;
