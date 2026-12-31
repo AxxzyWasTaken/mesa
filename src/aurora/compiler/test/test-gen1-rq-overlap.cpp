@@ -36,11 +36,11 @@ constexpr uint64_t NODE_VA = 0x30000000000ull;
 
 constexpr uint32_t THREAD = 37;
 constexpr uint32_t LANE = THREAD & 31;
-constexpr uint32_t QUERY = 0x2f8000 + (THREAD >> 5) * 304 * 32;
+constexpr uint32_t QUERY = 0x2f8000 + (THREAD >> 5) * 256 * 32;
 constexpr uint32_t PAYLOAD = 0x8000 + THREAD * 32;
 constexpr uint32_t LEVEL_PAYLOAD = PAYLOAD + 0x20000;
 constexpr uint32_t LAUNCH_HEADER = 0x210000;
-constexpr unsigned QUEUE_SIZE = 10;
+constexpr unsigned QUEUE_SIZE = 8;
 
 struct Prim {
    float t;
@@ -158,7 +158,7 @@ private:
          if (!in_instance) {
             /* instance_push: copy world tmax to level-1 and stage node ptr. */
             write(LEVEL_PAYLOAD + 24, read(PAYLOAD + 24));
-            write_pointer(QUERY + 9152 + LANE * 6, node);
+            write_pointer(QUERY + 7872 + LANE * 6, node);
             in_instance = true;
             current_instance = p.instance;
          }
@@ -173,7 +173,7 @@ private:
                   (p.geo() & 0xffffffu) | (p.front_face ? 1u << 31 : 0));
             write(QUERY + 512 + LANE * 8, fui(p.u()));
             write(QUERY + 516 + LANE * 8, fui(p.v()));
-            write_pointer(QUERY + 8960 + LANE * 6, node);
+            write_pointer(QUERY + 7680 + LANE * 6, node);
             write(LEVEL_PAYLOAD + 24, fui(p.t));
             if (first_hit) {
                position = scene->size();
@@ -189,7 +189,7 @@ private:
          }
          const uint64_t leaf = LEAF_VA + p.leaf * 64;
          const uint32_t type = p.aabb ? 5 : p.paired ? 1 : 0;
-         const uint32_t record = QUERY + 1920 + LANE * 200 + count++ * 20;
+         const uint32_t record = QUERY + 1920 + LANE * 160 + count++ * 20;
          write(record, leaf);
          write(record + 4,
                leaf >> 32 |
@@ -198,7 +198,7 @@ private:
          write(record + 8, p.aabb ? fui(p.t) : fui(p.u()));
          write(record + 12, p.aabb ? 0 : fui(p.v()));
          write(record + 16, p.aabb ? 0 : fui(p.t));
-         write_pointer(QUERY + 9152 + LANE * 6, node);
+         write_pointer(QUERY + 7872 + LANE * 6, node);
       }
       if (in_instance && !first_hit && !(control & 1)) {
          /* clique_190 on clean end of traversal. */
@@ -1118,7 +1118,7 @@ TEST_F(Gen1RqOverlap, ExclusiveScsTerminateOnFirstHit)
    }
 }
 
-/* Sequential queries where q0 hits (populating SCS 256/512/8960) and q1 misses,
+/* Sequential queries where q0 hits (populating SCS 256/512/7680) and q1 misses,
  * plus committed reads inside q0's proceed loop before and after confirm. */
 TEST_F(Gen1RqOverlap, ExclusiveScsMissSafetyAndInLoopCommittedRead)
 {
@@ -1126,7 +1126,7 @@ TEST_F(Gen1RqOverlap, ExclusiveScsMissSafetyAndInLoopCommittedRead)
    initialize(q0, 0);
    loop([&] { return nir_rq_proceed(&b, 1, q0); }, [&] {
       /* Read committed prim before confirm, confirm/generate, then read again
-       * to exercise SCS load-reuse invalidation on 256/512/8960 stores. */
+       * to exercise SCS load-reuse invalidation on 256/512/7680 stores. */
       nir_def *pre_prim =
          load(q0, nir_ray_query_value_intersection_primitive_index, true);
       candidate(Q_CANDIDATE, q0);
@@ -1141,7 +1141,7 @@ TEST_F(Gen1RqOverlap, ExclusiveScsMissSafetyAndInLoopCommittedRead)
    log(Q_COMMITTED, q0, true);
 
    /* Sequential query q1 on an empty scene: committed reads must return zero,
-    * not q0's stale SCS 256/512/8960 words. */
+    * not q0's stale SCS 256/512/7680 words. */
    initialize(q1, 1);
    run_to_end(R_CANDIDATE, q1);
    nir_def *m_type = load(q1, nir_ray_query_value_intersection_type, true);

@@ -382,15 +382,15 @@ test_device_with_rt(const char *name, const struct vk_features *features)
                     sizeof(struct key64_id_pair) <= HK_MAX_SHARED_SIZE);
    snprintf(what, sizeof(what), "%s: candidate and compact SCS layouts", name);
    T(what, hk_gen1_ray_query_scs_layout() ==
-              UINT64_C(0x0130000060010070) &&
+              UINT64_C(0x0100000060010070) &&
            hk_gen1_ray_query_scs_layout_for(true) ==
-              UINT64_C(0x0130000060010070) &&
+              UINT64_C(0x0100000060010070) &&
            hk_gen1_ray_query_scs_layout_for(false) ==
               UINT64_C(0x0058000060010070));
    snprintf(what, sizeof(what), "%s: user image contents", name);
    T(what, dev->gen1_rq_state && dev->gen1_rq_compact_state &&
               user_image_complete(dev->gen1_rq_state,
-                                  UINT64_C(0x0130000060010070)) &&
+                                  UINT64_C(0x0100000060010070)) &&
               user_image_complete(dev->gen1_rq_compact_state,
                                   UINT64_C(0x0058000060010070)));
    snprintf(what, sizeof(what), "%s: ray query image and code binds", name);

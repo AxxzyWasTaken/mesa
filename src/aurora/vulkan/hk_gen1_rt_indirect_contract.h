@@ -12,7 +12,7 @@
 #define HK_GEN1_AS_TABLE_ENTRIES (HK_GEN1_AS_TABLE_AS_SLOTS + HK_GEN1_RQ_PHYSICAL_SLOTS)
 #define HK_GEN1_AS_TABLE_ENTRY_BYTES 16u
 #define HK_GEN1_AS_TABLE_BYTES (HK_GEN1_AS_TABLE_ENTRIES * HK_GEN1_AS_TABLE_ENTRY_BYTES)
-#define HK_GEN1_RT_CANDIDATE_LAYOUT UINT64_C(0x0130000060010070)
+#define HK_GEN1_RT_CANDIDATE_LAYOUT UINT64_C(0x0100000060010070)
 #define HK_GEN1_RT_COMPACT_LAYOUT UINT64_C(0x0058000060010070)
 
 struct hk_gen1_rt_indirect_contract {
@@ -23,7 +23,7 @@ struct hk_gen1_rt_indirect_contract {
 };
 
 /* Same resident-window contract as the direct Gen1 ray-query paths (both
- * candidate 304 B/thread Profile 6 and compact 88 B/thread Profile 1):
+ * candidate 256 B/thread Profile 6 and compact 88 B/thread Profile 1):
  * firmware's Gen1 window word carries 96 cliques and shaders address
  * SR59-resident slots by warp/lane, independent of logical launch dimensions.
  * Indirect RT remains default-off.
@@ -41,23 +41,24 @@ hk_gen1_rt_indirect_contract_init(uint64_t packed,
    uint64_t slots = cliques * 32;
    uint64_t stride = (packed >> 48) * 32;
    uint64_t end = (uint64_t)scs.end[5] + cliques * stride;
-   const uint64_t expected_stride = compact ? 88u * 32u : 304u * 32u;
+   const uint64_t expected_stride = compact ? 88u * 32u : 256u * 32u;
    if (cliques != 96 || slots != HK_GEN1_RQ_PHYSICAL_SLOTS ||
        scs.end[5] != 0x2f8000 || stride != expected_stride ||
        end != scs.end[10] || end != scs.end[12] || end > UINT32_MAX)
       return false;
    if (compact) {
-      /* Compact Profile 1 omits the 6528-byte candidate region [1792..8319]:
+      /* Compact Profile 1 omits the 5248-byte candidate region [1792..7039]:
        * instance pointers shift to 2432/2624 and mask/control to 1792. */
       if (2624u + 31u * 6u + 6u > stride ||
           1792u + 31u * 8u + 8u > stride)
          return false;
    } else {
-      /* Candidate records, instance pointers and mask/control fields fit every
-       * physical warp's driver window, including the last lane/cursor. */
-      if (1920u + 31u * 200u + 15u * 20u + 20u > stride ||
-          9152u + 31u * 6u + 6u > stride ||
-          8320u + 31u * 8u + 8u > stride)
+      /* Candidate records (8 slots * 20 B = 160 B/lane with early suspend on
+       * first hit, max 4 parallel leaves * 2 triangles = 8), instance pointers
+       * and mask/control fields fit every physical warp's driver window. */
+      if (1920u + 31u * 160u + 7u * 20u + 20u > 7040u ||
+          7872u + 31u * 6u + 6u > stride ||
+          7040u + 31u * 8u + 8u > stride)
          return false;
    }
    uint64_t state = (end + 16383) & ~UINT64_C(16383);

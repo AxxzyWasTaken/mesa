@@ -13,7 +13,7 @@
 
 /* Distinct 16-bit intersect_ray_gen1_agx context uniform half indices within
  * the compact 0..39 reservation so hk_compile_nir_impl() can distinguish
- * compact (88 B/thread, value 0x0001) from candidate (304 B/thread, value
+ * compact (88 B/thread, value 0x0001) from candidate (256 B/thread, value
  * 0x0006) lowered NIR after ray-query lowering. */
 #define HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM 26u
 #define HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM   28u

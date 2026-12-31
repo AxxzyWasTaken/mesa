@@ -8,7 +8,7 @@
 struct stream {uint8_t bytes[CAPACITY];size_t size;bool ok;};
 static void append(struct stream *s,const uint8_t *bytes,unsigned n){if(!n||n>16||s->size+n>CAPACITY){s->ok=false;return;}memcpy(s->bytes+s->size,bytes,n);s->size+=n;}
 #define CHECK(x) do { if (!(x)) { s->ok = false; return; } } while (0)
-#define AGX3B_GEN1_COMPACT_SCS_DELTA 6528u
+#define AGX3B_GEN1_COMPACT_SCS_DELTA 5248u
 static bool
 agx3b_clique_140_skip(unsigned j)
 {
@@ -28,7 +28,7 @@ static void body(struct stream *s,const struct agx3_rt_gen1_native_op *ops,unsig
    CHECK(op->nfields<=48);
    memcpy(fields,op->fields,op->nfields*sizeof(fields[0]));
    for(unsigned k=0;k<op->nfields;k++){
-    if(fields[k].field==71&&fields[k].value>=8576&&fields[k].value<=8586)
+    if(fields[k].field==71&&fields[k].value>=7296&&fields[k].value<=7306)
      fields[k].value-=AGX3B_GEN1_COMPACT_SCS_DELTA;
    }
    CHECK(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B,op->name,op->ep,fields,op->nfields,NULL,0,bytes,&n));

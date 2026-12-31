@@ -336,7 +336,7 @@ sequential_ray_query_liveness(void)
          }
       }
    }
-   CHECK(touch_loads == 24);
+   CHECK(touch_loads == 23);
 
    agx_preprocess_nir(b.shader);
    struct agx_shader_key key = {
@@ -433,15 +433,15 @@ opaque_fastpath_and_per_query_hw_fields(void)
          if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
              !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
             unsigned base = nir_intrinsic_base(intr);
-            if (base == 1920 || base == 1928 || base == 1936 || base == 9152)
+            if (base == 1920 || base == 1928 || base == 1936 || base == 7872)
                cand_loads++;
             else if (base == 512)
                uv_loads++;
-            else if (base == 8960) {
+            else if (base == 7680) {
                CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
                node_loads++;
             } else {
-               CHECK(base != 8962 && base != 8964);
+               CHECK(base != 7682 && base != 7684);
             }
          } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
             CHECK(!(nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE));
@@ -611,8 +611,8 @@ run_cand_prune_case(uint32_t flags, bool load_aabb_opaque, unsigned *node_scs_ou
          else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
                   !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
             unsigned base = nir_intrinsic_base(intr);
-            CHECK(base != 9154 && base != 9156);
-            if (base == 9152) {
+            CHECK(base != 7874 && base != 7876);
+            if (base == 7872) {
                CHECK(intr->def.bit_size == 16 && intr->def.num_components == 3);
                node_scs++;
             }
@@ -642,7 +642,7 @@ candidate_field_pruning(void)
    unsigned ld_hw = run_cand_prune_case(0, false, &node_hw);
    unsigned ld_noopaque = run_cand_prune_case(2, false, &node_noopaque);
    unsigned ld_aabb = run_cand_prune_case(0, true, &node_aabb);
-   /* Queries reading only primitive_index prune node SCS (9152) plus
+   /* Queries reading only primitive_index prune node SCS (7872) plus
     * geo/marker/iflags/ids global loads for both default and NoOpaque rays
     * because hardware handles opacity/cull filtering; candidate_aabb_opaque
     * still retains them. */
@@ -1222,7 +1222,7 @@ wave6e_deferred_cand_node_and_geo(void)
    /* Case 1: sequential queries whose candidate node & geo loads sit inside a
     * dont_flatten if (mirroring hk_rt_native_load_hit_sbt_entry).
     * q0 has no committed node/geo reads (shadow ray); q1 has committed reads.
-    * Both must defer SCS 9152 and leaf geo loads out of gen1_candidate_next. */
+    * Both must defer SCS 7872 and leaf geo loads out of gen1_candidate_next. */
    {
       nir_builder b = make_wave6e_builder("wave6e_seq_defer");
       nir_def *single_hit = nir_ine_imm(&b, nir_load_global_constant(&b, 1, 32,
@@ -1274,10 +1274,10 @@ wave6e_deferred_cand_node_and_geo(void)
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
       nir_validate_shader(b.shader, "wave6e sequential defer");
 
-      /* Count SCS 9152 loads: expect 1 in q0 dont_flatten, 1 in q1 dont_flatten,
+      /* Count SCS 7872 loads: expect 1 in q0 dont_flatten, 1 in q1 dont_flatten,
        * and 1 in q1 confirm_intersection (q0 confirm has no committed node read,
-       * and neither gen1_candidate_next loads SCS 9152 eagerly). */
-      unsigned scs_9152_in_df = 0, scs_9152_other = 0;
+       * and neither gen1_candidate_next loads SCS 7872 eagerly). */
+      unsigned scs_7872_in_df = 0, scs_7872_other = 0;
       unsigned scs_1920_vec2 = 0;
       nir_foreach_block(block, b.impl) {
          bool in_df = false;
@@ -1294,11 +1294,11 @@ wave6e_deferred_cand_node_and_geo(void)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx) {
-               if (nir_intrinsic_base(intr) == 9152) {
+               if (nir_intrinsic_base(intr) == 7872) {
                   if (in_df)
-                     scs_9152_in_df++;
+                     scs_7872_in_df++;
                   else
-                     scs_9152_other++;
+                     scs_7872_other++;
                } else if (nir_intrinsic_base(intr) == 1920 &&
                           intr->def.num_components == 2) {
                   scs_1920_vec2++;
@@ -1306,15 +1306,15 @@ wave6e_deferred_cand_node_and_geo(void)
             }
          }
       }
-      CHECK(scs_9152_in_df == 2);
-      CHECK(scs_9152_other == 1); /* q1 confirm_intersection only */
+      CHECK(scs_7872_in_df == 2);
+      CHECK(scs_7872_other == 1); /* q1 confirm_intersection only */
       CHECK(scs_1920_vec2 == 3);  /* q0/q1 dont_flatten + q1 confirm */
       ralloc_free(b.shader);
    }
 
    /* Case 2: interleaved two-query shader where q1 proceeds between q0 proceed
     * and q0 candidate load must disable exclusive_scs on q0 and keep eager
-    * SCS 9152 inside gen1_candidate_next. */
+    * SCS 7872 inside gen1_candidate_next. */
    {
       nir_builder b = make_wave6e_builder("wave6e_interleaved_fallback");
       nir_def *cond = nir_ine_imm(&b, nir_load_global_constant(&b, 1, 32,
@@ -1352,7 +1352,7 @@ wave6e_deferred_cand_node_and_geo(void)
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
       nir_validate_shader(b.shader, "wave6e interleaved fallback");
 
-      unsigned scs_9152_in_df = 0, scs_9152_other = 0;
+      unsigned scs_7872_in_df = 0, scs_7872_other = 0;
       nir_foreach_block(block, b.impl) {
          bool in_df = false;
          for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
@@ -1368,16 +1368,16 @@ wave6e_deferred_cand_node_and_geo(void)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
-                nir_intrinsic_base(intr) == 9152) {
+                nir_intrinsic_base(intr) == 7872) {
                if (in_df)
-                  scs_9152_in_df++;
+                  scs_7872_in_df++;
                else
-                  scs_9152_other++;
+                  scs_7872_other++;
             }
          }
       }
-      CHECK(scs_9152_in_df == 0);
-      CHECK(scs_9152_other == 1); /* eager inside q0 gen1_candidate_next */
+      CHECK(scs_7872_in_df == 0);
+      CHECK(scs_7872_other == 1); /* eager inside q0 gen1_candidate_next */
       ralloc_free(b.shader);
    }
 
@@ -1409,18 +1409,18 @@ wave6e_deferred_cand_node_and_geo(void)
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
       nir_validate_shader(b.shader, "wave6e uncond eager");
 
-      unsigned scs_9152_count = 0;
+      unsigned scs_7872_count = 0;
       nir_foreach_block(block, b.impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
-                nir_intrinsic_base(intr) == 9152)
-               scs_9152_count++;
+                nir_intrinsic_base(intr) == 7872)
+               scs_7872_count++;
          }
       }
-      CHECK(scs_9152_count == 1);
+      CHECK(scs_7872_count == 1);
       ralloc_free(b.shader);
    }
 
@@ -2964,7 +2964,7 @@ refill_without_candidates(enum refill_shader shader, uint32_t flags,
                control = intr;
                controls++;
             } else if (marker == REFILL_MARKER_READS &&
-                       (base == 512 || base == (compact ? 2432 : 8960))) {
+                       (base == 512 || base == (compact ? 2432 : 7680))) {
                deferred++;
             }
             break;
@@ -3167,8 +3167,8 @@ scs_backed_state_and_load_reuse(void)
       nir_validate_shader(b.shader, "scs_backed_state case 1");
       nir_index_blocks(b.impl);
 
-      unsigned quad_1920 = 0, ld_8960 = 0, ld_512 = 0, ld_9152 = 0;
-      unsigned ld_256_total = 0, ld_256_post = 0, st_24_in_refill = 0, st_8960 = 0;
+      unsigned quad_1920 = 0, ld_7680 = 0, ld_512 = 0, ld_7872 = 0;
+      unsigned ld_256_total = 0, ld_256_post = 0, st_24_in_refill = 0, st_7680 = 0;
       unsigned phi_total = 0, phi_16bit = 0;
       nir_loop *proceed_loop = NULL;
       nir_foreach_block(block, b.impl) {
@@ -3211,20 +3211,20 @@ scs_backed_state_and_load_reuse(void)
                 nir_intrinsic_base(intr) == 24 && has_continue)
                st_24_in_refill++;
             if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
-                nir_intrinsic_base(intr) == 8960)
-               st_8960++;
+                nir_intrinsic_base(intr) == 7680)
+               st_7680++;
             if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
                 (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH))
                continue;
             unsigned base = nir_intrinsic_base(intr);
             if (base == 1920 && intr->def.num_components == 4)
                quad_1920++;
-            else if (base == 8960)
-               ld_8960++;
+            else if (base == 7680)
+               ld_7680++;
             else if (base == 512)
                ld_512++;
-            else if (base == 9152)
-               ld_9152++;
+            else if (base == 7872)
+               ld_7872++;
             else if (base == 256 || base == 260) {
                ld_256_total++;
                if (block->index > loop_end_idx)
@@ -3234,20 +3234,20 @@ scs_backed_state_and_load_reuse(void)
       }
 
       /* No eager 4x32 candidate load; refill syncs both level-1 and world +24;
-       * committed_in_scs stores 8960 on confirm and loads 8960/512/256 once
+       * committed_in_scs stores 7680 on confirm and loads 7680/512/256 once
        * each in closest-hit (zero eager launch/refill loads); 256 is loaded
        * once at launch merge, once at refill merge, and once in closest-hit;
-       * 9152 is NOT reused across txl (loaded once before txl for inst/sbt and
+       * 7872 is NOT reused across txl (loaded once before txl for inst/sbt and
        * once after txl in confirm -> 2 loads); cursor and committed_type are
        * 16-bit PHIs. */
       CHECK(quad_1920 == 0);
       CHECK(st_24_in_refill == 2);
-      CHECK(st_8960 == 1);
-      CHECK(ld_8960 == 1);
+      CHECK(st_7680 == 1);
+      CHECK(ld_7680 == 1);
       CHECK(ld_512 == 1);
       CHECK(ld_256_total == 3);
       CHECK(ld_256_post == 1);
-      CHECK(ld_9152 == 2);
+      CHECK(ld_7872 == 2);
       CHECK(phi_16bit >= 2);
       CHECK(phi_total <= 8);
 
@@ -3266,7 +3266,7 @@ scs_backed_state_and_load_reuse(void)
    }
 
    /* Case 2: early-return `if (htype == 0) return;` folds all inner committed
-    * miss guards and coalesces 256/512/8960 loads to 1 each. */
+    * miss guards and coalesces 256/512/7680 loads to 1 each. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options,
@@ -3347,9 +3347,9 @@ scs_backed_state_and_load_reuse(void)
 
       /* After the early-return `if (htype == 0) return;` (lowered to an else
        * branch), all redundant inner miss guards must fold away so 256, 512,
-       * and 8960 are each loaded once in the exact same basic block. */
-      unsigned post_256 = 0, post_512 = 0, post_8960 = 0;
-      nir_block *blk_256 = NULL, *blk_512 = NULL, *blk_8960 = NULL;
+       * and 7680 are each loaded once in the exact same basic block. */
+      unsigned post_256 = 0, post_512 = 0, post_7680 = 0;
+      nir_block *blk_256 = NULL, *blk_512 = NULL, *blk_7680 = NULL;
       nir_foreach_block(block, b.impl) {
          if (block->index <= loop_end_idx)
             continue;
@@ -3367,14 +3367,14 @@ scs_backed_state_and_load_reuse(void)
             } else if (base == 512) {
                post_512++;
                blk_512 = block;
-            } else if (base == 8960) {
-               post_8960++;
-               blk_8960 = block;
+            } else if (base == 7680) {
+               post_7680++;
+               blk_7680 = block;
             }
          }
       }
-      CHECK(post_256 == 1 && post_512 == 1 && post_8960 == 1);
-      CHECK(blk_256 != NULL && blk_256 == blk_512 && blk_256 == blk_8960);
+      CHECK(post_256 == 1 && post_512 == 1 && post_7680 == 1);
+      CHECK(blk_256 != NULL && blk_256 == blk_512 && blk_256 == blk_7680);
 
       NIR_PASS(_, b.shader, nir_lower_returns);
       agx_preprocess_nir(b.shader);
@@ -3577,7 +3577,7 @@ gen1_rq_terminate_overwrite_committed_scs(void)
 
    /* Case 1: rq_terminate(q0) -> q1 -> loop back to no-op rq_proceed(q0) ->
     * post-loop committed loads on q0. q0 must NOT rely on committed_in_scs
-    * (q1 overwrote SCS 256/512/1024/8960 and no-op rq_proceed(q0) does not
+    * (q1 overwrote SCS 256/512/1024/7680 and no-op rq_proceed(q0) does not
     * restore them), while still keeping cand_in_scs / non-restart traversal. */
    {
       nir_builder b = nir_builder_init_simple_shader(
@@ -3614,7 +3614,7 @@ gen1_rq_terminate_overwrite_committed_scs(void)
       nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, c_prim, 1), 0));
       nir_rq_confirm_intersection(&b, rq0);
       nir_rq_terminate(&b, rq0);
-      /* Launch second query q1, overwriting SCS 256/512/1024/8960, then loop
+      /* Launch second query q1, overwriting SCS 256/512/1024/7680, then loop
        * back to no-op rq_proceed(q0) without breaking. */
       nir_rq_initialize(&b, rq1, as,
                         nir_imm_int(&b, SpvRayFlagsOpaqueKHRMask |
@@ -3695,8 +3695,8 @@ gen1_rq_terminate_overwrite_committed_scs(void)
             if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx) {
                unsigned base = nir_intrinsic_base(intr);
                /* Note: ray launch clears base 256 to (0,0); only committed_in_scs
-                * confirm/generate stores write 512, 1024, or 8960. */
-               if (base == 512 || base == 1024 || base == 8960)
+                * confirm/generate stores write 512, 1024, or 7680. */
+               if (base == 512 || base == 1024 || base == 7680)
                   st_committed_scs++;
             } else if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
                        !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
@@ -3705,7 +3705,7 @@ gen1_rq_terminate_overwrite_committed_scs(void)
                   quad_1920++;
                if (block->index > loop_end_idx &&
                    (base == 256 || base == 260 || base == 512 ||
-                    base == 1024 || base == 8960))
+                    base == 1024 || base == 7680))
                   post_committed_scs_loads++;
             }
          }
@@ -3825,7 +3825,7 @@ gen1_rq_terminate_overwrite_committed_scs(void)
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
                 !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH)) {
                unsigned base = nir_intrinsic_base(intr);
-               if (base == 512 || base == 1024 || base == 2432 || base == 8960)
+               if (base == 512 || base == 1024 || base == 2432 || base == 7680)
                   post_q1_committed_scs++;
             }
          }
@@ -3930,24 +3930,24 @@ gen1_rq_terminate_overwrite_committed_scs(void)
       CHECK(agx_nir_lower_gen1_ray_query(b.shader, &cand_layout));
       nir_validate_shader(b.shader, "sequential terminate keeps committed_in_scs");
 
-      unsigned st_8960 = 0, ld_8960 = 0;
+      unsigned st_7680 = 0, ld_7680 = 0;
       nir_foreach_block(block, b.impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_store_scs_indexed_agx &&
-                nir_intrinsic_base(intr) == 8960)
-               st_8960++;
+                nir_intrinsic_base(intr) == 7680)
+               st_7680++;
             if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
                 !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
-                nir_intrinsic_base(intr) == 8960)
-               ld_8960++;
+                nir_intrinsic_base(intr) == 7680)
+               ld_7680++;
          }
       }
       /* Non-overlapping q0 still keeps committed_in_scs fast path. */
-      CHECK(st_8960 == 1);
-      CHECK(ld_8960 == 1);
+      CHECK(st_7680 == 1);
+      CHECK(ld_7680 == 1);
       ralloc_free(b.shader);
    }
 

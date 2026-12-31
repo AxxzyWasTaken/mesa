@@ -151,8 +151,8 @@ static void finish_second(struct stream *s){
  isel(s,16,98,0,true,16,false,95,false,"exact-u-valid");
  imm16(s,98,32768,"unsafe-edge-mask");bitreg(s,AGX3_ALU_BAND,98,96,98,"unsafe-edge-test");isel(s,16,98,0,true,16,false,99,false,"qualified-policy-or-native");isel(s,16,97,7,true,99,false,16,false,"degenerate-projection-preserves-native");
 }
-/* Compact 88 B/thread Profile 1 omits the 6528-byte candidate control + queue
- * region [1792..8319], shifting the instance pointers from 8960/9152 down to
+/* Compact 88 B/thread Profile 1 omits the 5248-byte candidate control + queue
+ * region [1792..7039], shifting the instance pointers from 7680/7872 down to
  * 2432/2624. It also drops the candidate-queue enqueue/full-check blocks so
  * non-opaque triangles under COMMIT_OPAQUE are cleanly ignored without touching
  * the instance mask at 1792.
@@ -171,7 +171,7 @@ static void finish_second(struct stream *s){
  * conditionally update the hit word at query offset 260. Skipping them
  * left every finished leaf at 0x4000, and traversal measurably ended at
  * the first leaf it finished. */
-#define AGX3B_GEN1_COMPACT_SCS_DELTA 6528u
+#define AGX3B_GEN1_COMPACT_SCS_DELTA 5248u
 
 static bool
 agx3b_triangle_compact_skip(unsigned j)
@@ -210,8 +210,8 @@ emit_ops(struct stream *s, bool compact, size_t *positions, unsigned first,
          memcpy(fields, op->fields, op->nfields * sizeof(fields[0]));
          for (unsigned k = 0; k < op->nfields; k++) {
             if (fields[k].field == 71 &&
-                (fields[k].value == 8960 || fields[k].value == 8964 ||
-                 fields[k].value == 9152 || fields[k].value == 9156))
+                (fields[k].value == 7680 || fields[k].value == 7684 ||
+                 fields[k].value == 7872 || fields[k].value == 7876))
                fields[k].value -= AGX3B_GEN1_COMPACT_SCS_DELTA;
          }
          RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, op->name, op->ep,

@@ -41,15 +41,14 @@ struct touch {
 };
 
 /* What a warp's `bytes` of storage take: whole 512-byte rows of four words a
- * lane, then a remainder of one word a lane. */
+ * lane, then any 128-byte remainder words of one word a lane. */
 static unsigned
 rows(struct touch *out, unsigned n, unsigned bytes, bool indexed)
 {
    for (unsigned at = 0; at + 512 <= bytes; at += 512)
       out[n++] = (struct touch){indexed, at, 4, indexed ? 4 : 0};
-   if (bytes % 512)
-      out[n++] = (struct touch){indexed, bytes - bytes % 512, 1,
-                                indexed ? 2 : 0};
+   for (unsigned at = bytes - bytes % 512; at < bytes; at += 128)
+      out[n++] = (struct touch){indexed, at, 1, indexed ? 2 : 0};
    return n;
 }
 
@@ -85,7 +84,7 @@ expected(unsigned mask, const unsigned *extra, unsigned extras,
       out[n++] = (struct touch){false, 104, 2, 0};
    }
    if (mask & 1)
-      n = rows(out, n, 9152 + 32 * 6, indexed);
+      n = rows(out, n, 7872 + 32 * 6, indexed);
    return n;
 }
 
@@ -317,7 +316,7 @@ compile_touches_enc(const struct touch *want, unsigned count, enum fault fault,
    nir_def *id = nir_load_local_invocation_index(&b);
    nir_def *lane = nir_iand_imm(&b, id, 31);
    nir_def *warp = nir_ushr_imm(&b, id, 5);
-   nir_def *block = nir_iadd_imm(&b, nir_imul_imm(&b, warp, 304 * 32),
+   nir_def *block = nir_iadd_imm(&b, nir_imul_imm(&b, warp, 256 * 32),
                                  0x2f8000);
    nir_def *record = nir_iadd_imm(&b, nir_imul_imm(&b, warp, 48), 0x6000);
    nir_def *address = nir_iadd_imm(&b,
@@ -418,18 +417,18 @@ lowering_cases(void)
     * block. */
    struct touch want[64];
    const unsigned count = expected(SWEEP_MASK, NULL, 0, want);
-   CHECK(count == 2 + 2 + 1 + 19);
+   CHECK(count == 2 + 2 + 1 + 18);
    check_lowering(want, count);
 
-   CHECK(expected(1, NULL, 0, want) == 19);
+   CHECK(expected(1, NULL, 0, want) == 18);
    CHECK(expected(2, NULL, 0, want) == 2);
    CHECK(expected(4, NULL, 0, want) == 3);
    CHECK(expected(8, NULL, 0, want) == 7);
-   CHECK(expected(0xf, NULL, 0, want) == 31);
+   CHECK(expected(0xf, NULL, 0, want) == 30);
    CHECK(expected(0x40, NULL, 0, want) == 3);
    static const unsigned two[] = {48, 16};
-   CHECK(expected(0x23, two, 2, want) == 2 + 3 + 1 + 19);
-   CHECK(expected(3, two, 2, want) == 21);
+   CHECK(expected(0x23, two, 2, want) == 2 + 3 + 1 + 18);
+   CHECK(expected(3, two, 2, want) == 20);
    return 1;
 }
 
@@ -446,7 +445,7 @@ backend_cases(void)
 
    static const unsigned two[] = {48, 16};
    const unsigned count = expected(0x23, two, 2, want);
-   CHECK(count == 25 && compile_touches(want, count, FAULT_NONE));
+   CHECK(count == 24 && compile_touches(want, count, FAULT_NONE));
    ++cases;
    for (enum fault f = FAULT_USED; f <= FAULT_ENCODING; ++f, ++cases)
       CHECK(!compile_touches(want, count, f));
@@ -615,7 +614,7 @@ thread_kernel(void)
 static unsigned
 thread_cases(void)
 {
-   const unsigned count = 2 + 2 + 1 + 19;
+   const unsigned count = 2 + 2 + 1 + 18;
    const struct thread_kernel k = thread_kernel();
    CHECK(k.in_last == 0 && k.elsewhere == count);
    CHECK(k.branches > 0);

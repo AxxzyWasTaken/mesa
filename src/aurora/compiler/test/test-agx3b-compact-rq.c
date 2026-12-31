@@ -246,7 +246,7 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
                const unsigned base = nir_intrinsic_base(intr);
                if (base == 1792)
                   saw_mask_1792 = true;
-               if (base == 8320 || base == 8960 || base == 9152)
+               if (base == 7040 || base == 7680 || base == 7872)
                   saw_candidate_offset = true;
                if (base == 0 && nir_src_is_const(intr->src[0])) {
                   if ((uint32_t)nir_src_comp_as_uint(intr->src[0], 0) ==
@@ -272,7 +272,7 @@ check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
                   CHECK(nir_intrinsic_component(intr) == 3);
                   saw_leaf_1024 = true;
                }
-               if (base == 8320 || base == 8960 || base == 9152)
+               if (base == 7040 || base == 7680 || base == 7872)
                   saw_candidate_offset = true;
             }
          }
@@ -1055,7 +1055,7 @@ main(void)
    check_candidate_fallback(RQ_REINITIALIZED, 0x201u, false);
 
    /* Candidate-inspecting, confirm/generate, and mixed shaders
-    * stay on the 304 B/thread candidate-queue ABI. */
+    * stay on the 256 B/thread candidate-queue ABI. */
    check_candidate_fallback(RQ_ALPHA_TEST_CONFIRM, 0x0u, false);
    check_candidate_fallback(RQ_PROCEDURAL_GENERATE, 0x0u, false);
    check_candidate_fallback(RQ_CANDIDATE_LOAD_ONLY, 0x0u, false);

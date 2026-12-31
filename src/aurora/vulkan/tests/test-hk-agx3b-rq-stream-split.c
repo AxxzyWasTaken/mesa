@@ -293,7 +293,7 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    assert(c->stats.cmds == 1 && c->gen1_native_rq && !c->gen1_native_rq_compact);
    fixture_fini(f);
 
-   /* 7. [non-RQ, candidate, compact]: candidate (304 B/thread SCS) stays
+   /* 7. [non-RQ, candidate, compact]: candidate (256 B/thread SCS) stays
     * isolated from non-RQ as well as compact. */
    fixture_init(f);
    a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, false, false);
@@ -307,7 +307,7 @@ test_agx3b_rq_merge_control_streams_matrix(void)
    fixture_fini(f);
 
    /* 8. [candidate, non-RQ] stay separate so non-RQ compute does not inherit
-    * the 304 B/thread candidate SCS reservation. */
+    * the 256 B/thread candidate SCS reservation. */
    fixture_init(f);
    a = alloc_cdm_cs(&f->cmd, buf_a, sizeof(buf_a), 64, 1, true, false);
    b = alloc_cdm_cs(&f->cmd, buf_b, sizeof(buf_b), 64, 1, false, false);
@@ -324,7 +324,7 @@ test_agx3b_rq_candidate_non_rq_serialized_split(void)
    struct fixture *f = &g_fixture;
 
    /* 1. Serialized non-RQ -> candidate RQ splits with a sync cut so prior
-    * non-RQ dispatches do not inherit 304 B/thread SCS. */
+    * non-RQ dispatches do not inherit 256 B/thread SCS. */
    fixture_init(f);
    struct hk_cs *cs1 = hk_cmd_buffer_get_cs(&f->cmd, true);
    assert(cs1 != NULL);
@@ -424,8 +424,8 @@ test_agx3b_rq_indirect_contract(void)
    assert(candidate.cliques == 96);
    assert(candidate.physical_slots == HK_GEN1_RQ_PHYSICAL_SLOTS);
    assert(candidate.query_base == 0x2f8000);
-   assert(candidate.query_stride == 304u * 32u);
-   assert(candidate.driver_end == 0x2f8000 + 96u * 304u * 32u);
+   assert(candidate.query_stride == 256u * 32u);
+   assert(candidate.driver_end == 0x2f8000 + 96u * 256u * 32u);
 
    /* Every native AGX3B libagx table must satisfy the indirect trace-rays
     * setup metadata contract (including when rodata folds away and push_count
@@ -591,7 +591,7 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
              HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM);
       assert(cs_layout.as_table_uniform == 32);
 
-      /* Graphics stages stay on the 304 B/thread candidate layout. */
+      /* Graphics stages stay on the 256 B/thread candidate layout. */
       const struct agx_gen1_ray_query_layout fs_layout =
          hk_gen1_ray_query_layout(&f->dev, fs);
       assert(fs_layout.candidates);
