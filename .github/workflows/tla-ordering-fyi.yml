@@ -255,16 +255,11 @@ jobs:
           echo "shim_key=$shim_key" >> "$GITHUB_OUTPUT"
           echo "harness_key=$harness_key" >> "$GITHUB_OUTPUT"
 
-      - name: Build ephemeral sandbox container image
+      - name: Pull mesa-ci sandbox image
         if: steps.resolve.outputs.ready == 'true'
         run: |
           set -euo pipefail
-          cat > "$RUNNER_TEMP/Dockerfile.tla-sandbox" <<EOF
-          FROM ${MESA_CI_IMAGE}
-          RUN dnf -y install gcc glslang procps-ng vulkan-headers vulkan-loader vulkan-loader-devel \
-              && dnf clean all
-          EOF
-          docker build -q -f "$RUNNER_TEMP/Dockerfile.tla-sandbox" -t borealis-tla-sandbox:local "$RUNNER_TEMP"
+          docker pull "$MESA_CI_IMAGE"
 
       - name: Restore cached patched libasahi_noop_drm_shim.so
         if: steps.resolve.outputs.ready == 'true'
@@ -282,7 +277,7 @@ jobs:
           docker run --rm \
             -v "$PWD/mesa-base:/src:rw" \
             -w /src \
-            borealis-tla-sandbox:local \
+            "$MESA_CI_IMAGE" \
             bash -euo pipefail -c '
               export CC=clang CXX=clang++
               meson setup build-shim \
@@ -320,7 +315,7 @@ jobs:
             --user "$(id -u):$(id -g)" \
             -v "$RUNNER_TEMP/model/tla/trace:/trace:rw" \
             -w /trace \
-            borealis-tla-sandbox:local \
+            "$MESA_CI_IMAGE" \
             bash ./build.sh
 
       - name: Set up Temurin Java 25 for host-side TLC
@@ -415,7 +410,7 @@ jobs:
             -v "$RUNNER_TEMP/drv-new:/drv-new:ro" \
             -v "$rec_bundle:/rec:ro" \
             -v "$sandbox_out:/out:rw" \
-            borealis-tla-sandbox:local \
+            "$MESA_CI_IMAGE" \
             sleep 3600 >/dev/null
 
           set +e
