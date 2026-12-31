@@ -2956,6 +2956,338 @@ agx_clear(struct pipe_context *pctx, unsigned buffers,
    }
 }
 
+static void
+agx_clear_surface_fast(struct agx_context *ctx,
+                       const struct pipe_framebuffer_state *fb,
+                       unsigned buffers, const union pipe_color_union *color,
+                       double depth, unsigned stencil)
+{
+   struct pipe_context *pctx = &ctx->base;
+   struct pipe_framebuffer_state saved_fb = {0};
+   util_copy_framebuffer_state(
+      &saved_fb, ctx->zs_merge ? &ctx->zs_merge_real : &ctx->framebuffer);
+
+   /* Render condition was already checked (or bypassed) by the caller; keep it
+    * disabled across the inner agx_clear() so layered M5 clears and any
+    * slowclear fallback stay atomic with that check. */
+   struct pipe_query *saved_cond_query = ctx->cond_query;
+   bool saved_cond_cond = ctx->cond_cond;
+   enum pipe_render_cond_flag saved_cond_mode = ctx->cond_mode;
+   ctx->cond_query = NULL;
+
+   pctx->set_framebuffer_state(pctx, fb);
+   agx_clear(pctx, buffers, 0, 0, NULL, color, depth, stencil);
+   pctx->set_framebuffer_state(pctx, &saved_fb);
+
+   ctx->cond_query = saved_cond_query;
+   ctx->cond_cond = saved_cond_cond;
+   ctx->cond_mode = saved_cond_mode;
+   util_unreference_framebuffer_state(&saved_fb);
+}
+
+static void
+agx_clear_render_target(struct pipe_context *pctx, struct pipe_surface *dst,
+                        const union pipe_color_union *color, unsigned dstx,
+                        unsigned dsty, unsigned width, unsigned height,
+                        bool render_condition_enabled)
+{
+   if (!pctx || !dst || !dst->texture || !color || !width || !height)
+      return;
+
+   struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
+
+   if (render_condition_enabled && !agx_render_condition_check(ctx))
+      return;
+
+   unsigned surf_w, surf_h;
+   pipe_surface_size(dst, &surf_w, &surf_h);
+
+   /* Clear colour must be clamped to properly handle signed/unsigned ints on
+    * both fast clears and blitter sub-box clears. */
+   union pipe_color_union clamped = util_clamp_color(dst->format, color);
+
+   if (dstx == 0 && dsty == 0 && width >= surf_w && height >= surf_h) {
+      struct pipe_framebuffer_state fb = {
+         .width = surf_w,
+         .height = surf_h,
+         .nr_cbufs = 1,
+         .cbufs = {*dst},
+      };
+      agx_clear_surface_fast(ctx, &fb, PIPE_CLEAR_COLOR0, &clamped, 0.0, 0);
+      return;
+   }
+
+   /* On G17G, layered draws route through CPU swtnl; clear one layer at a
+    * time so sub-box clears stay on the hardware vertex/tiler path. */
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       dst->last_layer > dst->first_layer) {
+      struct pipe_surface layer_dst = *dst;
+      for (unsigned layer = dst->first_layer; layer <= dst->last_layer;
+           ++layer) {
+         layer_dst.first_layer = layer;
+         layer_dst.last_layer = layer;
+         agx_blitter_save(ctx, ctx->blitter,
+                          ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
+                             ASAHI_SAVE_FRAGMENT_CONSTANT |
+                             ASAHI_DISABLE_RENDER_COND);
+         util_blitter_clear_render_target(ctx->blitter, &layer_dst, &clamped,
+                                          dstx, dsty, width, height);
+      }
+      return;
+   }
+
+   agx_blitter_save(ctx, ctx->blitter,
+                    ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
+                       ASAHI_SAVE_FRAGMENT_CONSTANT |
+                       ASAHI_DISABLE_RENDER_COND);
+   util_blitter_clear_render_target(ctx->blitter, dst, &clamped, dstx, dsty,
+                                    width, height);
+}
+
+static void
+agx_blitter_clear_depth_stencil(struct agx_context *ctx,
+                                struct pipe_surface *dst, unsigned clear_flags,
+                                double depth, unsigned stencil, unsigned dstx,
+                                unsigned dsty, unsigned width, unsigned height)
+{
+   struct pipe_context *pctx = &ctx->base;
+   void *saved_rast = ctx->rast;
+
+   agx_blitter_save(ctx, ctx->blitter,
+                    ASAHI_SAVE_FRAMEBUFFER | ASAHI_SAVE_FRAGMENT_STATE |
+                       ASAHI_DISABLE_RENDER_COND);
+
+   /* u_blitter uses clip_halfz = 0 with viewport scale_z = 1, translate_z = 0,
+    * so the vertex shader remaps z via (z + 1) * 0.5 and agx_viewport_words()
+    * undoes it via * 2 - 1. Adding 1.0f discards the bottom mantissa bits of
+    * small Z24 values (e.g. 0x1c1d1e -> 0x1c1d1d). Force a clip_halfz = 1
+    * rasterizer state during the blitter draw so z passes through unchanged. */
+   ctx->force_clear_ds_rast = true;
+   util_blitter_clear_depth_stencil(ctx->blitter, dst, clear_flags, depth,
+                                    stencil, dstx, dsty, width, height);
+   ctx->force_clear_ds_rast = false;
+   pctx->bind_rasterizer_state(pctx, saved_rast);
+}
+
+static void
+agx_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *dst,
+                        unsigned clear_flags, double depth, unsigned stencil,
+                        unsigned dstx, unsigned dsty, unsigned width,
+                        unsigned height, bool render_condition_enabled)
+{
+   if (!pctx || !dst || !dst->texture || !width || !height)
+      return;
+
+   const struct util_format_description *desc =
+      util_format_description(dst->format);
+   clear_flags &= PIPE_CLEAR_DEPTHSTENCIL;
+   if (!util_format_has_depth(desc))
+      clear_flags &= ~PIPE_CLEAR_DEPTH;
+   if (!util_format_has_stencil(desc))
+      clear_flags &= ~PIPE_CLEAR_STENCIL;
+   if (!clear_flags)
+      return;
+
+   struct agx_context *ctx = agx_context(pctx);
+   agx_finish_late_resolve(ctx);
+
+   if (render_condition_enabled && !agx_render_condition_check(ctx))
+      return;
+
+   unsigned surf_w, surf_h;
+   pipe_surface_size(dst, &surf_w, &surf_h);
+
+   if (dstx == 0 && dsty == 0 && width >= surf_w && height >= surf_h) {
+      static const union pipe_color_union unused_color = {0};
+      struct pipe_framebuffer_state fb = {
+         .width = surf_w,
+         .height = surf_h,
+         .zsbuf = *dst,
+      };
+      agx_clear_surface_fast(ctx, &fb, clear_flags, &unused_color, depth,
+                             stencil);
+      return;
+   }
+
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       dst->last_layer > dst->first_layer) {
+      struct pipe_surface layer_dst = *dst;
+      for (unsigned layer = dst->first_layer; layer <= dst->last_layer;
+           ++layer) {
+         layer_dst.first_layer = layer;
+         layer_dst.last_layer = layer;
+         agx_blitter_clear_depth_stencil(ctx, &layer_dst, clear_flags, depth,
+                                         stencil, dstx, dsty, width, height);
+      }
+      return;
+   }
+
+   agx_blitter_clear_depth_stencil(ctx, dst, clear_flags, depth, stencil, dstx,
+                                   dsty, width, height);
+}
+
+static bool
+agx_clear_texture_gpu(struct pipe_context *pctx, struct pipe_resource *res,
+                      unsigned level, const struct pipe_box *box,
+                      const void *data)
+{
+   struct pipe_screen *screen = pctx->screen;
+   struct agx_context *ctx = agx_context(pctx);
+
+   if (res->target == PIPE_BUFFER || util_format_is_compressed(res->format))
+      return false;
+
+   struct pipe_surface tmpl;
+   u_surface_default_template(&tmpl, res);
+   tmpl.level = level;
+   tmpl.first_layer = box->z;
+   tmpl.last_layer = box->z + box->depth - 1;
+
+   if (util_format_is_depth_or_stencil(res->format)) {
+      if (res->target == PIPE_TEXTURE_3D ||
+          !screen->is_format_supported(screen, tmpl.format, res->target,
+                                       res->nr_samples,
+                                       res->nr_storage_samples,
+                                       PIPE_BIND_DEPTH_STENCIL))
+         return false;
+
+      float depth = 0.0f;
+      uint8_t stencil = 0;
+      unsigned clear_flags = 0;
+      const struct util_format_description *desc =
+         util_format_description(tmpl.format);
+
+      if (util_format_has_depth(desc)) {
+         clear_flags |= PIPE_CLEAR_DEPTH;
+         util_format_unpack_z_float(tmpl.format, &depth, data, 1);
+      }
+      if (util_format_has_stencil(desc)) {
+         clear_flags |= PIPE_CLEAR_STENCIL;
+         util_format_unpack_s_8uint(tmpl.format, &stencil, data, 1);
+      }
+      if (!clear_flags)
+         return false;
+
+      /* Multi-layer ZLS on non-G18G requires page-aligned layer strides;
+       * split per layer if an imported/compact layout is not aligned. */
+      struct agx_resource *rsrc = agx_resource(res);
+      const bool need_layer_split =
+         tmpl.last_layer > tmpl.first_layer &&
+         !agx_chip_is_agx3d(agx_device(screen)->chip) &&
+         ((rsrc->layout.depth_px > 1 &&
+           !util_is_aligned(rsrc->layout.layer_stride_B, AIL_PAGESIZE)) ||
+          (rsrc->separate_stencil &&
+           rsrc->separate_stencil->layout.depth_px > 1 &&
+           !util_is_aligned(rsrc->separate_stencil->layout.layer_stride_B,
+                            AIL_PAGESIZE)));
+
+      if (need_layer_split) {
+         struct pipe_surface layer_tmpl = tmpl;
+         for (unsigned layer = tmpl.first_layer; layer <= tmpl.last_layer;
+              ++layer) {
+            layer_tmpl.first_layer = layer;
+            layer_tmpl.last_layer = layer;
+            agx_clear_depth_stencil(pctx, &layer_tmpl, clear_flags, depth,
+                                    stencil, box->x, box->y, box->width,
+                                    box->height, false);
+         }
+      } else {
+         agx_clear_depth_stencil(pctx, &tmpl, clear_flags, depth, stencil,
+                                 box->x, box->y, box->width, box->height,
+                                 false);
+      }
+      return true;
+   }
+
+   /* Clear sRGB textures through their linear UNORM equivalent so raw sRGB
+    * bytes from data round-trip bit-exactly and stay compression-compatible. */
+   enum pipe_format fmt = util_format_linear(res->format);
+   if (!screen->is_format_supported(screen, fmt, res->target, res->nr_samples,
+                                    res->nr_storage_samples,
+                                    PIPE_BIND_RENDER_TARGET)) {
+      fmt = util_format_as_renderable(res->format);
+      if (fmt == PIPE_FORMAT_NONE ||
+          !screen->is_format_supported(screen, fmt, res->target,
+                                       res->nr_samples,
+                                       res->nr_storage_samples,
+                                       PIPE_BIND_RENDER_TARGET))
+         return false;
+   }
+   tmpl.format = fmt;
+
+   const bool g17_m5 = agx_chip_g17_m5(agx_device(screen)->chip);
+   bool split_layers = false;
+
+   if (g17_m5 || tmpl.first_layer == tmpl.last_layer) {
+      if (!agx_level_renderable(ctx, res, tmpl.format, level,
+                                tmpl.first_layer) ||
+          (tmpl.last_layer != tmpl.first_layer &&
+           !agx_level_renderable(ctx, res, tmpl.format, level,
+                                 tmpl.last_layer)))
+         return false;
+   } else if (!agx_surface_renderable(ctx, &tmpl)) {
+      if (!agx_level_renderable(ctx, res, tmpl.format, level,
+                                tmpl.first_layer) ||
+          !agx_level_renderable(ctx, res, tmpl.format, level, tmpl.last_layer))
+         return false;
+      split_layers = true;
+   }
+
+   union pipe_color_union color;
+   util_format_unpack_rgba(tmpl.format, color.ui, data, 1);
+
+   if (split_layers) {
+      struct pipe_surface layer_tmpl = tmpl;
+      for (unsigned layer = tmpl.first_layer; layer <= tmpl.last_layer;
+           ++layer) {
+         layer_tmpl.first_layer = layer;
+         layer_tmpl.last_layer = layer;
+         agx_clear_render_target(pctx, &layer_tmpl, &color, box->x, box->y,
+                                 box->width, box->height, false);
+      }
+   } else {
+      agx_clear_render_target(pctx, &tmpl, &color, box->x, box->y, box->width,
+                              box->height, false);
+   }
+   return true;
+}
+
+static void
+agx_clear_texture(struct pipe_context *pctx, struct pipe_resource *res,
+                  unsigned level, const struct pipe_box *box, const void *data)
+{
+   if (!pctx || !res || !box || !data)
+      return;
+
+   if (level > res->last_level || box->width <= 0 || box->height <= 0 ||
+       box->depth <= 0)
+      return;
+
+   if (util_format_is_compressed(res->format)) {
+      const unsigned blocksize = util_format_get_blocksize(res->format);
+      if (blocksize == 0 || blocksize > sizeof(union util_color))
+         return;
+
+      struct pipe_transfer *xfer = NULL;
+      uint8_t *dst_map = pipe_texture_map_3d(
+         pctx, res, level, PIPE_MAP_WRITE, box->x, box->y, box->z, box->width,
+         box->height, box->depth, &xfer);
+      if (!dst_map)
+         return;
+
+      union util_color uc = {0};
+      memcpy(&uc, data, blocksize);
+      util_fill_box(dst_map, res->format, xfer->stride, xfer->layer_stride, 0,
+                    0, 0, box->width, box->height, box->depth, &uc);
+      pctx->texture_unmap(pctx, xfer);
+      return;
+   }
+
+   if (!agx_clear_texture_gpu(pctx, res, level, box, data))
+      util_clear_texture_sw(pctx, res, level, box, data);
+}
+
 /* False without memory for the new layout: rsrc keeps its old one, the same
  * state as a shared resource agx_decompress() refuses to reallocate. */
 static bool
@@ -4216,6 +4548,12 @@ agx_destroy_context(struct pipe_context *pctx)
    if (pctx->stream_uploader)
       u_upload_destroy(pctx->stream_uploader);
 
+   if (ctx->clear_ds_rast) {
+      if (ctx->rast == ctx->clear_ds_rast)
+         pctx->bind_rasterizer_state(pctx, NULL);
+      pctx->delete_rasterizer_state(pctx, ctx->clear_ds_rast);
+   }
+
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);
 
@@ -4637,6 +4975,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;
    pctx->clear = agx_clear;
+   pctx->clear_render_target = agx_clear_render_target;
+   pctx->clear_depth_stencil = agx_clear_depth_stencil;
+   pctx->clear_texture = agx_clear_texture;
    pctx->resource_copy_region = agx_resource_copy_region;
    pctx->blit = agx_blit;
    if (screen->caps.generate_mipmap)
@@ -4674,6 +5015,18 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_init_meta_shaders(ctx);
 
    ctx->blitter = util_blitter_create(pctx);
+   {
+      struct pipe_rasterizer_state rs = {
+         .cull_face = PIPE_FACE_NONE,
+         .half_pixel_center = 1,
+         .bottom_edge_rule = 1,
+         .flatshade = 1,
+         .depth_clip_near = 1,
+         .depth_clip_far = 1,
+         .clip_halfz = 1,
+      };
+      ctx->clear_ds_rast = pctx->create_rasterizer_state(pctx, &rs);
+   }
    ctx->compute_blitter.blit_cs = asahi_blit_key_table_create(ctx);
 
    /* Sync object/FD used for NATIVE_FENCE_FD. */
