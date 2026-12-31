@@ -7,7 +7,8 @@
  * the source. Check under the no-op DRM shim that such a copy maps nothing,
  * that it draws, and that no render is dropped, for every kind of image, level
  * and layer. Check also that the copies that the GPU cannot do still arrive:
- * those to an image that it cannot store, and those inside one buffer.
+ * those from an image that it cannot sample, those to an image that it cannot
+ * store, and those inside one buffer.
  * This test does not execute GPU work or compare rendered pixels.
  */
 #include <errno.h>
@@ -345,6 +346,11 @@ check_mapped(struct pipe_context *pipe)
       CHECK(!agx_level_renderable(agx_context(pipe), dst, dst->format, 0, 0));
       fill(pipe, src, data, 8 * 4, 8);
       copy_mapped(pipe, dst, 4, src, 4, data);
+
+      /* It samples a linear image only at a multiple of 16 bytes, too */
+      CHECK(!agx_level_sampleable(agx_context(pipe), dst, dst->format, 0));
+      fill(pipe, dst, data, 8 * 4, 8);
+      copy_mapped(pipe, src, 4, dst, 4, data);
       pipe_resource_reference(&dst, NULL);
       pipe_resource_reference(&other, NULL);
       pipe_resource_reference(&src, NULL);

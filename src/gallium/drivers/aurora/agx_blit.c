@@ -1491,6 +1491,33 @@ agx_m5_copy_storable(struct agx_context *ctx, const struct pipe_blit_info *info)
    return true;
 }
 
+/* Whether M5 can sample every plane that agx_blit() reads for a copy. A linear
+ * image that another device allocated may start between two multiples of 16
+ * bytes, which a texture descriptor cannot hold.
+ */
+static bool
+agx_m5_copy_sampleable(struct agx_context *ctx,
+                       const struct pipe_blit_info *info)
+{
+   struct pipe_resource *src = info->src.resource;
+   struct agx_resource *rsrc = agx_resource(src);
+   enum pipe_format format = info->src.format;
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (util_format_has_stencil(desc)) {
+      if (util_format_has_depth(desc) &&
+          !agx_level_sampleable(ctx, src, rsrc->layout.format,
+                                info->src.level))
+         return false;
+
+      if (rsrc->separate_stencil)
+         src = &rsrc->separate_stencil->base.b;
+      format = PIPE_FORMAT_R8_UINT;
+   }
+
+   return agx_level_sampleable(ctx, src, format, info->src.level);
+}
+
 static bool
 try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
                   unsigned dst_level, unsigned dstx, unsigned dsty,
@@ -1542,7 +1569,9 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
 
    /* The CPU fallback of the caller cannot copy a multisampled image. */
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
-       util_res_sample_count(src) <= 1 && !agx_m5_copy_storable(ctx, &info))
+       util_res_sample_count(src) <= 1 &&
+       (!agx_m5_copy_sampleable(ctx, &info) ||
+        !agx_m5_copy_storable(ctx, &info)))
       return false;
 
    agx_blit(pctx, &info);
