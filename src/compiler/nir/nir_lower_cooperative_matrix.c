@@ -539,15 +539,25 @@ split_cmat_muladd(nir_builder *b,
          nir_deref_instr *dst_deref = result_split ? recreate_derefs(b, &intr->src[0], result_split->split_vars[idx]) : nir_src_as_deref(intr->src[0]);
          nir_deref_instr *c_deref = c_split ? recreate_derefs(b, &intr->src[3], c_split->split_vars[idx]) : nir_src_as_deref(intr->src[3]);
 
+         /* Intermediate products must not overwrite the input accumulator.
+          * C may remain live after this operation, even when K is split. */
+         nir_deref_instr *partial = NULL;
+         if (k_splits > 1) {
+            b->cursor = nir_before_instr(instr);
+            partial = nir_build_deref_var(b, nir_local_variable_create(
+               impl, c_deref->type, "cmat_muladd_partial"));
+         }
+
          for (unsigned k = 0; k < k_splits; k++) {
             unsigned a_idx = m * k_splits + k;
             unsigned b_idx = k * n_splits + n;
             nir_deref_instr *a_deref = a_split ? recreate_derefs(b, &intr->src[1], a_split->split_vars[a_idx]) : nir_src_as_deref(intr->src[1]);
             nir_deref_instr *b_deref = b_split ? recreate_derefs(b, &intr->src[2], b_split->split_vars[b_idx]) : nir_src_as_deref(intr->src[2]);
-            nir_deref_instr *k_dst_deref = k == k_splits - 1 ? dst_deref : c_deref;
+            nir_deref_instr *k_dst_deref = k == k_splits - 1 ? dst_deref : partial;
+            nir_deref_instr *k_c_deref = k == 0 ? c_deref : partial;
             b->cursor = nir_before_instr(instr);
 
-            nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &c_deref->def,
+            nir_cmat_muladd(b, &k_dst_deref->def, &a_deref->def, &b_deref->def, &k_c_deref->def,
                             .saturate = nir_intrinsic_saturate(intr),
                             .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
          }

@@ -270,6 +270,97 @@ cmat_type(unsigned rows, unsigned cols, enum glsl_base_type elem,
    return glsl_cmat_type(&desc);
 }
 
+/* OpCooperativeMatrixMulAddKHR has value semantics: a second product may
+ * reuse the original C even when splitting the first product in K. */
+static bool
+check_split_muladd_preserves_c(unsigned k, bool alias)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "split muladd preserves C");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *a = nir_local_variable_create(b.impl,
+      cmat_type(16, k, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP, GLSL_CMAT_USE_A), "a");
+   nir_variable *v = nir_local_variable_create(b.impl,
+      cmat_type(k, 16, GLSL_TYPE_FLOAT16, SCOPE_SUBGROUP, GLSL_CMAT_USE_B), "b");
+   nir_variable *c = nir_local_variable_create(b.impl,
+      cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR), "c");
+   nir_variable *d = alias ? c : nir_local_variable_create(b.impl,
+      c->type, "d");
+   nir_variable *e = alias ? NULL : nir_local_variable_create(b.impl,
+      c->type, "e");
+   nir_deref_instr *ad = nir_build_deref_var(&b, a);
+   nir_deref_instr *vd = nir_build_deref_var(&b, v);
+   nir_deref_instr *cd = nir_build_deref_var(&b, c);
+   nir_deref_instr *dd = nir_build_deref_var(&b, d);
+   nir_deref_instr *ed = alias ? NULL : nir_build_deref_var(&b, e);
+   nir_cmat_construct(&b, &ad->def, nir_imm_float16(&b, 1.0));
+   nir_cmat_construct(&b, &vd->def, nir_imm_float16(&b, 2.0));
+   nir_cmat_construct(&b, &cd->def, nir_imm_float(&b, 7.0));
+   nir_cmat_muladd(&b, &dd->def, &ad->def, &vd->def, &cd->def);
+   if (!alias)
+      nir_cmat_muladd(&b, &ed->def, &ad->def, &vd->def, &cd->def);
+
+   nir_def *addr = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+   nir_def *stride = nir_imm_int(&b, 16);
+   nir_cmat_store(&b, &global_ptr(&b, addr, 0, GLSL_TYPE_FLOAT)->def,
+                  &cd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   if (!alias) {
+      nir_cmat_store(&b, &global_ptr(&b, addr, 1024, GLSL_TYPE_FLOAT)->def,
+                     &dd->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &global_ptr(&b, addr, 2048, GLSL_TYPE_FLOAT)->def,
+                     &ed->def, stride, .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   }
+
+   const struct nir_lower_coopmat_args args = {
+      .m_gran = 16, .n_gran = 16, .k_gran = 16,
+   };
+   bool progress = nir_lower_cooperative_matrix_flexible_dimensions(b.shader,
+                                                                    &args);
+   nir_validate_shader(b.shader, "split muladd C liveness");
+   bool ok = progress == (k > 16);
+   unsigned products = 0, stores = 0;
+   const unsigned splits = k / 16;
+   nir_variable *partial = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+            unsigned tile = products % splits;
+            nir_variable *out = products < splits ? d : e;
+            nir_variable *dst = nir_intrinsic_get_var(intr, 0);
+            nir_variable *src = nir_intrinsic_get_var(intr, 3);
+            ok &= src == (tile == 0 ? c : partial);
+            if (tile == splits - 1) {
+               ok &= dst == out;
+            } else if (tile == 0) {
+               partial = dst;
+               ok &= partial && (alias ||
+                  (partial != c && partial != d && partial != e));
+            } else {
+               ok &= dst == partial;
+            }
+            products++;
+         } else if (intr->intrinsic == nir_intrinsic_cmat_store) {
+            nir_variable *src = nir_intrinsic_get_var(intr, 1);
+            ok &= src == (stores == 0 ? c : stores == 1 ? d : e);
+            stores++;
+         }
+      }
+   }
+   ok &= products == splits * (alias ? 1 : 2);
+   ok &= stores == (alias ? 1 : 3);
+   if (!ok)
+      fprintf(stderr, "FAIL split muladd C liveness K=%u alias=%d\n", k, alias);
+   ralloc_free(b.shader);
+   return ok;
+}
+
 static nir_function *
 make_add_combine_fn(nir_shader *nir, enum glsl_base_type elem)
 {
@@ -1870,6 +1961,10 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    bool pass = true;
+   for (unsigned k = 16; k <= 48; k += 16) {
+      pass &= check_split_muladd_preserves_c(k, false);
+      pass &= check_split_muladd_preserves_c(k, true);
+   }
    pass &= check_e4m3_columns(false);
    pass &= check_e4m3_columns(true);
    pass &= run(GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT, true, 32,
