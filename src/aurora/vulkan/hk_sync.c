@@ -9121,6 +9121,24 @@ hk_sync_flushed_fill(struct hk_cmd_buffer *cmd, const struct list_head *after,
 }
 
 void
+hk_sync_flushed_fills_barrier(struct hk_cmd_buffer *cmd, bool attachment_only)
+{
+   /* With attachment_only, no barrier has asked a pre-rasterization stage to
+    * wait for the clears, so the vertex half of a later render does not. If one
+    * does later, the fills are in its first scope like any graphics work.
+    *
+    * A render that attaches a cleared image still waits with both halves, for
+    * the footprint of the fill (hk_sync_flushed_fill_subresource()). It has to:
+    * a partial render loads the image while tiling runs, and
+    * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS orders one after earlier
+    * renders, not after compute work. */
+   hk_sync_barrier(cmd, HK_SYNC_GFX,
+                   attachment_only
+                      ? HK_SYNC_GFX_FRAG | HK_SYNC_COMPUTE | HK_SYNC_XFER
+                      : HK_SYNC_ALL);
+}
+
+void
 hk_sync_apply_dep(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                   const struct hk_sync_dep dep[HK_SYNC_NUM_SQ])
 {

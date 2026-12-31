@@ -20496,8 +20496,11 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
  * recording any. A pass that may also read the image's memory takes the
  * load-op clear and records the fill as well, before the pass
  * (hk_deferred_clear_layout_use()). The fill is then recorded after the
- * barriers that followed the clear, so it is followed by a transfer-to-all
- * barrier of its own: later work still waits for it.
+ * barriers that followed the clear, so it is followed by a barrier of its
+ * own: later work still waits for it. If the clear was a render pass, and
+ * no barrier has made its image visible outside of attachments, that barrier
+ * leaves out the vertex half of later renders
+ * (hk_sync_flushed_fills_barrier()).
  */
 static bool
 hk_deferred_clear_subresource_ok(const struct hk_image *image,
@@ -22319,6 +22322,12 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
    const bool coalesced =
       hk_coalesce_deferred_clear_vdms(cmd, why, entries, count);
    bool any_xfer = false, any_gfx = false;
+   /* A fill flushed mid-pass (after an empty first stream was split) or while a
+    * pre-graphics stream is open cannot rely on pass-start footprints to keep
+    * the continuation render's vertex half waiting for the fill (partial
+    * renders load cleared attachments during tiling) or for earlier
+    * pre-graphics draw preparation. */
+   bool gfx_attachment_only = !cmd->sync.in_pass && !cmd->current_cs.pre_gfx;
    unsigned gfx_batch[HK_MAX_DEFERRED_CLEARS];
    unsigned gfx_batch_count = 0;
    const struct list_head *before_gfx_batch = NULL;
@@ -22424,6 +22433,10 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
                            e->layout_hidden);
          gfx_batch[gfx_batch_count++] = i;
          any_gfx = true;
+         /* No hash: the image may share its memory, and the footprint of the
+          * fill does not cover what else is there. */
+         gfx_attachment_only &= !e->non_att_visible &&
+                                hk_image_att_bloom(&e->image->vk) != UINT64_MAX;
       } else {
          if (gfx_batch_count) {
             hk_flush_deferred_clear_gfx_batch_end(cmd, before_gfx_batch,
@@ -22495,7 +22508,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (any_xfer)
          hk_sync_barrier(cmd, HK_SYNC_XFER, HK_SYNC_ALL);
       if (any_gfx)
-         hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_ALL);
+         hk_sync_flushed_fills_barrier(cmd, gfx_attachment_only);
    }
    cmd->state.deferred_clear_flushing = false;
 }
