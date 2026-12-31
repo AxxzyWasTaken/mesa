@@ -1250,9 +1250,11 @@ try_unswitch_loop(nir_function_impl *impl, nir_loop *outer_loop)
 struct clamp_term {
    nir_scalar base[2]; /* up to 2 invariant additive terms, canonical order */
    unsigned nbases;
-   int loop_idx;    /* -1 if loop-invariant */
+   int loop_idx;    /* -1 if not IV-affine */
    int32_t step;    /* constant IV coefficient (0 when loop_idx < 0) */
-   int32_t offset;  /* constant addend (includes loop init * step) */
+   int32_t min_off; /* minimum signed offset (includes loop init * step) */
+   int32_t max_off; /* maximum signed offset (includes loop init * step) */
+   bool bounded_varying; /* true if offset interval has a loop-varying term */
 };
 
 struct clamp_match {
@@ -1284,11 +1286,12 @@ canonicalize_clamp_bases(struct clamp_term *t)
    }
 }
 
-/* Parse a 32-bit scalar as `base[0] + base[1] + offset + step * (iv - init)`
+/* Parse a 32-bit scalar as `base[0] + base[1] + off + step * (iv - init)`
  * where `base[...]` are up to 2 loop-invariant scalars, `step` is a small
- * constant, and `offset` is a 32-bit constant. Used to coalesce groups of
- * clamped stencil coordinates like `(gid.x + base_x) + dx - d` across unrolled
- * `dx` taps regardless of reassociation. */
+ * constant, and `off` lies in the exact signed interval `[min_off, max_off]`
+ * (either a constant or a bounded loop-varying expression such as
+ * `(flags & 3) - 1`). Used to coalesce groups of clamped stencil coordinates
+ * across unrolled or dynamic-radius taps regardless of reassociation. */
 static bool
 parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
                  nir_loop *outer, unsigned depth, struct clamp_term *out)
@@ -1305,7 +1308,9 @@ parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
          .nbases = 0,
          .loop_idx = -1,
          .step = 0,
-         .offset = (int32_t)v,
+         .min_off = (int32_t)v,
+         .max_off = (int32_t)v,
+         .bounded_varying = false,
       };
       return true;
    }
@@ -1316,7 +1321,9 @@ parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
             .nbases = 0,
             .loop_idx = (int)i,
             .step = 1,
-            .offset = loops[i].init,
+            .min_off = loops[i].init,
+            .max_off = loops[i].init,
+            .bounded_varying = false,
          };
          return true;
       }
@@ -1333,24 +1340,31 @@ parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
             if (op == nir_op_isub) {
                if (t1.nbases > 0)
                   goto fallback_inv;
-               if (t1.step == INT32_MIN || t1.offset == INT32_MIN)
+               if (t1.step == INT32_MIN || t1.min_off == INT32_MIN ||
+                   t1.max_off == INT32_MIN)
                   goto fallback_inv;
                t1.step = -t1.step;
-               t1.offset = -t1.offset;
+               int32_t orig_min = t1.min_off;
+               t1.min_off = -t1.max_off;
+               t1.max_off = -orig_min;
             }
             if (t0.nbases + t1.nbases > 2)
                goto fallback_inv;
             if (t0.loop_idx >= 0 && t1.loop_idx >= 0 && t0.loop_idx != t1.loop_idx)
                goto fallback_inv;
             int64_t step = (int64_t)t0.step + (int64_t)t1.step;
-            int64_t off = (int64_t)t0.offset + (int64_t)t1.offset;
-            if (step < -64 || step > 64 || off < -4096 || off > 4096)
+            int64_t min_off = (int64_t)t0.min_off + (int64_t)t1.min_off;
+            int64_t max_off = (int64_t)t0.max_off + (int64_t)t1.max_off;
+            if (step < -64 || step > 64 || min_off < -4096 || max_off > 4096 ||
+                max_off - min_off > 1024)
                goto fallback_inv;
             *out = (struct clamp_term){
                .nbases = 0,
                .loop_idx = t0.loop_idx >= 0 ? t0.loop_idx : t1.loop_idx,
                .step = (int32_t)step,
-               .offset = (int32_t)off,
+               .min_off = (int32_t)min_off,
+               .max_off = (int32_t)max_off,
+               .bounded_varying = t0.bounded_varying || t1.bounded_varying,
             };
             for (unsigned b = 0; b < t0.nbases; ++b)
                out->base[out->nbases++] = t0.base[b];
@@ -1365,12 +1379,15 @@ parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
          struct clamp_term t0;
          if (parse_clamp_term(nir_scalar_chase_alu_src(s, 0), loops, nloops,
                               outer, depth - 1, &t0) &&
-             t0.nbases == 0 && t0.step != INT32_MIN && t0.offset != INT32_MIN) {
+             t0.nbases == 0 && t0.step != INT32_MIN &&
+             t0.min_off != INT32_MIN && t0.max_off != INT32_MIN) {
             *out = (struct clamp_term){
                .nbases = 0,
                .loop_idx = t0.loop_idx,
                .step = -t0.step,
-               .offset = -t0.offset,
+               .min_off = -t0.max_off,
+               .max_off = -t0.min_off,
+               .bounded_varying = t0.bounded_varying,
             };
             return true;
          }
@@ -1391,16 +1408,57 @@ parse_clamp_term(nir_scalar s, const struct simple_loop *loops, unsigned nloops,
              parse_clamp_term(var, loops, nloops, outer, depth - 1, &t0) &&
              t0.nbases == 0) {
             int64_t step = (int64_t)t0.step * k;
-            int64_t off = (int64_t)t0.offset * k;
-            if (step >= -64 && step <= 64 && off >= -4096 && off <= 4096) {
+            int64_t lo =
+               k >= 0 ? (int64_t)t0.min_off * k : (int64_t)t0.max_off * k;
+            int64_t hi =
+               k >= 0 ? (int64_t)t0.max_off * k : (int64_t)t0.min_off * k;
+            if (step >= -64 && step <= 64 && lo >= -4096 && hi <= 4096 &&
+                hi - lo <= 1024) {
                *out = (struct clamp_term){
                   .nbases = 0,
                   .loop_idx = step == 0 ? -1 : t0.loop_idx,
                   .step = (int32_t)step,
-                  .offset = (int32_t)off,
+                  .min_off = (int32_t)lo,
+                  .max_off = (int32_t)hi,
+                  .bounded_varying = k != 0 && t0.bounded_varying,
                };
                return true;
             }
+         }
+      } else if (op == nir_op_iand &&
+                 !safe_invariant(s, outer, MAX_INV_DEPTH)) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+         nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+         uint64_t mask = UINT64_MAX;
+         if (nir_scalar_is_const(a))
+            mask = nir_scalar_as_uint(a);
+         else if (nir_scalar_is_const(b))
+            mask = nir_scalar_as_uint(b);
+         if (mask >= 1 && mask <= 1024) {
+            *out = (struct clamp_term){
+               .nbases = 0,
+               .loop_idx = -1,
+               .step = 0,
+               .min_off = 0,
+               .max_off = (int32_t)mask,
+               .bounded_varying = true,
+            };
+            return true;
+         }
+      } else if (op == nir_op_u2u32 &&
+                 !safe_invariant(s, outer, MAX_INV_DEPTH)) {
+         nir_scalar src0 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+         if (src0.def->bit_size == 8) {
+            *out = (struct clamp_term){
+               .nbases = 0,
+               .loop_idx = -1,
+               .step = 0,
+               .min_off = 0,
+               .max_off = 255,
+               .bounded_varying = true,
+            };
+            return true;
          }
       }
    }
@@ -1412,7 +1470,9 @@ fallback_inv:
          .nbases = 1,
          .loop_idx = -1,
          .step = 0,
-         .offset = 0,
+         .min_off = 0,
+         .max_off = 0,
+         .bounded_varying = false,
       };
       return true;
    }
@@ -1515,28 +1575,374 @@ match_clamp_alu(nir_alu_instr *alu, const struct simple_loop *loops,
    return true;
 }
 
+static bool
+blk_instr_is_before(nir_block *block, nir_instr *a, nir_instr *b);
+static bool
+can_hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit,
+                      unsigned depth);
+static void
+hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit);
+static bool
+merge_consecutive_r8_load_agx_in_cf(nir_function_impl *impl,
+                                    struct exec_list *cf_list,
+                                    bool no_u32_wrap);
+
+static bool
+match_preloop_zero_clamp(nir_scalar s, nir_scalar base, nir_scalar hi)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || s.def->bit_size != 32 ||
+       s.def->num_components != 1)
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_imin && op != nir_op_imax)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   if (op == nir_op_imin) {
+      for (unsigned side = 0; side < 2; ++side) {
+         nir_scalar inner = side == 0 ? s0 : s1;
+         nir_scalar cand_hi = side == 0 ? s1 : s0;
+         if (!nir_scalar_equal(cand_hi, hi) || !nir_scalar_is_alu(inner) ||
+             nir_scalar_alu_op(inner) != nir_op_imax)
+            continue;
+         nir_scalar i0 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+         nir_scalar i1 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+         if ((is_const_scalar(i0, 0) && nir_scalar_equal(i1, base)) ||
+             (is_const_scalar(i1, 0) && nir_scalar_equal(i0, base)))
+            return true;
+      }
+   } else {
+      for (unsigned side = 0; side < 2; ++side) {
+         nir_scalar inner = side == 0 ? s0 : s1;
+         nir_scalar zero = side == 0 ? s1 : s0;
+         if (!is_const_scalar(zero, 0) || !nir_scalar_is_alu(inner) ||
+             nir_scalar_alu_op(inner) != nir_op_imin)
+            continue;
+         nir_scalar i0 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+         nir_scalar i1 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+         if ((nir_scalar_equal(i0, hi) && nir_scalar_equal(i1, base)) ||
+             (nir_scalar_equal(i1, hi) && nir_scalar_equal(i0, base)))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* On the unswitched fast path, simplify loop-invariant base + varying delta
+ * 2D stencil addresses exposed by removing clamps:
+ *   - iadd(inv_row, iadd/isub(inv_x, delta)) -> iadd/isub(inv_row + inv_x, delta)
+ *   - iadd(imul(iadd/isub(inv_y, delta), inv_stride), inv_x)
+ *       -> iadd/isub(inv_y * inv_stride + inv_x, delta * inv_stride)
+ * where `inv_y * inv_stride` reuses an existing pre-loop `clamp(inv_y, 0, hi) * inv_stride`
+ * when `0 <= inv_y <= hi` is proven by the fast-path guard. */
+static void
+factor_fast_loop_stencil_addrs(nir_function_impl *impl, nir_if *unswitch,
+                               const struct clamp_group *groups,
+                               unsigned ngroups)
+{
+   nir_loop *fast_loop = NULL;
+   foreach_list_typed(nir_cf_node, node, node, &unswitch->then_list) {
+      if (node->type == nir_cf_node_loop) {
+         fast_loop = nir_cf_node_as_loop(node);
+         break;
+      }
+   }
+   if (!fast_loop)
+      return;
+
+   nir_progress(true, impl, nir_metadata_none);
+   nir_metadata_require(impl, nir_metadata_dominance |
+                              nir_metadata_divergence);
+
+   nir_block *pre = nir_if_first_then_block(unswitch);
+   nir_builder pb = nir_builder_at(nir_after_block(pre));
+   struct hash_table *inv_remap = _mesa_pointer_hash_table_create(NULL);
+
+   /* Replace inside-fast-loop uses of pre-loop clamp(base, 0, hi) with base
+    * when a fast-path group proves 0 <= base <= hi. */
+   nir_foreach_block_in_cf_node(block, &fast_loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+            nir_def *sd = alu->src[s].src.ssa;
+            if (sd->bit_size != 32 || sd->num_components != 1 ||
+                !def_outside_loop(sd, fast_loop))
+               continue;
+            nir_scalar sc = nir_get_scalar(sd, alu->src[s].swizzle[0]);
+            for (unsigned g = 0; g < ngroups; ++g) {
+               const struct clamp_group *cg = &groups[g];
+               if (cg->nbases != 1 || cg->loop_idx >= 0 ||
+                   cg->min_off > 0 || cg->max_off < 0 ||
+                   !def_dominates_preheader(cg->base[0].def, fast_loop) ||
+                   !def_dominates_preheader(cg->hi.def, fast_loop))
+                  continue;
+               if (match_preloop_zero_clamp(sc, cg->base[0], cg->hi)) {
+                  nir_def *base_d =
+                     rematerialize_scalar(&pb, cg->base[0], fast_loop, inv_remap);
+                  nir_src_rewrite(&alu->src[s].src, base_d);
+                  break;
+               }
+            }
+         }
+      }
+   }
+
+   /* Distribute imul/amul(iadd/isub(inv_y, delta), inv_stride) and reassociate
+    * iadd(inv_a, iadd/isub(inv_b, delta)) so (inv_y * inv_stride + inv_x)
+    * hoists cleanly into the fast preheader. */
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block_in_cf_node(block, &fast_loop->cf_node) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+
+         if (alu->op == nir_op_imul || alu->op == nir_op_amul) {
+            nir_scalar s0 = nir_scalar_chase_movs(
+               nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+            nir_scalar s1 = nir_scalar_chase_movs(
+               nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+            for (unsigned side = 0; side < 2; ++side) {
+               nir_scalar sum = side == 0 ? s0 : s1;
+               nir_scalar stride = side == 0 ? s1 : s0;
+               if (stride.def->divergent ||
+                   !safe_invariant(stride, fast_loop, MAX_INV_DEPTH))
+                  continue;
+               if (safe_invariant(sum, fast_loop, MAX_INV_DEPTH) ||
+                   !nir_scalar_is_alu(sum))
+                  continue;
+               nir_op sop = nir_scalar_alu_op(sum);
+               if (sop != nir_op_iadd && sop != nir_op_isub)
+                  continue;
+               nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 0));
+               nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sum, 1));
+               nir_scalar inv_term, var_term;
+               bool sub = false;
+               if (safe_invariant(a, fast_loop, MAX_INV_DEPTH) &&
+                   !safe_invariant(c, fast_loop, MAX_INV_DEPTH)) {
+                  inv_term = a;
+                  var_term = c;
+                  sub = (sop == nir_op_isub);
+               } else if (sop == nir_op_iadd &&
+                          safe_invariant(c, fast_loop, MAX_INV_DEPTH) &&
+                          !safe_invariant(a, fast_loop, MAX_INV_DEPTH)) {
+                  inv_term = c;
+                  var_term = a;
+               } else {
+                  continue;
+               }
+               nir_def *inv_d =
+                  rematerialize_scalar(&pb, inv_term, fast_loop, inv_remap);
+               nir_def *str_d =
+                  rematerialize_scalar(&pb, stride, fast_loop, inv_remap);
+               nir_def *base_mul = nir_imul(&pb, inv_d, str_d);
+               b.cursor = nir_before_instr(&alu->instr);
+               nir_def *var_d = nir_mov_scalar(&b, var_term);
+               nir_def *var_mul = nir_imul(&b, var_d, str_d);
+               nir_def *rep =
+                  sub ? nir_isub(&b, base_mul, var_mul)
+                      : nir_iadd(&b, base_mul, var_mul);
+               nir_def_replace(&alu->def, rep);
+               break;
+            }
+         }
+      }
+   }
+
+   nir_foreach_block_in_cf_node(block, &fast_loop->cf_node) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_iadd || alu->def.num_components != 1 ||
+             alu->def.bit_size != 32)
+            continue;
+         nir_scalar s0 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar s1 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+         for (unsigned side = 0; side < 2; ++side) {
+            nir_scalar inv = side == 0 ? s0 : s1;
+            nir_scalar inner = side == 0 ? s1 : s0;
+            if (!safe_invariant(inv, fast_loop, MAX_INV_DEPTH) ||
+                safe_invariant(inner, fast_loop, MAX_INV_DEPTH) ||
+                !nir_scalar_is_alu(inner))
+               continue;
+            nir_op iop = nir_scalar_alu_op(inner);
+            if (iop != nir_op_iadd && iop != nir_op_isub)
+               continue;
+            nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+            nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+            nir_scalar inv2, var;
+            bool sub = false;
+            if (safe_invariant(a, fast_loop, MAX_INV_DEPTH) &&
+                !safe_invariant(c, fast_loop, MAX_INV_DEPTH)) {
+               inv2 = a;
+               var = c;
+               sub = (iop == nir_op_isub);
+            } else if (iop == nir_op_iadd &&
+                       safe_invariant(c, fast_loop, MAX_INV_DEPTH) &&
+                       !safe_invariant(a, fast_loop, MAX_INV_DEPTH)) {
+               inv2 = c;
+               var = a;
+            } else {
+               continue;
+            }
+            /* Also look through pre-loop imul/amul(clamp(base, 0, hi), stride) so
+             * pre-loop row*stride + x matches the newly hoisted base_mul + x. */
+            nir_def *inv_d = NULL;
+            if (nir_scalar_is_alu(inv) &&
+                (nir_scalar_alu_op(inv) == nir_op_imul ||
+                 nir_scalar_alu_op(inv) == nir_op_amul)) {
+               nir_scalar m0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inv, 0));
+               nir_scalar m1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inv, 1));
+               for (unsigned ms = 0; ms < 2 && !inv_d; ++ms) {
+                  nir_scalar mc = ms == 0 ? m0 : m1;
+                  nir_scalar mo = ms == 0 ? m1 : m0;
+                  for (unsigned g = 0; g < ngroups; ++g) {
+                     const struct clamp_group *cg = &groups[g];
+                     if (cg->nbases != 1 || cg->loop_idx >= 0 ||
+                         cg->min_off > 0 || cg->max_off < 0 ||
+                         !def_dominates_preheader(cg->base[0].def, fast_loop) ||
+                         !def_dominates_preheader(cg->hi.def, fast_loop))
+                        continue;
+                     if (match_preloop_zero_clamp(mc, cg->base[0], cg->hi)) {
+                        inv_d = nir_imul(
+                           &pb,
+                           rematerialize_scalar(&pb, cg->base[0], fast_loop,
+                                                inv_remap),
+                           rematerialize_scalar(&pb, mo, fast_loop, inv_remap));
+                        break;
+                     }
+                  }
+               }
+            }
+            if (!inv_d)
+               inv_d = rematerialize_scalar(&pb, inv, fast_loop, inv_remap);
+            nir_def *inv_sum =
+               nir_iadd(&pb, inv_d,
+                        rematerialize_scalar(&pb, inv2, fast_loop, inv_remap));
+            b.cursor = nir_before_instr(&alu->instr);
+            nir_def *var_d = nir_mov_scalar(&b, var);
+            nir_def *rep =
+               sub ? nir_isub(&b, inv_sum, var_d)
+                   : nir_iadd(&b, inv_sum, var_d);
+            nir_def_replace(&alu->def, rep);
+            break;
+         }
+      }
+   }
+
+   _mesa_hash_table_destroy(inv_remap, NULL);
+}
+
+struct r8_2d_bound {
+   nir_scalar hi_y;
+   nir_scalar stride;
+   nir_scalar hi_x;
+};
+
+static bool
+match_clamped_2d_r8_index(nir_scalar idx, const struct clamp_match *clamps,
+                          unsigned nclamps, nir_loop *outer,
+                          struct r8_2d_bound *out)
+{
+   idx = nir_scalar_chase_movs(idx);
+   if (idx.def->bit_size != 32 || !nir_scalar_is_alu(idx) ||
+       nir_scalar_alu_op(idx) != nir_op_iadd)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(idx, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(idx, 1));
+   for (unsigned side = 0; side < 2; ++side) {
+      nir_scalar mul = side == 0 ? s0 : s1;
+      nir_scalar x = side == 0 ? s1 : s0;
+      if (!nir_scalar_is_alu(mul))
+         continue;
+      nir_op mop = nir_scalar_alu_op(mul);
+      if (mop != nir_op_imul && mop != nir_op_amul)
+         continue;
+
+      const struct clamp_match *cx = NULL;
+      for (unsigned i = 0; i < nclamps; ++i) {
+         if (x.def == clamps[i].def && x.comp == 0) {
+            cx = &clamps[i];
+            break;
+         }
+      }
+      if (!cx)
+         continue;
+
+      nir_scalar m0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(mul, 0));
+      nir_scalar m1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(mul, 1));
+      for (unsigned mside = 0; mside < 2; ++mside) {
+         nir_scalar y = mside == 0 ? m0 : m1;
+         nir_scalar stride = mside == 0 ? m1 : m0;
+         if (stride.def->divergent || !safe_invariant(stride, outer, MAX_INV_DEPTH))
+            continue;
+         for (unsigned i = 0; i < nclamps; ++i) {
+            if (y.def == clamps[i].def && y.comp == 0) {
+               *out = (struct r8_2d_bound){
+                  .hi_y = clamps[i].hi,
+                  .stride = stride,
+                  .hi_x = cx->hi,
+               };
+               return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static nir_if *
 try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
 {
    struct simple_loop loops[MAX_NEST];
    unsigned nloops = 0;
 
-   if (!match_simple_loop(outer_loop, outer_loop, &loops[0], true))
-      return NULL;
-   nloops = 1;
-
-   unsigned inner_count = 0;
-   nir_loop *inner_loop = NULL;
-   nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
-      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
-      if (next && next->type == nir_cf_node_loop) {
-         inner_count++;
-         inner_loop = nir_cf_node_as_loop(next);
+   if (match_simple_loop(outer_loop, outer_loop, &loops[0], true)) {
+      nloops = 1;
+      unsigned inner_count = 0;
+      nir_loop *inner_loop = NULL;
+      nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
+         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+         if (next && next->type == nir_cf_node_loop) {
+            inner_count++;
+            inner_loop = nir_cf_node_as_loop(next);
+         }
       }
-   }
-   if (inner_count == 1 && inner_loop &&
-       match_simple_loop(inner_loop, outer_loop, &loops[1], true)) {
-      nloops = 2;
+      if (inner_count == 1 && inner_loop &&
+          match_simple_loop(inner_loop, outer_loop, &loops[1], true)) {
+         nloops = 2;
+      }
+   } else {
+      if (!nir_loop_has_back_edge(outer_loop) ||
+          nir_loop_has_continue_construct(outer_loop) ||
+          outer_loop->control == nir_loop_control_dont_unroll)
+         return NULL;
+      nir_block *pre = nir_loop_predecessor_block(outer_loop);
+      if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(pre))
+         return NULL;
+      nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_jump) {
+               nir_jump_type jt = nir_instr_as_jump(instr)->type;
+               if (jt != nir_jump_break && jt != nir_jump_continue)
+                  return NULL;
+            }
+         }
+      }
    }
 
    if (!loop_tree_safe(outer_loop, MAX_CLAMP_LOOP_INSTRS))
@@ -1563,7 +1969,7 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
                              outer_loop, &cm)) {
             if (nclamps >= MAX_CLAMPS)
                return NULL;
-            if (cm.term.loop_idx >= 0)
+            if (cm.term.loop_idx >= 0 || cm.term.bounded_varying)
                ++varying_clamps;
             clamps[nclamps++] = cm;
          }
@@ -1576,9 +1982,14 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
       return NULL;
 
    /* Unswitching clamped loops duplicates loop code and can cause border
-    * subgroup divergence; only fire when the loop also contains enough
-    * eligible scalar R8_UINT loads (>= 4) to unlock vector load merging. */
+    * subgroup divergence; fire when the loop either contains >= 4 eligible
+    * scalar R8_UINT loads (unlocking vector load merging) or >= 4 loop-varying
+    * clamps (saving >= 8 clamp ops per iteration and unlocking 2D address
+    * factoring). */
    unsigned eligible_r8_loads = 0;
+   struct r8_2d_bound r8_bounds[4];
+   unsigned nr8_bounds = 0;
+   bool r8_all_2d_bounded = true;
    nir_foreach_block_in_cf_node(block, &outer_loop->cf_node) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -1593,12 +2004,38 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
              !(nir_intrinsic_base(intr) & ~AGX_NIR_MEMORY_INDEX_BYTES) &&
              !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) &&
              (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
-             (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+             (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)) {
             ++eligible_r8_loads;
+            if (r8_all_2d_bounded) {
+               struct r8_2d_bound bnd;
+               if (match_clamped_2d_r8_index(nir_get_scalar(intr->src[1].ssa, 0),
+                                             clamps, nclamps, outer_loop, &bnd)) {
+                  bool dup = false;
+                  for (unsigned bi = 0; bi < nr8_bounds; ++bi) {
+                     if (nir_scalar_equal(r8_bounds[bi].hi_y, bnd.hi_y) &&
+                         nir_scalar_equal(r8_bounds[bi].stride, bnd.stride) &&
+                         nir_scalar_equal(r8_bounds[bi].hi_x, bnd.hi_x)) {
+                        dup = true;
+                        break;
+                     }
+                  }
+                  if (!dup) {
+                     if (nr8_bounds < ARRAY_SIZE(r8_bounds))
+                        r8_bounds[nr8_bounds++] = bnd;
+                     else
+                        r8_all_2d_bounded = false;
+                  }
+               } else {
+                  r8_all_2d_bounded = false;
+               }
+            }
+         }
       }
    }
-   if (eligible_r8_loads < 4)
+   if (eligible_r8_loads < 4 && varying_clamps < 4)
       return NULL;
+   const bool r8_no_u32_wrap =
+      eligible_r8_loads >= 4 && r8_all_2d_bounded && nr8_bounds > 0;
 
    /* Coalesce clamps sharing (base, hi, loop_idx, step) into [min_off, max_off]
     * intervals so an unrolled stencil window produces only O(axes) guards. */
@@ -1616,8 +2053,8 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
             break;
       }
       if (g < ngroups) {
-         int32_t new_min = MIN2(groups[g].min_off, t->offset);
-         int32_t new_max = MAX2(groups[g].max_off, t->offset);
+         int32_t new_min = MIN2(groups[g].min_off, t->min_off);
+         int32_t new_max = MAX2(groups[g].max_off, t->max_off);
          if ((int64_t)new_max - (int64_t)new_min > 1024)
             return NULL;
          groups[g].min_off = new_min;
@@ -1631,8 +2068,8 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
             .hi = clamps[i].hi,
             .loop_idx = t->loop_idx,
             .step = t->step,
-            .min_off = t->offset,
-            .max_off = t->offset,
+            .min_off = t->min_off,
+            .max_off = t->max_off,
          };
       }
    }
@@ -1718,6 +2155,30 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
       }
       all_in_bounds = nir_iand(&b, all_in_bounds, group_ok);
    }
+
+   /* When all eligible R8_UINT loads in the loop are clamped 2D indices
+    * `y * stride + x` with `0 <= y <= hi_y` and `0 <= x <= hi_x`, also guard
+    * against 32-bit unsigned index wrap with a purely uniform (preamble-
+    * hoistable) check so merged consecutive chunk offsets (+4/+8/+12) are
+    * provably no-unsigned-wrap and fold into AGX3 immediate byte offsets. */
+   if (r8_no_u32_wrap) {
+      for (unsigned bi = 0; bi < nr8_bounds; ++bi) {
+         nir_def *hi_y_d =
+            rematerialize_scalar(&b, r8_bounds[bi].hi_y, outer_loop, inv_remap);
+         nir_def *str_d =
+            rematerialize_scalar(&b, r8_bounds[bi].stride, outer_loop, inv_remap);
+         nir_def *hi_x_d =
+            rematerialize_scalar(&b, r8_bounds[bi].hi_x, outer_loop, inv_remap);
+         nir_def *row_hi = nir_umul_high(&b, hi_y_d, str_d);
+         nir_def *row_lo = nir_imul(&b, hi_y_d, str_d);
+         nir_def *no_wrap = nir_iand(
+            &b,
+            nir_iand(&b, nir_ige_imm(&b, str_d, 0), nir_ieq_imm(&b, row_hi, 0)),
+            nir_uge(&b, nir_isub(&b, nir_imm_int(&b, UINT32_MAX), hi_x_d),
+                    row_lo));
+         all_in_bounds = nir_iand(&b, all_in_bounds, no_wrap);
+      }
+   }
    _mesa_hash_table_destroy(inv_remap, NULL);
 
    nir_if *unswitch = nir_push_if(&b, all_in_bounds);
@@ -1781,6 +2242,11 @@ try_unswitch_clamp_loop(nir_function_impl *impl, nir_loop *outer_loop)
       }
       nir_def_replace(fast_clamp, fast_val);
    }
+
+   if (varying_clamps >= 4 && eligible_r8_loads < 4)
+      factor_fast_loop_stencil_addrs(impl, unswitch, groups, ngroups);
+   if (r8_no_u32_wrap)
+      merge_consecutive_r8_load_agx_in_cf(impl, &unswitch->then_list, true);
 
    util_dynarray_fini(&live_outs);
    _mesa_hash_table_destroy(clone_remap, NULL);
@@ -1989,6 +2455,247 @@ instr_breaks_r8_load_merge(nir_instr *instr)
    return !nir_intrinsic_can_reorder(intr);
 }
 
+static bool
+merge_consecutive_r8_load_agx_block(nir_builder *b, nir_block *block,
+                                    bool no_u32_wrap)
+{
+   bool progress = false;
+   struct agx_r8_load_entry entries[128];
+   unsigned n = 0;
+   unsigned ord = 0;
+   unsigned epoch = 0;
+
+   nir_foreach_instr(instr, block) {
+      ord++;
+      if (instr_breaks_r8_load_merge(instr)) {
+         epoch++;
+         continue;
+      }
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_agx &&
+          intr->intrinsic != nir_intrinsic_load_constant_agx)
+         continue;
+      if (intr->def.num_components != 1 ||
+          (intr->def.bit_size != 16 && intr->def.bit_size != 8))
+         continue;
+      if (nir_intrinsic_format(intr) != PIPE_FORMAT_R8_UINT ||
+          nir_intrinsic_sign_extend(intr))
+         continue;
+      unsigned base_flags = nir_intrinsic_base(intr);
+      if (base_flags & ~AGX_NIR_MEMORY_INDEX_BYTES)
+         continue;
+      enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+      if ((acc & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+          !(acc & ACCESS_CAN_REORDER) ||
+          !(acc & ACCESS_IN_BOUNDS))
+         continue;
+      if (n >= ARRAY_SIZE(entries))
+         break;
+      struct load_lin_key key;
+      if (!parse_load_lin_key(nir_get_scalar(intr->src[1].ssa, 0), 6, &key))
+         continue;
+      entries[n++] = (struct agx_r8_load_entry){
+         .intr = intr,
+         .key = key,
+         .order = ord,
+         .epoch = epoch,
+         .merged = false,
+      };
+   }
+
+   if (n < 2)
+      return false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (entries[i].merged)
+         continue;
+
+      unsigned grp[64];
+      unsigned gn = 0;
+      for (unsigned j = i; j < n && gn < ARRAY_SIZE(grp); ++j) {
+         if (entries[j].merged)
+            continue;
+         nir_intrinsic_instr *a = entries[i].intr;
+         nir_intrinsic_instr *c = entries[j].intr;
+         if (entries[i].epoch == entries[j].epoch &&
+             a->intrinsic == c->intrinsic &&
+             a->def.bit_size == c->def.bit_size &&
+             nir_intrinsic_base(a) == nir_intrinsic_base(c) &&
+             nir_srcs_equal(a->src[0], c->src[0]) &&
+             same_load_lin_base(&entries[i].key, &entries[j].key))
+            grp[gn++] = j;
+      }
+      if (gn < 2)
+         continue;
+
+      /* Sort group indices by (offset, order) ascending so duplicates
+       * stay in program order and never break SSA dominance. */
+      for (unsigned p = 0; p < gn; ++p) {
+         for (unsigned q = p + 1; q < gn; ++q) {
+            int32_t off_p = entries[grp[p]].key.offset;
+            int32_t off_q = entries[grp[q]].key.offset;
+            if (off_p > off_q ||
+                (off_p == off_q &&
+                 entries[grp[p]].order > entries[grp[q]].order)) {
+               unsigned tmp = grp[p];
+               grp[p] = grp[q];
+               grp[q] = tmp;
+            }
+         }
+      }
+
+      /* Deduplicate identical offsets and chunk contiguous runs into 4/3/2.
+       * Anchor subsequent chunks in the same group relative to the first
+       * chunk's start offset when it dominates them, so downstream
+       * agx_nir_fold_agx_byte_offsets can fold +4/+8/+12 into immediate
+       * byte offsets and drop separate loop-invariant offset registers. */
+      nir_def *group_base_off = NULL;
+      int32_t group_base_const = 0;
+      unsigned group_base_order = UINT_MAX;
+      unsigned p = 0;
+      while (p < gn) {
+         unsigned run[4];
+         unsigned rn = 0;
+         int32_t expected_off = entries[grp[p]].key.offset;
+         unsigned q = p;
+         while (q < gn && rn < 4) {
+            int32_t off = entries[grp[q]].key.offset;
+            if (off == expected_off) {
+               run[rn++] = grp[q];
+               q++;
+               while (q < gn && entries[grp[q]].key.offset == off)
+                  q++;
+               if (off == INT32_MAX)
+                  break;
+               expected_off = off + 1;
+            } else {
+               break;
+            }
+         }
+         if (rn < 2) {
+            p = q > p ? q : p + 1;
+            continue;
+         }
+
+         /* Find earliest instruction in program order across all entries
+          * in [p, q) (including duplicate offsets) to anchor the merged
+          * load so every rewritten use is dominated. */
+         unsigned earliest_idx = grp[p];
+         for (unsigned u = p + 1; u < q; ++u) {
+            if (entries[grp[u]].order < entries[earliest_idx].order)
+               earliest_idx = grp[u];
+         }
+
+         nir_intrinsic_instr *anchor = entries[earliest_idx].intr;
+         int32_t chunk_off = entries[run[0]].key.offset;
+         b->cursor = nir_before_instr(&anchor->instr);
+         nir_def *start_off;
+         if (group_base_off && group_base_order <= entries[earliest_idx].order) {
+            int32_t rel =
+               (int32_t)((uint32_t)chunk_off - (uint32_t)group_base_const);
+            start_off = rel == 0 ? group_base_off
+                                 : nir_iadd_imm(b, group_base_off, rel);
+            if (no_u32_wrap && rel > 0 && rel <= 1024 &&
+                nir_def_instr(start_off)->type == nir_instr_type_alu)
+               nir_def_as_alu(start_off)->no_unsigned_wrap = true;
+         } else {
+            int32_t delta =
+               (int32_t)((uint32_t)chunk_off -
+                         (uint32_t)entries[earliest_idx].key.offset);
+            nir_def *run0_off = entries[run[0]].intr->src[1].ssa;
+            if (delta == 0) {
+               start_off = anchor->src[1].ssa;
+            } else if (can_hoist_pure_before(nir_def_instr(run0_off), block,
+                                             &anchor->instr, 6)) {
+               hoist_pure_before(nir_def_instr(run0_off), block,
+                                 &anchor->instr);
+               b->cursor = nir_before_instr(&anchor->instr);
+               start_off = run0_off;
+            } else {
+               start_off = nir_iadd_imm(b, anchor->src[1].ssa, delta);
+            }
+            if (!group_base_off) {
+               group_base_off = start_off;
+               group_base_const = chunk_off;
+               group_base_order = entries[earliest_idx].order;
+            }
+         }
+
+         enum gl_access_qualifier merged_acc = nir_intrinsic_access(anchor);
+         for (unsigned u = p; u < q; ++u)
+            merged_acc &= nir_intrinsic_access(entries[grp[u]].intr);
+
+         nir_def *vec =
+            anchor->intrinsic == nir_intrinsic_load_constant_agx
+               ? nir_load_constant_agx(b, rn, anchor->def.bit_size,
+                                       anchor->src[0].ssa, start_off,
+                                       .access = merged_acc,
+                                       .base = nir_intrinsic_base(anchor),
+                                       .format = PIPE_FORMAT_R8_UINT,
+                                       .sign_extend = false)
+               : nir_load_agx(b, rn, anchor->def.bit_size,
+                              anchor->src[0].ssa, start_off,
+                              .access = merged_acc,
+                              .base = nir_intrinsic_base(anchor),
+                              .format = PIPE_FORMAT_R8_UINT,
+                              .sign_extend = false);
+
+         for (unsigned r = 0; r < rn; ++r) {
+            int32_t lane_off = entries[run[r]].key.offset;
+            nir_def *ch = nir_channel(b, vec, r);
+            /* Rewrite every entry in this group matching lane_off. */
+            for (unsigned u = p; u < q; ++u) {
+               if (!entries[grp[u]].merged &&
+                   entries[grp[u]].key.offset == lane_off) {
+                  nir_def_replace(&entries[grp[u]].intr->def, ch);
+                  entries[grp[u]].merged = true;
+               }
+            }
+         }
+         progress = true;
+         p = q;
+      }
+   }
+
+   return progress;
+}
+
+static bool
+merge_consecutive_r8_load_agx_in_cf(nir_function_impl *impl,
+                                    struct exec_list *cf_list,
+                                    bool no_u32_wrap)
+{
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         progress |= merge_consecutive_r8_load_agx_block(
+            &b, nir_cf_node_as_block(node), no_u32_wrap);
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= merge_consecutive_r8_load_agx_in_cf(
+            impl, &nif->then_list, no_u32_wrap);
+         progress |= merge_consecutive_r8_load_agx_in_cf(
+            impl, &nif->else_list, no_u32_wrap);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= merge_consecutive_r8_load_agx_in_cf(
+            impl, &loop->body, no_u32_wrap);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
 /* Merge consecutive scalar R8_UINT load_agx / load_constant_agx reads within
  * a basic block into vec4/vec3/vec2 loads. Run after clamp unswitching exposes
  * contiguous byte stencils like `left[row + x + dx]`. */
@@ -1997,197 +2704,8 @@ merge_consecutive_r8_load_agx(nir_shader *shader)
 {
    bool any = false;
    nir_foreach_function_impl(impl, shader) {
-      bool impl_progress = false;
-      nir_builder b = nir_builder_create(impl);
-
-      nir_foreach_block(block, impl) {
-         struct agx_r8_load_entry entries[128];
-         unsigned n = 0;
-         unsigned ord = 0;
-         unsigned epoch = 0;
-
-         nir_foreach_instr(instr, block) {
-            ord++;
-            if (instr_breaks_r8_load_merge(instr)) {
-               epoch++;
-               continue;
-            }
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_agx &&
-                intr->intrinsic != nir_intrinsic_load_constant_agx)
-               continue;
-            if (intr->def.num_components != 1 ||
-                (intr->def.bit_size != 16 && intr->def.bit_size != 8))
-               continue;
-            if (nir_intrinsic_format(intr) != PIPE_FORMAT_R8_UINT ||
-                nir_intrinsic_sign_extend(intr))
-               continue;
-            unsigned base_flags = nir_intrinsic_base(intr);
-            if (base_flags & ~AGX_NIR_MEMORY_INDEX_BYTES)
-               continue;
-            enum gl_access_qualifier acc = nir_intrinsic_access(intr);
-            if ((acc & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
-                !(acc & ACCESS_CAN_REORDER) ||
-                !(acc & ACCESS_IN_BOUNDS))
-               continue;
-            if (n >= ARRAY_SIZE(entries))
-               break;
-            struct load_lin_key key;
-            if (!parse_load_lin_key(nir_get_scalar(intr->src[1].ssa, 0), 6, &key))
-               continue;
-            entries[n++] = (struct agx_r8_load_entry){
-               .intr = intr,
-               .key = key,
-               .order = ord,
-               .epoch = epoch,
-               .merged = false,
-            };
-         }
-
-         if (n < 2)
-            continue;
-
-         for (unsigned i = 0; i < n; ++i) {
-            if (entries[i].merged)
-               continue;
-
-            unsigned grp[64];
-            unsigned gn = 0;
-            for (unsigned j = i; j < n && gn < ARRAY_SIZE(grp); ++j) {
-               if (entries[j].merged)
-                  continue;
-               nir_intrinsic_instr *a = entries[i].intr;
-               nir_intrinsic_instr *c = entries[j].intr;
-               if (entries[i].epoch == entries[j].epoch &&
-                   a->intrinsic == c->intrinsic &&
-                   a->def.bit_size == c->def.bit_size &&
-                   nir_intrinsic_base(a) == nir_intrinsic_base(c) &&
-                   nir_srcs_equal(a->src[0], c->src[0]) &&
-                   same_load_lin_base(&entries[i].key, &entries[j].key))
-                  grp[gn++] = j;
-            }
-            if (gn < 2)
-               continue;
-
-            /* Sort group indices by (offset, order) ascending so duplicates
-             * stay in program order and never break SSA dominance. */
-            for (unsigned p = 0; p < gn; ++p) {
-               for (unsigned q = p + 1; q < gn; ++q) {
-                  int32_t off_p = entries[grp[p]].key.offset;
-                  int32_t off_q = entries[grp[q]].key.offset;
-                  if (off_p > off_q ||
-                      (off_p == off_q &&
-                       entries[grp[p]].order > entries[grp[q]].order)) {
-                     unsigned tmp = grp[p];
-                     grp[p] = grp[q];
-                     grp[q] = tmp;
-                  }
-               }
-            }
-
-            /* Deduplicate identical offsets and chunk contiguous runs into 4/3/2.
-             * Anchor subsequent chunks in the same group relative to the first
-             * chunk's start offset when it dominates them, so downstream
-             * agx_nir_fold_agx_byte_offsets can fold +4/+8/+12 into immediate
-             * byte offsets and drop separate loop-invariant offset registers. */
-            nir_def *group_base_off = NULL;
-            int32_t group_base_const = 0;
-            unsigned group_base_order = UINT_MAX;
-            unsigned p = 0;
-            while (p < gn) {
-               unsigned run[4];
-               unsigned rn = 0;
-               int32_t expected_off = entries[grp[p]].key.offset;
-               unsigned q = p;
-               while (q < gn && rn < 4) {
-                  int32_t off = entries[grp[q]].key.offset;
-                  if (off == expected_off) {
-                     run[rn++] = grp[q];
-                     q++;
-                     while (q < gn && entries[grp[q]].key.offset == off)
-                        q++;
-                     if (off == INT32_MAX)
-                        break;
-                     expected_off = off + 1;
-                  } else {
-                     break;
-                  }
-               }
-               if (rn < 2) {
-                  p = q > p ? q : p + 1;
-                  continue;
-               }
-
-               /* Find earliest instruction in program order across all entries
-                * in [p, q) (including duplicate offsets) to anchor the merged
-                * load so every rewritten use is dominated. */
-               unsigned earliest_idx = grp[p];
-               for (unsigned u = p + 1; u < q; ++u) {
-                  if (entries[grp[u]].order < entries[earliest_idx].order)
-                     earliest_idx = grp[u];
-               }
-
-               nir_intrinsic_instr *anchor = entries[earliest_idx].intr;
-               int32_t chunk_off = entries[run[0]].key.offset;
-               b.cursor = nir_before_instr(&anchor->instr);
-               nir_def *start_off;
-               if (group_base_off && group_base_order <= entries[earliest_idx].order) {
-                  int32_t rel =
-                     (int32_t)((uint32_t)chunk_off - (uint32_t)group_base_const);
-                  start_off = rel == 0 ? group_base_off
-                                       : nir_iadd_imm(&b, group_base_off, rel);
-               } else {
-                  int32_t delta =
-                     (int32_t)((uint32_t)chunk_off -
-                               (uint32_t)entries[earliest_idx].key.offset);
-                  start_off = delta == 0 ? anchor->src[1].ssa
-                                         : nir_iadd_imm(&b, anchor->src[1].ssa, delta);
-                  if (!group_base_off) {
-                     group_base_off = start_off;
-                     group_base_const = chunk_off;
-                     group_base_order = entries[earliest_idx].order;
-                  }
-               }
-
-               enum gl_access_qualifier merged_acc = nir_intrinsic_access(anchor);
-               for (unsigned u = p; u < q; ++u)
-                  merged_acc &= nir_intrinsic_access(entries[grp[u]].intr);
-
-               nir_def *vec =
-                  anchor->intrinsic == nir_intrinsic_load_constant_agx
-                     ? nir_load_constant_agx(&b, rn, anchor->def.bit_size,
-                                             anchor->src[0].ssa, start_off,
-                                             .access = merged_acc,
-                                             .base = nir_intrinsic_base(anchor),
-                                             .format = PIPE_FORMAT_R8_UINT,
-                                             .sign_extend = false)
-                     : nir_load_agx(&b, rn, anchor->def.bit_size,
-                                    anchor->src[0].ssa, start_off,
-                                    .access = merged_acc,
-                                    .base = nir_intrinsic_base(anchor),
-                                    .format = PIPE_FORMAT_R8_UINT,
-                                    .sign_extend = false);
-
-               for (unsigned r = 0; r < rn; ++r) {
-                  int32_t lane_off = entries[run[r]].key.offset;
-                  nir_def *ch = nir_channel(&b, vec, r);
-                  /* Rewrite every entry in this group matching lane_off. */
-                  for (unsigned u = p; u < q; ++u) {
-                     if (!entries[grp[u]].merged &&
-                         entries[grp[u]].key.offset == lane_off) {
-                        nir_def_replace(&entries[grp[u]].intr->def, ch);
-                        entries[grp[u]].merged = true;
-                     }
-                  }
-               }
-               impl_progress = true;
-               p = q;
-            }
-         }
-      }
-
+      bool impl_progress =
+         merge_consecutive_r8_load_agx_in_cf(impl, &impl->body, false);
       any |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
    return any;
