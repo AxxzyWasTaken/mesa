@@ -2470,7 +2470,12 @@ if with_tests
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [ld_args_gc_sections, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
-      '-Wl,--wrap=agx_bo_unreference']), suite : ['asahi'])
+      '-Wl,--wrap=agx_bo_unreference',
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_preoptimized',
+      '-Wl,--wrap=agx_compile_shader_nir_postopt'] +
+      (with_shader_cache and host_machine.system() == 'linux' ? ['-Wl,--wrap=disk_cache_get',
+                            '-Wl,--wrap=disk_cache_put'] : [])), suite : ['asahi'])
   test('hk_single_instance_flat', executable('hk_single_instance_flat_test',
     files('tests/test-hk-single-instance-flat.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
