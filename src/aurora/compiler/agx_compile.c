@@ -1205,10 +1205,51 @@ agx_pack_normalized_agx3(agx_builder *b, const agx_index *channels,
 /* Pure 8-bit integer outputs have already been clamped and narrowed to 16-bit
  * NIR lanes. AGX3 tile traffic instead carries two adjacent bytes in each
  * 16-bit register, so explicitly reproduce that physical packing here. */
+static bool
+agx_nir_scalar_fits_u8(nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) <= 0xff;
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_umin:
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar op = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(op) && nir_scalar_as_uint(op) <= 0xff)
+            return true;
+      }
+      return false;
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(sh) && s.def->bit_size > 8 &&
+             (nir_scalar_as_uint(sh) & (s.def->bit_size - 1)) >=
+                s.def->bit_size - 8;
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      return nir_scalar_is_const(bits) && nir_scalar_as_uint(bits) <= 8;
+   }
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+      return true;
+   case nir_op_u2u16:
+   case nir_op_u2u32: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      return src.def->bit_size <= 8 || agx_nir_scalar_fits_u8(src);
+   }
+   default:
+      return false;
+   }
+}
+
 static unsigned
 agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
                         unsigned nr_channels, enum agx_format format,
-                        agx_index *packed)
+                        uint8_t low_byte_clean_mask, agx_index *packed)
 {
    /* AGX3c and AGX3d pack the same way: metal-nt applegpu_g17g/g18g give an
     * RGBA8Sint output two channels per half -- bit_and 255, then the odd
@@ -1234,7 +1275,9 @@ agx_pack_integer_8_agx3(agx_builder *b, const agx_index *channels,
       agx_index shifted = agx_temp(b->shader, AGX_SIZE_32);
       agx_bfi_to(b, shifted, agx_immediate(0), upper,
                  agx_immediate(8), 0);
-      agx_index lower = agx_and(b, channels[i], agx_immediate(0xff));
+      agx_index lower = (low_byte_clean_mask & BITFIELD_BIT(i))
+                           ? channels[i]
+                           : agx_and(b, channels[i], agx_immediate(0xff));
       agx_index pair = agx_temp(b->shader, AGX_SIZE_16);
       agx_bitop_to(b, pair, lower, shifted, 0xe /* OR */);
       packed[n++] = pair;
@@ -1632,7 +1675,7 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
 
       if (nr_packed == 0)
          nr_packed = agx_pack_integer_8_agx3(
-            b, compacted, compact_count, format, packed);
+            b, compacted, compact_count, format, 0, packed);
    }
 
    /* Native AGX3 tile stores carry a lane width, with the f32-to-f16
@@ -2950,6 +2993,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
        * to 8 bits by device_store), so bypass a redundant u2u8 0xff mask. */
       const unsigned nr = nir_src_num_components(instr->src[0]);
       agx_index channels[4] = {agx_null()};
+      uint8_t low_byte_clean = 0;
       for (unsigned i = 0; i < nr; ++i) {
          nir_scalar sc_val = nir_scalar_resolved(instr->src[0].ssa, i);
          if (nir_scalar_is_alu(sc_val) &&
@@ -2958,11 +3002,15 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
             if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
                 wide.def->num_components == 1 && wide.def->bit_size == 16) {
                channels[i] = agx_def_index(wide.def);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
                continue;
             } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
                        wide.def->num_components == 1 && wide.def->bit_size == 32) {
                channels[i] = agx_temp(b->shader, AGX_SIZE_16);
                agx_subdivide_to(b, channels[i], agx_def_index(wide.def), 0);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
                continue;
             }
          }
@@ -2971,7 +3019,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
-         agx_pack_integer_8_agx3(b, channels, nr, fmt, packed);
+         agx_pack_integer_8_agx3(b, channels, nr, fmt, low_byte_clean, packed);
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
       mask = BITFIELD_MASK(nr);
@@ -3611,7 +3659,7 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
          channels[i] = agx_extract_nir_src(b, instr->src[0], i);
       agx_index packed[2] = {agx_null()};
       const unsigned nr_packed =
-         agx_pack_integer_8_agx3(b, channels, nr, format, packed);
+         agx_pack_integer_8_agx3(b, channels, nr, format, 0, packed);
       assert(nr_packed == DIV_ROUND_UP(nr, 2));
       value = agx_emit_collect(b, nr_packed, packed);
    }
@@ -3748,7 +3796,8 @@ agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
       agx_index channels[4] = {agx_null()}, packed[2] = {agx_null()};
       for (unsigned i = 0; i < nr; ++i)
          channels[i] = agx_extract_nir_src(b, instr->src[0], i);
-      const unsigned n = agx_pack_integer_8_agx3(b, channels, nr, format, packed);
+      const unsigned n =
+         agx_pack_integer_8_agx3(b, channels, nr, format, 0, packed);
       value = agx_emit_collect(b, n, packed);
    }
    agx_stack_store(b, value, offset, format, mask)->memory_is_packed = packed_bytes;
@@ -11380,11 +11429,33 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * cooperative matrix lowering on AGX3C (M5 and G18G). */
       assert(b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
       agx_index ch[4] = {agx_null()};
-      for (unsigned i = 0; i < 4; ++i)
+      uint8_t low_byte_clean = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_scalar sc_val =
+            nir_scalar_resolved(instr->src[0].src.ssa, instr->src[0].swizzle[i]);
+         if (nir_scalar_is_alu(sc_val) &&
+             nir_scalar_alu_op(sc_val) == nir_op_u2u8) {
+            nir_scalar wide = nir_scalar_chase_alu_src(sc_val, 0);
+            if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                wide.def->num_components == 1 && wide.def->bit_size == 16) {
+               ch[i] = agx_def_index(wide.def);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
+               continue;
+            } else if (!nir_scalar_is_const(wide) && !nir_scalar_is_undef(wide) &&
+                       wide.def->num_components == 1 && wide.def->bit_size == 32) {
+               ch[i] = agx_temp(b->shader, AGX_SIZE_16);
+               agx_subdivide_to(b, ch[i], agx_def_index(wide.def), 0);
+               if (agx_nir_scalar_fits_u8(wide))
+                  low_byte_clean |= BITFIELD_BIT(i);
+               continue;
+            }
+         }
          ch[i] = agx_extract_nir_src(b, instr->src[0].src, instr->src[0].swizzle[i]);
+      }
       agx_index packed[2] = {agx_null()};
       ASSERTED unsigned n_packed =
-         agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, packed);
+         agx_pack_integer_8_agx3(b, ch, 4, AGX_FORMAT_I8, low_byte_clean, packed);
       assert(n_packed == 2);
       return agx_emit_collect_to(b, agx_def_index(&instr->def), 2, packed);
    }
@@ -11947,6 +12018,13 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_u2u8:
    case nir_op_i2i8:
       assert(s0.size != AGX_SIZE_64 && "64-bit u2u8/i2i8 must be lowered");
+      if (instr->op == nir_op_u2u8 && s0.type == AGX_INDEX_NORMAL &&
+          agx_nir_scalar_fits_u8(
+             nir_scalar_resolved(instr->src[0].src.ssa, instr->src[0].swizzle[0]))) {
+         if (s0.size == AGX_SIZE_32)
+            return agx_subdivide_to(b, dst, s0, 0);
+         return agx_mov_to(b, dst, s0);
+      }
       return agx_and_to(b, dst, s0, agx_immediate(0xFF));
 
    case nir_op_iadd_sat: {
