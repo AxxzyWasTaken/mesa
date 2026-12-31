@@ -14821,3 +14821,27 @@ VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDispatchBase(
    VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
    uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
    uint32_t groupCountZ);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdPipelineBarrier2(
+   VkCommandBuffer commandBuffer, const VkDependencyInfo *pDependencyInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBeginRendering(
+   VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdEndRendering(
+   VkCommandBuffer commandBuffer);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdEndRendering2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkRenderingEndInfoKHR *pRenderingEndInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindPipeline(
+   VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+   VkPipeline pipeline);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdSetViewport(
+   VkCommandBuffer commandBuffer, uint32_t firstViewport,
+   uint32_t viewportCount, const VkViewport *pViewports);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdSetScissor(
+   VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount,
+   const VkRect2D *pScissors);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdSetViewportWithCount(
+   VkCommandBuffer commandBuffer, uint32_t viewportCount,
+   const VkViewport *pViewports);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdSetScissorWithCount(
+   VkCommandBuffer commandBuffer, uint32_t scissorCount,
+   const VkRect2D *pScissors);

@@ -7763,6 +7763,89 @@ hk_primary_CmdPushConstants2KHR(
    hk_CmdPushConstants2KHR(commandBuffer, pPushConstantsInfo);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                               const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdPipelineBarrier2(commandBuffer,
+                                                        pDependencyInfo);
+      return;
+   }
+   hk_CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                           VkPipelineBindPoint pipelineBindPoint,
+                           VkPipeline pipeline)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBindPipeline(
+         commandBuffer, pipelineBindPoint, pipeline);
+      return;
+   }
+   vk_common_CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
+                          uint32_t viewportCount, const VkViewport *pViewports)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdSetViewport(
+         commandBuffer, firstViewport, viewportCount, pViewports);
+      return;
+   }
+   vk_common_CmdSetViewport(commandBuffer, firstViewport, viewportCount,
+                            pViewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
+                         uint32_t scissorCount, const VkRect2D *pScissors)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdSetScissor(commandBuffer, firstScissor,
+                                                  scissorCount, pScissors);
+      return;
+   }
+   vk_common_CmdSetScissor(commandBuffer, firstScissor, scissorCount,
+                           pScissors);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+                                   uint32_t viewportCount,
+                                   const VkViewport *pViewports)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdSetViewportWithCount(
+         commandBuffer, viewportCount, pViewports);
+      return;
+   }
+   vk_common_CmdSetViewportWithCount(commandBuffer, viewportCount, pViewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdSetScissorWithCount(VkCommandBuffer commandBuffer,
+                                  uint32_t scissorCount,
+                                  const VkRect2D *pScissors)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdSetScissorWithCount(
+         commandBuffer, scissorCount, pScissors);
+      return;
+   }
+   vk_common_CmdSetScissorWithCount(commandBuffer, scissorCount, pScissors);
+}
+
 /* VK_EXT_descriptor_buffer */
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBindDescriptorBuffersEXT(

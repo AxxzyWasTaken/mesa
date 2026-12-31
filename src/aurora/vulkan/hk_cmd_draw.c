@@ -14481,6 +14481,46 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    hk_end_rendering(cmd);
 }
 
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                             const VkRenderingInfo *pRenderingInfo)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdBeginRendering(commandBuffer,
+                                                      pRenderingInfo);
+      return;
+   }
+   hk_CmdBeginRendering(commandBuffer, pRenderingInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdEndRendering(commandBuffer);
+      return;
+   }
+   const VkRenderingEndInfoKHR end_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+   };
+   hk_CmdEndRendering2KHR(commandBuffer, &end_info);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_primary_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+                               const VkRenderingEndInfoKHR *pRenderingEndInfo)
+{
+   VK_FROM_HANDLE(vk_command_buffer, vk_cmd, commandBuffer);
+   if (unlikely(!hk_cmd_is_direct_primary(vk_cmd))) {
+      vk_cmd_enqueue_unless_primary_CmdEndRendering2KHR(commandBuffer,
+                                                        pRenderingEndInfo);
+      return;
+   }
+   hk_CmdEndRendering2KHR(commandBuffer, pRenderingEndInfo);
+}
+
 /* Cold helper for hk_end_rendering(): keep the 64-plane scratch array off the
  * hot draw-pass stack frame and allocate exact plane_count storage. */
 static ATTRIBUTE_COLD ATTRIBUTE_NOINLINE struct hk_dead_clear_info *
