@@ -2555,7 +2555,6 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
                           !(g18g &&
                             (g18g_ms || bindless_image || native_indexed_fetch) &&
                             I->mask && !(I->mask & ~15u))) ||
-                        I->dest[0].size != AGX_SIZE_32 ||
                         (g18g_ms
                            ? (I->op != AGX_OPCODE_TEXTURE_LOAD &&
                               I->op != AGX_OPCODE_IMAGE_LOAD)

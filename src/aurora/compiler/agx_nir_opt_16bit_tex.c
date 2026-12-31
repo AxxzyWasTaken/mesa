@@ -20,8 +20,8 @@
  * - AGX3B (G15/G16/G17P): supports AGX3_TEX_W16 on both immediate (ep3) and
  *   indexed/register/uniform (ep4) samples and fetches.
  * - AGX3C / AGX3D (G17S/G17G/G18G): supports AGX3_TEX_W16 on samples and
- *   immediate-descriptor fetches; agx3_tex_encode_fetch() refuses W16 on
- *   non-immediate AGX3C fetches, so those stay 32-bit.
+ *   both immediate and register/uniform-descriptor fetches (non-immediate
+ *   AGX3C fetches still require an immediate sampler).
  * - AGX2 is excluded by the caller.
  */
 
@@ -46,17 +46,10 @@ tex_op_supports_w16(const nir_tex_instr *tex, bool agx3b, bool m5)
       if (!m5)
          return false;
 
-      /* AGX3C (M5) agx3_tex_encode_fetch() only admits AGX3_TEX_W16 with
-       * immediate descriptor operands (texture_index <= 15, no dynamic
-       * texture offset/handle, no sampler handle). */
-      if (tex->texture_index > 15)
-         return false;
-      if (nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0)
-         return false;
+      /* AGX3C / AGX3D (M5/M6) agx3_tex_encode_fetch() supports AGX3_TEX_W16
+       * with immediate, register, and uniform texture descriptors, while
+       * requiring an immediate sampler operand on non-immediate fetches. */
       if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
-         return false;
-      if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 &&
-          !(tex->backend_flags & AGX_TEXTURE_FLAG_TABLE_INDEX))
          return false;
       return true;
 
