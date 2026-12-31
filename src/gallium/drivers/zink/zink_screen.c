@@ -23,6 +23,8 @@
 
 #include "zink_screen.h"
 
+#include <limits.h>
+
 #include "zink_kopper.h"
 #include "zink_compiler.h"
 #include "zink_context.h"
@@ -2931,6 +2933,13 @@ zink_get_loader_version(struct zink_screen *screen)
    return loader_version;
 }
 
+/* pipe_memory_info stores KiB in unsigned fields. Saturate each sum. */
+static void
+zink_add_memory_kib(unsigned *total, VkDeviceSize bytes)
+{
+   *total += (unsigned)MIN2(bytes / 1024, UINT_MAX - *total);
+}
+
 static void
 zink_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *info)
 {
@@ -2946,29 +2955,36 @@ zink_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *inf
       VKSCR(GetPhysicalDeviceMemoryProperties2)(screen->pdev, &mem);
 
       for (unsigned i = 0; i < mem.memoryProperties.memoryHeapCount; i++) {
-         if (mem.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && !screen->is_cpu) {
+         VkDeviceSize size = mem.memoryProperties.memoryHeaps[i].size;
+         /* The current-process budget can be below usage, and usage can
+          * exceed the advertised heap size on dynamically budgeted UMA. */
+         VkDeviceSize limit = MIN2(size, budget.heapBudget[i]);
+         VkDeviceSize available = limit > budget.heapUsage[i]
+                                     ? limit - budget.heapUsage[i] : 0;
+         if (mem.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT && !screen->is_cpu) {
             /* VRAM */
-            info->total_device_memory += mem.memoryProperties.memoryHeaps[i].size / 1024;
-            info->avail_device_memory += (mem.memoryProperties.memoryHeaps[i].size - budget.heapUsage[i]) / 1024;
+            zink_add_memory_kib(&info->total_device_memory, size);
+            zink_add_memory_kib(&info->avail_device_memory, available);
          } else {
             /* GART */
-            info->total_staging_memory += mem.memoryProperties.memoryHeaps[i].size / 1024;
-            info->avail_staging_memory += (mem.memoryProperties.memoryHeaps[i].size - budget.heapUsage[i]) / 1024;
+            zink_add_memory_kib(&info->total_staging_memory, size);
+            zink_add_memory_kib(&info->avail_staging_memory, available);
          }
       }
       /* evictions not yet supported in vulkan */
    } else {
       for (unsigned i = 0; i < screen->info.mem_props.memoryHeapCount; i++) {
-         if (screen->info.mem_props.memoryHeaps[i].flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+         VkDeviceSize size = screen->info.mem_props.memoryHeaps[i].size;
+         if (screen->info.mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
             /* VRAM */
-            info->total_device_memory += screen->info.mem_props.memoryHeaps[i].size / 1024;
+            zink_add_memory_kib(&info->total_device_memory, size);
             /* free real estate! */
-            info->avail_device_memory += info->total_device_memory;
+            zink_add_memory_kib(&info->avail_device_memory, size);
          } else {
             /* GART */
-            info->total_staging_memory += screen->info.mem_props.memoryHeaps[i].size / 1024;
+            zink_add_memory_kib(&info->total_staging_memory, size);
             /* free real estate! */
-            info->avail_staging_memory += info->total_staging_memory;
+            zink_add_memory_kib(&info->avail_staging_memory, size);
          }
       }
    }
