@@ -51,7 +51,35 @@ void hk_gen1_rq_finish(struct hk_device *dev);
 void hk_host_as_device_finish(struct hk_device *dev);
 VkResult hk_device_init_accel_struct_state(struct hk_device *device);
 void hk_device_finish_accel_struct_state(struct hk_device *device);
+struct hk_bvh_prewarm_spec;
+unsigned hk_bvh_prewarm_collect_specs(struct hk_device *dev,
+                                      struct hk_bvh_prewarm_spec *out,
+                                      unsigned cap);
+void hk_bvh_prewarm_start(struct hk_device *dev);
+void hk_bvh_prewarm_finish(struct hk_device *dev);
+void hk_bvh_prewarm_wait_name(struct hk_device *dev, const char *name);
+void hk_bvh_prewarm_wait_common(struct vk_device *device,
+                                enum vk_meta_object_key_type type,
+                                uint32_t build_flags);
 void hk_m5_as_buffer_bound(struct hk_device *dev, struct vk_buffer *buffer);
+
+enum hk_bvh_prewarm_kind {
+   HK_BVH_PREWARM_HK_SPV,
+   HK_BVH_PREWARM_M5_SPV,
+   HK_BVH_PREWARM_COMMON,
+   HK_BVH_PREWARM_COMMON_SPV,
+};
+
+struct hk_bvh_prewarm_spec {
+   enum hk_bvh_prewarm_kind kind;
+   const char *name;
+   enum vk_meta_object_key_type common_type;
+   uint32_t build_flags;
+   bool unaligned_dispatch;
+   const uint32_t *spv;
+   uint32_t spv_size;
+   unsigned push_constant_size;
+};
 
 /* Plans, encodes and finalizes one triangle AS from common build IR, with
  * internal phase barriers and a GPU-written indirect node count. */

@@ -240,6 +240,13 @@ struct vk_acceleration_structure_build_ops {
 
    const uint32_t *pair_triangles_spirv_override;
    size_t pair_triangles_spirv_override_size;
+
+   /* Optional hook called on a vk_meta pipeline cache miss before compiling
+    * a common BVH build pipeline, so a driver pre-warming BVH pipelines in
+    * the background can join or cancel the matching pre-warm job. */
+   void (*prewarm_wait)(struct vk_device *device,
+                        enum vk_meta_object_key_type type,
+                        uint32_t build_flags);
 };
 
 typedef VkResult (*vk_build_stage_cb)(VkCommandBuffer commandBuffer, struct vk_device *device,
@@ -267,6 +274,17 @@ VkResult vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_
                                        const struct vk_acceleration_structure_build_args *args,
                                        uint32_t flags, VkPipeline *pipeline,
                                        bool unaligned_dispatch);
+
+VkResult vk_prewarm_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *meta,
+                                           enum vk_meta_object_key_type type, const uint32_t *spv,
+                                           uint32_t spv_size, unsigned push_constant_size,
+                                           const struct vk_acceleration_structure_build_args *args,
+                                           uint32_t flags, bool unaligned_dispatch);
+
+VkResult vk_prewarm_bvh_build_pipeline(struct vk_device *device, struct vk_meta_device *meta,
+                                       enum vk_meta_object_key_type type,
+                                       const struct vk_acceleration_structure_build_args *args,
+                                       uint32_t flags);
 
 /* Refresh leaf IR while retaining an existing internal topology. */
 VkResult vk_cmd_build_as_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
