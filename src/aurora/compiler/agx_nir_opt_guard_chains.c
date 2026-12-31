@@ -1076,6 +1076,21 @@ try_fuse_nested_guard(nir_builder *b, nir_if *outer)
    return true;
 }
 
+/* Use the dominance snapshot taken before this bottom-up walk. Fusion
+ * invalidates NIR metadata, but the only queries here are reachability of
+ * the block before a guard and the loads along its original imm_dom chain.
+ *
+ * We never revisit a spliced body. The guard's entry and merge survive,
+ * and the empty outer else still bypasses the body. Thus a later sibling
+ * cannot pick up a proof from a conditional load via the merge. Hoisted
+ * loads are visible in the entry block as usual.
+ *
+ * A break inside the body can dominate a later guard after a loop. That
+ * path still enters through the prefix, which now holds the first body
+ * block's instructions. The old first block is empty but remains linked
+ * to the prefix through imm_dom. Neither branch can gain a new exit.
+ * Recompute dominance before the next pass that needs it.
+ */
 static bool
 fuse_nested_guards_in_list(nir_builder *b, struct exec_list *list)
 {
@@ -1086,11 +1101,8 @@ fuse_nested_guards_in_list(nir_builder *b, struct exec_list *list)
          nir_if *nif = nir_cf_node_as_if(node);
          progress |= fuse_nested_guards_in_list(b, &nif->then_list);
          progress |= fuse_nested_guards_in_list(b, &nif->else_list);
-         while (try_fuse_nested_guard(b, nif)) {
-            nir_progress(true, b->impl, nir_metadata_none);
-            nir_metadata_require(b->impl, nir_metadata_dominance);
+         while (try_fuse_nested_guard(b, nif))
             progress = true;
-         }
          break;
       }
       case nir_cf_node_loop: {

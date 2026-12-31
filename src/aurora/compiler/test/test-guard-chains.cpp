@@ -201,6 +201,90 @@ TEST(GuardChains, FuseNestedGuardWithDominatingLoadNoRedirect)
    ralloc_free(b.shader);
 }
 
+/* A later guard may use a load from the first block of a fused body only
+ * when every path to it runs that block. Compare the one-exit loop with
+ * both a bypassing break and ordinary fallthrough past the outer else.
+ */
+TEST(GuardChains, DominatingLoadAfterNestedFusion)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fused-loop-exit");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *a = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *other = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *out = agx_test_load_preamble(&b, 1, 64, 8);
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *cond = nir_ult_imm(&b, tid, 16);
+      nir_loop *loop = mode != 2 ? nir_push_loop(&b) : NULL;
+      if (mode == 1) {
+         nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_push_if(&b, cond);
+      nir_push_if(&b, nir_ult_imm(&b, tid, 8));
+      nir_def *load =
+         make_load_global(&b, 1, 32, other, 4, (gl_access_qualifier)0);
+      make_store_global(&b, load, out, 4);
+      if (loop) {
+         nir_push_if(&b, nir_ine_imm(&b, load, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+      if (loop)
+         nir_pop_loop(&b, loop);
+
+      nir_push_if(&b, nir_ine(&b, a, other));
+      nir_def *guarded =
+         make_load_global(&b, 1, 32, a, 4, (gl_access_qualifier)0);
+      nir_push_if(&b, nir_ine_imm(&b, guarded, 0));
+      make_store_global(&b, guarded, out, 4);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before fused-loop-exit");
+      unsigned before = count_ifs(b.shader);
+      EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+      nir_validate_shader(b.shader, "after fused-loop-exit");
+      EXPECT_EQ(count_ifs(b.shader), before - 2);
+      EXPECT_EQ(uses_zero_page_const(b.shader), mode != 0);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(GuardChains, FuseManyIndependentNestedGuards)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "many-guards");
+   b.shader->info.workgroup_size[0] = 32;
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *out = agx_test_load_preamble(&b, 1, 64, 0);
+   const unsigned count = 512;
+
+   for (unsigned i = 0; i < count; ++i) {
+      /* Keep adjacent-if coalescing from grouping the fused guards. */
+      make_store_global(&b, tid, out, 4);
+      nir_push_if(&b, nir_ine_imm(&b, tid, i));
+      nir_def *val = nir_iadd_imm(&b, tid, i + 1);
+      nir_push_if(&b, nir_ine_imm(&b, val, 7));
+      make_store_global(&b, val, out, 4);
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+   }
+
+   EXPECT_EQ(count_ifs(b.shader), 2 * count);
+   EXPECT_TRUE(agx_nir_opt_guard_chains(b.shader));
+   nir_validate_shader(b.shader, "after many-guards");
+   EXPECT_EQ(count_ifs(b.shader), count);
+   EXPECT_FALSE(agx_nir_opt_guard_chains(b.shader));
+   ralloc_free(b.shader);
+}
+
 TEST(GuardChains, FuseNestedGuardWithoutDominatingLoadRedirectsToZeroPage)
 {
    nir_builder b = nir_builder_init_simple_shader(
