@@ -500,6 +500,15 @@ hk_descriptor_set_note_gfx_att_imgs(struct hk_descriptor_set *set,
       __atomic_store_n(&set->gfx_att_img_count, n, __ATOMIC_RELEASE);
 }
 
+enum hk_vs_img_accum_unsafe_bit {
+   HK_VS_IMG_UNSAFE_VS = BITFIELD_BIT(0),
+   HK_VS_IMG_UNSAFE_GFX = BITFIELD_BIT(1),
+   HK_VS_IMG_UNSAFE_GFX_ALIAS = BITFIELD_BIT(2),
+   HK_VS_IMG_UNSAFE_GFX_VIEW = BITFIELD_BIT(3),
+   HK_VS_IMG_UNSAFE_CS = BITFIELD_BIT(4),
+   HK_VS_IMG_UNSAFE_CS_STORAGE = BITFIELD_BIT(5),
+};
+
 struct hk_vs_img_accum {
    uint64_t vs_bloom;
    uint64_t gfx_bloom;
@@ -513,18 +522,14 @@ struct hk_vs_img_accum {
    const struct vk_image *gfx_att_imgs[ARRAY_SIZE(
       ((struct hk_descriptor_set *)0)->gfx_att_imgs)];
    uint8_t gfx_att_img_count;
+   uint8_t unsafe_mask;
    bool track_gfx_att;
-   bool vs_unsafe;
-   bool gfx_unsafe;
-   bool gfx_alias_unsafe;
-   bool gfx_view_unsafe;
-   bool cs_unsafe;
-   bool cs_storage_unsafe;
+   bool has_alias;
 };
 
 static inline void
 hk_vs_img_accum_init(struct hk_vs_img_accum *accum,
-                     const struct hk_descriptor_set *set, bool active)
+                     const struct hk_descriptor_set *set)
 {
    accum->vs_bloom = 0;
    accum->gfx_bloom = 0;
@@ -536,16 +541,11 @@ hk_vs_img_accum_init(struct hk_vs_img_accum *accum,
    accum->gfx_alias_state = HK_VS_IMG_ALIAS_NONE;
    accum->cs_alias_state = HK_VS_IMG_ALIAS_NONE;
    accum->gfx_att_img_count = 0;
+   accum->unsafe_mask = 0;
    accum->track_gfx_att =
-      active &&
       __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_RELAXED) <=
-         ARRAY_SIZE(accum->gfx_att_imgs);
-   accum->vs_unsafe = false;
-   accum->gfx_unsafe = false;
-   accum->gfx_alias_unsafe = false;
-   accum->gfx_view_unsafe = false;
-   accum->cs_unsafe = false;
-   accum->cs_storage_unsafe = false;
+      ARRAY_SIZE(accum->gfx_att_imgs);
+   accum->has_alias = false;
 }
 
 static inline void
@@ -571,22 +571,22 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
        image->ax03 || image->plane_count == 0 ||
        image->plane_count > ARRAY_SIZE(image->planes)) {
       if (vs)
-         accum->vs_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
       if (gfx) {
-         accum->gfx_unsafe = true;
-         accum->gfx_alias_unsafe = true;
-         accum->gfx_view_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX |
+                               HK_VS_IMG_UNSAFE_GFX_ALIAS |
+                               HK_VS_IMG_UNSAFE_GFX_VIEW;
       }
       if (cs)
-         accum->cs_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
       if (cs_storage)
-         accum->cs_storage_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
       return;
    }
    if (cs && image->alias_fd) {
-      accum->cs_unsafe = true;
+      accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
       if (cs_storage)
-         accum->cs_storage_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
    }
    uint64_t bloom = 0;
    bool missing_addr = false;
@@ -600,7 +600,7 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
    if (gfx && can_be_att) {
       if (missing_addr || image->disjoint ||
           (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format))) {
-         accum->gfx_view_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_VIEW;
       } else {
          uint64_t view_bloom = bloom;
          if (hk_split_depth_stencil(vk_img->format) && image->plane_count == 2) {
@@ -637,7 +637,7 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
    }
    const bool is_alias = (vk_img->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    if (gfx && is_alias)
-      accum->gfx_view_unsafe = true;
+      accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_VIEW;
    uint64_t alias_gen = 0;
    if (is_alias) {
       /* Preserve gfx_img_unsafe for callers that do not validate
@@ -645,7 +645,7 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
        * read-blooms, and compute CDM blooms on non-overlapping ALIAS_BIT
        * optimal images. */
       if (gfx)
-         accum->gfx_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX;
       if (!vs && !gfx && !cs)
          return;
       const struct hk_device *dev =
@@ -656,13 +656,13 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
           (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format)) ||
           !image->va_bind_tracked) {
          if (vs)
-            accum->vs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
          if (gfx)
-            accum->gfx_alias_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_ALIAS;
          if (cs)
-            accum->cs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
          if (cs_storage)
-            accum->cs_storage_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
          return;
       }
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
@@ -673,67 +673,64 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
     * attachment-capable views already recorded their plane bloom above. */
    if (__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
       if (vs)
-         accum->vs_unsafe = true;
-      if (gfx) {
-         accum->gfx_unsafe = true;
-         accum->gfx_alias_unsafe = true;
-      }
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
+      if (gfx)
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX | HK_VS_IMG_UNSAFE_GFX_ALIAS;
       if (cs)
-         accum->cs_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
       if (cs_storage)
-         accum->cs_storage_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
       return;
    }
    if (missing_addr) {
       if (vs)
-         accum->vs_unsafe = true;
-      if (gfx) {
-         accum->gfx_unsafe = true;
-         accum->gfx_alias_unsafe = true;
-      }
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
+      if (gfx)
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX | HK_VS_IMG_UNSAFE_GFX_ALIAS;
       if (cs)
-         accum->cs_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
       if (cs_storage)
-         accum->cs_storage_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
       return;
    }
    if (is_alias) {
       const uint64_t encoded = hk_vs_img_alias_encode(alias_gen);
+      accum->has_alias = true;
       if (vs) {
          if (encoded == HK_VS_IMG_ALIAS_UNSAFE) {
             accum->vs_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->vs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
          } else if (accum->vs_alias_state == HK_VS_IMG_ALIAS_NONE) {
             accum->vs_alias_state = encoded;
          } else if (accum->vs_alias_state != encoded) {
             accum->vs_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->vs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_VS;
          }
       }
       if (gfx) {
          if (encoded == HK_VS_IMG_ALIAS_UNSAFE) {
             accum->gfx_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->gfx_alias_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_ALIAS;
          } else if (accum->gfx_alias_state == HK_VS_IMG_ALIAS_NONE) {
             accum->gfx_alias_state = encoded;
          } else if (accum->gfx_alias_state != encoded) {
             accum->gfx_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->gfx_alias_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_ALIAS;
          }
       }
       if (cs && !image->alias_fd) {
          if (encoded == HK_VS_IMG_ALIAS_UNSAFE) {
             accum->cs_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->cs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
             if (cs_storage)
-               accum->cs_storage_unsafe = true;
+               accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
          } else if (accum->cs_alias_state == HK_VS_IMG_ALIAS_NONE) {
             accum->cs_alias_state = encoded;
          } else if (accum->cs_alias_state != encoded) {
             accum->cs_alias_state = HK_VS_IMG_ALIAS_UNSAFE;
-            accum->cs_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
             if (cs_storage)
-               accum->cs_storage_unsafe = true;
+               accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
          }
       }
    }
@@ -753,12 +750,65 @@ hk_vs_img_accum_note_image(struct hk_vs_img_accum *accum, bool vs, bool gfx,
       }
    } else {
       if (gfx && is_alias)
-         accum->gfx_alias_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_GFX_ALIAS;
       if (cs) {
-         accum->cs_unsafe = true;
+         accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS;
          if (cs_storage)
-            accum->cs_storage_unsafe = true;
+            accum->unsafe_mask |= HK_VS_IMG_UNSAFE_CS_STORAGE;
       }
+   }
+}
+
+static inline void
+hk_atomic_or_if_missing_u64(uint64_t *dst, uint64_t bits)
+{
+   /* Bloom bitmasks are strictly monotonic until set reset/destroy, so a
+    * relaxed load observing every bit already set avoids a redundant atomic
+    * RMW (e.g. ldset on ARM64) on repeat image writes. */
+   if (bits && (__atomic_load_n(dst, __ATOMIC_RELAXED) & bits) != bits)
+      __atomic_fetch_or(dst, bits, __ATOMIC_RELAXED);
+}
+
+static ATTRIBUTE_NOINLINE void
+hk_vs_img_accum_commit_slow(struct hk_descriptor_set *set,
+                            const struct hk_vs_img_accum *accum)
+{
+   if (accum->gfx_att_img_count)
+      hk_descriptor_set_note_gfx_att_imgs(set, accum->gfx_att_imgs,
+                                          accum->gfx_att_img_count);
+   if (unlikely(accum->has_alias)) {
+      if (accum->vs_alias_state != HK_VS_IMG_ALIAS_NONE)
+         hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
+                                              &set->vs_img_unsafe,
+                                              accum->vs_alias_state);
+      if (accum->gfx_alias_state != HK_VS_IMG_ALIAS_NONE)
+         hk_descriptor_set_merge_vs_img_alias(&set->gfx_img_alias_state,
+                                              &set->gfx_img_alias_unsafe,
+                                              accum->gfx_alias_state);
+      if (accum->cs_alias_state != HK_VS_IMG_ALIAS_NONE) {
+         hk_descriptor_set_merge_vs_img_alias(&set->cs_img_alias_state,
+                                              &set->cs_img_unsafe,
+                                              accum->cs_alias_state);
+         if (__atomic_load_n(&set->cs_img_alias_state, __ATOMIC_RELAXED) ==
+             HK_VS_IMG_ALIAS_UNSAFE)
+            __atomic_store_n(&set->cs_storage_img_unsafe, true,
+                             __ATOMIC_RELAXED);
+      }
+   }
+   const uint8_t um = accum->unsafe_mask;
+   if (unlikely(um)) {
+      if (um & HK_VS_IMG_UNSAFE_VS)
+         __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (um & HK_VS_IMG_UNSAFE_GFX)
+         __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
+      if (um & HK_VS_IMG_UNSAFE_GFX_ALIAS)
+         __atomic_store_n(&set->gfx_img_alias_unsafe, true, __ATOMIC_RELAXED);
+      if (um & HK_VS_IMG_UNSAFE_GFX_VIEW)
+         __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
+      if (um & HK_VS_IMG_UNSAFE_CS)
+         __atomic_store_n(&set->cs_img_unsafe, true, __ATOMIC_RELAXED);
+      if (um & HK_VS_IMG_UNSAFE_CS_STORAGE)
+         __atomic_store_n(&set->cs_storage_img_unsafe, true, __ATOMIC_RELAXED);
    }
 }
 
@@ -766,53 +816,36 @@ static inline void
 hk_vs_img_accum_commit(struct hk_descriptor_set *set,
                        const struct hk_vs_img_accum *accum)
 {
-   if (accum->vs_bloom)
-      __atomic_fetch_or(&set->vs_img_bloom, accum->vs_bloom, __ATOMIC_RELAXED);
-   if (accum->gfx_bloom)
-      __atomic_fetch_or(&set->gfx_img_bloom, accum->gfx_bloom,
-                        __ATOMIC_RELAXED);
-   if (accum->gfx_alias_bloom)
-      __atomic_fetch_or(&set->gfx_img_alias_bloom, accum->gfx_alias_bloom,
-                        __ATOMIC_RELAXED);
-   if (accum->gfx_view_bloom)
-      __atomic_fetch_or(&set->gfx_img_view_bloom, accum->gfx_view_bloom,
-                        __ATOMIC_RELAXED);
-   if (accum->cs_bloom)
-      __atomic_fetch_or(&set->cs_img_bloom, accum->cs_bloom, __ATOMIC_RELAXED);
-   if (accum->cs_storage_bloom)
-      __atomic_fetch_or(&set->cs_storage_img_bloom, accum->cs_storage_bloom,
-                        __ATOMIC_RELAXED);
-   if (accum->gfx_att_img_count)
-      hk_descriptor_set_note_gfx_att_imgs(set, accum->gfx_att_imgs,
-                                          accum->gfx_att_img_count);
-   if (unlikely(accum->vs_alias_state != HK_VS_IMG_ALIAS_NONE))
-      hk_descriptor_set_merge_vs_img_alias(&set->vs_img_alias_state,
-                                           &set->vs_img_unsafe,
-                                           accum->vs_alias_state);
-   if (unlikely(accum->gfx_alias_state != HK_VS_IMG_ALIAS_NONE))
-      hk_descriptor_set_merge_vs_img_alias(&set->gfx_img_alias_state,
-                                           &set->gfx_img_alias_unsafe,
-                                           accum->gfx_alias_state);
-   if (unlikely(accum->cs_alias_state != HK_VS_IMG_ALIAS_NONE)) {
-      hk_descriptor_set_merge_vs_img_alias(&set->cs_img_alias_state,
-                                           &set->cs_img_unsafe,
-                                           accum->cs_alias_state);
-      if (__atomic_load_n(&set->cs_img_alias_state, __ATOMIC_RELAXED) ==
-          HK_VS_IMG_ALIAS_UNSAFE)
-         __atomic_store_n(&set->cs_storage_img_unsafe, true, __ATOMIC_RELAXED);
+   hk_atomic_or_if_missing_u64(&set->vs_img_bloom, accum->vs_bloom);
+   hk_atomic_or_if_missing_u64(&set->gfx_img_bloom, accum->gfx_bloom);
+   hk_atomic_or_if_missing_u64(&set->gfx_img_alias_bloom,
+                               accum->gfx_alias_bloom);
+   hk_atomic_or_if_missing_u64(&set->gfx_img_view_bloom, accum->gfx_view_bloom);
+   hk_atomic_or_if_missing_u64(&set->cs_img_bloom, accum->cs_bloom);
+   hk_atomic_or_if_missing_u64(&set->cs_storage_img_bloom,
+                               accum->cs_storage_bloom);
+   if (unlikely(accum->gfx_att_img_count | accum->unsafe_mask |
+                (uint8_t)accum->has_alias))
+      hk_vs_img_accum_commit_slow(set, accum);
+}
+
+static inline struct hk_vs_img_accum *
+hk_vs_img_accum_acquire(struct hk_descriptor_set *set,
+                        struct hk_vs_img_accum *local_accum,
+                        struct hk_vs_img_accum *shared_accum,
+                        struct hk_descriptor_set **shared_accum_set)
+{
+   if (!shared_accum) {
+      hk_vs_img_accum_init(local_accum, set);
+      return local_accum;
    }
-   if (unlikely(accum->vs_unsafe))
-      __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
-   if (unlikely(accum->gfx_unsafe))
-      __atomic_store_n(&set->gfx_img_unsafe, true, __ATOMIC_RELAXED);
-   if (unlikely(accum->gfx_alias_unsafe))
-      __atomic_store_n(&set->gfx_img_alias_unsafe, true, __ATOMIC_RELAXED);
-   if (unlikely(accum->gfx_view_unsafe))
-      __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
-   if (unlikely(accum->cs_unsafe))
-      __atomic_store_n(&set->cs_img_unsafe, true, __ATOMIC_RELAXED);
-   if (unlikely(accum->cs_storage_unsafe))
-      __atomic_store_n(&set->cs_storage_img_unsafe, true, __ATOMIC_RELAXED);
+   if (*shared_accum_set != set) {
+      if (*shared_accum_set != NULL)
+         hk_vs_img_accum_commit(*shared_accum_set, shared_accum);
+      hk_vs_img_accum_init(shared_accum, set);
+      *shared_accum_set = set;
+   }
+   return shared_accum;
 }
 
 static inline uint16_t
@@ -1228,7 +1261,9 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
                                     const void *data, size_t data_stride,
                                     uint32_t binding, uint32_t first_elem,
                                     uint32_t count,
-                                    VkDescriptorType descriptor_type)
+                                    VkDescriptorType descriptor_type,
+                                    struct hk_vs_img_accum *shared_accum,
+                                    struct hk_descriptor_set **shared_accum_set)
 {
    if (count == 0 || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -1259,8 +1294,12 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
    if (need_uab_cs)
       hk_uab_cs_img_write_begin(set);
 
-   struct hk_vs_img_accum accum;
-   hk_vs_img_accum_init(&accum, set, track_img_blooms);
+   struct hk_vs_img_accum local_accum;
+   struct hk_vs_img_accum *accum =
+      track_img_blooms
+         ? hk_vs_img_accum_acquire(set, &local_accum, shared_accum,
+                                   shared_accum_set)
+         : NULL;
 
    bool track_minmax =
       is_sampler_type &&
@@ -1323,8 +1362,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
 
       if (view && view->vk.image) {
          if (track_img_blooms)
-            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
-                                       false, view->vk.image, view->vk.aspects);
+            hk_vs_img_accum_note_image(accum, need_vs, need_gfx, need_cs, false,
+                                       view->vk.image, view->vk.aspects);
          if (need_uab_cs && !uab_cs_unsafe)
             hk_uab_cs_img_note_image(view->vk.image, &uab_cs_bloom,
                                      &uab_cs_unsafe);
@@ -1365,8 +1404,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       }
    }
 
-   if (track_img_blooms)
-      hk_vs_img_accum_commit(set, &accum);
+   if (track_img_blooms && !shared_accum)
+      hk_vs_img_accum_commit(set, accum);
    if (need_uab_cs) {
       if (uab_cs_bloom)
          __atomic_fetch_or(&set->uab_cs_img_bloom, uab_cs_bloom,
@@ -1518,7 +1557,9 @@ static void
 write_storage_image_view_desc_array(struct hk_descriptor_set *set,
                                     const void *data, size_t data_stride,
                                     uint32_t binding, uint32_t first_elem,
-                                    uint32_t count)
+                                    uint32_t count,
+                                    struct hk_vs_img_accum *shared_accum,
+                                    struct hk_descriptor_set **shared_accum_set)
 {
    if (count == 0 || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -1545,8 +1586,12 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
    if (need_uab_cs)
       hk_uab_cs_img_write_begin(set);
 
-   struct hk_vs_img_accum accum;
-   hk_vs_img_accum_init(&accum, set, track_img_blooms);
+   struct hk_vs_img_accum local_accum;
+   struct hk_vs_img_accum *accum =
+      track_img_blooms
+         ? hk_vs_img_accum_acquire(set, &local_accum, shared_accum,
+                                   shared_accum_set)
+         : NULL;
 
    const uint32_t stride = binding_layout->stride;
    const uint32_t write_size = MIN2(stride, HK_MAX_DESCRIPTOR_SIZE);
@@ -1587,7 +1632,7 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 
       if (view && view->vk.image) {
          if (track_img_blooms)
-            hk_vs_img_accum_note_image(&accum, need_vs, need_gfx, need_cs,
+            hk_vs_img_accum_note_image(accum, need_vs, need_gfx, need_cs,
                                        need_cs, view->vk.image,
                                        view->vk.aspects);
          if (need_uab_cs && !uab_cs_unsafe)
@@ -1615,8 +1660,8 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
       }
    }
 
-   if (track_img_blooms)
-      hk_vs_img_accum_commit(set, &accum);
+   if (track_img_blooms && !shared_accum)
+      hk_vs_img_accum_commit(set, accum);
    if (need_uab_cs) {
       if (uab_cs_bloom)
          __atomic_fetch_or(&set->uab_cs_img_bloom, uab_cs_bloom,
@@ -2698,6 +2743,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
    struct hk_descriptor_set *pending_uncleaned_set = NULL;
    bool pending_full_flush = false;
    struct hk_desc_flush_batch flush_batch = {0};
+   struct hk_vs_img_accum img_accum;
+   struct hk_descriptor_set *img_accum_set = NULL;
    bool active_uab_samp = false, active_uab_res = false;
 
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
@@ -2707,6 +2754,14 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       if (write->descriptorCount == 0 || !set || !set->layout ||
           write->dstBinding >= set->layout->binding_count)
          continue;
+
+      /* Flush accumulated image metadata before switching to another set so
+       * bloom/alias updates land before hk_desc_update_seq_mark() bumps
+       * img_accum_set->update_seq. */
+      if (unlikely(img_accum_set != NULL && img_accum_set != set)) {
+         hk_vs_img_accum_commit(img_accum_set, &img_accum);
+         img_accum_set = NULL;
+      }
 
       if (set->storage_backings &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
@@ -2749,13 +2804,14 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_sampled_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType);
+            write->descriptorType, &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
-            write->dstBinding, write->dstArrayElement, write->descriptorCount);
+            write->dstBinding, write->dstArrayElement, write->descriptorCount,
+            &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2848,6 +2904,11 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          }
          hk_desc_update_seq_mark(&last_set, set);
       }
+   }
+
+   if (img_accum_set != NULL) {
+      hk_vs_img_accum_commit(img_accum_set, &img_accum);
+      img_accum_set = NULL;
    }
 
    if (pending_uncleaned_set != NULL) {
@@ -3318,7 +3379,8 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                continue;
 
             write_sampled_image_view_desc_array(
-               set, NULL, 0, b, 0, binding->array_size, binding->type);
+               set, NULL, 0, b, 0, binding->array_size, binding->type, NULL,
+               NULL);
          }
       }
    }
@@ -3410,6 +3472,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    if (!writes)
       write_count = 0;
 
+   struct hk_vs_img_accum img_accum;
+   struct hk_descriptor_set *img_accum_set = NULL;
+
    for (uint32_t w = 0; w < write_count; w++) {
       const VkWriteDescriptorSet *write = &writes[w];
       if (write->descriptorCount == 0 ||
@@ -3441,13 +3506,14 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          write_sampled_image_view_desc_array(
             &set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType);
+            write->descriptorType, &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             &set, write->pImageInfo, sizeof(*write->pImageInfo),
-            write->dstBinding, write->dstArrayElement, write->descriptorCount);
+            write->dstBinding, write->dstArrayElement, write->descriptorCount,
+            &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -3510,6 +3576,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
           memcmp(prev, push_set->data + span_off, span_len) != 0)
          push_set->data_dirty = true;
    }
+
+   if (img_accum_set != NULL)
+      hk_vs_img_accum_commit(img_accum_set, &img_accum);
 
    hk_push_descriptor_set_commit(push_set, &set);
    return true;
@@ -4098,7 +4167,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
             array_size = MIN2(variable_count, binding->array_size);
 
          write_sampled_image_view_desc_array(
-            set, NULL, 0, b, 0, array_size, binding->type);
+            set, NULL, 0, b, 0, array_size, binding->type, NULL, NULL);
          if (set->cpu_cached && array_size > 0 && binding->stride > 0 &&
              binding->offset < set->size) {
             const uint32_t b_start = binding->offset;
@@ -4336,6 +4405,8 @@ hk_descriptor_set_write_template(
    bool did_bo_write = false;
    bool has_uncleaned = false;
    bool full_uncleaned_flush = false;
+   struct hk_vs_img_accum img_accum;
+   struct hk_descriptor_set *img_accum_set = NULL;
    if (flush_batch && set->cpu_cached) {
       const uint64_t uspan =
          __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
@@ -4418,13 +4489,14 @@ hk_descriptor_set_write_template(
          write_sampled_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
-            entry->type);
+            entry->type, &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
-            entry->binding, entry->array_element, entry->array_count);
+            entry->binding, entry->array_element, entry->array_count,
+            &img_accum, &img_accum_set);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -4499,6 +4571,9 @@ hk_descriptor_set_write_template(
          updated = true;
       }
    }
+
+   if (img_accum_set != NULL)
+      hk_vs_img_accum_commit(img_accum_set, &img_accum);
 
    if (did_bo_write && has_uncleaned)
       hk_desc_flush_uncleaned_into_batch(flush_batch, set);
