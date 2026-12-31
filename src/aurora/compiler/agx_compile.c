@@ -14015,6 +14015,16 @@ agx_cf_list_has_loop(const struct exec_list *list)
    return false;
 }
 
+static bool
+agx_nir_has_top_level_loop(const nir_function_impl *impl)
+{
+   foreach_list_typed(const nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
 bool
 agx_nir_has_loop(const nir_shader *nir)
 {
@@ -37212,6 +37222,86 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
          }
       }
 
+      const unsigned agx2_max_trial_instrs =
+         nir->info.stage == MESA_SHADER_FRAGMENT
+            ? AGX_MAX_CLEAN_FS_TRIAL_INSTRS
+            : AGX_MAX_TRIAL_INSTRS;
+
+      /* Values that wait in registers for a loop to end take threads from it.
+       * Compute them again after the loop if that lifts the thread count by at
+       * least an eighth without spilling or repeating much. */
+      nir_shader *agx2_remat_nir = NULL;
+      const unsigned agx2_loop_threads =
+         agx_occupancy_for_register_count(MAX2(out->nr_gprs, 1u)).max_threads;
+      if (r && agx2_occ_remat && agx2_loop_threads < agx2_max_threads &&
+          agx_spill_ops(&out->stats) == 0 &&
+          agx_effective_scratch_B(out) == 0 &&
+          out->stats.instrs <= agx2_max_trial_instrs &&
+          agx_nir_has_top_level_loop(impl) && !agx_compile_should_abort()) {
+         agx2_remat_nir = nir_shader_clone(NULL, nir);
+         agx2_remat_nir->options = nir->options;
+
+         /* A repeated read is worth 3 halves, a trial 16 */
+         bool taken = false;
+         if (agx_nir_opt_remat_past_loops(agx2_remat_nir, 3, 16)) {
+            nir_opt_dce(agx2_remat_nir);
+            nir_opt_dead_cf(agx2_remat_nir);
+            nir_opt_dce(agx2_remat_nir);
+            agx_nir_opt_sink_to_lca_split(
+               agx2_remat_nir, AGX_ISA_ENCODING_AGX2, false, false);
+            nir_opt_dce(agx2_remat_nir);
+            nir_divergence_analysis(agx2_remat_nir);
+
+            nir_function_impl *cand_impl =
+               nir_shader_get_entrypoint(agx2_remat_nir);
+            struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = saved_out;
+            struct agx_shader_key trial_key = saved_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            ok = ok && agx_compile_function_nir_ex(
+               agx2_remat_nir, cand_impl, &trial_key, &trial, &info, &offset, 0,
+               AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half,
+               &shifted, 0, false, agx2_sched_mode, agx2_hoist_window,
+               agx2_hoist_ra_cap, 0, 0, 0, NULL, NULL, &cand_snap, NULL);
+
+            taken = ok && agx_spill_ops(&info.stats) == 0 &&
+                    agx_effective_scratch_B(&info) == 0 &&
+                    agx_occupancy_for_register_count(MAX2(info.nr_gprs, 1u))
+                          .max_threads * 8u >= agx2_loop_threads * 9u &&
+                    info.stats.instrs <= out->stats.instrs + out->stats.instrs / 8u &&
+                    info.stats.texture_operations <=
+                       out->stats.texture_operations + 2u +
+                          out->stats.texture_operations / 8u &&
+                    info.device_loads <=
+                       out->device_loads + 2u + out->device_loads / 8u &&
+                    info.shared_loads <= out->shared_loads;
+            if (taken) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               ralloc_free(snap.ctx);
+               snap = cand_snap;
+               nir = agx2_remat_nir;
+               impl = cand_impl;
+            } else {
+               agx_drop_trial(&trial, refusal);
+               ralloc_free(cand_snap.ctx);
+            }
+         }
+         if (!taken) {
+            ralloc_free(agx2_remat_nir);
+            agx2_remat_nir = NULL;
+         }
+      }
+
       /* Static occupancy-cliff recovery on AGX2 (M1/M2): when a spill-free
        * CS/FS/VS sits within <= 24 halves of the next M1 static register tier
        * (104, 112, 128, 136, 144, 160, 184, 208, 232), retry with
@@ -37219,10 +37309,6 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
        * Accept only strict occupancy tier lifts with zero spills, zero
        * scratch, non-increasing device/shared loads, texture ops, and waits,
        * and bounded instruction overhead (<= min(6.25%, occ_gain / 2)). */
-      const unsigned agx2_max_trial_instrs =
-         nir->info.stage == MESA_SHADER_FRAGMENT
-            ? AGX_MAX_CLEAN_FS_TRIAL_INSTRS
-            : AGX_MAX_TRIAL_INSTRS;
       if (r && agx2_occ_remat && out->nr_gprs > 0 &&
           agx_spill_ops(&out->stats) == 0 &&
           agx_effective_scratch_B(out) == 0 &&
@@ -37272,6 +37358,7 @@ agx_compile_function_core(nir_shader *nir, nir_function_impl *impl,
             }
          }
       }
+      ralloc_free(agx2_remat_nir);
       ralloc_free(snap.ctx);
       if (agx_compile_should_abort())
          return false;
