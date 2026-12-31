@@ -1089,6 +1089,10 @@ struct hk_descriptor_state {
       bool other_non_sets_dirty;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
+      /* Dynamic-buffer slots and push dwords mutated since the running
+       * fragment program was last published (arm, root upload, or FS bypass). */
+      uint64_t fs_dynbuf_dirty_mask;
+      uint64_t fs_push_dirty_dwords;
    } root_change;
    uint64_t generation;
    /* Advances on every descriptor state change except hk_push_constants()
@@ -1483,6 +1487,53 @@ hk_copy_small_inline(void *dst_v, const void *src_v, uint32_t size)
       dst[off] = src[off];
 }
 
+/* Copy a 64-byte-padded Ioto program (size > 0, multiple of 64) into a
+ * 64-byte-aligned Ioto arena slot without size-tail branches or extra loop
+ * register pressure in hot draw-bypass leaves. */
+static ALWAYS_INLINE void
+hk_copy_ioto_aligned64(uint8_t *restrict dst, const uint8_t *restrict src,
+                       uint32_t size)
+{
+   assert(size > 0 && (size & 63u) == 0);
+   uint32_t off = 0;
+#if defined(__ARM_NEON)
+   do {
+      const uint8x16_t v0 = vld1q_u8(src + off);
+      const uint8x16_t v1 = vld1q_u8(src + off + 16);
+      const uint8x16_t v2 = vld1q_u8(src + off + 32);
+      const uint8x16_t v3 = vld1q_u8(src + off + 48);
+      vst1q_u8(dst + off, v0);
+      vst1q_u8(dst + off + 16, v1);
+      vst1q_u8(dst + off + 32, v2);
+      vst1q_u8(dst + off + 48, v3);
+      off += 64;
+   } while (off < size);
+#elif defined(__SSE2__)
+   do {
+      const __m128i v0 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off));
+      const __m128i v1 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 16));
+      const __m128i v2 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 32));
+      const __m128i v3 =
+         _mm_loadu_si128((const __m128i *)(const void *)(src + off + 48));
+      _mm_storeu_si128((__m128i *)(void *)(dst + off), v0);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 16), v1);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 32), v2);
+      _mm_storeu_si128((__m128i *)(void *)(dst + off + 48), v3);
+      off += 64;
+   } while (off < size);
+#else
+   do {
+      uint64_t a[8];
+      memcpy(a, src + off, sizeof(a));
+      memcpy(dst + off, a, sizeof(a));
+      off += 64;
+   } while (off < size);
+#endif
+}
+
 /* Whether root differs from the last uploaded root. */
 static inline bool
 hk_root_dirty(const struct hk_descriptor_state *desc)
@@ -1539,6 +1590,8 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
    desc->root_change.other_non_sets_dirty = true;
+   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
 }
 
 /* Root changed only in descriptor set pointers/tables (root.sets[],
@@ -1551,6 +1604,8 @@ hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
+   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
 }
 
 /* Root changed only in draw.blend_constant[4]. */
@@ -1569,6 +1624,7 @@ hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
    desc->root_change.push_dirty_dwords |= mask;
+   desc->root_change.fs_push_dirty_dwords |= mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
@@ -1598,6 +1654,7 @@ hk_root_mark_dynbuf_dirty(struct hk_descriptor_state *desc, uint64_t slot_mask)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_DYNBUF;
    desc->root_change.dynbuf_dirty_mask |= slot_mask;
+   desc->root_change.fs_dynbuf_dirty_mask |= slot_mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
@@ -1634,6 +1691,16 @@ hk_root_mark_push_launched(struct hk_descriptor_state *desc)
    hk_root_mark_bypass_launched(desc);
 }
 
+/* The running fragment program now reflects the current dynamic buffers and
+ * push constants (via arm, FS root-bypass, or desc-rebind), even though
+ * gfx->root may still be dirty. */
+static inline void
+hk_root_mark_fs_bypass_launched(struct hk_descriptor_state *desc)
+{
+   desc->root_change.fs_dynbuf_dirty_mask = 0;
+   desc->root_change.fs_push_dirty_dwords = 0;
+}
+
 /* Root was uploaded as it is. */
 static inline void
 hk_root_mark_clean(struct hk_descriptor_state *desc)
@@ -1645,6 +1712,8 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
    desc->root_change.other_non_sets_dirty = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
+   desc->root_change.fs_dynbuf_dirty_mask = 0;
+   desc->root_change.fs_push_dirty_dwords = 0;
 }
 
 /* Whether a root byte span [start, end) overlaps any of the four regions that
@@ -1699,6 +1768,35 @@ hk_root_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
    if ((dm & HK_ROOT_DIRTY_DYNBUF) &&
        ((root_reads & HK_ROOT_READS_DYNAMIC_BUFFERS) ||
         (dynbuf_reads & desc->root_change.dynbuf_dirty_mask)))
+      return false;
+   return true;
+}
+
+/* Like hk_root_reads_ignore_dirty(), but checks the running fragment program's
+ * own dirty masks so a previous FS root-bypass launch does not keep forcing
+ * subsequent VS-only dynbuf/push draws off the fast leaf tails. */
+static ALWAYS_INLINE bool
+hk_root_fs_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
+                              uint64_t push_reads,
+                              const struct hk_descriptor_state *desc)
+{
+   const uint8_t dm = desc->root_change.dirty_mask;
+   if (!dm)
+      return true;
+   if (dm & (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST))
+      return false;
+   if (root_reads & HK_ROOT_READS_ADDRESS)
+      return false;
+   if (desc->root_change.fs_push_dirty_dwords &&
+       (root_reads & HK_ROOT_READS_PUSH) &&
+       (!push_reads || (push_reads & desc->root_change.fs_push_dirty_dwords)))
+      return false;
+   if ((dm & (HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP)) &&
+       (root_reads & HK_ROOT_READS_VERTEX_INPUT))
+      return false;
+   if (desc->root_change.fs_dynbuf_dirty_mask &&
+       ((root_reads & HK_ROOT_READS_DYNAMIC_BUFFERS) ||
+        (dynbuf_reads & desc->root_change.fs_dynbuf_dirty_mask)))
       return false;
    return true;
 }
@@ -14627,3 +14725,63 @@ hk_line_is_wide(float width)
 {
    return agx_pack_line_width(width) > 15;
 }
+
+/* Primary-command-buffer fast dispatch wrappers for hot draw/bind/dispatch
+ * entrypoints. On primary command buffers with no active defer_cmd hook and
+ * an unhooked command_dispatch_table they tail-branch directly to hk_Cmd*()
+ * without the stack frame, callee-saved spills, or indirect branch of
+ * vk_cmd_enqueue_unless_primary_*(). */
+static ALWAYS_INLINE bool
+hk_cmd_is_direct_primary(const struct vk_command_buffer *vk_cmd)
+{
+   const struct hk_device *dev =
+      container_of(vk_cmd->base.device, struct hk_device, vk);
+   return likely(vk_cmd->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                 vk_cmd->defer_cmd == NULL &&
+                 vk_cmd->base.device->command_dispatch_table ==
+                    &dev->cmd_dispatch);
+}
+
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDraw(VkCommandBuffer commandBuffer,
+                                              uint32_t vertexCount,
+                                              uint32_t instanceCount,
+                                              uint32_t firstVertex,
+                                              uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDrawIndexed(
+   VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
+   uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindDescriptorSets(
+   VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
+   VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
+   const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
+   const uint32_t *pDynamicOffsets);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindDescriptorSets2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkBindDescriptorSetsInfoKHR *pBindDescriptorSetsInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindVertexBuffers(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindVertexBuffers2(
+   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
+   const VkDeviceSize *pSizes, const VkDeviceSize *pStrides);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindIndexBuffer(
+   VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+   VkIndexType indexType);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindIndexBuffer2KHR(
+   VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+   VkDeviceSize size, VkIndexType indexType);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdPushConstants(
+   VkCommandBuffer commandBuffer, VkPipelineLayout layout,
+   VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size,
+   const void *pValues);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdPushConstants2KHR(
+   VkCommandBuffer commandBuffer,
+   const VkPushConstantsInfoKHR *pPushConstantsInfo);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDispatch(
+   VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY,
+   uint32_t groupCountZ);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDispatchBase(
+   VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
+   uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
+   uint32_t groupCountZ);

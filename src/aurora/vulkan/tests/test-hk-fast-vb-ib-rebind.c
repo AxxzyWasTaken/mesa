@@ -40,6 +40,7 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_cmd_queue.h"
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 
@@ -2377,6 +2378,179 @@ test_cmd_draw_indexed_tail_paths_and_bind_ib_fast(void)
    printf("PASS test_cmd_draw_indexed_tail_paths_and_bind_ib_fast\n");
 }
 
+static bool test_vb_defer_should_defer;
+static unsigned test_vb_defer_calls;
+
+static bool
+test_vb_defer_cmd(struct vk_command_buffer *cmd_buffer, enum vk_cmd_type type)
+{
+   (void)cmd_buffer;
+   (void)type;
+   test_vb_defer_calls++;
+   return test_vb_defer_should_defer;
+}
+
+static void
+test_bind_vb2_fast_primary_dispatch_and_padded_ioto_leaf(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   f.dev.cmd_dispatch.CmdBindVertexBuffers = hk_CmdBindVertexBuffers;
+   f.dev.cmd_dispatch.CmdBindVertexBuffers2 = hk_CmdBindVertexBuffers2;
+   f.dev.cmd_dispatch.CmdBindIndexBuffer = hk_CmdBindIndexBuffer;
+   f.dev.cmd_dispatch.CmdBindIndexBuffer2 = hk_CmdBindIndexBuffer2KHR;
+   f.dev.cmd_dispatch.CmdPushConstants = hk_CmdPushConstants;
+   f.dev.cmd_dispatch.CmdDraw = hk_CmdDraw;
+   f.dev.cmd_dispatch.CmdDrawIndexed = hk_CmdDrawIndexed;
+   f.dev.vk.command_dispatch_table = &f.dev.cmd_dispatch;
+   f.pl.ref_cnt = 1;
+
+   struct hk_buffer vb_buf = {0};
+   vb_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   vb_buf.vk.size = 0x1000;
+   vb_buf.vk.device_address = UINT64_C(0x5020000000);
+   VkBuffer h_vb = hk_buffer_to_handle(&vb_buf);
+
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.defer_cmd = NULL;
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+   const uint32_t dyn_gen0 = cmd->vk.dynamic_graphics_state.generation;
+
+   /* 1. hk_primary_CmdBindVertexBuffers2 steady-state fast path (pSizes == NULL,
+    *    pStrides == NULL). */
+   VkDeviceSize off = 0x40;
+   const uint32_t vb_gen0 = gfx->vertex_buffer_generation;
+   hk_primary_CmdBindVertexBuffers2(hk_cmd_buffer_to_handle(cmd), 0, 1, &h_vb,
+                                    &off, NULL, NULL);
+   CHECK(gfx->vb[0].addr == vb_buf.vk.device_address + 0x40);
+   CHECK(gfx->vb[0].range == 0x1000 - 0x40);
+   CHECK((gfx->dirty & HK_DIRTY_VB) != 0);
+   CHECK(gfx->vertex_buffer_generation == vb_gen0 + 1);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+
+   /* With explicit pSizes and with VK_WHOLE_SIZE. */
+   VkDeviceSize sz = 0x200;
+   off = 0x80;
+   hk_primary_CmdBindVertexBuffers2(hk_cmd_buffer_to_handle(cmd), 0, 1, &h_vb,
+                                    &off, &sz, NULL);
+   CHECK(gfx->vb[0].addr == vb_buf.vk.device_address + 0x80);
+   CHECK(gfx->vb[0].range == 0x200);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+
+   sz = VK_WHOLE_SIZE;
+   off = 0x100;
+   hk_primary_CmdBindVertexBuffers2(hk_cmd_buffer_to_handle(cmd), 0, 1, &h_vb,
+                                    &off, &sz, NULL);
+   CHECK(gfx->vb[0].addr == vb_buf.vk.device_address + 0x100);
+   CHECK(gfx->vb[0].range == 0x1000 - 0x100);
+   CHECK(cmd->vk.dynamic_graphics_state.generation == dyn_gen0);
+
+   /* Slow fallback: pStrides != NULL updates vi_binding_strides and dyn state. */
+   VkDeviceSize stride = 48;
+   hk_primary_CmdBindVertexBuffers2(hk_cmd_buffer_to_handle(cmd), 0, 1, &h_vb,
+                                    &off, NULL, &stride);
+   CHECK(cmd->vk.dynamic_graphics_state.vi_binding_strides[0] == 48);
+   CHECK(cmd->vk.dynamic_graphics_state.generation != dyn_gen0);
+   vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+
+   /* 2. AGX3D dynbuf_only_tail + padded 64B Ioto copy & capacity boundary. */
+   f.pdev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   arm_fast_for_test(&f, AGX_INDEX_SIZE_U16,
+                     (struct hk_addr_range){.addr = UINT64_C(0x5010000000),
+                                            .range = 0x1000},
+                     false);
+   fast->indexed = false;
+   fast->is_hal300 = true;
+   fast->is_agx3d = true;
+   fast->cached_cmd_mem = true;
+   fast->dynbuf_bypass_ready = true;
+   fast->dynbuf_range_count = 1;
+   fast->dynbuf_reloc_count = 1;
+   fast->dynbuf_ranges[0] = (struct hk_agx3_dynbuf_range_sync){
+      .offset = 0,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .size_halfs = 32,
+      .range = 0,
+   };
+   fast->dynbuf_relocs[0] = (struct hk_agx3_dynbuf_ioto_reloc){
+      .offset = 16,
+      .short_mask = HK_IOTO_RELOC_AGX3D | HK_IOTO_RELOC_AGX3D_HI_16,
+      .dest = {24, 0},
+      .delta = 0,
+   };
+   fast->ioto_length = 48; /* non-64B-multiple: copy_len = 64 */
+   memset(fast->ioto_bytes, 0, sizeof(fast->ioto_bytes));
+   for (unsigned i = 0; i < fast->ioto_length; ++i)
+      fast->ioto_bytes[i] = (uint8_t)(0xa0 + i);
+   fast->vs_sync_template = true;
+   fast->fs_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   fast->fs_dynbuf_reads = 0;
+   fast->fs_push_read_dwords = 0;
+   f.cs.g17p_primitive_bound = HK_G17P_NO_OVERFLOW_PRIMITIVES + 1;
+   f.cs.sync.has_fs = true;
+   f.cs.pass_merge_buf_reads_unsafe = true;
+
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x60000100),
+      .size = 4096,
+   };
+   gfx->g17p_ioto[0].loader_ranges[0].address = UINT64_C(0x60000000);
+   gfx->dirty &= ~HK_DIRTY_VB;
+   hk_root_mark_clean(desc);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+
+   uint8_t *vdm0 = f.cs.current;
+   const uint32_t ioto_cur0 = cmd->ioto.cursor;
+   hk_primary_CmdDraw(hk_cmd_buffer_to_handle(cmd), 6, 1, 0, 0);
+   CHECK((size_t)((uint8_t *)f.cs.current - vdm0) ==
+         AGX_VDM_STATE_UPDATE_LENGTH + 20);
+   CHECK(cmd->ioto.cursor == ioto_cur0 + 48);
+   CHECK(cmd->ioto.program_bytes == 48);
+   uint32_t patched_lo = 0;
+   uint16_t patched_hi = 0;
+   memcpy(&patched_lo, f.ioto_map + ioto_cur0 + 16, sizeof(patched_lo));
+   memcpy(&patched_hi, f.ioto_map + ioto_cur0 + 24, sizeof(patched_hi));
+   CHECK(patched_lo == 0x60000100u && patched_hi == 0x0000u);
+   /* Padding bytes [48..63] copied as zero from fast->ioto_bytes. */
+   for (unsigned i = 48; i < 64; ++i)
+      CHECK(f.ioto_map[ioto_cur0 + i] == 0);
+
+   /* 3. Primary defer_cmd and secondary CB enqueue paths for draw/bind/push. */
+   vk_cmd_queue_init(&cmd->vk.cmd_queue);
+   test_vb_defer_calls = 0;
+   test_vb_defer_should_defer = true;
+   cmd->vk.defer_cmd = test_vb_defer_cmd;
+   vdm0 = f.cs.current;
+   hk_primary_CmdDraw(hk_cmd_buffer_to_handle(cmd), 3, 1, 0, 0);
+   CHECK(test_vb_defer_calls == 1);
+   CHECK(f.cs.current == vdm0);
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   vk_cmd_queue_reset(&cmd->vk.cmd_queue);
+   cmd->vk.defer_cmd = NULL;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   hk_primary_CmdBindVertexBuffers(hk_cmd_buffer_to_handle(cmd), 0, 1, &h_vb,
+                                   &off);
+   hk_primary_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                               vk_pipeline_layout_to_handle(&f.pl),
+                               VK_SHADER_STAGE_VERTEX_BIT, 0, 4,
+                               &(uint32_t){0x12345678u});
+   hk_primary_CmdDrawIndexed(hk_cmd_buffer_to_handle(cmd), 3, 1, 0, 0, 0);
+   CHECK(f.cs.current == vdm0);
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   vk_cmd_queue_finish(&cmd->vk.cmd_queue);
+   memset(&cmd->vk.cmd_queue, 0, sizeof(cmd->vk.cmd_queue));
+   fixture_fini(&f);
+   printf("PASS test_bind_vb2_fast_primary_dispatch_and_padded_ioto_leaf\n");
+}
+
 int
 main(void)
 {
@@ -2391,6 +2565,7 @@ main(void)
    test_agx3d_mixed_inline_vb_and_push();
    test_root_reads_classes_mask_and_push_constants_fast();
    test_cmd_draw_indexed_tail_paths_and_bind_ib_fast();
+   test_bind_vb2_fast_primary_dispatch_and_padded_ioto_leaf();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S,

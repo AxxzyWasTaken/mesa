@@ -1755,6 +1755,22 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          disp[i] = NULL;
    }
 
+   /* Bypass the generic vk_cmd_enqueue_unless_primary_*() trampolines on hot
+    * draw/bind/dispatch commands: primary command buffers without defer_cmd
+    * tail-branch directly to hk_Cmd*() with zero stack frame or indirect jump. */
+   dispatch_table.CmdDraw = hk_primary_CmdDraw;
+   dispatch_table.CmdDrawIndexed = hk_primary_CmdDrawIndexed;
+   dispatch_table.CmdBindDescriptorSets = hk_primary_CmdBindDescriptorSets;
+   dispatch_table.CmdBindDescriptorSets2 = hk_primary_CmdBindDescriptorSets2KHR;
+   dispatch_table.CmdBindVertexBuffers = hk_primary_CmdBindVertexBuffers;
+   dispatch_table.CmdBindVertexBuffers2 = hk_primary_CmdBindVertexBuffers2;
+   dispatch_table.CmdBindIndexBuffer = hk_primary_CmdBindIndexBuffer;
+   dispatch_table.CmdBindIndexBuffer2 = hk_primary_CmdBindIndexBuffer2KHR;
+   dispatch_table.CmdPushConstants = hk_primary_CmdPushConstants;
+   dispatch_table.CmdPushConstants2 = hk_primary_CmdPushConstants2KHR;
+   dispatch_table.CmdDispatch = hk_primary_CmdDispatch;
+   dispatch_table.CmdDispatchBase = hk_primary_CmdDispatchBase;
+
    const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
    hk_code_heap_init(&dev->code_heap, heap_capacity);
    dev->dev.code_alloc = hk_code_alloc_linked;

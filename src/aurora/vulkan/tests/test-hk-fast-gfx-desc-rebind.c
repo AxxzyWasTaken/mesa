@@ -41,6 +41,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
+#include "aurora/lib/agx_ppp_hal300_graphics_core.h"
 #include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"
 #include "hk_cmd_buffer.h"
@@ -54,6 +55,7 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_cmd_queue.h"
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 
@@ -497,6 +499,7 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
    gfx->g17p_bind_tail.fragment_dma_set_index = -1;
 
    struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
       .indexed = true,
       .index_size = AGX_INDEX_SIZE_U16,
       .index_buffer = gfx->index.buffer.addr,
@@ -1347,6 +1350,7 @@ test_declines_and_guardrails(void)
    struct hk_shader *fs = &f.fs_api->variants[0];
 
    struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
       .indexed = true,
       .index_size = AGX_INDEX_SIZE_U16,
       .index_buffer = gfx->index.buffer.addr,
@@ -3632,6 +3636,276 @@ test_fast_single_set_dynbuf_bind(void)
    printf("PASS test_fast_single_set_dynbuf_bind\n");
 }
 
+static void
+test_agx3d_fs_bypass_layout_and_fs_dirty_mask(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   /* Switch to AGX3D (G18G) with g17p_rt0_layout_supported = false, matching
+    * hk_begin_rendering() which only populates g17p_rt0_layout_supported under
+    * agx_chip_agx3bc_path(). Verify FS launch matching, FS bypass template
+    * preparation, and per-FS dirty-mask clearing across subsequent VS-only
+    * dynamic-buffer draws. */
+   f.pdev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   gfx->render.g17p_rt0_layout_supported = false;
+   cmd->uploader.vdm.vdm_alias = 0;
+   cmd->uploader.main.base = UINT64_C(0x1000500000);
+   struct agx_ppp_hal300_graphics_fields init_ppp = {
+      .fragment_program = UINT64_C(0x1000010000),
+      .cull_mode = VK_CULL_MODE_NONE,
+      .front_face_ccw = true,
+      .uvs_words = 4,
+   };
+   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &init_ppp,
+                                           &f.cs.m5_ppp_emitted_state));
+   f.cs.m5_ppp_emitted = init_ppp;
+   f.cs.m5_ppp_emitted_valid = true;
+
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   vs->info.agx3_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   vs->info.agx3_dynbuf_reads = BITFIELD64_BIT(0);
+   vs->b.info.agx3_root_uniform_usage_valid = true;
+   vs->b.info.agx3_main_uses_root_uniform = false;
+   vs->b.info.agx3_uniform_dma_count = 1;
+   vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 0,
+      .dest = 40,
+      .halfs = 16,
+   };
+
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   fs->info.agx3_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   fs->info.agx3_dynbuf_reads = BITFIELD64_BIT(1);
+   fs->info.agx3_push_read_dwords = 0;
+   fs->root_descriptor_size =
+      hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+   fs->b.info.agx3_uniform_dma_count = 1;
+   fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = fs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers) +
+                      sizeof(struct hk_buffer_address),
+      .offset_B = 0,
+      .dest = 40,
+      .halfs = 16,
+   };
+
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x40000000),
+      .size = 65536,
+   };
+   desc->root.dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x41000000),
+      .size = 65536,
+   };
+   desc->dynamic_buffer_end = 2;
+
+   bind_initial_and_arm(&f, false);
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   CHECK(fast->fs_template_pending && !fast->fs_template_ready);
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+
+   const uint64_t root0 = gfx->root;
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   f.cs.m5_ppp_emitted.fragment_program = f.cs.g17p_bind_tail.fs_program;
+   const uint64_t fs_prog0 = f.cs.m5_ppp_emitted.fragment_program;
+
+   /* 1. Mutating both VS slot 0 and FS slot 1 must hit AGX3D FS bypass
+    *    (fs_template_ready == true, 0 root uploads), update FS program,
+    *    retain BIT(1) in dynbuf_dirty_mask (gfx->root is still stale), and
+    *    clear fs_dynbuf_dirty_mask so subsequent VS-only draws stay on leaf. */
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000100);
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x41000100);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0) | BITFIELD64_BIT(1));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->fs_template_pending && fast->fs_template_ready);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+   const uint64_t fs_prog1 = f.cs.m5_ppp_emitted.fragment_program;
+   CHECK(fs_prog1 != fs_prog0);
+   CHECK((desc->root_change.dynbuf_dirty_mask &
+          (BITFIELD64_BIT(0) | BITFIELD64_BIT(1))) ==
+         (BITFIELD64_BIT(0) | BITFIELD64_BIT(1)));
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+
+   /* 2. Subsequent VS-only slot 0 update sets only BIT(0) in
+    *    fs_dynbuf_dirty_mask: FS ignores it while gfx->root still remembers
+    *    BIT(1). */
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == BITFIELD64_BIT(0));
+   CHECK(hk_root_fs_reads_ignore_dirty(fast->fs_root_reads,
+                                       fast->fs_dynbuf_reads,
+                                       fast->fs_push_read_dwords, desc));
+   CHECK(!hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
+                                     fast->fs_push_read_dwords, desc));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.m5_ppp_emitted.fragment_program == fs_prog1);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+
+   /* 3. Moving FS slot 1 again sets BIT(1) in fs_dynbuf_dirty_mask and
+    *    publishes a fresh FS program from the cached template with 0 root
+    *    uploads. */
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x41000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(1));
+   CHECK(!hk_root_fs_reads_ignore_dirty(fast->fs_root_reads,
+                                        fast->fs_dynbuf_reads,
+                                        fast->fs_push_read_dwords, desc));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.m5_ppp_emitted.fragment_program != fs_prog1);
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+
+   fixture_fini(&f);
+   printf("PASS test_agx3d_fs_bypass_layout_and_fs_dirty_mask\n");
+}
+
+static bool test_defer_cmd_should_defer;
+static unsigned test_defer_cmd_calls;
+
+static bool
+test_defer_cmd_cb(struct vk_command_buffer *cmd_buffer, enum vk_cmd_type type)
+{
+   (void)cmd_buffer;
+   (void)type;
+   test_defer_cmd_calls++;
+   return test_defer_cmd_should_defer;
+}
+
+static void
+test_bind_descriptor_sets2_fast_and_primary_dispatch(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   f.dev.cmd_dispatch.CmdBindDescriptorSets = hk_CmdBindDescriptorSets;
+   f.dev.cmd_dispatch.CmdBindDescriptorSets2 = hk_CmdBindDescriptorSets2KHR;
+   f.dev.vk.command_dispatch_table = &f.dev.cmd_dispatch;
+   f.pl.ref_cnt = 1;
+
+   f.dsl0.vk.dynamic_descriptor_count = 2;
+   f.pl.dynamic_descriptor_offset[0] = 0;
+   f.pl.dynamic_descriptor_offset[1] = 2;
+   f.set0_a->dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x72000000),
+      .size = 512,
+   };
+   f.set0_a->dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x73000000),
+      .size = 512,
+   };
+
+   VkDescriptorSet s0 = hk_descriptor_set_to_handle(f.set0_a);
+   uint32_t offs[2] = {0, 64};
+   VkBindDescriptorSetsInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .layout = vk_pipeline_layout_to_handle(&f.pl),
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &s0,
+      .dynamicOffsetCount = 2,
+      .pDynamicOffsets = offs,
+   };
+
+   /* Initial bind establishes steady state. */
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.defer_cmd = NULL;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000000));
+   CHECK(desc->root.dynamic_buffers[1].base_addr == UINT64_C(0x73000040));
+
+   hk_root_mark_clean(desc);
+   gfx->shaders_dirty = 0;
+   fast->valid = true;
+   fast->can_retain_desc_root = true;
+   fast->fs_api = f.fs_api;
+   fast->dyn_generation = cmd->vk.dynamic_graphics_state.generation;
+   cmd->current_cs.gfx = &f.cs;
+
+   /* 1. Primary hk_primary_CmdBindDescriptorSets2KHR steady-state fast path. */
+   const uint64_t nd0 = desc->non_dynbuf_generation;
+   offs[0] = 128;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000080));
+   CHECK(desc->root.dynamic_buffers[1].base_addr == UINT64_C(0x73000040));
+   CHECK(desc->root_change.dirty_mask == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(desc->root_change.dynbuf_dirty_mask == BITFIELD64_BIT(0));
+   CHECK(desc->non_dynbuf_generation == nd0);
+
+   /* 2. Slow fallback when stageFlags includes COMPUTE_BIT: also updates
+    *    compute descriptor state. */
+   offs[0] = 192;
+   info.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x720000c0));
+   CHECK(cmd->state.cs.descriptors.root.dynamic_buffers[0].base_addr ==
+         UINT64_C(0x720000c0));
+   info.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
+
+   /* 3. Primary CB with defer_cmd returning false runs via dev->cmd_dispatch
+    *    without recursion. */
+   hk_root_mark_clean(desc);
+   test_defer_cmd_calls = 0;
+   test_defer_cmd_should_defer = false;
+   cmd->vk.defer_cmd = test_defer_cmd_cb;
+   offs[0] = 256;
+   hk_primary_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                    &s0, 2, offs);
+   CHECK(test_defer_cmd_calls == 1);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+
+   /* 4. Primary CB with defer_cmd returning true enqueues into cmd_queue
+    *    instead of mutating live state. */
+   vk_cmd_queue_init(&cmd->vk.cmd_queue);
+   test_defer_cmd_calls = 0;
+   test_defer_cmd_should_defer = true;
+   offs[0] = 320;
+   hk_primary_CmdBindDescriptorSets2KHR(hk_cmd_buffer_to_handle(cmd), &info);
+   CHECK(test_defer_cmd_calls == 1);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   /* 5. Secondary CB enqueues into cmd_queue without calling defer_cmd or
+    *    mutating live state. */
+   vk_cmd_queue_reset(&cmd->vk.cmd_queue);
+   cmd->vk.defer_cmd = NULL;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+   offs[0] = 384;
+   hk_primary_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                    &s0, 2, offs);
+   CHECK(desc->root.dynamic_buffers[0].base_addr == UINT64_C(0x72000100));
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   vk_cmd_queue_finish(&cmd->vk.cmd_queue);
+   memset(&cmd->vk.cmd_queue, 0, sizeof(cmd->vk.cmd_queue));
+   fixture_fini(&f);
+   printf("PASS test_bind_descriptor_sets2_fast_and_primary_dispatch\n");
+}
+
 int
 main(void)
 {
@@ -3657,5 +3931,7 @@ main(void)
    test_fs_bypass_ioto_template_and_fresh_ppp();
    test_can_retain_desc_root_fastpath();
    test_fast_single_set_dynbuf_bind();
+   test_agx3d_fs_bypass_layout_and_fs_dirty_mask();
+   test_bind_descriptor_sets2_fast_and_primary_dispatch();
    return 0;
 }
