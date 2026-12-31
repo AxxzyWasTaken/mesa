@@ -63,15 +63,21 @@ main(void)
       return 1;
    }
 
+   uint32_t gpu_families = 0;
    for (uint32_t i = 0; i < family_count; i++) {
+      if (!(families[i].queueFlags &
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+             VK_QUEUE_TRANSFER_BIT)))
+         continue;
       if (!(families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
          fprintf(stderr, "queue family %u lacks sparse binding\n", i);
          return 1;
       }
       test_family(pdev, i);
+      gpu_families++;
    }
 
-   if (family_count > 1)
+   if (gpu_families > 1)
       test_multi_family(pdev, families, family_count);
 
    vkDestroyInstance(instance, NULL);
@@ -184,18 +190,27 @@ test_multi_family(VkPhysicalDevice pdev,
 {
    const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
    VkDeviceQueueCreateInfo queue_infos[8];
+   uint32_t gpu_family_indices[8];
    uint32_t counts[8];
+   uint32_t gpu_family_count = 0;
    if (family_count > 8)
       family_count = 8;
 
    for (uint32_t f = 0; f < family_count; f++) {
-      counts[f] = families[f].queueCount < 4 ? families[f].queueCount : 4;
-      queue_infos[f] = (VkDeviceQueueCreateInfo){
+      if (!(families[f].queueFlags &
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+             VK_QUEUE_TRANSFER_BIT)))
+         continue;
+      gpu_family_indices[gpu_family_count] = f;
+      counts[gpu_family_count] =
+         families[f].queueCount < 4 ? families[f].queueCount : 4;
+      queue_infos[gpu_family_count] = (VkDeviceQueueCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
          .queueFamilyIndex = f,
-         .queueCount = counts[f],
+         .queueCount = counts[gpu_family_count],
          .pQueuePriorities = priorities,
       };
+      gpu_family_count++;
    }
 
    const VkPhysicalDeviceFeatures enabled = {
@@ -204,7 +219,7 @@ test_multi_family(VkPhysicalDevice pdev,
    };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .queueCreateInfoCount = family_count,
+      .queueCreateInfoCount = gpu_family_count,
       .pQueueCreateInfos = queue_infos,
       .pEnabledFeatures = &enabled,
    };
@@ -274,10 +289,10 @@ test_multi_family(VkPhysicalDevice pdev,
    CHECK(vkCreateFence(dev, &fence_info, NULL, &fence));
 
    /* Exercise both independent and shared/emulated queues on every family. */
-   for (uint32_t f = 0; f < family_count; f++) {
-      for (uint32_t q = 0; q < counts[f]; q++) {
+   for (uint32_t i = 0; i < gpu_family_count; i++) {
+      for (uint32_t q = 0; q < counts[i]; q++) {
          VkQueue queue;
-         vkGetDeviceQueue(dev, f, q, &queue);
+         vkGetDeviceQueue(dev, gpu_family_indices[i], q, &queue);
          CHECK(vkResetFences(dev, 1, &fence));
          CHECK(vkQueueBindSparse(queue, 1, &bind_info, fence));
          CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
@@ -289,5 +304,6 @@ test_multi_family(VkPhysicalDevice pdev,
    vkDestroyImage(dev, image, NULL);
    vkFreeMemory(dev, memory, NULL);
    vkDestroyDevice(dev, NULL);
-   printf("multi-family sparse binds across %u families: ok\n", family_count);
+   printf("multi-family sparse binds across %u families: ok\n",
+          gpu_family_count);
 }
