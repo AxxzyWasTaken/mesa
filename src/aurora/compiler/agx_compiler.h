@@ -2210,6 +2210,8 @@ void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_spill_sink_fills(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
+void agx_repair_ssa_with_idf_threshold(agx_context *ctx,
+                                       unsigned idf_threshold);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
 void agx_ra_with_liveness(agx_context *ctx, bool liveness_valid);

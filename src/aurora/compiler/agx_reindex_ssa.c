@@ -14,7 +14,7 @@ agx_reindex_ssa(agx_context *ctx)
    if (!ctx->alloc)
       return;
 
-   unsigned stack_remap[2048];
+   unsigned stack_remap[512];
    unsigned *remap = ctx->alloc <= ARRAY_SIZE(stack_remap)
                         ? stack_remap
                         : calloc(ctx->alloc, sizeof(*remap));
