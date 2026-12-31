@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
+#include <set>
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_test.h"
@@ -454,4 +455,102 @@ TEST(AGX3IntegerFusion, ElideRedundantU8MaskInBytePackAndU2u8)
    ralloc_free(s_shr24);
    ralloc_free(s_shr16);
    glsl_type_singleton_decref();
+}
+
+/* Exercise the late pass directly: preceding algebraic passes can otherwise
+ * hide dependent taps or scalarize vector operands before this regression. */
+TEST(AGX3IntegerFusion, NegatedSubTapsUseLiveDominatingSources)
+{
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "dependent sub taps");
+      nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *x = agx_test_load_preamble(&b, mode == 2 ? 2 : 1, 32, 6);
+      auto submul = [&](nir_def *lhs, nir_def *rhs, unsigned k) {
+         return nir_isub(&b, lhs, nir_imul_imm(&b, rhs, k));
+      };
+      /* Build scalar ALU directly with a raw vector component source. */
+      auto vec_alu = [&](nir_op op, unsigned k) {
+         nir_def *imm = nir_imm_int(&b, k);
+         nir_alu_instr *alu = nir_alu_instr_create(b.shader, op);
+         nir_def_init(&alu->instr, &alu->def, 1, 32);
+         alu->src[0].src = nir_src_for_ssa(x);
+         alu->src[0].swizzle[0] = 1;
+         alu->src[1].src = nir_src_for_ssa(imm);
+         nir_builder_instr_insert(&b, &alu->instr);
+         return &alu->def;
+      };
+      nir_def *out;
+      switch (mode) {
+      case 0: { /* a prior tap is the base of a later tap */
+         nir_def *a = submul(base, x, 12);
+         out = submul(a, x, 20);
+         break;
+      }
+      case 1: { /* a prior tap is the x of a second group */
+         nir_def *a = submul(base, x, 12);
+         nir_def *c = submul(base, x, 20);
+         nir_store_global(&b, c, addr, .align_mul = 4);
+         out = submul(submul(base, a, 9), a, 7);
+         break;
+      }
+      case 2: { /* earlier sibling must not use the later channel mov */
+         nir_def *sh = vec_alu(nir_op_ishl, 5);
+         nir_store_global(&b, nir_iadd(&b, base, sh), addr, .align_mul = 4);
+         nir_def *a = nir_isub(&b, base, sh);
+         out = nir_isub(&b, a, vec_alu(nir_op_imul, 20));
+         break;
+      }
+      case 3: { /* independent taps: positive control */
+         nir_store_global(&b, submul(base, x, 12), addr, .align_mul = 4);
+         out = submul(base, x, 20);
+         break;
+      }
+      case 4: /* lone tap: no transform */
+         out = submul(base, x, 12);
+         break;
+      default: { /* direct imsubshl sources disappear when each tap is removed */
+         nir_def *a = nir_imsubshl_agx(&b, base, nir_imm_int(&b, 1), x,
+                                       nir_imm_int(&b, 2));
+         out = nir_imsubshl_agx(&b, a, nir_imm_int(&b, 1), x,
+                                nir_imm_int(&b, 3));
+         break;
+      }
+      }
+      nir_store_global(&b, out, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+      EXPECT_EQ(agx_nir_fuse_neg_imul_subs(b.shader), mode != 4);
+      /* Check same-block definitions even in a build with validation off. */
+      std::set<nir_def *> seen;
+      unsigned fused = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            switch (instr->type) {
+            case nir_instr_type_alu: {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s)
+                  EXPECT_EQ(seen.count(alu->src[s].src.ssa), 1u);
+               seen.insert(&alu->def);
+               fused += alu->op == nir_op_imadshl_agx;
+               break;
+            }
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_infos[intr->intrinsic].has_dest)
+                  seen.insert(&intr->def);
+               break;
+            }
+            case nir_instr_type_load_const:
+               seen.insert(&nir_instr_as_load_const(instr)->def);
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      EXPECT_EQ(fused, mode == 4 ? 0u : mode == 1 ? 4u : mode == 2 ? 3u : 2u);
+      nir_validate_shader(b.shader, "negated sub taps dominating SSA");
+      ralloc_free(b.shader);
+   }
 }

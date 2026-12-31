@@ -17124,10 +17124,9 @@ agx_nir_fuse_all_shift_adds(nir_shader *nir, bool agx3)
 struct agx_neg_sub_tap {
    nir_alu_instr *sub;
    nir_alu_instr *ishl_def;
-   nir_def *x_def;
-   uint8_t x_comp;
-   nir_def *base_def;
-   uint8_t base_comp;
+   /* Keep the source, not a snapshot of its SSA definition: a prior tap's
+    * replacement can rewrite this use. */
+   nir_alu_src *x_src;
    uint32_t k;
 };
 
@@ -17159,7 +17158,7 @@ agx_ishl_all_uses_add_sub(nir_alu_instr *sh, nir_block *block)
    return true;
 }
 
-static bool
+bool
 agx_nir_fuse_neg_imul_subs(nir_shader *nir)
 {
    bool progress = false;
@@ -17206,10 +17205,7 @@ agx_nir_fuse_neg_imul_subs(nir_shader *nir)
 
                   taps[nr_taps++] = (struct agx_neg_sub_tap){
                      .sub = u,
-                     .x_def = mul->src[1 - c_idx].src.ssa,
-                     .x_comp = mul->src[1 - c_idx].swizzle[0],
-                     .base_def = u->src[0].src.ssa,
-                     .base_comp = u->src[0].swizzle[0],
+                     .x_src = &mul->src[1 - c_idx],
                      .k = k,
                   };
                } else if (mul->op == nir_op_ishl &&
@@ -17221,10 +17217,7 @@ agx_nir_fuse_neg_imul_subs(nir_shader *nir)
                      taps[nr_taps++] = (struct agx_neg_sub_tap){
                         .sub = u,
                         .ishl_def = mul,
-                        .x_def = mul->src[0].src.ssa,
-                        .x_comp = mul->src[0].swizzle[0],
-                        .base_def = u->src[0].src.ssa,
-                        .base_comp = u->src[0].swizzle[0],
+                        .x_src = &mul->src[0],
                         .k = 1u << s,
                      };
                   }
@@ -17243,10 +17236,7 @@ agx_nir_fuse_neg_imul_subs(nir_shader *nir)
 
                taps[nr_taps++] = (struct agx_neg_sub_tap){
                   .sub = u,
-                  .x_def = u->src[2].src.ssa,
-                  .x_comp = u->src[2].swizzle[0],
-                  .base_def = u->src[0].src.ssa,
-                  .base_comp = u->src[0].swizzle[0],
+                  .x_src = &u->src[2],
                   .k = 1u << s,
                };
             }
@@ -17260,28 +17250,30 @@ agx_nir_fuse_neg_imul_subs(nir_shader *nir)
             if (used[i])
                continue;
 
+            nir_def *x_def = taps[i].x_src->src.ssa;
+            const uint8_t x_comp = taps[i].x_src->swizzle[0];
             unsigned count = 0;
             for (unsigned j = i; j < nr_taps; ++j) {
-               if (!used[j] && taps[j].x_def == taps[i].x_def &&
-                   taps[j].x_comp == taps[i].x_comp)
+               if (!used[j] && taps[j].x_src->src.ssa == x_def &&
+                   taps[j].x_src->swizzle[0] == x_comp)
                   count++;
             }
             if (count < 2)
                continue;
 
             nir_builder b = nir_builder_at(nir_before_instr(&taps[i].sub->instr));
-            nir_def *x_val = nir_channel(&b, taps[i].x_def, taps[i].x_comp);
+            nir_def *x_val = nir_channel(&b, x_def, x_comp);
             nir_def *neg_x = nir_ineg(&b, x_val);
-            neg_x->divergent = taps[i].x_def->divergent;
+            neg_x->divergent = x_def->divergent;
 
             for (unsigned j = i; j < nr_taps; ++j) {
-               if (used[j] || taps[j].x_def != taps[i].x_def ||
-                   taps[j].x_comp != taps[i].x_comp)
+               if (used[j] || taps[j].x_src->src.ssa != x_def ||
+                   taps[j].x_src->swizzle[0] != x_comp)
                   continue;
                used[j] = true;
                b.cursor = nir_before_instr(&taps[j].sub->instr);
-               nir_def *base =
-                  nir_channel(&b, taps[j].base_def, taps[j].base_comp);
+               nir_def *base = nir_channel(&b, taps[j].sub->src[0].src.ssa,
+                                            taps[j].sub->src[0].swizzle[0]);
                nir_def *rep = nir_imadshl_agx(
                   &b, neg_x, nir_imm_int(&b, taps[j].k), base, nir_imm_int(&b, 0));
                rep->divergent = taps[j].sub->def.divergent;
@@ -17301,8 +17293,11 @@ agx_nir_fuse_neg_imul_subs(nir_shader *nir)
                      nir_def *other = nir_channel(
                         &b, use->src[other_idx].src.ssa,
                         use->src[other_idx].swizzle[0]);
+                     /* An add can precede the first subtraction, so select
+                      * the component at its own cursor to preserve dominance. */
+                     nir_def *add_x = nir_channel(&b, x_def, x_comp);
                      nir_def *add_rep = nir_imadshl_agx(
-                        &b, x_val, nir_imm_int(&b, taps[j].k), other,
+                        &b, add_x, nir_imm_int(&b, taps[j].k), other,
                         nir_imm_int(&b, 0));
                      add_rep->divergent = use->def.divergent;
                      nir_def_replace(&use->def, add_rep);

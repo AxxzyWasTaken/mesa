@@ -185,6 +185,7 @@ bool agx_nir_opt_split_phi_vertex_outputs(struct nir_shader *shader,
                                           bool allow_before_tex);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
 bool agx_nir_fuse_algebraic_late(struct nir_shader *shader);
+bool agx_nir_fuse_neg_imul_subs(struct nir_shader *shader);
 bool agx_nir_fuse_doubled_add(struct nir_shader *shader);
 bool agx_nir_fold_byte_to_float(struct nir_shader *shader);
 bool agx_nir_fold_ubyte_to_float(struct nir_shader *shader);
