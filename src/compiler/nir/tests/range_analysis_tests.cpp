@@ -862,16 +862,18 @@ TEST_F(unsigned_upper_bound_test, opt_uub_ubfe_disjoint_low_addend)
     * are zero. All accesses to the counter after the barrier are atomic.
     */
    nir_push_if(b, nir_ieq_imm(b, lid, 0));
-   nir_store_shared(b, dynamic, nir_imm_int(b, 0), .align_mul = 4);
+   nir_store_shared(b, dynamic, nir_imm_int(b, 0));
    nir_pop_if(b, NULL);
    nir_intrinsic_instr *barrier = nir_barrier(b);
    nir_intrinsic_set_execution_scope(barrier, SCOPE_WORKGROUP);
    nir_intrinsic_set_memory_scope(barrier, SCOPE_WORKGROUP);
    nir_intrinsic_set_memory_semantics(barrier, NIR_MEMORY_ACQ_REL);
    nir_intrinsic_set_memory_modes(barrier, nir_var_mem_shared);
-   nir_def *ticket = nir_read_first_invocation(b,
-      nir_shared_atomic(b, 32, nir_imm_int(b, 0), nir_imm_int(b, 32),
-                        .atomic_op = nir_atomic_op_iadd));
+   nir_def *counter =
+      nir_shared_atomic(b, 32, nir_imm_int(b, 0), nir_imm_int(b, 32));
+   nir_intrinsic_set_atomic_op(nir_def_as_intrinsic(counter),
+                               nir_atomic_op_iadd);
+   nir_def *ticket = nir_read_first_invocation(b, counter);
    nir_def *unknown_sum = nir_iadd(b, ticket, lane);
    nir_def *masked_ticket = nir_iand_imm(b, ticket, ~31u);
    nir_def *known_sum = nir_iadd(b, masked_ticket, lane);
