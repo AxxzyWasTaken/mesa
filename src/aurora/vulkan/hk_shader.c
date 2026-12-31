@@ -23887,6 +23887,51 @@ hk_fs_sample_source_destroy(struct hk_fs_sample_source *src)
    free(src);
 }
 
+static struct hk_fs_sample_source *
+hk_fs_sample_source_clone(const struct hk_fs_sample_source *from,
+                          uint32_t ready_mask)
+{
+   struct hk_fs_sample_source *src = calloc(1, sizeof(*src));
+   void *nir = src ? malloc(from->nir_size) : NULL;
+   if (!nir) {
+      free(src);
+      return NULL;
+   }
+
+   /* Copy only immutable fields: another thread may concurrently update
+    * from->lock, from->ready_mask, and from->owned_mask while building a
+    * lazy multisample variant. */
+   memcpy(nir, from->nir, from->nir_size);
+   src->nir = nir;
+   src->nir_size = from->nir_size;
+   if (from->lr_nir && from->lr_nir_size) {
+      src->lr_nir = malloc(from->lr_nir_size);
+      if (!src->lr_nir) {
+         free(nir);
+         free(src);
+         return NULL;
+      }
+      memcpy(src->lr_nir, from->lr_nir, from->lr_nir_size);
+      src->lr_nir_size = from->lr_nir_size;
+      src->lr_info = from->lr_info;
+   }
+   src->fs_copy = from->fs_copy;
+   src->has_input_attachments = from->has_input_attachments;
+   src->input_attachment_mask = from->input_attachment_mask;
+   src->api_reads_external_memory = from->api_reads_external_memory;
+   src->api_reads_ubo = from->api_reads_ubo;
+   src->api_reads_global_memory = from->api_reads_global_memory;
+   src->key = from->key;
+   src->flags = from->flags;
+   src->robustness = from->robustness;
+   src->features = from->features;
+   src->set_layout_count = from->set_layout_count;
+   src->static_set_mask = from->static_set_mask;
+   src->ready_mask = ready_mask;
+   simple_mtx_init(&src->lock, mtx_plain);
+   return src;
+}
+
 /* The nir_serialize() bytes that hk_pack_nested_nir_bytes() packed, NULL if
  * they are damaged. The caller frees *uncompressed when done with them. */
 static const void *
@@ -24300,6 +24345,7 @@ struct hk_tier1_reopt {
    struct hk_api_shader *orig_obj;
    struct hk_tier1_source *source;
    mesa_shader_stage stage;
+   uint8_t sample_variant_count;
    struct hk_pack_loop_bound pack_loop_bound;
    bool has_fs2cs_eligible;
    bool has_sparse_bda_source;
@@ -25603,6 +25649,15 @@ hk_tier1_reopt_publish(struct hk_tier1_reopt *reopt,
    if (!reopt->cancelled &&
        !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
       struct hk_api_shader *orig = reopt->orig_obj;
+      if (orig->sample_source) {
+         opt->sample_source =
+            hk_fs_sample_source_clone(orig->sample_source, BITFIELD_BIT(0));
+         if (!opt->sample_source) {
+            simple_mtx_unlock(&reopt->lock);
+            hk_api_shader_destroy(&dev->vk, &opt->vk, NULL);
+            return;
+         }
+      }
       opt->tier0_origin = orig;
       opt->late_desc_lazy_twin = orig->late_desc_lazy_twin;
       opt->lazy_twin_ref = orig->lazy_twin_ref;
@@ -25640,7 +25695,8 @@ hk_tier1_reopt_attach_cached(struct hk_tier1_reopt *reopt,
                              struct hk_shader *loaded)
 {
    struct hk_device *dev = reopt->dev;
-   const size_t size = hk_api_shader_size(reopt->stage, 0);
+   const size_t size =
+      hk_api_shader_size(reopt->stage, reopt->sample_variant_count);
    struct hk_api_shader *opt =
       vk_shader_zalloc(&dev->vk, &hk_shader_ops, reopt->stage, NULL, size);
    if (!opt) {
@@ -25649,6 +25705,7 @@ hk_tier1_reopt_attach_cached(struct hk_tier1_reopt *reopt,
       return false;
    }
 
+   opt->g17p_sample_variants = reopt->sample_variant_count;
    opt->border_emulating = reopt->border_emulating;
    opt->minmax_emulating = reopt->minmax_emulating;
    opt->min_lod_candidate_mask = reopt->min_lod_candidate_mask;
@@ -25663,7 +25720,7 @@ hk_tier1_reopt_attach_cached(struct hk_tier1_reopt *reopt,
    opt->store_window_emulated_mask = reopt->store_window_emulated_mask;
    opt->clip_m1_1 = reopt->clip_m1_1;
 
-   struct hk_shader *shader = hk_only_variant(opt);
+   struct hk_shader *shader = &opt->variants[0];
    simple_mtx_destroy(&loaded->linked.lock);
    *shader = *loaded;
    simple_mtx_init(&shader->linked.lock, mtx_plain);
@@ -25824,7 +25881,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
    if (!nir)
       return HK_REOPT_OUTCOME_FAILED_NO_RETRY;
 
-   size_t size = hk_api_shader_size(reopt->stage, 0);
+   size_t size = hk_api_shader_size(reopt->stage, reopt->sample_variant_count);
    struct hk_api_shader *opt =
       vk_shader_zalloc(&dev->vk, &hk_shader_ops, reopt->stage, NULL, size);
    if (!opt) {
@@ -25832,6 +25889,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
       return HK_REOPT_OUTCOME_FAILED_NO_RETRY;
    }
 
+   opt->g17p_sample_variants = reopt->sample_variant_count;
    opt->border_emulating = reopt->border_emulating;
    opt->minmax_emulating = reopt->minmax_emulating;
    opt->min_lod_candidate_mask = reopt->min_lod_candidate_mask;
@@ -25846,7 +25904,7 @@ hk_tier1_reopt_compile(struct hk_tier1_reopt *reopt,
    opt->store_window_emulated_mask = reopt->store_window_emulated_mask;
    opt->clip_m1_1 = reopt->clip_m1_1;
 
-   struct hk_shader *shader = hk_only_variant(opt);
+   struct hk_shader *shader = &opt->variants[0];
    void *fs2cs_nir = NULL;
    size_t fs2cs_nir_size = 0;
    if (reopt->stage == MESA_SHADER_FRAGMENT &&
@@ -26597,10 +26655,11 @@ hk_tier1_reopt_alloc(struct hk_device *dev, struct hk_api_shader *obj,
    reopt->orig_obj = obj;
    reopt->source = hk_tier1_source_ref(src);
    reopt->stage = obj->vk.stage;
-   reopt->pack_loop_bound = hk_only_variant(obj)->pack_loop_bound;
+   reopt->sample_variant_count = obj->g17p_sample_variants;
+   reopt->pack_loop_bound = obj->variants[0].pack_loop_bound;
    reopt->has_fs2cs_eligible =
       obj->vk.stage == MESA_SHADER_FRAGMENT &&
-      hk_only_variant(obj)->fs2cs_nir != NULL;
+      obj->variants[0].fs2cs_nir != NULL;
    reopt->has_sparse_bda_source = obj->sparse_bda_source != NULL;
    reopt->has_min_lod_source = obj->min_lod_source != NULL;
    reopt->has_lod_bias_source = obj->lod_bias_source != NULL;
@@ -31939,51 +31998,58 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
             }
          }
       }
-   } else if (sample_variants) {
-      /* The sample count is dynamic API state, but native coverage words and
-       * export registers depend on it. Compile the same native specialization
-       * as a fixed-count pipeline, without changing GPU batching or inserting
-       * an AGX2 machine-code loop into a G17P fragment. The one-sample
-       * program compiles now; the multisample ones on first use, so a
-       * library that never meets a multisampled draw does not pay for them.
-       * Refuse a shape no sample count can export now, as before. */
-      if (nir->info.fs.uses_sample_shading) {
-         const unsigned max_samples = agx_chip_g17_m5(dev->dev.chip) ? 8 : 4;
-         for (unsigned samples = 2; samples <= max_samples; samples *= 2) {
-            key->fs.g17p_samples = samples;
-            if (agx_chip_hal300_path(dev->dev.chip))
-               key->fs.m5_position_samples = samples;
-            if (!hk_native_sample_shading_supported(nir, &key->fs, dev->dev.chip)) {
-               ralloc_free(lr_nir);
-               ralloc_free(nir);
-               hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               /* Same contract as above: not a legal code for any caller of
-                * hk_compile_shaders(). */
-               return vk_error(dev, VK_ERROR_UNKNOWN);
+   } else {
+      if (sample_variants) {
+         /* The sample count is dynamic API state, but native coverage words and
+          * export registers depend on it. Compile the same native
+          * specialization as a fixed-count pipeline, without changing GPU
+          * batching or inserting an AGX2 machine-code loop into a G17P
+          * fragment. The one-sample program compiles now (with Tier-0 fast
+          * compile and background Tier-1 re-optimization when eligible); the
+          * multisample ones compile lazily on first use. Refuse a shape no
+          * sample count can export now, as before. */
+         if (nir->info.fs.uses_sample_shading) {
+            const unsigned max_samples = agx_chip_g17_m5(dev->dev.chip) ? 8 : 4;
+            for (unsigned samples = 2; samples <= max_samples; samples *= 2) {
+               key->fs.g17p_samples = samples;
+               if (agx_chip_hal300_path(dev->dev.chip))
+                  key->fs.m5_position_samples = samples;
+               if (!hk_native_sample_shading_supported(nir, &key->fs,
+                                                       dev->dev.chip)) {
+                  ralloc_free(lr_nir);
+                  ralloc_free(nir);
+                  hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+                  /* Same contract as above: not a legal code for any caller of
+                   * hk_compile_shaders(). */
+                  return vk_error(dev, VK_ERROR_UNKNOWN);
+               }
             }
          }
-      }
-      key->fs.g17p_samples = 0;
-      if (agx_chip_hal300_path(dev->dev.chip))
-         key->fs.m5_position_samples = 0;
+         key->fs.g17p_samples = 0;
+         if (agx_chip_hal300_path(dev->dev.chip))
+            key->fs.m5_position_samples = 0;
 
-      result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, &fs_copy,
-                                        has_ia, ia_mask,
-                                        api_reads_external_memory,
-                                        api_reads_ubo, api_reads_global_memory,
-                                        key, info, features, static_set_mask);
-      ralloc_free(lr_nir);
-      lr_nir = NULL;
-      if (result == VK_SUCCESS)
-         result = hk_compile_fs_sample_variant(dev, pAllocator, nir, obj, 1);
-      else
-         ralloc_free(nir);
-      if (result != VK_SUCCESS) {
-         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-         return result;
+         result = hk_fs_sample_source_init(obj, nir, lr_nir, &lr_info, &fs_copy,
+                                           has_ia, ia_mask,
+                                           api_reads_external_memory,
+                                           api_reads_ubo,
+                                           api_reads_global_memory, key, info,
+                                           features, static_set_mask);
+         if (result != VK_SUCCESS) {
+            ralloc_free(lr_nir);
+            ralloc_free(nir);
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+            return result;
+         }
+
+         key->fs.g17p_samples = 1;
+         if (agx_chip_hal300_path(dev->dev.chip))
+            key->fs.m5_position_samples = 1;
+         NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
+         NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
       }
-   } else {
-      struct hk_shader *shader = hk_only_variant(obj);
+
+      struct hk_shader *shader = &obj->variants[0];
 
       void *fs2cs_nir = NULL;
       size_t fs2cs_nir_size = 0;
@@ -32010,13 +32076,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
          reopt_enabled &&
          (reopt_room || hk_device_physical(dev)->vk.disk_cache) &&
          !nir->info.internal && !twin_of &&
-         !bs_cand && !s2d_cand && !co_cand && !lr_nir && !sample_variants &&
+         !bs_cand && !s2d_cand && !co_cand && !lr_nir &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
          hk_nir_instr_count_exceeds(nir, 256) &&
          !(sw_stage == MESA_SHADER_COMPUTE &&
-           nir->info.cs.has_cooperative_matrix) &&
-         !(agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX3C &&
-           hk_compute_has_texture_loop(nir));
+           nir->info.cs.has_cooperative_matrix);
 
       bool loaded_tier1 = false;
       bool has_tier1_key = false;
@@ -32307,6 +32371,8 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                  has_tier1_key && !loaded_tier1 && !obj->is_tier0) {
          hk_tier1_variant_store(dev, shader, tier1_key);
       }
+      if (sample_variants)
+         p_atomic_set(&obj->sample_source->ready_mask, BITFIELD_BIT(0));
       if (reopt_job_size) {
          /* Enqueue only after obj has all metadata finalized. */
          if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
@@ -37149,9 +37215,10 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
    if (blob->overrun || stage >= MESA_SHADER_MESH_STAGES ||
        (has_tier1_cache_key &&
         ((stage != MESA_SHADER_COMPUTE && stage != MESA_SHADER_FRAGMENT) ||
-         sample_variants || has_local_read || has_byte_stencil ||
-         has_stencil_2d || has_compute_opt ||
-         !agx_chip_is_admitted(dev->dev.chip))) ||
+         (sample_variants &&
+          (stage != MESA_SHADER_FRAGMENT || !has_source || has_sample_lr)) ||
+         has_local_read || has_byte_stencil || has_stencil_2d ||
+         has_compute_opt || !agx_chip_is_admitted(dev->dev.chip))) ||
        (folded_passthrough_gs && stage != MESA_SHADER_GEOMETRY) ||
        ((has_sw_vs_source || has_viewport_source) &&
         stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_TESS_EVAL) ||
@@ -38416,38 +38483,17 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
    obj->binary_cache_entry = entry;
 
    if (src_obj->sample_source) {
-      const struct hk_fs_sample_source *from = src_obj->sample_source;
-      struct hk_fs_sample_source *src = calloc(1, sizeof(*src));
-      void *nir = src ? malloc(from->nir_size) : NULL;
-      if (!nir) {
-         free(src);
+      uint32_t ready_mask = 0;
+      for (unsigned i = 0; i < hk_api_num_variants(src_obj); ++i) {
+         if (src_obj->variants[i].compiled)
+            ready_mask |= BITFIELD_BIT(i);
+      }
+      obj->sample_source =
+         hk_fs_sample_source_clone(src_obj->sample_source, ready_mask);
+      if (!obj->sample_source) {
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
-      *src = *from;
-      memcpy(nir, from->nir, from->nir_size);
-      src->nir = nir;
-      src->lr_nir = NULL;
-      src->lr_nir_size = 0;
-      if (from->lr_nir && from->lr_nir_size) {
-         src->lr_nir = malloc(from->lr_nir_size);
-         if (!src->lr_nir) {
-            free(nir);
-            free(src);
-            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-         }
-         memcpy(src->lr_nir, from->lr_nir, from->lr_nir_size);
-         src->lr_nir_size = from->lr_nir_size;
-      }
-      src->owned_mask = 0;
-      src->ready_mask = 0;
-      simple_mtx_init(&src->lock, mtx_plain);
-      for (unsigned i = 0; i < hk_api_num_variants(src_obj); ++i) {
-         if (src_obj->variants[i].compiled)
-            src->ready_mask |= BITFIELD_BIT(i);
-      }
-      obj->sample_source = src;
    }
 
    const struct {
