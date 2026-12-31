@@ -4046,7 +4046,13 @@ agx_nir_opt_licm_per_loop(nir_shader *shader, enum agx_isa_encoding encoding,
       collect_loops_innermost_first(&impl->body, &loops);
 
       const unsigned nr_loops = util_dynarray_num_elements(&loops, nir_loop *);
-      if (nr_loops < 2) {
+      /* Every retry rebuilds the whole function's pressure estimate and
+       * may solve liveness again. Bound the aggregate work of this fallback
+       * on generated state machines with thousands of loops. The initial
+       * whole-function LICM attempt is unaffected.
+       */
+      const uint64_t work_per_loop = (uint64_t)impl->ssa_alloc + impl->num_blocks;
+      if (nr_loops < 2 || nr_loops * work_per_loop > (1u << 24)) {
          util_dynarray_fini(&loops);
          continue;
       }

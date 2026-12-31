@@ -1113,7 +1113,8 @@ TEST(LicmCutset, RejectsUnsafeAndPeakGrowingExtendedConstLoads)
  * cross the shader's baseline occupancy tier (so whole-shader LICM refuses),
  * per-loop LICM still hoists the lighter fast loop while keeping both loops
  * strictly inside the baseline occupancy tier. */
-TEST(LicmCutset, PerLoopLicmHoistsFastLoopWhenFallbackExceedsTier)
+static void
+check_per_loop_licm(bool large)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, agx_get_nir_options(AGX_ISA_ENCODING_AGX3C,
@@ -1197,16 +1198,43 @@ TEST(LicmCutset, PerLoopLicmHoistsFastLoopWhenFallbackExceedsTier)
    nir_pop_loop(&b, slow_loop);
    nir_pop_if(&b, nif);
 
+   if (large) {
+      /* Generated state machines can have thousands of sequential loops.
+       * Keep values local so the extra loops do not raise register pressure.
+       */
+      for (unsigned i = 0; i < 1024; ++i) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *v = lid;
+         for (unsigned j = 0; j < 10; ++j)
+            v = nir_iadd_imm(&b, v, j + 1);
+         nir_store_global(&b, v, base, .align_mul = 4);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+   }
+
    nir_validate_shader(b.shader, "per_loop_licm pre");
-   EXPECT_TRUE(agx_nir_opt_licm_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3C,
-                                             256, false));
+   bool progress = agx_nir_opt_licm_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                                 256, false);
+   if (!large)
+      EXPECT_TRUE(progress);
    nir_validate_shader(b.shader, "per_loop_licm post");
 
-   /* Fast loop hoisted all 6 imul invariants; heavy fallback kept them inside
-    * so the shader stays inside the 128-half occupancy tier. */
-   EXPECT_EQ(count_loop_alu(fast_loop, nir_op_imul), 0u);
+   /* Only the small function gets a per-loop retry for the fast loop.
+    * The heavy loop must always stay inside its occupancy tier. */
+   EXPECT_EQ(count_loop_alu(fast_loop, nir_op_imul), large ? 6u : 0u);
    EXPECT_EQ(count_loop_alu(slow_loop, nir_op_imul), 6u);
    ralloc_free(b.shader);
+}
+
+TEST(LicmCutset, PerLoopLicmHoistsFastLoopWhenFallbackExceedsTier)
+{
+   check_per_loop_licm(false);
+}
+
+TEST(LicmCutset, PerLoopLicmBoundsWholeFunctionRetries)
+{
+   check_per_loop_licm(true);
 }
 
 /* On low-pressure loops comfortably inside the max-occupancy tier
