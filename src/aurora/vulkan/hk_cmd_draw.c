@@ -37363,6 +37363,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    desc->fast_sets_dirty = 0;
+   hk_root_mark_fs_bypass_launched(desc);
    fast->arm_state = HK_AGX3_ARM_UNUSED;
    fast->valid = true;
 }
@@ -37588,8 +37589,10 @@ hk_agx3_fast_direct_draw_desc_rebind(struct hk_cmd_buffer *cmd,
                gfx->g17p_bind_tail_memo.depth_bias_enable;
       }
    } else {
-      if (hk_root_dirty(desc))
+      if (hk_root_dirty(desc)) {
          desc->root_change.desc_rebind_launched = true;
+         hk_root_mark_fs_bypass_launched(desc);
+      }
       if (fast->is_native_agx3) {
          prepared->valid = false;
          prepared->fs_record_in_tail_valid = false;
@@ -39064,8 +39067,8 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * own copy of them, ahead of the draw. */
    const bool fs_reads_dirty =
       need_bypass &&
-      !hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
-                                  fast->fs_push_read_dwords, desc);
+      !hk_root_fs_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
+                                     fast->fs_push_read_dwords, desc);
    if (fs_reads_dirty &&
        !hk_agx3_fs_root_bypass_ok(gfx, fast->linked_fs, fast->hw_vs))
       return HK_AGX3_BYPASS_UNSUPPORTED;
@@ -39606,8 +39609,11 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       fast->vertex_buffer_generation = gfx->vertex_buffer_generation;
    }
 
-   if (need_bypass)
+   if (need_bypass) {
       hk_root_mark_bypass_launched(desc);
+      if (unlikely(fs_reads_dirty))
+         hk_root_mark_fs_bypass_launched(desc);
+   }
    if (fs_reads_dirty && fast->is_native_agx3) {
       /* The fragment program does not follow gfx->root. Have the next
        * slow-path draw publish one that does, even if by then the root holds
@@ -40384,11 +40390,12 @@ hk_agx3_fast_direct_draw_root_reads_ok(
     * general root, only disjoint FS dynamic-buffer slot overlap can block. */
    if (likely((fast->fs_root_reads & HK_ROOT_READS_CLASSES_MASK) == 0 &&
               !fast->vs_has_general_root)) {
-      return !(desc->root_change.dirty_mask & HK_ROOT_DIRTY_DYNBUF) ||
-             (fast->fs_dynbuf_reads & desc->root_change.dynbuf_dirty_mask) == 0;
+      return (fast->fs_dynbuf_reads & desc->root_change.fs_dynbuf_dirty_mask) ==
+             0;
    }
-   return hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
-                                     fast->fs_push_read_dwords, desc) &&
+   return hk_root_fs_reads_ignore_dirty(fast->fs_root_reads,
+                                        fast->fs_dynbuf_reads,
+                                        fast->fs_push_read_dwords, desc) &&
           (!fast->vs_has_general_root ||
            hk_root_reads_ignore_dirty(fast->vs_root_reads,
                                       fast->vs_dynbuf_reads,

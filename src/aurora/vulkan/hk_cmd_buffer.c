@@ -8309,6 +8309,12 @@ static inline bool
 hk_g17p_basic_fragment_layout(const struct hk_device *dev,
                               const struct hk_cmd_buffer *cmd)
 {
+   /* The narrow RT0 colour-link layout is a G17G witness-profile guard.
+    * The G18G/AGX3D general path binds any tile layout through the general
+    * graphics core and the separately validated EEOT, so it is not a
+    * composer constraint there. */
+   if (agx_chip_is_agx3d(dev->dev.chip))
+      return true;
    const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
    if (likely(tib->nr_samples <= 1))
       return cmd->state.gfx.render.g17p_rt0_layout_supported;
@@ -8697,14 +8703,8 @@ hk_g17p_basic_graphics_program_supported(struct hk_cmd_buffer *cmd,
 
    {
       const bool smooth = hk_g17p_smooth_varyings_supported(cmd, linked);
-      /* The narrow RT0 colour-link layout is a G17G witness-profile guard.
-       * The G18G general path binds any tile layout through the general
-       * graphics core and the separately validated EEOT, so it is not a
-       * composer constraint there. */
       const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      const bool layout =
-         agx_chip_is_agx3d(dev->dev.chip) ||
-         hk_g17p_basic_fragment_layout(dev, cmd);
+      const bool layout = hk_g17p_basic_fragment_layout(dev, cmd);
 
       if (!smooth || !layout) {
          mesa_loge_once("G17P graphics program refused: stage=fs "

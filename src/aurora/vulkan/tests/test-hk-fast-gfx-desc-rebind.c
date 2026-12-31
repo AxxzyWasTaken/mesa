@@ -41,6 +41,7 @@
 #include "aurora/lib/agx_hal200_draw_state.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx_ppp_hal200_graphics_core.h"
+#include "aurora/lib/agx_ppp_hal300_graphics_core.h"
 #include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_ppp_state_core.h"
 #include "hk_cmd_buffer.h"
@@ -497,6 +498,7 @@ bind_initial_and_arm(struct test_fixture *f, bool use_descbuf)
    gfx->g17p_bind_tail.fragment_dma_set_index = -1;
 
    struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
       .indexed = true,
       .index_size = AGX_INDEX_SIZE_U16,
       .index_buffer = gfx->index.buffer.addr,
@@ -1347,6 +1349,7 @@ test_declines_and_guardrails(void)
    struct hk_shader *fs = &f.fs_api->variants[0];
 
    struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
       .indexed = true,
       .index_size = AGX_INDEX_SIZE_U16,
       .index_buffer = gfx->index.buffer.addr,
@@ -3632,6 +3635,144 @@ test_fast_single_set_dynbuf_bind(void)
    printf("PASS test_fast_single_set_dynbuf_bind\n");
 }
 
+static void
+test_agx3d_fs_bypass_layout_and_fs_dirty_mask(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   /* Switch to AGX3D (G18G) with g17p_rt0_layout_supported = false, matching
+    * hk_begin_rendering() which only populates g17p_rt0_layout_supported under
+    * agx_chip_agx3bc_path(). Verify FS launch matching, FS bypass template
+    * preparation, and per-FS dirty-mask clearing across subsequent VS-only
+    * dynamic-buffer draws. */
+   f.pdev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   gfx->render.g17p_rt0_layout_supported = false;
+   cmd->uploader.vdm.vdm_alias = 0;
+   cmd->uploader.main.base = UINT64_C(0x1000500000);
+   struct agx_ppp_hal300_graphics_fields init_ppp = {
+      .fragment_program = UINT64_C(0x1000010000),
+      .cull_mode = VK_CULL_MODE_NONE,
+      .front_face_ccw = true,
+      .uvs_words = 4,
+   };
+   CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &init_ppp,
+                                           &f.cs.m5_ppp_emitted_state));
+   f.cs.m5_ppp_emitted = init_ppp;
+   f.cs.m5_ppp_emitted_valid = true;
+
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   vs->info.agx3_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   vs->info.agx3_dynbuf_reads = BITFIELD64_BIT(0);
+   vs->b.info.agx3_root_uniform_usage_valid = true;
+   vs->b.info.agx3_main_uses_root_uniform = false;
+   vs->b.info.agx3_uniform_dma_count = 1;
+   vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = vs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers),
+      .offset_B = 0,
+      .dest = 40,
+      .halfs = 16,
+   };
+
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   fs->info.agx3_root_reads = HK_ROOT_PROVEN_NO_UVS_INDEX;
+   fs->info.agx3_dynbuf_reads = BITFIELD64_BIT(1);
+   fs->info.agx3_push_read_dwords = 0;
+   fs->root_descriptor_size =
+      hk_root_descriptor_offset(push) + HK_MAX_PUSH_SIZE;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+   fs->b.info.agx3_uniform_dma_count = 1;
+   fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = fs->info.agx3_root_uniform,
+      .descriptor_B = hk_root_descriptor_offset(dynamic_buffers) +
+                      sizeof(struct hk_buffer_address),
+      .offset_B = 0,
+      .dest = 40,
+      .halfs = 16,
+   };
+
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x40000000),
+      .size = 65536,
+   };
+   desc->root.dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x41000000),
+      .size = 65536,
+   };
+   desc->dynamic_buffer_end = 2;
+
+   bind_initial_and_arm(&f, false);
+   CHECK(fast->valid && fast->desc_rebind_ready);
+   CHECK(fast->fs_template_pending && !fast->fs_template_ready);
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+
+   const uint64_t root0 = gfx->root;
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   f.cs.m5_ppp_emitted.fragment_program = f.cs.g17p_bind_tail.fs_program;
+   const uint64_t fs_prog0 = f.cs.m5_ppp_emitted.fragment_program;
+
+   /* 1. Mutating both VS slot 0 and FS slot 1 must hit AGX3D FS bypass
+    *    (fs_template_ready == true, 0 root uploads), update FS program,
+    *    retain BIT(1) in dynbuf_dirty_mask (gfx->root is still stale), and
+    *    clear fs_dynbuf_dirty_mask so subsequent VS-only draws stay on leaf. */
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000100);
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x41000100);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0) | BITFIELD64_BIT(1));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(!fast->fs_template_pending && fast->fs_template_ready);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+   const uint64_t fs_prog1 = f.cs.m5_ppp_emitted.fragment_program;
+   CHECK(fs_prog1 != fs_prog0);
+   CHECK((desc->root_change.dynbuf_dirty_mask &
+          (BITFIELD64_BIT(0) | BITFIELD64_BIT(1))) ==
+         (BITFIELD64_BIT(0) | BITFIELD64_BIT(1)));
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+
+   /* 2. Subsequent VS-only slot 0 update sets only BIT(0) in
+    *    fs_dynbuf_dirty_mask: FS ignores it while gfx->root still remembers
+    *    BIT(1). */
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x40000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(0));
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == BITFIELD64_BIT(0));
+   CHECK(hk_root_fs_reads_ignore_dirty(fast->fs_root_reads,
+                                       fast->fs_dynbuf_reads,
+                                       fast->fs_push_read_dwords, desc));
+   CHECK(!hk_root_reads_ignore_dirty(fast->fs_root_reads, fast->fs_dynbuf_reads,
+                                     fast->fs_push_read_dwords, desc));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.m5_ppp_emitted.fragment_program == fs_prog1);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+
+   /* 3. Moving FS slot 1 again sets BIT(1) in fs_dynbuf_dirty_mask and
+    *    publishes a fresh FS program from the cached template with 0 root
+    *    uploads. */
+   desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x41000200);
+   hk_root_mark_dynbuf_dirty(desc, BITFIELD64_BIT(1));
+   CHECK(!hk_root_fs_reads_ignore_dirty(fast->fs_root_reads,
+                                        fast->fs_dynbuf_reads,
+                                        fast->fs_push_read_dwords, desc));
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.m5_ppp_emitted.fragment_program != fs_prog1);
+   CHECK(desc->root_change.fs_dynbuf_dirty_mask == 0);
+   CHECK(gfx->root == root0 &&
+         cmd->state.upload_stats.root_uploads == root_uploads0);
+
+   fixture_fini(&f);
+   printf("PASS test_agx3d_fs_bypass_layout_and_fs_dirty_mask\n");
+}
+
 int
 main(void)
 {
@@ -3657,5 +3798,6 @@ main(void)
    test_fs_bypass_ioto_template_and_fresh_ppp();
    test_can_retain_desc_root_fastpath();
    test_fast_single_set_dynbuf_bind();
+   test_agx3d_fs_bypass_layout_and_fs_dirty_mask();
    return 0;
 }

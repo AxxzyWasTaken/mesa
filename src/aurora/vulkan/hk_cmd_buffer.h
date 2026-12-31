@@ -1089,6 +1089,10 @@ struct hk_descriptor_state {
       bool other_non_sets_dirty;
       uint64_t dynbuf_dirty_mask;
       uint64_t push_dirty_dwords;
+      /* Dynamic-buffer slots and push dwords mutated since the running
+       * fragment program was last published (arm, root upload, or FS bypass). */
+      uint64_t fs_dynbuf_dirty_mask;
+      uint64_t fs_push_dirty_dwords;
    } root_change;
    uint64_t generation;
    /* Advances on every descriptor state change except hk_push_constants()
@@ -1539,6 +1543,8 @@ hk_root_mark_dirty(struct hk_descriptor_state *desc)
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
    desc->root_change.other_non_sets_dirty = true;
+   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
 }
 
 /* Root changed only in descriptor set pointers/tables (root.sets[],
@@ -1551,6 +1557,8 @@ hk_root_mark_sets_dirty(struct hk_descriptor_state *desc)
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
+   desc->root_change.fs_dynbuf_dirty_mask = UINT64_MAX;
+   desc->root_change.fs_push_dirty_dwords = UINT64_MAX;
 }
 
 /* Root changed only in draw.blend_constant[4]. */
@@ -1569,6 +1577,7 @@ hk_root_mark_push_dirty_mask(struct hk_descriptor_state *desc, uint64_t mask)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_PUSH;
    desc->root_change.push_dirty_dwords |= mask;
+   desc->root_change.fs_push_dirty_dwords |= mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
@@ -1598,6 +1607,7 @@ hk_root_mark_dynbuf_dirty(struct hk_descriptor_state *desc, uint64_t slot_mask)
 {
    desc->root_change.dirty_mask |= HK_ROOT_DIRTY_DYNBUF;
    desc->root_change.dynbuf_dirty_mask |= slot_mask;
+   desc->root_change.fs_dynbuf_dirty_mask |= slot_mask;
    desc->root_change.bypass_launched = false;
    desc->root_change.blend_const_launched = false;
    desc->root_change.desc_rebind_launched = false;
@@ -1634,6 +1644,16 @@ hk_root_mark_push_launched(struct hk_descriptor_state *desc)
    hk_root_mark_bypass_launched(desc);
 }
 
+/* The running fragment program now reflects the current dynamic buffers and
+ * push constants (via arm, FS root-bypass, or desc-rebind), even though
+ * gfx->root may still be dirty. */
+static inline void
+hk_root_mark_fs_bypass_launched(struct hk_descriptor_state *desc)
+{
+   desc->root_change.fs_dynbuf_dirty_mask = 0;
+   desc->root_change.fs_push_dirty_dwords = 0;
+}
+
 /* Root was uploaded as it is. */
 static inline void
 hk_root_mark_clean(struct hk_descriptor_state *desc)
@@ -1645,6 +1665,8 @@ hk_root_mark_clean(struct hk_descriptor_state *desc)
    desc->root_change.other_non_sets_dirty = false;
    desc->root_change.dynbuf_dirty_mask = 0;
    desc->root_change.push_dirty_dwords = 0;
+   desc->root_change.fs_dynbuf_dirty_mask = 0;
+   desc->root_change.fs_push_dirty_dwords = 0;
 }
 
 /* Whether a root byte span [start, end) overlaps any of the four regions that
@@ -1699,6 +1721,35 @@ hk_root_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
    if ((dm & HK_ROOT_DIRTY_DYNBUF) &&
        ((root_reads & HK_ROOT_READS_DYNAMIC_BUFFERS) ||
         (dynbuf_reads & desc->root_change.dynbuf_dirty_mask)))
+      return false;
+   return true;
+}
+
+/* Like hk_root_reads_ignore_dirty(), but checks the running fragment program's
+ * own dirty masks so a previous FS root-bypass launch does not keep forcing
+ * subsequent VS-only dynbuf/push draws off the fast leaf tails. */
+static ALWAYS_INLINE bool
+hk_root_fs_reads_ignore_dirty(uint8_t root_reads, uint64_t dynbuf_reads,
+                              uint64_t push_reads,
+                              const struct hk_descriptor_state *desc)
+{
+   const uint8_t dm = desc->root_change.dirty_mask;
+   if (!dm)
+      return true;
+   if (dm & (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST))
+      return false;
+   if (root_reads & HK_ROOT_READS_ADDRESS)
+      return false;
+   if (desc->root_change.fs_push_dirty_dwords &&
+       (root_reads & HK_ROOT_READS_PUSH) &&
+       (!push_reads || (push_reads & desc->root_change.fs_push_dirty_dwords)))
+      return false;
+   if ((dm & (HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP)) &&
+       (root_reads & HK_ROOT_READS_VERTEX_INPUT))
+      return false;
+   if (desc->root_change.fs_dynbuf_dirty_mask &&
+       ((root_reads & HK_ROOT_READS_DYNAMIC_BUFFERS) ||
+        (dynbuf_reads & desc->root_change.fs_dynbuf_dirty_mask)))
       return false;
    return true;
 }
