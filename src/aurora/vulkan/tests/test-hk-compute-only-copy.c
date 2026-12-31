@@ -113,6 +113,7 @@ static struct recorded_fast_clear_dispatch fast_clear_dispatches[64];
 static unsigned fast_clear_dispatch_count;
 static struct recorded_precomp_launch precomp_launches[64];
 static unsigned precomp_launch_count;
+static struct libagx_copy_solid_tiles_args last_copy_solid_args;
 static struct recorded_compute_dispatch compute_dispatches[64];
 static unsigned compute_dispatch_count;
 static struct recorded_copy_image_launch copy_image_launches[64];
@@ -265,6 +266,9 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       }
       copy_image_launch_count++;
       copy_image_dispatches++;
+   } else if (idx == LIBAGX_COPY_SOLID_TILES && data &&
+              data_size == sizeof(last_copy_solid_args)) {
+      memcpy(&last_copy_solid_args, data, data_size);
    } else if (idx == LIBAGX_COPY_UINT4 && data &&
               data_size == sizeof(struct libagx_copy_uint4_args)) {
       last_copy_uint4_barrier = barrier;
@@ -4650,6 +4654,9 @@ test_large_compressed_copy_uses_tile_pass(void)
    const VkFormat rgba16f = VK_FORMAT_R16G16B16A16_SFLOAT;
    const VkFormat rgb10a2 = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
    const VkFormat r11g11b10f = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   const VkFormat r8 = VK_FORMAT_R8_UNORM;
+   const VkFormat rg8 = VK_FORMAT_R8G8_UNORM;
+   const VkFormat rgba32f = VK_FORMAT_R32G32B32A32_SFLOAT;
    const struct {
       enum agx_chip chip;
       VkFormat src, dst;
@@ -4659,6 +4666,13 @@ test_large_compressed_copy_uses_tile_pass(void)
       unsigned tile_passes;
       bool block_copy;
       VkFormat view;
+      /* The raw copy skips the unused bytes of solid tiles. */
+      bool solid;
+      VkImageUsageFlags usage;
+      VkSampleCountFlagBits samples;
+      uint32_t perftest;
+      /* Another path copies it. Only the solid tile kernel is ruled out. */
+      bool other;
    } cases[] = {
       /* Native AGX3B (G15G / G16G / G17P) uses the compute block-copy path. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
@@ -4676,16 +4690,41 @@ test_large_compressed_copy_uses_tile_pass(void)
 
       /* No integer view of the compression class: NaNs would change. */
       { AGX_CHIP_G16G, r11g11b10f, r11g11b10f, 1920, 1080, 1, 1, 1, true,
-        gfx_queue, 0, false },
+        gfx_queue, 0, false, .solid = true },
       /* Too small to pay for a render. */
       { AGX_CHIP_G16G, rgba8, rgba8, 512, 512, 1, 1, 1, true,
-        gfx_queue, 0, false },
+        gfx_queue, 0, false, .solid = true },
       /* Nothing to save without compression. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, false,
         gfx_queue, 0, false },
       /* A compute queue does not get a render. */
-      { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true,
-        async_queue, 0, false },
+      {AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .solid = true},
+      {AGX_CHIP_G15G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .solid = true},
+      {AGX_CHIP_G17P, rgba8, rgba8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .solid = true},
+      /* Solid tiles of 2, 8 and 16 B/px. 1 B/px takes the raw copy. */
+      {AGX_CHIP_G16G, r8, r8, 1920, 1080, 1, 1, 1, true, async_queue, 0},
+      {AGX_CHIP_G16G, rg8, rg8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .solid = true},
+      {AGX_CHIP_G16G, rgba16f, rgba16f, 1920, 1080, 1, 1, 1, true, async_queue,
+       0, .solid = true},
+      {AGX_CHIP_G16G, rgba32f, rgba32f, 1920, 1080, 1, 1, 1, true, async_queue,
+       0, .solid = true},
+      {AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .solid = true, .perftest = HK_PERF_FULLCDMBARRIER},
+      /* Raw metadata writes are not safe: storage usage and multisampling. */
+      {AGX_CHIP_G16G, rgba8, rgba8, 512, 512, 1, 1, 1, true, gfx_queue, 0,
+       true, .usage = VK_IMAGE_USAGE_STORAGE_BIT},
+      {AGX_CHIP_G16G, rgba8, rgba8, 512, 512, 1, 1, 1, true, gfx_queue, 1,
+       .view = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_4_BIT},
+      /* Raw metadata writes leave stale metadata. */
+      {AGX_CHIP_G17S, rgba8, rgba8, 1920, 1080, 1, 1, 1, true, async_queue, 0,
+       .other = true},
+      /* Less than 1 MiB. */
+      {AGX_CHIP_G16G, rgba8, rgba8, 256, 256, 1, 1, 1, true, async_queue, 0,
+       .other = true},
       /* More than one render: layers, levels. */
       { AGX_CHIP_G16G, rgba8, rgba8, 1920, 1080, 1, 2, 1, true,
         gfx_queue, 0, false },
@@ -4725,10 +4764,13 @@ test_large_compressed_copy_uses_tile_pass(void)
       dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
       dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
       dev->dev = pdev->dev;
+      dev->perftest = cases[i].perftest;
       vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
       vk_object_base_init(&dev->vk, &pool->vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
       assert(hk_device_init_meta(dev) == VK_SUCCESS);
 
+      const VkSampleCountFlagBits samples =
+         cases[i].samples ? cases[i].samples : VK_SAMPLE_COUNT_1_BIT;
       struct hk_image src = {0}, dst = {0};
       struct hk_image *imgs[2] = { &src, &dst };
       for (unsigned j = 0; j < 2; ++j) {
@@ -4739,19 +4781,19 @@ test_large_compressed_copy_uses_tile_pass(void)
          imgs[j]->vk.extent = (VkExtent3D){ cases[i].w, cases[i].h, 1 };
          imgs[j]->vk.mip_levels = cases[i].levels;
          imgs[j]->vk.array_layers = cases[i].layers;
-         imgs[j]->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+         imgs[j]->vk.samples = samples;
          imgs[j]->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
-         imgs[j]->vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                             VK_IMAGE_USAGE_SAMPLED_BIT |
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+         imgs[j]->vk.usage =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            cases[i].usage;
          imgs[j]->plane_count = 1;
          imgs[j]->planes[0].layout = (struct ail_layout){
             .width_px = cases[i].w,
             .height_px = cases[i].h,
             .depth_px = cases[i].layers,
             .levels = cases[i].levels,
-            .sample_count_sa = 1,
+            .sample_count_sa = samples,
             .tiling = AIL_TILING_GPU,
             .compressed = cases[i].compressed,
             .format = hk_format_to_pipe_format(format),
@@ -4790,7 +4832,8 @@ test_large_compressed_copy_uses_tile_pass(void)
       init_cmd(cmd, pool, dev);
       hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
       assert(cmd->vk.record_result == VK_SUCCESS);
-      assert(vk_meta_copy_image_gfx_calls == cases[i].tile_passes);
+      assert(cases[i].other ||
+             vk_meta_copy_image_gfx_calls == cases[i].tile_passes);
       if (cases[i].tile_passes) {
          assert(precomp_dispatches == 0 && agx2_compute_dispatches == 0);
          assert(last_copy_image_dst_props.color.view_format == cases[i].view);
@@ -4800,8 +4843,69 @@ test_large_compressed_copy_uses_tile_pass(void)
          assert(last_dispatch_groups[0] == DIV_ROUND_UP(cases[i].w, 32u));
          assert(last_dispatch_groups[1] == DIV_ROUND_UP(cases[i].h, 32u));
          assert(last_dispatch_groups[2] == 1);
-      } else {
-         assert(precomp_dispatches >= 1 || agx2_compute_dispatches >= 1);
+      } else if (!cases[i].other) {
+         /* The raw copy is stubbed: it counts a dispatch without a kernel. */
+         assert(precomp_dispatches == 1 && agx2_compute_dispatches == 0);
+         assert(precomp_launch_count == (cases[i].solid ? 1 : 0));
+      }
+      unsigned solid_launches = 0;
+      for (unsigned l = 0; l < precomp_launch_count; ++l)
+         solid_launches += precomp_launches[l].idx == LIBAGX_COPY_SOLID_TILES;
+      assert(solid_launches == cases[i].solid);
+      if (cases[i].solid) {
+         const struct ail_layout *layout = &src.planes[0].layout;
+         const struct libagx_copy_solid_tiles_args *a = &last_copy_solid_args;
+         /* Eight pixels an item. */
+         assert(a->uint4s_per_item * 16 ==
+                8 * util_format_get_blocksize(layout->format));
+         assert(a->solid_mode == (uint32_t)ail_tile_mode_solid(layout->format));
+         assert(a->width_tl == DIV_ROUND_UP(cases[i].w, 16));
+         assert(a->height_tl == DIV_ROUND_UP(cases[i].h, 16));
+         assert(a->src_body == src.planes[0].addr);
+         assert(a->dst_body == dst.planes[0].addr);
+         assert(a->src_meta == src.planes[0].addr + layout->metadata_offset_B);
+         assert(a->dst_meta == dst.planes[0].addr + layout->metadata_offset_B);
+         assert(precomp_launches[0].idx == LIBAGX_COPY_SOLID_TILES);
+         assert(precomp_launches[0].barrier ==
+                (cases[i].perftest ? AGX_BARRIER_ALL : AGX_BARRIER_OVERLAP));
+      }
+
+      if (cases[i].solid && !cases[i].perftest) {
+         struct hk_image third = src, fourth = dst;
+         third.planes[0].addr = 0x60000000ull;
+         fourth.planes[0].addr = 0x70000000ull;
+         vk_object_base_finish(&cmd->vk.base);
+
+         for (unsigned dependent = 0; dependent < 2; ++dependent) {
+            uint8_t stream[8];
+            struct hk_cs cs = {
+               .cmd = cmd,
+               .type = HK_CS_CDM,
+               .current = stream,
+            };
+            hk_drm_attachment_set_init(&cs.compute_attachments);
+            reset_counters();
+            init_cmd(cmd, pool, dev);
+            cmd->current_cs.cs = &cs;
+            simulate_cs_overlap = true;
+
+            VkCopyImageInfo2 next = copy_info;
+            next.srcImage = hk_image_to_handle(dependent ? &dst : &third);
+            next.dstImage = hk_image_to_handle(&fourth);
+            hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &copy_info);
+            hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &next);
+
+            assert(cmd->vk.record_result == VK_SUCCESS);
+            assert(precomp_launch_count == 2);
+            assert(precomp_launches[0].idx == LIBAGX_COPY_SOLID_TILES);
+            assert(precomp_launches[1].idx == LIBAGX_COPY_SOLID_TILES);
+            assert(!precomp_launches[0].overlap_was_open);
+            assert(precomp_launches[1].overlap_was_open == !dependent);
+            simulate_cs_overlap = false;
+            cmd->current_cs.cs = NULL;
+            if (!dependent)
+               vk_object_base_finish(&cmd->vk.base);
+         }
       }
 
       vk_meta_device_finish(&dev->vk, &dev->meta);

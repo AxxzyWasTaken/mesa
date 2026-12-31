@@ -408,7 +408,8 @@ target_supports_program(const char *target, const nir_function *func)
            * serialization and property kernels (copy.cl, C87 GPU-side AS
            * operations). */
           ((!strcmp(target, "g17g") || !strcmp(target, "g18g")) &&
-           !strncmp(func->name, "libagx_agx3_as_", strlen("libagx_agx3_as_"))) ||
+           !strncmp(func->name, "libagx_agx3_as_",
+                    strlen("libagx_agx3_as_"))) ||
           !strcmp(func->name, "libagx_fill_uint4") ||
           !strcmp(func->name, "libagx_gen1_as_property") ||
           !strcmp(func->name, "libagx_gen1_as_copy") ||
@@ -424,6 +425,7 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_gen1_as_empty") ||
           !strcmp(func->name, "libagx_gen1_as_patch_table") ||
           !strcmp(func->name, "libagx_fast_clear") ||
+          !strcmp(func->name, "libagx_copy_solid_tiles") ||
           (target_has_spill_decompress(target) &&
            !strcmp(func->name, "libagx_reset_compression_metadata")) ||
           !strcmp(func->name, "libagx_copy_image") ||

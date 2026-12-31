@@ -14241,6 +14241,7 @@ hk_libagx_may_write_ro_shadow_buf(const struct hk_cmd_buffer *cmd,
    case LIBAGX_COPY_IMAGE_3:
    case LIBAGX_COPY_IMAGE_4:
    case LIBAGX_COPY_IMAGE_5:
+   case LIBAGX_COPY_SOLID_TILES:
    case LIBAGX_MIPMAP_UNORM8X4:
    case LIBAGX_MIPMAP_UNORM8X4_2LEVEL:
    case LIBAGX_MIPMAP_UNORM8X4_ODD:
