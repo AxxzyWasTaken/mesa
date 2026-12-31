@@ -1461,6 +1461,36 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    }
 }
 
+/* Whether M5 can store every layer that a copy draws. A render whose colour
+ * target has no end-of-tile store is dropped while the blit reports success.
+ * Depth is stored without one, and agx_blit() draws the stencil as R8_UINT.
+ */
+static bool
+agx_m5_copy_storable(struct agx_context *ctx, const struct pipe_blit_info *info)
+{
+   struct pipe_resource *dst = info->dst.resource;
+   enum pipe_format format = info->dst.format;
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (util_format_has_stencil(desc)) {
+      struct agx_resource *stencil = agx_resource(dst)->separate_stencil;
+
+      if (stencil)
+         dst = &stencil->base.b;
+      format = PIPE_FORMAT_R8_UINT;
+   } else if (util_format_has_depth(desc)) {
+      return true;
+   }
+
+   for (int i = 0; i < info->dst.box.depth; ++i) {
+      if (!agx_level_renderable(ctx, dst, format, info->dst.level,
+                                info->dst.box.z + i))
+         return false;
+   }
+
+   return true;
+}
+
 static bool
 try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
                   unsigned dst_level, unsigned dstx, unsigned dsty,
@@ -1506,14 +1536,17 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    info.dst.format = agx_snorm_copy_format(info.dst.format);
    info.src.format = agx_snorm_copy_format(info.src.format);
 
-   if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
-       info.dst.format == info.src.format) {
-
-      agx_blit(pctx, &info);
-      return true;
-   } else {
+   if (!util_blitter_is_blit_supported(ctx->blitter, &info) ||
+       info.dst.format != info.src.format)
       return false;
-   }
+
+   /* The CPU fallback of the caller cannot copy a multisampled image. */
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       util_res_sample_count(src) <= 1 && !agx_m5_copy_storable(ctx, &info))
+      return false;
+
+   agx_blit(pctx, &info);
+   return true;
 }
 
 /* Copy between buffers on the GPU, in the context's submission order. */
