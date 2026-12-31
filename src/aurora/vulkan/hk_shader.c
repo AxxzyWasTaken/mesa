@@ -25659,6 +25659,7 @@ hk_tier1_reopt_publish(struct hk_tier1_reopt *reopt,
          }
       }
       opt->tier0_origin = orig;
+      opt->per_vertex_twin = orig->per_vertex_twin;
       opt->late_desc_lazy_twin = orig->late_desc_lazy_twin;
       opt->lazy_twin_ref = orig->lazy_twin_ref;
       opt->border_source = orig->border_source;
@@ -29365,8 +29366,11 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                   const struct poly_passthrough_gs_key *conservative_gs,
                   bool cover_no_physical_writes,
                   bool no_physical_access,
+                  size_t *deferred_reopt_job_size,
                   struct hk_api_shader **shader_out)
 {
+   if (deferred_reopt_job_size)
+      *deferred_reopt_job_size = 0;
    /* Compiled for a fragment shader reading PerVertexKHR inputs; a G17P mesh
     * shader stores the slots it reads (UINT64_MAX: every user slot). */
    const bool per_vertex = per_vertex_slots != 0;
@@ -32075,7 +32079,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       const bool try_tier1 =
          reopt_enabled &&
          (reopt_room || hk_device_physical(dev)->vk.disk_cache) &&
-         !nir->info.internal && !twin_of &&
+         !nir->info.internal &&
          !bs_cand && !s2d_cand && !co_cand && !lr_nir &&
          (sw_stage == MESA_SHADER_COMPUTE || sw_stage == MESA_SHADER_FRAGMENT) &&
          hk_nir_instr_count_exceeds(nir, 256) &&
@@ -32374,10 +32378,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
       if (sample_variants)
          p_atomic_set(&obj->sample_source->ready_mask, BITFIELD_BIT(0));
       if (reopt_job_size) {
-         /* Enqueue only after obj has all metadata finalized. */
+         /* Enqueue only after obj has all metadata finalized. Callers that
+          * attach further metadata after hk_compile_shader_impl() returns
+          * (hk_compile_twin()) start reopt once those fields are settled. */
          if (sw_stage == MESA_SHADER_FRAGMENT && g17p_collapsed_sample_shading)
             shader->info.fs.uses_sample_shading = true;
-         hk_tier1_reopt_start(dev, obj, reopt_job_size, false);
+         if (deferred_reopt_job_size)
+            *deferred_reopt_job_size = reopt_job_size;
+         else
+            hk_tier1_reopt_start(dev, obj, reopt_job_size, false);
       }
    }
    ralloc_free(lr_nir);
@@ -32461,7 +32470,8 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                                             false, NULL, false, 0, true, true,
                                             NULL, NULL, NULL,
                                             cover_no_physical_writes,
-                                            no_physical_access, shader_out);
+                                            no_physical_access, NULL,
+                                            shader_out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *shader_out, allocator);
    if (bs_cand.tiled_nir)
@@ -32491,6 +32501,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                const VkAllocationCallbacks *pAllocator,
                                bool cache_candidate,
                                enum hk_deser_emulation_mode emu_mode,
+                               bool *recover_tier1_out,
                                struct vk_shader **shader_out);
 
 /* Generated geometry shaders have fixed robustness and no application
@@ -32547,7 +32558,7 @@ hk_meta_gs_load(struct hk_device *dev, const cache_key key)
    struct vk_shader *vk_shader = NULL;
    VkResult result = hk_deserialize_api_shader_impl(
       &dev->vk, &reader, hk_shader_binary_version(dev->dev.chip), NULL, false,
-      HK_DESER_EMU_EXACT, &vk_shader);
+      HK_DESER_EMU_EXACT, NULL, &vk_shader);
    const bool complete = !reader.overrun && reader.current == reader.end;
    free(data);
    if (result != VK_SUCCESS)
@@ -32609,7 +32620,7 @@ hk_compile_meta_shader(struct hk_device *dev,
       dev, &info, NULL, NULL, NULL, NULL, NULL, false, false, false, NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, false, false, NULL, NULL, NULL, NULL,
       NULL, false, 0u, NULL, HK_TWIN_BORDER, false, NULL, false, 0, true, true,
-      NULL, NULL, conservative ? gs : NULL, false, false, out);
+      NULL, NULL, conservative ? gs : NULL, false, false, NULL, out);
    if (result == VK_SUCCESS)
       hk_twin_prebuild_add(dev, *out, NULL);
    if (result != VK_SUCCESS || !cache)
@@ -32979,6 +32990,13 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
              twin_pack_lb.count * sizeof(twin_pack_lb.ops[0]));
       twin_pack_lb_ptr = &twin_pack_lb;
    }
+   const bool is_emulation_twin =
+      !mesh_fs && (src == obj->border_source || src == obj->minmax_source ||
+                   src == obj->min_lod_source || src == obj->lod_bias_source ||
+                   src == obj->long_texel_source ||
+                   src == obj->store_window_source ||
+                   src == obj->sparse_bda_source);
+   size_t reopt_job_size = 0;
    VkResult result = hk_compile_shader_impl(dev, &info, NULL, NULL, pAllocator,
                                             src, mesh_fs, false, false, false,
                                             twin_vs_cover_ptr, twin_fs_copy,
@@ -33010,9 +33028,10 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
                                              src != obj->mesh_source) ||
                                                (obj->sw_vs_source != NULL &&
                                                 src != obj->sw_vs_source),
-                                            false, NULL, NULL, NULL,
+                                            is_emulation_twin, NULL, NULL, NULL,
                                             obj->cover_no_physical_writes,
-                                            obj->no_physical_access, &shader);
+                                            obj->no_physical_access,
+                                            &reopt_job_size, &shader);
    if (result == VK_SUCCESS) {
       for (unsigned v = 0; v < hk_api_num_variants(shader); ++v) {
          if (shader->variants[v].g17p_mono_postopt_nir) {
@@ -33030,12 +33049,6 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
       if (always_minmax)
          shader->minmax_emulating = false;
    }
-   const bool is_emulation_twin =
-      !mesh_fs && (src == obj->border_source || src == obj->minmax_source ||
-                   src == obj->min_lod_source || src == obj->lod_bias_source ||
-                   src == obj->long_texel_source ||
-                   src == obj->store_window_source ||
-                   src == obj->sparse_bda_source);
    if (result == VK_SUCCESS && (is_emulation_twin || per_vertex_twin) &&
        src != obj->border_source && !keep_border_emu && !always_border &&
        obj->border_source && !shader->border_source) {
@@ -33152,8 +33165,14 @@ hk_compile_twin(struct hk_device *dev, const struct hk_api_shader *obj,
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
-   if (result == VK_SUCCESS && shader)
+   if (result == VK_SUCCESS && shader) {
       hk_api_shader_update_fast_bind(shader);
+      if (reopt_job_size)
+         hk_tier1_reopt_start(dev, shader, reopt_job_size, false);
+   } else if (reopt_job_size) {
+      hk_reopt_release(&dev->reopt.pending_jobs, &dev->reopt.pending_bytes,
+                       reopt_job_size);
+   }
    *built = result == VK_SUCCESS ? shader : NULL;
    return result;
 }
@@ -33347,8 +33366,11 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
                        bool want_store_window_source,
                        bool want_sparse_bda_source,
                        const VkAllocationCallbacks *pAllocator,
+                       bool *recover_tier1_out,
                        struct hk_api_shader **out)
 {
+   if (recover_tier1_out)
+      *recover_tier1_out = false;
    size_t size;
    void *data = disk_cache_get(hk_device_physical(dev)->vk.disk_cache, key,
                                &size);
@@ -33358,9 +33380,10 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
    struct blob_reader reader;
    blob_reader_init(&reader, data, size);
    struct vk_shader *vk_shader = NULL;
+   bool recover_tier1 = false;
    VkResult res = hk_deserialize_api_shader_impl(
       &dev->vk, &reader, binary_version, pAllocator, false,
-      HK_DESER_EMU_EXACT, &vk_shader);
+      HK_DESER_EMU_EXACT, &recover_tier1, &vk_shader);
    free(data);
    if (res != VK_SUCCESS)
       return false;
@@ -33396,6 +33419,8 @@ hk_emulation_twin_load(struct hk_device *dev, const cache_key key,
       return false;
    }
 
+   if (recover_tier1_out)
+      *recover_tier1_out = recover_tier1;
    *out = twin;
    return true;
 }
@@ -33596,6 +33621,7 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
       dev, obj, src, twin_kind, keep_border_emu, keep_minmax_emu,
       target_min_lod_mask, apply_lod_bias, apply_long_texel, want_sw_mask,
       key);
+   bool recover_tier1 = false;
    if (have_key &&
        hk_emulation_twin_load(dev, key, binary_version, obj->vk.stage,
                               may_border, want_border_source, want_minmax,
@@ -33603,7 +33629,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
                               want_lod_bias, want_lod_bias_source,
                               want_long_texel, want_long_texel_source,
                               want_sw_mask, want_sw_source,
-                              want_sparse_bda_source, pAllocator, out)) {
+                              want_sparse_bda_source, pAllocator,
+                              &recover_tier1, out)) {
       /* Not serialized: the key holds them. */
       hk_twin_per_vertex_slots(dev->dev.chip, obj, src,
                                &(*out)->per_vertex_twin);
@@ -33614,6 +33641,8 @@ hk_get_or_compile_emulation_twin(struct hk_device *dev,
       (*out)->no_physical_access = obj->no_physical_access;
       hk_twin_inherit_cached_metadata(obj, src, *out);
       p_atomic_set(&(*out)->prelink_pending, 1);
+      if (recover_tier1)
+         hk_tier1_recover(dev, *out);
       return VK_SUCCESS;
    }
    if (cached_only)
@@ -33779,6 +33808,13 @@ hk_twin_prebuild_queue_locked(struct hk_device *dev,
                       hk_twin_prebuild_feed, NULL, 0);
 }
 
+static uint32_t
+hk_twin_prebuild_code_size(const struct hk_api_shader *obj)
+{
+   const struct hk_shader *base = hk_api_shader_first_variant(obj);
+   return base ? base->b.info.binary_size : 0;
+}
+
 static bool
 hk_twin_can_defer(const struct hk_device *dev, const struct hk_api_shader *obj,
                   const VkAllocationCallbacks *pAllocator)
@@ -33788,8 +33824,10 @@ hk_twin_can_defer(const struct hk_device *dev, const struct hk_api_shader *obj,
    return (dev->twin_prebuild.ok ||
            (dev->reopt.replay && dev->rt_compile_queue_ok)) &&
           obj->lod_bias_source &&
-          obj->vk.stage == MESA_SHADER_COMPUTE &&
-          obj->variants[0].b.info.binary_size >= dev->twin_prebuild.min_code_B &&
+          (obj->vk.stage == MESA_SHADER_COMPUTE ||
+           obj->vk.stage == MESA_SHADER_FRAGMENT ||
+           obj->vk.stage == MESA_SHADER_VERTEX) &&
+          hk_twin_prebuild_code_size(obj) >= dev->twin_prebuild.min_code_B &&
           (!pAllocator ||
            pAllocator->pfnAllocation == vk_default_allocator()->pfnAllocation);
 }
@@ -33813,11 +33851,11 @@ hk_twin_prebuild_add(struct hk_device *dev, struct hk_api_shader *obj,
    if (hk_api_shader_needs_lod_bias_twin(hk_device_physical(dev), obj)) {
       hk_twin_prebuild_queue_locked(dev, node);
    } else {
+      const uint32_t code_size = hk_twin_prebuild_code_size(obj);
       struct list_head *before = &dev->twin_prebuild.waiting;
       list_for_each_entry(struct hk_twin_prebuild, iter,
                           &dev->twin_prebuild.waiting, link) {
-         if (iter->obj->variants[0].b.info.binary_size <
-             obj->variants[0].b.info.binary_size) {
+         if (hk_twin_prebuild_code_size(iter->obj) < code_size) {
             before = &iter->link;
             break;
          }
@@ -35983,6 +36021,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                    NULL,
                                    cover_no_physical_writes[i],
                                    no_physical_access[i],
+                                   NULL,
                                    (struct hk_api_shader **)&shaders_out[i]);
       }
       if (bs_cands[i].tiled_nir) {
@@ -36177,14 +36216,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    }
 
    for (uint32_t i = 0; i < shader_count; i++) {
-      hk_api_shader_init_variable_size(
-         container_of(shaders_out[i], struct hk_api_shader, vk));
+      struct hk_api_shader *obj =
+         container_of(shaders_out[i], struct hk_api_shader, vk);
+      hk_api_shader_init_variable_size(obj);
+      hk_twin_prebuild_add(dev, obj, pAllocator);
    }
-
-   if (shader_count == 1)
-      hk_twin_prebuild_add(
-         dev, container_of(shaders_out[0], struct hk_api_shader, vk),
-         pAllocator);
    return VK_SUCCESS;
 }
 
@@ -37127,9 +37163,13 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
                                const VkAllocationCallbacks *pAllocator,
                                bool cache_candidate,
                                enum hk_deser_emulation_mode emu_mode,
+                               bool *recover_tier1_out,
                                struct vk_shader **shader_out)
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+
+   if (recover_tier1_out)
+      *recover_tier1_out = false;
 
    if (binary_version != hk_shader_binary_version(dev->dev.chip))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
@@ -38125,9 +38165,14 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
 
    hk_api_shader_update_fast_bind(obj);
 
-   /* Last: the job reads obj from another thread. */
-   if (recover_tier1)
-      hk_tier1_recover(dev, obj);
+   /* Last: the job reads obj from another thread. Callers that still fix up
+    * non-serialized metadata (emulation twins) defer recovery until done. */
+   if (recover_tier1) {
+      if (recover_tier1_out)
+         *recover_tier1_out = true;
+      else
+         hk_tier1_recover(dev, obj);
+   }
 
    *shader_out = &obj->vk;
    return VK_SUCCESS;
@@ -38696,12 +38741,12 @@ hk_deserialize_api_shader_promoted(struct vk_device *vk_dev,
    const struct blob_reader start = *blob;
    VkResult result = hk_deserialize_api_shader_impl(
       vk_dev, blob, binary_version, pAllocator, false, HK_DESER_EMU_PROMOTE,
-      shader_out);
+      NULL, shader_out);
    if (result == VK_PIPELINE_COMPILE_REQUIRED) {
       *blob = start;
       result = hk_deserialize_api_shader_impl(
          vk_dev, blob, binary_version, pAllocator, false, HK_DESER_EMU_DEFER,
-         shader_out);
+         NULL, shader_out);
    }
    return result;
 }
@@ -38746,7 +38791,7 @@ hk_deserialize_api_shader_cached(struct vk_device *vk_dev,
       struct vk_shader *template_vk = NULL;
       result = hk_deserialize_api_shader_impl(
          vk_dev, &template_blob, binary_version, NULL, true,
-         HK_DESER_EMU_PROMOTE, &template_vk);
+         HK_DESER_EMU_PROMOTE, NULL, &template_vk);
 
       if (result == VK_NOT_READY) {
          /* The probe released its partial CPU-only object. Re-read the

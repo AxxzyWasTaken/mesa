@@ -920,7 +920,6 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       shader = shader->tier0_origin;
       cmd->state.cs.shader = shader;
    }
-   struct hk_api_shader *tier0_orig = shader;
 
    if (shader) {
       const struct hk_physical_device *phys = hk_device_physical(dev);
@@ -941,7 +940,7 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       }
    }
 
-   if (shader && shader == tier0_orig &&
+   if (shader &&
        unlikely(__atomic_load_n(&shader->tier1_reopt, __ATOMIC_ACQUIRE) ||
                 shader->tier1_recover_deferred) &&
        !shader->identity_copy4 && !shader->im2col_vec4 &&

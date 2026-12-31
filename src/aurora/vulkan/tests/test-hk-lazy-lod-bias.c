@@ -1213,6 +1213,79 @@ compile_txl_compute(struct hk_device *dev,
 }
 
 static void
+compile_sampled_graphics(struct hk_device *dev,
+                         struct vk_descriptor_set_layout *const *layouts,
+                         struct hk_api_shader **vs_out,
+                         struct hk_api_shader **fs_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &agx_nir_options, "txl_vs");
+   b.shader->info.internal = false;
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "tex");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->op = nir_texop_txl;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, vid, vid));
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, vid);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos, &tex->def, 0xf);
+
+   nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_out,
+                                          glsl_vec2_type(), "uv");
+   uv->data.location = VARYING_SLOT_VAR0;
+   nir_store_var(&b, uv, nir_channels(&b, &tex->def, 0x3), 0x3);
+
+   nir_shader *fs_nir = build_2d_sampled_fs();
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, b.shader,
+                                       &dev->vk.robustness_state);
+   hk_device_shader_ops.preprocess_nir(&pdev->vk, fs_nir,
+                                       &dev->vk.robustness_state);
+
+   struct vk_shader_compile_info infos[2] = {
+      {
+         .stage = MESA_SHADER_VERTEX,
+         .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .nir = b.shader,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      },
+      {
+         .stage = MESA_SHADER_FRAGMENT,
+         .nir = fs_nir,
+         .robustness = &dev->vk.robustness_state,
+         .set_layout_count = 1,
+         .set_layouts = layouts,
+      },
+   };
+   struct vk_shader *vk_shaders[2] = {NULL, NULL};
+   CHECK(hk_device_shader_ops.compile(
+            &dev->vk, 2, infos, NULL, &dev->vk.enabled_features,
+            &dev->vk.alloc, vk_shaders) == VK_SUCCESS);
+   *vs_out = container_of(vk_shaders[0], struct hk_api_shader, vk);
+   *fs_out = container_of(vk_shaders[1], struct hk_api_shader, vk);
+}
+
+static void
 drain_prebuilds(struct hk_device *dev)
 {
    util_queue_finish(&dev->twin_prebuild.feeder);
@@ -1365,6 +1438,21 @@ test_twin_prebuild(enum agx_chip chip)
       pdev->vk.disk_cache = NULL;
    }
    nftw(dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
+
+   /* Multi-stage graphics pipelines (VS + FS) also register for background
+    * twin prebuild once a biased sampler is created. */
+   p_atomic_set(&pdev->lod_bias_emulation, 0);
+   struct hk_api_shader *gfx_vs = NULL, *gfx_fs = NULL;
+   compile_sampled_graphics(dev, layouts, &gfx_vs, &gfx_fs);
+   CHECK(gfx_vs->lod_bias_source && gfx_vs->twin_prebuild);
+   CHECK(gfx_fs->lod_bias_source && gfx_fs->twin_prebuild);
+   p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+   hk_twin_prebuild_start(dev);
+   drain_prebuilds(dev);
+   check_prebuilt(dev, gfx_vs);
+   check_prebuilt(dev, gfx_fs);
+   destroy_shader(dev, gfx_vs);
+   destroy_shader(dev, gfx_fs);
 
    /* Device teardown drops builds that did not start. Shaders in all states
     * may be destroyed after it. */

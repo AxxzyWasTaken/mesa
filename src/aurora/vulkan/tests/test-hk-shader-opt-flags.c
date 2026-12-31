@@ -520,6 +520,38 @@ build_big_fs(bool read_global, uint32_t salt)
    return b.shader;
 }
 
+static nir_shader *
+build_big_sampled_fs(uint32_t salt)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "big sampled fs %u", salt);
+   b.shader->info.internal = false;
+
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec4_type(), "v_in");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_def *v = nir_load_var(&b, in);
+   nir_def *tex = emit_sample_2d(&b, 0, nir_channels(&b, v, 0x3));
+
+   nir_def *acc = nir_fadd(&b, nir_channel(&b, tex, 0), nir_channel(&b, v, 0));
+   nir_def *s = nir_imm_float(&b, (float)(salt & 0xff) * 0.001f + 0.001f);
+   for (unsigned i = 0; i < 320; ++i) {
+      acc = nir_ffma(&b, acc, nir_imm_float(&b, 1.0001f),
+                     nir_fadd(&b, s, nir_imm_float(&b, (float)i * 0.0001f)));
+      acc = nir_fsin(&b, acc);
+   }
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out_color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out,
+                 nir_vec4(&b, acc, nir_channel(&b, tex, 1),
+                          nir_channel(&b, tex, 2), nir_channel(&b, tex, 3)),
+                 0xf);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
 /* Compute shader with a push-constant-bounded loop (0..pc.n), optionally
  * sampling a 2D image (for border twin) and optionally large enough for
  * Tier-0 -> Tier-1 background reopt. */
@@ -1170,6 +1202,48 @@ check_chip(enum agx_chip chip)
       hk_api_shader_destroy(&f.dev->vk, &plain_cs->vk, &f.dev->vk.alloc);
       hk_api_shader_destroy(&f.dev->vk, &cmat_cs->vk, &f.dev->vk.alloc);
       free(layout);
+   }
+
+   /* 8. Emulation twins of large fragment shaders use Tier-0 fast compile +
+    *    background Tier-1 re-optimization, and warm cache promotion upgrades
+    *    directly to the cached Tier-1 binary. */
+   {
+      const VkDescriptorType tex_types[] = {
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      };
+      struct hk_descriptor_set_layout *tex_layout =
+         make_layout(&f, 1, tex_types);
+
+      struct hk_api_shader *fs = compile_stage_via_ops(
+         &f, MESA_SHADER_FRAGMENT, build_big_sampled_fs(41), 0, NULL,
+         tex_layout);
+      CHECK(fs->is_tier0 && fs->lod_bias_source != NULL);
+
+      p_atomic_set(&f.pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
+      struct hk_api_shader *twin = hk_lod_bias_twin(f.dev, fs);
+      CHECK(twin != NULL && twin != fs);
+      CHECK(twin->lod_bias_emulating && !twin->lod_bias_source);
+      CHECK(twin->is_tier0);
+      CHECK(__atomic_load_n(&twin->tier1_reopt, __ATOMIC_ACQUIRE) != NULL);
+
+      util_queue_finish(&f.dev->reopt.queue);
+      disk_cache_wait_for_idle(f.pdev->vk.disk_cache);
+
+      struct hk_api_shader *t1 =
+         __atomic_load_n(&twin->tier1_twin, __ATOMIC_ACQUIRE);
+      CHECK(t1 != NULL && t1->tier0_origin == twin);
+      CHECK(t1->lod_bias_emulating && !t1->lod_bias_source);
+      CHECK(t1->variant_flags_valid);
+
+      struct hk_api_shader *fs_rt = round_trip(&f, fs);
+      CHECK(fs_rt->lod_bias_emulating && !fs_rt->lod_bias_source);
+      CHECK(!fs_rt->is_tier0);
+      CHECK(fs_rt->variant_flags_valid);
+
+      p_atomic_set(&f.pdev->lod_bias_emulation, 0);
+      hk_api_shader_destroy(&f.dev->vk, &fs_rt->vk, &f.dev->vk.alloc);
+      hk_api_shader_destroy(&f.dev->vk, &fs->vk, &f.dev->vk.alloc);
+      free(tex_layout);
    }
 
    fixture_fini(&f);

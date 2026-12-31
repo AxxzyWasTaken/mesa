@@ -1786,16 +1786,17 @@ struct hk_api_shader *hk_sparse_bda_twin(struct hk_device *dev,
 struct hk_api_shader *hk_lod_bias_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 
-/* Build now the LOD-bias twin that dispatching a compute shader would build
+/* Build the LOD-bias twin that binding or dispatching a shader would build
  * while recording. False if a twin it needs cannot be built. */
 bool hk_build_lod_bias_twin(struct hk_device *dev, struct hk_api_shader *obj);
 
-/* The LOD-bias twin of a ray tracing kernel or a large ray-query shader takes
- * up to minutes to compile, and recording needs them one after another. So
- * once a biased sampler exists, build those of every live large compute shader
- * on dev->rt_compile_queue. Recording waits only for a twin whose build is
- * running and builds one that has not started itself. */
-#define HK_TWIN_PREBUILD_MIN_CODE_B (128u * 1024u)
+/* Compiling LOD-bias twins on the recording thread stalls frame delivery when a
+ * biased sampler arrives after shaders have already been created (both large
+ * ray-tracing/compute kernels and graphics fragment/vertex shaders). Once a
+ * biased sampler exists, prebuild twins for live shaders above this code-size
+ * threshold on dev->rt_compile_queue. Recording waits only for a twin whose
+ * build is running and builds one that has not started itself. */
+#define HK_TWIN_PREBUILD_MIN_CODE_B (2u * 1024u)
 
 void hk_twin_prebuild_init(struct hk_device *dev);
 void hk_twin_prebuild_finish(struct hk_device *dev);

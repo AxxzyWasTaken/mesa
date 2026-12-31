@@ -2298,6 +2298,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->reopt.replay =
       !dev->reopt.initialized &&
       hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
+   if (!dev->rt_compile_queue_ok && !dev->reopt.replay &&
+       agx_chip_is_admitted(dev->dev.chip) &&
+       dev->vk.alloc.pfnAllocation == vk_default_allocator()->pfnAllocation) {
+      const unsigned workers = CLAMP(util_get_cpu_caps()->nr_cpus / 4u, 1u, 4u);
+      const unsigned flags = UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                             UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY;
+      dev->rt_compile_queue_ok = util_queue_init(
+         &dev->rt_compile_queue, "hk:twinw", 1, workers, flags, dev);
+   }
    if (dev->rt_compile_queue_ok)
       hk_twin_prebuild_init(dev);
 
@@ -2414,8 +2423,16 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    }
 
    /* Stop and drain BVH meta-pipeline pre-warming before tearing down
-    * background compile coordination, reopt, disk cache, and twin prebuild. */
+    * twin prebuild, background compile coordination, reopt, and disk cache. */
    hk_bvh_prewarm_finish(dev);
+
+   /* Drain twin prebuilds before tearing down reopt, since twin compilation
+    * may submit Tier-1 re-optimization jobs. */
+   hk_twin_prebuild_finish(dev);
+   if (dev->rt_compile_queue_ok) {
+      util_queue_destroy(&dev->rt_compile_queue);
+      dev->rt_compile_queue_ok = false;
+   }
 
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */
@@ -2455,10 +2472,6 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          disk_cache_wait_for_idle(disk_cache);
 #endif
    }
-
-   hk_twin_prebuild_finish(dev);
-   if (dev->rt_compile_queue_ok)
-      util_queue_destroy(&dev->rt_compile_queue);
 
    /* Finishes the running compiles and signals the queued ones without
     * running them, before any shader they would link is destroyed. */
