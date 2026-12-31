@@ -356,8 +356,9 @@ util_queue_thread_func(void *input)
    /* signal remaining jobs if all threads are being terminated */
    mtx_lock(&queue->lock);
    if (queue->num_threads == 0) {
-      for (unsigned i = queue->read_idx; i != queue->write_idx;
-           i = (i + 1) % queue->max_jobs) {
+      /* The read and write indices also coincide when the queue is full. */
+      for (int i = queue->read_idx, remaining = queue->num_queued;
+           remaining > 0; --remaining, i = (i + 1) % queue->max_jobs) {
          if (queue->jobs[i].job) {
             if (queue->jobs[i].fence)
                util_queue_fence_signal(queue->jobs[i].fence);
@@ -696,8 +697,9 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
       return;
 
    mtx_lock(&queue->lock);
-   for (unsigned i = queue->read_idx; i != queue->write_idx;
-        i = (i + 1) % queue->max_jobs) {
+   /* The read and write indices also coincide when the queue is full. */
+   for (int i = queue->read_idx, remaining = queue->num_queued;
+        remaining > 0; --remaining, i = (i + 1) % queue->max_jobs) {
       if (queue->jobs[i].fence == fence) {
          if (queue->jobs[i].cleanup)
             queue->jobs[i].cleanup(queue->jobs[i].job, queue->global_data, -1);
