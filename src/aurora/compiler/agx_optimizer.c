@@ -2363,17 +2363,24 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
          }
       }
 
-      const bool g18g_zext_srl =
+      /* On G18G (AGX3D), 32-bit BFEIL with zero base, width 0..31, and a
+       * non-immediate 32-bit register shift count encodes a zero-extended
+       * 16-bit value operand natively via agx3_alu_srl_reg() (width 0) or
+       * agx3_alu_bfeil_m5() (width 1..31, AGX3_MN_srl, f24 = 1). Keep
+       * immediate-shift BFEIL at 32-bit so agx_optimizer_inline_imm() still
+       * inlines the shift immediate instead of materializing mov_imm. */
+      const bool g18g_zext_bfeil =
          ctx->key && agx_is_agx3d(&ctx->key->dev) &&
          I->op == AGX_OPCODE_BFEIL && s == 1 &&
          I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
          agx_channels(I->dest[0]) == 1 &&
-         I->nr_srcs == 3 && I->bfi_mask == 0 && I->imm == 0 &&
+         I->nr_srcs == 3 && I->imm <= 31 &&
          I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value == 0 &&
          !I->src[0].abs && !I->src[0].neg && !I->src[0].memory &&
          I->src[2].type == AGX_INDEX_NORMAL &&
          I->src[2].size == AGX_SIZE_32 && !I->src[2].memory &&
          !I->src[2].abs && !I->src[2].neg &&
+         agx_channels(I->src[2]) == 1 &&
          (!defs[I->src[2].value] ||
           defs[I->src[2].value]->op != AGX_OPCODE_MOV_IMM) &&
          def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
@@ -2387,9 +2394,9 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * partner also takes sign-extended (plain) halves on AGX3B, and
        * non-negated shift 0..4 register+register iadd takes them on G18G,
        * which agx_lower_agx3_widening_int() then leaves to
-       * agx3_iadd_encode(). On G18G, 32-bit register-count SRL (BFEIL with
-       * zero base, bfi_mask == 0, and a 32-bit register shift) natively
-       * zero-extends a 16-bit value source (agx3_alu_srl_reg, f24 = 1). */
+       * agx3_iadd_encode(). On G18G, 32-bit register-count SRL/BFEIL (zero
+       * base, width 0..31, and a 32-bit register shift) natively zero-extends
+       * a 16-bit value source (agx3_alu_srl_reg / agx3_alu_bfeil_m5, f24 = 1). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            agx_is_agx3d(&ctx->key->dev)) &&
@@ -2401,7 +2408,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_IMAD ||
            I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL ||
            I->op == AGX_OPCODE_BFI ||
-           (I->op == AGX_OPCODE_BFEIL && !g18g_zext_srl) ||
+           (I->op == AGX_OPCODE_BFEIL && !g18g_zext_bfeil) ||
            (I->op == AGX_OPCODE_EXTR && s < 2) ||
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||

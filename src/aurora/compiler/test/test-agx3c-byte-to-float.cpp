@@ -2075,4 +2075,110 @@ TEST(M5ByteToFloat, FoldU2fCmpBoundedAndRejectsUnbounded)
    ralloc_free(b.shader);
 }
 
+/* Multi-use `fmul(normflt_u8_lane, 255.0f)` folds directly into constant
+ * `mov_imm` and minifloat immediate multipliers whenever EVERY consumer across
+ * the shader is a non-exact `ffma`/`fmul` with a finite `d * 255.0f` product.
+ * A single non-constant, exact, addend, or overflowing consumer keeps the
+ * `* 255.0f` multiply intact. */
+TEST(M5ByteToFloat, NormfltFoldMultiUseConstScaleAndGuards)
+{
+   enum {
+      CASE_MULTI_MOV_IMM,
+      CASE_MULTI_MINIFLOAT_AND_UNIT,
+      CASE_NEG_DYNAMIC_CONSUMER,
+      CASE_NEG_NO_REASSOC,
+      CASE_NEG_ADDEND_USE,
+      CASE_NEG_OVERFLOW,
+   };
+
+   for (unsigned tc = CASE_MULTI_MOV_IMM; tc <= CASE_NEG_OVERFLOW; ++tc) {
+      SCOPED_TRACE(tc);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index acc0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index acc1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index dyn_scale = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      agx_index pair = agx_temp(b->shader, AGX_SIZE_32);
+      pair.channels_m1 = 1;
+      agx_normflt_agx3_to(b, pair, h0, AGX_FORMAT_U8NORM);
+      agx_index lanes[2];
+      agx_instr *sp = agx_split(b, 2, pair);
+      sp->dest[0] = lanes[0] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index s255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index x0 = agx_fmul(b, lanes[0], s255);
+
+      agx_index w0 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_index out0 = agx_ffma(b, x0, w0, acc0);
+      agx_index out1 = agx_null();
+      agx_index out2 = agx_null();
+
+      if (tc == CASE_MULTI_MOV_IMM) {
+         agx_index w1 = agx_mov_imm(b, 32, fui(0.25f));
+         agx_index w2 = agx_mov_imm(b, 32, fui(0.375f));
+         out1 = agx_ffma(b, w1, x0, acc1);
+         out2 = agx_fmul(b, x0, w2);
+      } else if (tc == CASE_MULTI_MINIFLOAT_AND_UNIT) {
+         out1 = agx_ffma(b, x0, agx_immediate(agx_minifloat_encode(16.0f)), acc1);
+         agx_index inv255 = agx_mov_imm(b, 32, 0x3b808081u);
+         out2 = agx_fmul(b, x0, inv255);
+      } else if (tc == CASE_NEG_DYNAMIC_CONSUMER) {
+         out1 = agx_ffma(b, x0, dyn_scale, acc1);
+      } else if (tc == CASE_NEG_NO_REASSOC) {
+         agx_index w1 = agx_mov_imm(b, 32, fui(0.25f));
+         out1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *I = agx_ffma_to(b, out1, x0, w1, acc1);
+         I->no_reassoc = true;
+      } else if (tc == CASE_NEG_ADDEND_USE) {
+         agx_index w1 = agx_mov_imm(b, 32, fui(0.25f));
+         out1 = agx_ffma(b, w1, acc1, x0);
+      } else if (tc == CASE_NEG_OVERFLOW) {
+         agx_index huge = agx_mov_imm(b, 32, fui(1.0e38f));
+         out1 = agx_ffma(b, x0, huge, acc1);
+      }
+
+      agx_unit_test(b, out0);
+      agx_unit_test(b, out1);
+      if (!agx_is_null(out2))
+         agx_unit_test(b, out2);
+
+      agx_validate(b->shader, "before multi-use const normflt scale255");
+      agx_opt_agx3_normflt_byte_pairs(b->shader);
+      agx_validate(b->shader, "after multi-use const normflt scale255");
+
+      bool saw_scale255 = false;
+      bool saw_minifloat_folded = false;
+      bool saw_unit_fadd = false;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_FMUL && I->dest[0].value == x0.value)
+            saw_scale255 = true;
+         if (I->op == AGX_OPCODE_MOV_IMM && I->imm == fui(16.0f * 255.0f))
+            saw_minifloat_folded = true;
+         if (I->op == AGX_OPCODE_FADD && !agx_is_null(out2) &&
+             I->dest[0].value == out2.value &&
+             I->src[0].value == lanes[0].value)
+            saw_unit_fadd = true;
+      }
+
+      if (tc == CASE_MULTI_MOV_IMM || tc == CASE_MULTI_MINIFLOAT_AND_UNIT) {
+         EXPECT_FALSE(saw_scale255);
+         if (tc == CASE_MULTI_MINIFLOAT_AND_UNIT) {
+            EXPECT_TRUE(saw_minifloat_folded);
+            EXPECT_TRUE(saw_unit_fadd);
+         }
+      } else {
+         EXPECT_TRUE(saw_scale255);
+      }
+      ralloc_free(mem);
+   }
+}
+
 } // namespace
