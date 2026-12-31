@@ -2153,6 +2153,7 @@ unsigned_upper_bound_alu_supported(nir_scalar scalar)
    case nir_op_u2u8:
    case nir_op_u2u16:
    case nir_op_u2u32:
+   case nir_op_ubitfield_extract:
       return nir_scalar_chase_alu_src(scalar, 0).def->bit_size <= 32;
    case nir_op_fsat:
    case nir_op_fmul:
@@ -2339,6 +2340,18 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
    case nir_op_ubfe:
       *result = bitmask(MIN2(src[2], q.scalar.def->bit_size));
       break;
+   case nir_op_ubitfield_extract: {
+      /* The field is no wider than its source is above the offset. Offsets
+       * past the end are undefined.
+       */
+      nir_scalar offset = nir_scalar_chase_alu_src(q.scalar, 1);
+      uint32_t field = src[0];
+      if (nir_scalar_is_const(offset))
+         field >>= nir_scalar_as_uint(offset) & (q.scalar.def->bit_size - 1u);
+
+      *result = MIN2(field, bitmask(MIN2(src[2], q.scalar.def->bit_size)));
+      break;
+   }
    case nir_op_bfm: {
       nir_scalar src1_scalar = nir_scalar_chase_alu_src(q.scalar, 1);
       if (nir_scalar_is_const(src1_scalar)) {
