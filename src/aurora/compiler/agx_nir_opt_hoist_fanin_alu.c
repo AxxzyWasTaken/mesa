@@ -328,6 +328,21 @@ struct latest_in_block_ctx {
 };
 
 static bool
+crosses_uniform_if(nir_block *block, nir_block *target)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(n);
+         nir_block *prev = nir_cf_node_as_block(nir_cf_node_prev(n));
+         if (nir_block_dominates(target, prev) &&
+             !nir_src_is_divergent(&nif->condition))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 latest_in_block_cb(nir_src *src, void *state)
 {
    struct latest_in_block_ctx *c = state;
@@ -392,6 +407,8 @@ hoist_fanin_impl(nir_function_impl *impl, bool earliest_in_block,
 {
    if (exec_list_is_singular(&impl->body))
       return false;
+
+   nir_divergence_analysis(impl->function->shader);
 
    nir_metadata_require(impl, nir_metadata_dominance |
                                  nir_metadata_block_index |
@@ -560,7 +577,8 @@ hoist_fanin_impl(nir_function_impl *impl, bool earliest_in_block,
                      added_halves += def_halves(cd);
                }
 
-               if (killed_halves >= added_halves + 2) {
+               if (killed_halves >= added_halves + 2 &&
+                   !crosses_uniform_if(block, target)) {
                   if (earliest_in_block) {
                      for (unsigned i = 0; i < cb.cone_count; ++i)
                         reindex_block_if_dirty(cb.cone[i]->block, block_dirty,
@@ -601,6 +619,15 @@ hoist_fanin_impl(nir_function_impl *impl, bool earliest_in_block,
                          nir_block_dominates(pc.best, ci->block))
                            ? pc.best
                            : ci->block;
+
+                     /* An input can be available earlier than the root. Keep
+                      * it at the cone target if moving it farther would
+                      * speculate work outside a uniform branch.
+                      */
+                     if (dest_blk != target &&
+                         crosses_uniform_if(target, dest_blk))
+                        dest_blk = target;
+
                      if (ci->block != dest_blk) {
                         if (!earliest_in_block || is_cheap_invariant(ci)) {
                            nir_instr_move(nir_after_block_before_jump(dest_blk),
