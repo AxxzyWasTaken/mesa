@@ -1197,10 +1197,10 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 }
 
 static bool
-agx_blit_aliases_bo(const struct pipe_blit_info *info)
+agx_resources_alias_bo(struct pipe_resource *psrc, struct pipe_resource *pdst)
 {
-   struct agx_resource *src = agx_resource(info->src.resource);
-   struct agx_resource *dst = agx_resource(info->dst.resource);
+   struct agx_resource *src = agx_resource(psrc);
+   struct agx_resource *dst = agx_resource(pdst);
    if (!src->bo || !dst->bo)
       return false;
 
@@ -1218,6 +1218,12 @@ agx_blit_aliases_bo(const struct pipe_blit_info *info)
       return true;
 
    return false;
+}
+
+static bool
+agx_blit_aliases_bo(const struct pipe_blit_info *info)
+{
+   return agx_resources_alias_bo(info->src.resource, info->dst.resource);
 }
 
 /* u_blitter writes depth with ALWAYS and no discard, or replaces the
@@ -1586,13 +1592,14 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
       dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER
          ? agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UINT4) &&
               agx_precomp_launchable(agx_context(pctx), LIBAGX_COPY_UCHAR)
-         : src != dst;
+         : !agx_resources_alias_bo(src, dst);
 
    if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
        !m5_gpu_copy && util_res_sample_count(src) <= 1) {
       /* M5 uses transfer maps, which wait for the GPU, for buffers without
-       * precompiled copy kernels and for a copy inside one image: the blit
-       * below would sample a compressed image while it stores its tiles.
+       * precompiled copy kernels and for a copy inside one image or between two
+       * that share a BO: the blit below would sample a compressed image while
+       * it stores its tiles.
        * Maps cannot copy a multisampled image: its map is a resolved image
        * with one sample per pixel, so all samples of a pixel would come out
        * equal. The blit below copies each sample. */
