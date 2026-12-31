@@ -206,4 +206,60 @@ TEST(FactorOffsetMinMax, NegativeSignedOverflowAndExternalUse)
    }
 }
 
+/* Every implementation numbers its SSA defs from zero and the range cache is
+ * keyed by index, so a bound proven in the main shader must not answer for the
+ * def with the same index in the preamble: imin(255, x - c) is redundant only
+ * if x itself is known to be at most 255. */
+TEST(FactorOffsetMinMax, RangesStayInTheirImpl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "factor_offset_two_impls");
+   nir_builder p =
+      nir_builder_at(nir_after_impl(nir_shader_get_preamble(b.shader)));
+
+   struct clamp_shader {
+      nir_def *raw[3];
+      nir_intrinsic_instr *store;
+   };
+
+   /* imax(imin(255, x - c), y - c) */
+   auto build = [](nir_builder *n, uint32_t mask) {
+      clamp_shader s;
+      nir_def *base = nir_load_preamble(n, 1, 64, .base = 0);
+      nir_def *v[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         s.raw[i] = nir_load_global(n, 1, 32, nir_iadd_imm(n, base, 4 * i),
+                                    .align_mul = 4);
+         v[i] = nir_iand_imm(n, s.raw[i], mask);
+      }
+      nir_def *clamped =
+         nir_imin(n, nir_imm_int(n, 255), nir_isub(n, v[0], v[2]));
+      nir_def *res = nir_imax(n, clamped, nir_isub(n, v[1], v[2]));
+      s.store = nir_store_global(n, res, base, .write_mask = 1, .align_mul = 4);
+      return s;
+   };
+   clamp_shader main = build(&b, 0xff);
+   clamp_shader preamble = build(&p, INT32_MAX);
+   ASSERT_EQ(main.store->src[0].ssa->index, preamble.store->src[0].ssa->index);
+
+   auto eval = [](const clamp_shader &s, uint32_t x, uint32_t y, uint32_t c) {
+      std::unordered_map<const nir_def *, uint64_t> vals = {{s.raw[0], x},
+                                                            {s.raw[1], y},
+                                                            {s.raw[2], c}};
+      return (int32_t)eval_nir_def(s.store->src[0].ssa, vals);
+   };
+   ASSERT_EQ(eval(main, 200, 0, 0), 200);
+   ASSERT_EQ(eval(preamble, 1000, 0, 0), 255);
+
+   EXPECT_TRUE(agx_nir_opt_factor_offset_minmax(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after factor_offset_minmax two impls");
+
+   /* The main shader's clamp is redundant, the preamble's is not. */
+   EXPECT_EQ(nir_def_as_alu(main.store->src[0].ssa)->op, nir_op_isub);
+   EXPECT_EQ(eval(main, 200, 0, 0), 200);
+   EXPECT_EQ(eval(preamble, 1000, 0, 0), 255);
+   ralloc_free(b.shader);
+}
+
 } // namespace

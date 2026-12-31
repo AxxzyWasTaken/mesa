@@ -322,9 +322,12 @@ bool
 agx_nir_opt_factor_offset_minmax(nir_shader *shader)
 {
    bool progress = false;
-   struct hash_table *ub_ht = _mesa_pointer_hash_table_create(NULL);
 
+   /* nir_unsigned_upper_bound() caches by SSA index, which every
+    * implementation numbers from zero, so each gets a table of its own.
+    */
    nir_foreach_function_impl(impl, shader) {
+      struct hash_table *ub_ht = _mesa_pointer_hash_table_create(NULL);
       bool impl_progress = false;
 
       nir_foreach_block(block, impl) {
@@ -382,6 +385,7 @@ agx_nir_opt_factor_offset_minmax(nir_shader *shader)
 
          util_dynarray_fini(&cands);
       }
+      _mesa_hash_table_destroy(ub_ht, NULL);
 
       if (impl_progress) {
          nir_progress(true, impl, nir_metadata_control_flow);
@@ -391,6 +395,5 @@ agx_nir_opt_factor_offset_minmax(nir_shader *shader)
       }
    }
 
-   _mesa_hash_table_destroy(ub_ht, NULL);
    return progress;
 }
