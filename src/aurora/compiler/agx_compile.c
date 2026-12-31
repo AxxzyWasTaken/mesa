@@ -13659,6 +13659,31 @@ agx_trig_magnitude(nir_scalar x, unsigned depth)
    if (!nir_scalar_is_alu(x))
       return INFINITY;
 
+   /* Widening a half is exact. Look through it only for the clamp,
+    * since products below are bounded using binary32 rounding.
+    */
+   nir_scalar clamp = x;
+   if (nir_scalar_alu_op(x) == nir_op_f2f32) {
+      clamp = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+      if (clamp.def->bit_size != 16 || !nir_scalar_is_alu(clamp))
+         return INFINITY;
+   }
+
+   /* min(abs(v), k) bounds both sides, even if v is infinite. For NaN
+    * the result is k or NaN. A minimum alone cannot bound negative v.
+    */
+   if (nir_scalar_alu_op(clamp) == nir_op_fmin ||
+       nir_scalar_alu_op(clamp) == nir_op_fmin_agx) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(clamp, i);
+         nir_scalar v =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(clamp, 1 - i));
+         if (nir_scalar_is_const(k) && nir_scalar_is_alu(v) &&
+             nir_scalar_alu_op(v) == nir_op_fabs)
+            return fabsf((float)nir_scalar_as_float(k));
+      }
+   }
+
    /* An infinite a leaves inf - inf, which is NaN. */
    if (agx_match_fsub(x, &a, &whole)) {
       if (agx_is_rounded(whole, a, nearest, ARRAY_SIZE(nearest)))

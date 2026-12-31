@@ -207,6 +207,17 @@ for T, sizes, one in [('f', [16, 32], 1.0),
 # This needs to be a separate pass that runs after lower_selects, in order to
 # pick up patterns like b2f32(iand(...))
 opt_selects = [
+        # Select the sign directly. The extra non-equality check around
+        # the result only rejects equal inputs, where both ordered tests
+        # are false and the result is already +0.0. Keep both ordered
+        # comparisons so that unordered inputs still produce +0.0.
+        (('bcsel', ('fneu', 'a@32', b),
+          ('i2f32(is_used_once)', ('isub@32(is_used_once)',
+           ('bcsel(is_used_once)', ('flt', a, b), 1, 0),
+           ('bcsel(is_used_once)', ('flt', b, a), 1, 0))), 0),
+         ('bcsel', ('flt(preserve_nan_inf)', a, b), 1.0,
+          ('bcsel', ('flt(preserve_nan_inf)', b, a), -1.0, 0.0))),
+
         # Direct condition dominance in nested selects (only when the
         # rewritten intermediate select becomes dead, avoiding live-range
         # extension).
