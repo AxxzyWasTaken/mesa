@@ -18016,6 +18016,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    if (agx_compile_should_abort())
       return;
 
+   /* This takes byte offsets, so it has to come before
+    * agx_nir_lower_shared_element_index.
+    */
+   if (vectorize_compute_shared) {
+      bool alternate = false;
+      NIR_PASS(alternate, nir, agx_nir_opt_shared_pingpong);
+      if (alternate) {
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         pre_alg_progress = true;
+      }
+   }
+
    NIR_PASS(pre_alg_progress, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |
