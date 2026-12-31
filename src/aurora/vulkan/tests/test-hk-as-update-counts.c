@@ -53,8 +53,17 @@ static const uint32_t soft_copy_spv[] = {
 static const uint32_t soft_refit_tri_spv[] = {
 #include "bvh/hk_bvh_soft_refit_tri.spv.h"
 };
+static const uint32_t soft_refit_tri_f32_spv[] = {
+#include "bvh/hk_bvh_soft_refit_tri_f32.spv.h"
+};
 static const uint32_t soft_refit_ir_spv[] = {
 #include "bvh/hk_bvh_soft_refit_ir.spv.h"
+};
+static const uint32_t soft_refit_propagate_spv[] = {
+#include "bvh/hk_bvh_soft_refit_propagate.spv.h"
+};
+static const uint32_t soft_refit_propagate_atomic_spv[] = {
+#include "bvh/hk_bvh_soft_refit_propagate_atomic.spv.h"
 };
 static const uint32_t gen1_leaves_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
@@ -112,7 +121,8 @@ static const uint32_t m5_direct_spv[] = {
 };
 
 enum pipe {
-   LEAF, LEAF_REST, SOFT_ENCODE, SOFT_COPY, SOFT_REFIT_TRI, SOFT_REFIT_IR,
+   LEAF, LEAF_REST, SOFT_ENCODE, SOFT_COPY, SOFT_REFIT_TRI, SOFT_REFIT_TRI_F32,
+   SOFT_REFIT_IR, SOFT_REFIT_PROPAGATE, SOFT_REFIT_PROPAGATE_ATOMIC,
    /* These encode a node in eight lanes. */
    GEN1_LEAVES, GEN1_PLAN, GEN1_NODE, GEN1_ENVELOPE, GEN1_REFIT, GEN1_PLACE,
    GEN1_REFIT_BOXES, GEN1_REFIT_TRIANGLES, GEN1_REFIT_DIRECT_GRID,
@@ -129,7 +139,11 @@ static const struct {
 } shaders[PIPE_COUNT] = {
    [LEAF] = SPV(leaf), [LEAF_REST] = SPV(leaf),
    [SOFT_ENCODE] = SPV(soft_encode), [SOFT_COPY] = SPV(soft_copy),
-   [SOFT_REFIT_TRI] = SPV(soft_refit_tri), [SOFT_REFIT_IR] = SPV(soft_refit_ir),
+   [SOFT_REFIT_TRI] = SPV(soft_refit_tri),
+   [SOFT_REFIT_TRI_F32] = SPV(soft_refit_tri_f32),
+   [SOFT_REFIT_IR] = SPV(soft_refit_ir),
+   [SOFT_REFIT_PROPAGATE] = SPV(soft_refit_propagate),
+   [SOFT_REFIT_PROPAGATE_ATOMIC] = SPV(soft_refit_propagate_atomic),
    [GEN1_LEAVES] = SPV(gen1_leaves), [GEN1_PLAN] = SPV(gen1_plan),
    [GEN1_NODE] = SPV(gen1_node), [GEN1_ENVELOPE] = SPV(gen1_envelope),
    [GEN1_REFIT] = SPV(gen1_refit), [GEN1_PLACE] = SPV(gen1_place),
@@ -764,21 +778,47 @@ soft_update(struct context *ctx, const struct input *in, const struct as *src,
    if (in->type == VK_GEOMETRY_TYPE_TRIANGLES_KHR && !in->indirect) {
       for (unsigned g = 0; g < GEOMETRIES; ++g) {
          const struct hk_soft_refit_tri_args args = {
-            .output_bvh = va(ctx, dst->base), .counters = va(ctx, s.arrivals),
+            .output_bvh = va(ctx, dst->base),
             .geometry = in->geometries[g], .primitive_count = in->counts->real[g],
          };
+         const enum pipe p =
+            args.geometry.transform == 0 &&
+            (args.geometry.vertex_format == VK_FORMAT_R32G32B32_SFLOAT ||
+             args.geometry.vertex_format == VK_FORMAT_R32G32B32A32_SFLOAT)
+               ? SOFT_REFIT_TRI_F32
+               : SOFT_REFIT_TRI;
          if (args.primitive_count)
-            dispatch(ctx, SOFT_REFIT_TRI, &args, sizeof(args),
-                     DIV_ROUND_UP(args.primitive_count, 64));
+            dispatch(ctx, p, &args, sizeof(args),
+                     DIV_ROUND_UP(args.primitive_count, 128));
+      }
+      if (in->leaves) {
+         static unsigned prop_calls = 0;
+         const enum pipe prop_pipe = (++prop_calls & 1u)
+                                        ? SOFT_REFIT_PROPAGATE
+                                        : SOFT_REFIT_PROPAGATE_ATOMIC;
+         const struct hk_soft_refit_propagate_args prop = {
+            .output_bvh = va(ctx, dst->base), .counters = va(ctx, s.arrivals),
+         };
+         dispatch(ctx, prop_pipe, &prop, sizeof(prop),
+                  DIV_ROUND_UP(s.internal_bound, 128));
       }
    } else if (in->leaves) {
       build_leaves(ctx, SOFT, in, &s);
       const struct hk_soft_refit_ir_args args = {
          .intermediate_bvh = va(ctx, s.ir), .output_bvh = va(ctx, dst->base),
-         .counters = va(ctx, s.arrivals), .ids = va(ctx, s.ids),
+         .ids = va(ctx, s.ids),
          .geometry_type = in->type, .leaf_node_bound = in->leaves,
       };
-      dispatch(ctx, SOFT_REFIT_IR, &args, sizeof(args), DIV_ROUND_UP(in->leaves, 64));
+      dispatch(ctx, SOFT_REFIT_IR, &args, sizeof(args), DIV_ROUND_UP(in->leaves, 128));
+      static unsigned prop_ir_calls = 0;
+      const enum pipe prop_pipe = (++prop_ir_calls & 1u)
+                                     ? SOFT_REFIT_PROPAGATE
+                                     : SOFT_REFIT_PROPAGATE_ATOMIC;
+      const struct hk_soft_refit_propagate_args prop = {
+         .output_bvh = va(ctx, dst->base), .counters = va(ctx, s.arrivals),
+      };
+      dispatch(ctx, prop_pipe, &prop, sizeof(prop),
+               DIV_ROUND_UP(s.internal_bound, 128));
    }
    submit(ctx);
 }

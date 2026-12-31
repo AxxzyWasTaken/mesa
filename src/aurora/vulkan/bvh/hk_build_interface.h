@@ -716,7 +716,6 @@ struct hk_encode_args {
 
 struct hk_soft_refit_tri_args {
    VOID_REF output_bvh;
-   REF(uint32_t) counters;
    vk_bvh_geometry_data geometry;
    uint32_t primitive_count;
    uint32_t pad;
@@ -725,11 +724,15 @@ struct hk_soft_refit_tri_args {
 struct hk_soft_refit_ir_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
-   REF(uint32_t) counters;
    /* The leaf pass's node id per place, VK_BVH_INVALID_NODE without a leaf. */
    VOID_REF ids;
    uint32_t geometry_type;
    uint32_t leaf_node_bound;
+};
+
+struct hk_soft_refit_propagate_args {
+   VOID_REF output_bvh;
+   REF(uint32_t) counters;
 };
 
 /* Native Gen3 node encoder. Jobs refer to Mesa's common triangle/box IR,

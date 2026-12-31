@@ -2,23 +2,32 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * In-place bottom-up refit for Borealis software-traversal acceleration
- * structures (hk_bvh.h).
+ * Two-pass in-place bottom-up refit for Borealis software-traversal
+ * acceleration structures (hk_bvh.h):
  *
- * When HK_SOFT_REFIT_TRI is defined, each invocation reads one triangle
- * directly from the application's vertex/index/transform buffers, updates its
- * hk_bvh_triangle_node in place, and walks up the stored parent table with a
- * device-scoped atomic arrival counter to update ancestor hk_bvh_box_node
- * bounds all the way to hk_bvh_header.bounds.
+ * Pass 1 (leaf pass — zero atomics, overlaps with arrival-counter zeroing):
+ * - HK_SOFT_REFIT_TRI (and HK_SOFT_REFIT_FAST_F32 for R32G32B32[A32]_SFLOAT
+ *   without transform): each invocation reads one triangle directly from the
+ *   application's vertex/index buffers, updates its hk_bvh_triangle_node in
+ *   place, and writes its inflated leaf AABB into its parent hk_bvh_box_node
+ *   via plain vectorized stores.
+ * - Without HK_SOFT_REFIT_TRI / HK_SOFT_REFIT_PROPAGATE: consumes one
+ *   refreshed IR leaf produced by vk_cmd_build_as_leaves() (AABBs and indirect
+ *   triangle updates) and writes the updated leaf and parent slot AABB.
  *
- * Without HK_SOFT_REFIT_TRI, each invocation consumes one refreshed IR leaf
- * produced by vk_cmd_build_as_leaves() (covering AABB geometries and indirect
- * triangle updates) and executes the same bottom-up propagation.
+ * Pass 2 (HK_SOFT_REFIT_PROPAGATE):
+ * - Dispatched after a single compute barrier over internal nodes.
+ * - Only leaf-leaf (LL) internal nodes start upward walks: they load both
+ *   child bounds directly (already published by Pass 1) and climb any
+ *   leaf-internal (LI) ancestors with plain vectorized stores/loads and zero
+ *   atomics.
+ * - Only internal-internal (II) ancestors synchronize via the arrival counter.
  */
 
 #version 460
 
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -30,21 +39,29 @@
 
 #include "hk_build_interface.h"
 
-#ifdef HK_SOFT_REFIT_TRI
-#define SpvCapabilitySignedZeroInfNanPreserve 4466
-#define SpvExecutionModeSignedZeroInfNanPreserve 4461
-spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
-                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
-                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
-#endif
-
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, buffer_reference_align = 4, scalar) coherent buffer hk_soft_u32_ref {
    uint32_t value[];
 };
 
-#ifdef HK_SOFT_REFIT_TRI
+layout(buffer_reference, buffer_reference_align = 4, scalar) coherent buffer hk_soft_aabb_ref {
+   vk_aabb box;
+};
+
+layout(buffer_reference, buffer_reference_align = 16, scalar) buffer hk_soft_uvec4_ref {
+   uvec4 v[];
+};
+
+layout(buffer_reference, buffer_reference_align = 4, scalar) readonly buffer hk_soft_vec3_ref {
+   vec3 v;
+};
+
+#if defined(HK_SOFT_REFIT_PROPAGATE)
+layout(push_constant) uniform CONSTS {
+   hk_soft_refit_propagate_args args;
+};
+#elif defined(HK_SOFT_REFIT_TRI)
 layout(push_constant) uniform CONSTS {
    hk_soft_refit_tri_args args;
 };
@@ -53,6 +70,26 @@ layout(push_constant) uniform CONSTS {
    hk_soft_refit_ir_args args;
 };
 #endif
+
+/* Bit-level NaN test so shaders do not need SignedZeroInfNanPreserve (which
+ * turns every min/max into a 5-instruction csel sequence on AGX2). */
+bool
+is_nan_f32(float x)
+{
+   return (floatBitsToUint(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+bool
+vec3_has_nan(vec3 v)
+{
+   return is_nan_f32(v.x) || is_nan_f32(v.y) || is_nan_f32(v.z);
+}
+
+bool
+is_internal_ref(uint32_t ref)
+{
+   return ref != HK_BVH_INVALID_NODE && (ref & 3u) == hk_bvh_node_internal;
+}
 
 vk_aabb
 inflate_box(vk_aabb box)
@@ -77,6 +114,9 @@ merge_box(vk_aabb a, bool a_active, vk_aabb b, bool b_active)
    return out_box;
 }
 
+#if defined(HK_SOFT_REFIT_PROPAGATE)
+
+#ifdef HK_SOFT_REFIT_ATOMIC_BOX
 void
 store_box_atomic(VOID_REF box_addr, vk_aabb box)
 {
@@ -102,17 +142,60 @@ load_box_atomic(VOID_REF box_addr)
    box.max.z = uintBitsToFloat(atomicOr(words.value[5], 0u));
    return box;
 }
+#endif
 
 void
-propagate_up(VOID_REF bvh, REF(uint32_t) counters, uint32_t internal_count,
-             uint32_t parent_table_offset, uint32_t leaf_index,
-             vk_aabb cur_aabb, bool cur_active)
+main()
 {
-   VOID_REF parents = OFFSET(bvh, parent_table_offset);
-   uint32_t p = DEREF(INDEX(uint32_t, parents, internal_count + leaf_index));
-   uint32_t max_steps = min(internal_count, 8192u);
+   uint32_t id = gl_GlobalInvocationID.x;
+   VOID_REF bvh = args.output_bvh;
+   REF(hk_bvh_header) header = REF(hk_bvh_header)(bvh);
+   uint32_t parent_table_offset = DEREF(header).parent_table_offset;
+   uint32_t internal_count = DEREF(header).internal_node_count;
 
-   for (uint32_t steps = 0; p != 0xFFFFFFFFu && steps < max_steps; ++steps) {
+   if (parent_table_offset == 0u || id >= internal_count)
+      return;
+
+   VOID_REF self_addr =
+      OFFSET(bvh, SIZEOF(hk_bvh_header) + id * SIZEOF(hk_bvh_box_node));
+   REF(hk_bvh_box_node) self_node = REF(hk_bvh_box_node)(self_addr);
+   uint32_t c0 = DEREF(self_node).children[0];
+   uint32_t c1 = DEREF(self_node).children[1];
+
+   /* Only leaf-leaf (LL) internal nodes initiate upward propagation. */
+   if (is_internal_ref(c0) || is_internal_ref(c1))
+      return;
+
+   vk_aabb cur_aabb;
+   bool cur_active = false;
+   if (c0 != HK_BVH_INVALID_NODE) {
+      cur_aabb = DEREF(self_node).bounds[0];
+      cur_active = !is_nan_f32(cur_aabb.min.x);
+   } else {
+      cur_aabb.min = vec3(uintBitsToFloat(0x7fc00000u));
+      cur_aabb.max = vec3(uintBitsToFloat(0x7fc00000u));
+   }
+
+   if (c1 != HK_BVH_INVALID_NODE) {
+      vk_aabb b1 = DEREF(self_node).bounds[1];
+      bool a1 = !is_nan_f32(b1.min.x);
+      cur_aabb = merge_box(cur_aabb, cur_active, b1, a1);
+      cur_active = cur_active || a1;
+   }
+
+   VOID_REF parents = OFFSET(bvh, parent_table_offset);
+   uint32_t p = DEREF(INDEX(uint32_t, parents, id));
+   if (p == 0xFFFFFFFFu) {
+      if (!cur_active) {
+         cur_aabb.min = vec3(0.0);
+         cur_aabb.max = vec3(0.0);
+      }
+      DEREF(header).bounds = cur_aabb;
+      return;
+   }
+
+   uint32_t max_steps = min(internal_count, 8192u);
+   for (uint32_t steps = 0u; p != 0xFFFFFFFFu && steps < max_steps; ++steps) {
       uint32_t parent_idx = p >> 1;
       if (parent_idx >= internal_count)
          return;
@@ -120,38 +203,59 @@ propagate_up(VOID_REF bvh, REF(uint32_t) counters, uint32_t internal_count,
 
       VOID_REF node_addr =
          OFFSET(bvh, SIZEOF(hk_bvh_header) + parent_idx * SIZEOF(hk_bvh_box_node));
-      REF(hk_bvh_box_node) static_node = REF(hk_bvh_box_node)(node_addr);
-      /* hk_bvh_box_node starts with bounds[2] at offset 0, followed by children[2]. */
+      REF(hk_bvh_box_node) parent_node = REF(hk_bvh_box_node)(node_addr);
       uint32_t child_box_off = child_slot * SIZEOF(vk_aabb);
       uint32_t sib_box_off = (1u - child_slot) * SIZEOF(vk_aabb);
 
       vk_aabb stored_box = cur_active ? inflate_box(cur_aabb) : cur_aabb;
-      /* Write and read sibling bounds through L2-coherent 32-bit atomics so
-       * cross-core propagation stays coherent in the shared L2/SLC without
-       * emitting full-device L1/L2 cache-flush barriers on every tree level. */
-      store_box_atomic(OFFSET(node_addr, child_box_off), stored_box);
+      uint32_t sib_ref = DEREF(parent_node).children[1u - child_slot];
 
-      uint32_t sib_ref = DEREF(static_node).children[1u - child_slot];
-
-      if (sib_ref != HK_BVH_INVALID_NODE) {
+      if (!is_internal_ref(sib_ref)) {
+         /* Leaf-internal (LI) or single-child ancestor: no sibling internal
+          * thread will arrive here, and any leaf sibling bound was already
+          * published by Pass 1 before the dispatch barrier. */
+         DEREF(parent_node).bounds[child_slot] = stored_box;
+         if (sib_ref != HK_BVH_INVALID_NODE) {
+            vk_aabb sib = DEREF(parent_node).bounds[1u - child_slot];
+            bool sib_active = !is_nan_f32(sib.min.x);
+            cur_aabb = merge_box(cur_aabb, cur_active, sib, sib_active);
+            cur_active = cur_active || sib_active;
+         }
+      } else {
+         /* Internal-internal (II) ancestor: synchronize with sibling thread. */
+#ifdef HK_SOFT_REFIT_ATOMIC_BOX
+         store_box_atomic(OFFSET(node_addr, child_box_off), stored_box);
          memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
                        gl_SemanticsRelease);
          uint32_t arrived =
-            atomicAdd(DEREF(INDEX(uint32_t, counters, parent_idx)), 1u);
+            atomicAdd(DEREF(INDEX(uint32_t, args.counters, parent_idx)), 1u);
          if (arrived == 0u)
             return;
 
          memoryBarrier(gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
                        gl_SemanticsAcquire);
          vk_aabb sib = load_box_atomic(OFFSET(node_addr, sib_box_off));
-         bool sib_active = !isnan(sib.min.x);
+#else
+         hk_soft_aabb_ref(OFFSET(node_addr, child_box_off)).box = stored_box;
+         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                       gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+         uint32_t arrived = atomicAdd(
+            DEREF(INDEX(uint32_t, args.counters, parent_idx)), 1u,
+            gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+         if (arrived == 0u)
+            return;
+
+         memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+         vk_aabb sib = hk_soft_aabb_ref(OFFSET(node_addr, sib_box_off)).box;
+#endif
+         bool sib_active = !is_nan_f32(sib.min.x);
          cur_aabb = merge_box(cur_aabb, cur_active, sib, sib_active);
          cur_active = cur_active || sib_active;
       }
 
       uint32_t next_p = DEREF(INDEX(uint32_t, parents, parent_idx));
       if (next_p == 0xFFFFFFFFu) {
-         REF(hk_bvh_header) header = REF(hk_bvh_header)(bvh);
          if (!cur_active) {
             cur_aabb.min = vec3(0.0);
             cur_aabb.max = vec3(0.0);
@@ -163,6 +267,39 @@ propagate_up(VOID_REF bvh, REF(uint32_t) counters, uint32_t internal_count,
          return;
       p = next_p;
    }
+}
+
+#else /* Pass 1: leaf update + plain vectorized parent slot box store */
+
+void
+store_leaf_parent_box(VOID_REF bvh, uint32_t internal_count,
+                      uint32_t parent_table_offset, uint32_t leaf_index,
+                      vk_aabb box, bool is_active)
+{
+   VOID_REF parents = OFFSET(bvh, parent_table_offset);
+   uint32_t p = DEREF(INDEX(uint32_t, parents, internal_count + leaf_index));
+   if (p == 0xFFFFFFFFu)
+      return;
+   uint32_t parent_idx = p >> 1;
+   if (parent_idx >= internal_count)
+      return;
+   uint32_t child_slot = p & 1u;
+   REF(hk_bvh_box_node) parent_node = REF(hk_bvh_box_node)(
+      OFFSET(bvh, SIZEOF(hk_bvh_header) + parent_idx * SIZEOF(hk_bvh_box_node)));
+   DEREF(parent_node).bounds[child_slot] = is_active ? inflate_box(box) : box;
+}
+
+void
+store_triangle_node(VOID_REF dst_addr, vec3 v0, vec3 v1, vec3 v2,
+                    uint32_t primitive_id, uint32_t geometry_id_and_flags)
+{
+   hk_soft_uvec4_ref dst = hk_soft_uvec4_ref(dst_addr);
+   dst.v[0] = uvec4(floatBitsToUint(v0.x), floatBitsToUint(v0.y),
+                    floatBitsToUint(v0.z), floatBitsToUint(v1.x));
+   dst.v[1] = uvec4(floatBitsToUint(v1.y), floatBitsToUint(v1.z),
+                    floatBitsToUint(v2.x), floatBitsToUint(v2.y));
+   dst.v[2] = uvec4(floatBitsToUint(v2.z), 0u, primitive_id,
+                    geometry_id_and_flags);
 }
 
 void
@@ -182,6 +319,14 @@ main()
       return;
 
    vk_bvh_geometry_data geom = args.geometry;
+   vec3 v0, v1, v2;
+
+#ifdef HK_SOFT_REFIT_FAST_F32
+   triangle_indices indices = load_indices(geom.indices, geom.index_format, id);
+   v0 = hk_soft_vec3_ref(OFFSET(geom.data, uint64_t(indices.index[0]) * uint64_t(geom.stride))).v;
+   v1 = hk_soft_vec3_ref(OFFSET(geom.data, uint64_t(indices.index[1]) * uint64_t(geom.stride))).v;
+   v2 = hk_soft_vec3_ref(OFFSET(geom.data, uint64_t(indices.index[2]) * uint64_t(geom.stride))).v;
+#else
    triangle_vertices vertices =
       load_vertices(geom.data, load_indices(geom.indices, geom.index_format, id),
                     geom.vertex_format, geom.stride);
@@ -193,43 +338,35 @@ main()
       for (uint32_t i = 0; i < 3; i++)
          vertices.vertex[i] = transform * vertices.vertex[i];
    }
+   v0 = vertices.vertex[0].xyz;
+   v1 = vertices.vertex[1].xyz;
+   v2 = vertices.vertex[2].xyz;
+#endif
 
-   bool is_active = !(any(isnan(vertices.vertex[0])) ||
-                      any(isnan(vertices.vertex[1])) ||
-                      any(isnan(vertices.vertex[2])));
-
-   vec3 v0 = is_active ? vertices.vertex[0].xyz : vec3(0.0);
-   vec3 v1 = is_active ? vertices.vertex[1].xyz : vec3(0.0);
-   vec3 v2 = is_active ? vertices.vertex[2].xyz : vec3(0.0);
+   bool is_active = !(vec3_has_nan(v0) || vec3_has_nan(v1) || vec3_has_nan(v2));
+   if (!is_active) {
+      v0 = vec3(0.0);
+      v1 = vec3(0.0);
+      v2 = vec3(0.0);
+   }
 
    uint32_t leaf_index = geom.first_id + id;
-   REF(hk_bvh_triangle_node) dst = REF(hk_bvh_triangle_node)(
-      OFFSET(args.output_bvh,
-             leaf_nodes_offset + leaf_index * SIZEOF(hk_bvh_triangle_node)));
-   DEREF(dst).coords[0][0] = v0.x;
-   DEREF(dst).coords[0][1] = v0.y;
-   DEREF(dst).coords[0][2] = v0.z;
-   DEREF(dst).coords[1][0] = v1.x;
-   DEREF(dst).coords[1][1] = v1.y;
-   DEREF(dst).coords[1][2] = v1.z;
-   DEREF(dst).coords[2][0] = v2.x;
-   DEREF(dst).coords[2][1] = v2.y;
-   DEREF(dst).coords[2][2] = v2.z;
-   DEREF(dst).padding = 0u;
-   DEREF(dst).primitive_id = id;
-   DEREF(dst).geometry_id_and_flags = geom.geometry_id;
+   VOID_REF dst_addr = OFFSET(
+      args.output_bvh,
+      leaf_nodes_offset + leaf_index * SIZEOF(hk_bvh_triangle_node));
+   store_triangle_node(dst_addr, v0, v1, v2, id, geom.geometry_id);
 
    vk_aabb box;
    if (is_active) {
       box.min = min(min(v0, v1), v2);
       box.max = max(max(v0, v1), v2);
    } else {
-      box.min = vec3(0.0 / 0.0);
-      box.max = vec3(0.0 / 0.0);
+      box.min = vec3(uintBitsToFloat(0x7fc00000u));
+      box.max = vec3(uintBitsToFloat(0x7fc00000u));
    }
 
-   propagate_up(args.output_bvh, args.counters, internal_count,
-                parent_table_offset, leaf_index, box, is_active);
+   store_leaf_parent_box(args.output_bvh, internal_count, parent_table_offset,
+                         leaf_index, box, is_active);
 #else
    /* The structure has max(n, 2) - 1 internal nodes and n leaves, and its
     * parent table, the last thing in it, has a word for each. */
@@ -250,17 +387,16 @@ main()
    if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
       REF(vk_ir_triangle_node) src = REF(vk_ir_triangle_node)(
          OFFSET(args.intermediate_bvh, id * SIZEOF(vk_ir_triangle_node)));
-      REF(hk_bvh_triangle_node) dst = REF(hk_bvh_triangle_node)(
-         OFFSET(args.output_bvh,
-                leaf_nodes_offset + id * SIZEOF(hk_bvh_triangle_node)));
-      for (uint32_t i = 0; i < 3; i++)
-         for (uint32_t j = 0; j < 3; j++)
-            DEREF(dst).coords[i][j] = DEREF(src).coords[i][j];
-      DEREF(dst).padding = 0u;
-      DEREF(dst).primitive_id = DEREF(src).triangle_id;
-      DEREF(dst).geometry_id_and_flags = DEREF(src).geometry_id_and_flags;
+      VOID_REF dst_addr = OFFSET(
+         args.output_bvh,
+         leaf_nodes_offset + id * SIZEOF(hk_bvh_triangle_node));
+      vec3 v0 = vec3(DEREF(src).coords[0][0], DEREF(src).coords[0][1], DEREF(src).coords[0][2]);
+      vec3 v1 = vec3(DEREF(src).coords[1][0], DEREF(src).coords[1][1], DEREF(src).coords[1][2]);
+      vec3 v2 = vec3(DEREF(src).coords[2][0], DEREF(src).coords[2][1], DEREF(src).coords[2][2]);
+      store_triangle_node(dst_addr, v0, v1, v2, DEREF(src).triangle_id,
+                          DEREF(src).geometry_id_and_flags);
       box = DEREF(src).base.aabb;
-      is_active = !isnan(box.min.x);
+      is_active = !is_nan_f32(box.min.x);
    } else {
       REF(vk_ir_aabb_node) src = REF(vk_ir_aabb_node)(
          OFFSET(args.intermediate_bvh, id * SIZEOF(vk_ir_aabb_node)));
@@ -271,10 +407,11 @@ main()
       DEREF(dst).bounds = box;
       DEREF(dst).primitive_id = DEREF(src).primitive_id;
       DEREF(dst).geometry_id_and_flags = DEREF(src).geometry_id_and_flags;
-      is_active = !isnan(box.min.x);
+      is_active = !is_nan_f32(box.min.x);
    }
 
-   propagate_up(args.output_bvh, args.counters, internal_count,
-                parent_table_offset, id, box, is_active);
+   store_leaf_parent_box(args.output_bvh, internal_count, parent_table_offset,
+                         id, box, is_active);
 #endif
 }
+#endif

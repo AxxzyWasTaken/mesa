@@ -60,6 +60,12 @@ static const uint32_t encode_spv[] = {
 static const uint32_t refit_spv[] = {
 #include "bvh/hk_bvh_soft_refit_ir.spv.h"
 };
+static const uint32_t refit_propagate_spv[] = {
+#include "bvh/hk_bvh_soft_refit_propagate.spv.h"
+};
+static const uint32_t refit_propagate_atomic_spv[] = {
+#include "bvh/hk_bvh_soft_refit_propagate_atomic.spv.h"
+};
 static const uint32_t copy_spv[] = {
 #include "bvh/hk_bvh_soft_copy.spv.h"
 };
@@ -102,7 +108,7 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
-   VkPipeline encode, refit, copy;
+   VkPipeline encode, refit, refit_propagate, refit_propagate_atomic, copy;
    /* 0 if the device cannot run H-PLOC. */
    uint32_t hploc_lanes;
    uint8_t *map;
@@ -303,6 +309,10 @@ init(struct context *ctx)
    VK_OK(vkCreatePipelineLayout(ctx->device, &layout_info, NULL, &ctx->layout));
    ctx->encode = make_pipeline(ctx, encode_spv, sizeof(encode_spv));
    ctx->refit = make_pipeline(ctx, refit_spv, sizeof(refit_spv));
+   ctx->refit_propagate =
+      make_pipeline(ctx, refit_propagate_spv, sizeof(refit_propagate_spv));
+   ctx->refit_propagate_atomic = make_pipeline(
+      ctx, refit_propagate_atomic_spv, sizeof(refit_propagate_atomic_spv));
    ctx->copy = make_pipeline(ctx, copy_spv, sizeof(copy_spv));
    return true;
 }
@@ -312,6 +322,8 @@ fini(struct context *ctx)
 {
    vkDestroyPipeline(ctx->device, ctx->encode, NULL);
    vkDestroyPipeline(ctx->device, ctx->refit, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_propagate, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_propagate_atomic, NULL);
    vkDestroyPipeline(ctx->device, ctx->copy, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
@@ -920,16 +932,27 @@ static void
 refit(struct context *ctx, const struct build *b, const uint8_t *image,
       uint32_t places)
 {
-   memset(ctx->map + COUNTERS, 0, (MAX2(places, 2) - 1) * sizeof(uint32_t));
+   const uint32_t internal_bound = MAX2(places, 2) - 1;
+   memset(ctx->map + COUNTERS, 0, internal_bound * sizeof(uint32_t));
    const struct hk_soft_refit_ir_args args = {
       .intermediate_bvh = ctx->address + IR,
       .output_bvh = ctx->address + (image - ctx->map),
-      .counters = ctx->address + COUNTERS,
       .ids = ctx->address + IDS,
       .geometry_type = b->type,
       .leaf_node_bound = places,
    };
-   run(ctx, ctx->refit, &args, sizeof(args), places);
+   run_groups(ctx, ctx->refit, &args, sizeof(args), DIV_ROUND_UP(places, 128));
+   const struct hk_soft_refit_propagate_args prop = {
+      .output_bvh = ctx->address + (image - ctx->map),
+      .counters = ctx->address + COUNTERS,
+   };
+   /* Exercise both propagation variants (device-barrier coherent and
+    * atomic-box) across the test sweep. */
+   static unsigned prop_calls = 0;
+   VkPipeline prop_pipe = (++prop_calls & 1u) ? ctx->refit_propagate
+                                              : ctx->refit_propagate_atomic;
+   run_groups(ctx, prop_pipe, &prop, sizeof(prop),
+              DIV_ROUND_UP(internal_bound, 128));
 }
 
 static void
