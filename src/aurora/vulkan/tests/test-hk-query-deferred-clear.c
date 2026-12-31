@@ -5483,6 +5483,56 @@ test_empty_pass_unstored_clear_elision(void)
          assert(cmd.state.deferred_clear[1].gfx_dep[HK_SYNC_CDM].cut == prior);
       }
    }
+
+   /* 5. A nonempty depth pass can have a bound colour attachment with no
+    * traffic. Ending the pass must retain the layout used to record draws.
+    */
+   reset_coalesce_cmd(&cmd, &pool);
+   {
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&rt_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingAttachmentInfo depth = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&z_view),
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {128, 128}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color,
+         .pDepthAttachment = &depth,
+      };
+      const enum pipe_format fmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+      cmd.state.gfx.render = (struct hk_rendering_state){0};
+      cmd.state.gfx.render.tilebuffer = agx_build_tilebuffer_layout_resident(
+         &fmt, 1, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048, 0);
+      cmd.state.gfx.render.cr.layers = 1;
+      cmd.state.gfx.render.cr.whole_attachments = true;
+      hk_g17p_bg_eot_cache_get(&cmd, &rp, false)->valid_variants = 0xf;
+      hk_CmdBeginRendering(cb, &rp);
+      struct hk_cs *cs = cmd.current_cs.gfx;
+      assert(cs && cs == cmd.state.gfx.render.zls_first_cs);
+      const unsigned size = cs->tib.sample_size_B;
+      assert(size && cs->tib.logical_format[0] == fmt);
+      cs->stats.cmds++;
+      cmd.state.gfx.render.g17p_zls_touched = VK_IMAGE_ASPECT_DEPTH_BIT;
+      cmd.state.gfx.render.g17p_zls_written = VK_IMAGE_ASPECT_DEPTH_BIT;
+      const VkRenderingEndInfoKHR end = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR,
+      };
+      hk_CmdEndRendering2KHR(cb, &end);
+      assert(!vk_command_buffer_has_error(&cmd.vk));
+      assert(cs->tib.sample_size_B == size && cs->tib.logical_format[0] == fmt);
+   }
    reset_coalesce_cmd(&cmd, &pool);
    util_dynarray_fini(&cmd.sync_pass_records);
    util_dynarray_fini(&cmd.render_pack_undef_alias_va);

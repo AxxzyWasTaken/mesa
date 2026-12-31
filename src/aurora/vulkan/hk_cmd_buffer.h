@@ -12438,10 +12438,9 @@ void hk_m5_pass_merge_note_push(struct hk_cmd_buffer *cmd,
 /* On AGX3, mixing fragment IOTO SPECLM records with no_imageblock (0B) and
  * imageblock (8B+) inside one render command causes a tiler fault when a
  * colour-free pass is later merged with a colour-adding continuation.
- * Single-sample non-layered 32x32 colour-free passes share Apple's 8-byte
- * SPECLM spelling (just like hk_g17p_shrink_unused_color_tib and AGX3D
- * scratch renders), allowing 0B -> 8B colour-adding merges without mixing
- * SPECLM layouts. Attachmentless renders keep nr_samples == 0 and stay 0B. */
+ * Single-sample non-layered 32x32 colour-free passes use an 8-byte
+ * SPECLM layout, allowing 0B -> 8B colour-adding merges without mixing
+ * layouts. Attachmentless renders keep nr_samples == 0 and stay 0B. */
 static inline uint8_t
 hk_agx3_fs_speclm_sample_size_B(const struct hk_device *dev,
                                 const struct agx_tilebuffer_layout *tib)
