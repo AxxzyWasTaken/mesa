@@ -30,7 +30,7 @@
 #include "nir_xfb_info.h"
 
 #define NIR_SERIALIZE_FUNC_HAS_IMPL ((void *)(intptr_t)1)
-#define MAX_OBJECT_IDS              (1 << 20)
+#define MAX_OBJECT_IDS              (1 << 22)
 
 /* setjmp/longjmp is broken on MinGW, see vtn_private.h. */
 #if defined(__MINGW32__) && !defined(_UCRT)
@@ -114,7 +114,6 @@ static void
 write_add_object(write_ctx *ctx, const void *obj)
 {
    uint32_t index = ctx->next_idx++;
-   assert(index != MAX_OBJECT_IDS);
    _mesa_hash_table_insert(&ctx->remap_table, obj, (void *)(uintptr_t)index);
 }
 
@@ -516,7 +515,10 @@ read_var_list(read_ctx *ctx, struct exec_list *dst)
 union packed_src {
    uint32_t u32;
    struct {
-      unsigned _pad : 2; /* <-- Header */
+      /* Reuse the two zero padding bits for large shaders. Keeping the
+       * low 20 bits in place preserves existing serialized sources.
+       */
+      unsigned object_idx_hi : 2;
       unsigned object_idx : 20;
       unsigned _footer : 10; /* <-- Footer */
    } any;
@@ -538,7 +540,9 @@ union packed_src {
 static void
 write_src_full(write_ctx *ctx, const nir_src *src, union packed_src header)
 {
-   header.any.object_idx = write_lookup_object(ctx, src->ssa);
+   const unsigned idx = write_lookup_object(ctx, src->ssa);
+   header.any.object_idx = idx;
+   header.any.object_idx_hi = idx >> 20;
    blob_write_uint32(ctx->blob, header.u32);
 }
 
@@ -556,7 +560,8 @@ read_src(read_ctx *ctx, nir_src *src)
    union packed_src header;
    header.u32 = blob_read_uint32(ctx->blob);
 
-   src->ssa = read_lookup_object(ctx, header.any.object_idx);
+   const unsigned idx = header.any.object_idx | (header.any.object_idx_hi << 20);
+   src->ssa = read_lookup_object(ctx, idx);
    return header;
 }
 
@@ -2308,6 +2313,18 @@ enum nir_serialize_shader_flags {
    NIR_SERIALIZE_SHADER_SPEC = 1 << 3,
 };
 
+static void
+finish_object_table(write_ctx *ctx, size_t offset)
+{
+   /* Report an unrepresentable index only after the last fixup. Setting
+    * out_of_memory earlier would invalidate subsequent blob reservations.
+    * Leave the excessive count in the header so readers also reject it.
+    */
+   blob_overwrite_uint32(ctx->blob, offset, ctx->next_idx);
+   if (unlikely(ctx->next_idx > MAX_OBJECT_IDS))
+      ctx->blob->out_of_memory = true;
+}
+
 void
 nir_serialize_function(struct blob *blob, const nir_function *fxn)
 {
@@ -2323,7 +2340,7 @@ nir_serialize_function(struct blob *blob, const nir_function *fxn)
    write_function(&ctx, fxn);
    write_function_impl(&ctx, fxn->impl);
 
-   blob_overwrite_uint32(blob, idx_size_offset, ctx.next_idx);
+   finish_object_table(&ctx, idx_size_offset);
 
    _mesa_hash_table_fini(&ctx.remap_table, NULL);
    util_dynarray_fini(&ctx.phi_fixups);
@@ -2391,7 +2408,7 @@ serialize_internal(struct blob *blob, const nir_shader *nir, bool strip, bool se
    if (nir->info.uses_printf)
       u_printf_serialize_info(blob, nir->printf_info, nir->printf_info_count);
 
-   blob_overwrite_uint32(blob, idx_size_offset, ctx.next_idx);
+   finish_object_table(&ctx, idx_size_offset);
 
    _mesa_hash_table_fini(&ctx.remap_table, NULL);
    util_dynarray_fini(&ctx.phi_fixups);
@@ -2420,7 +2437,11 @@ read_object_table(read_ctx *ctx, struct blob_reader *blob)
     * read_add_object() rejects a blob that adds more objects than this.
     */
    ctx->idx_table_len = blob_read_uint32(blob);
-   if (blob->overrun || ctx->idx_table_len > MAX_OBJECT_IDS)
+   /* Each indexed object consumes at least one byte. Do not allocate a
+    * large object table for a small stream claiming a large object count.
+    */
+   if (blob->overrun || ctx->idx_table_len > MAX_OBJECT_IDS ||
+       ctx->idx_table_len > (size_t)(blob->end - blob->current))
       return false;
 
    ctx->idx_table = calloc(MAX2(ctx->idx_table_len, 1), sizeof(uintptr_t));

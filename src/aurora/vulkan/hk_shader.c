@@ -461,6 +461,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = HK_MIN_UBO_OFFSET_ALIGNMENT,
       .large_constant_store_threshold_bytes =
          large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
+      .mark_private_physical_access = true,
       .nir_pre_invariant = hk_nir_pre_invariant,
       .workarounds.force_nan_preserve_min_max =
          hk_physical_device_instance(pdev)->drirc.misc.force_nan_preserve_min_max,
@@ -14087,11 +14088,13 @@ hk_strip_coherent_reorder_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
       return false;
 
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
-   if (!(access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
-      return false;
+   /* The memory model has been lowered. Drop the temporary distinction
+    * before later passes compare access flags for combining operations.
+    */
+   enum gl_access_qualifier stripped = access & ~ACCESS_VULKAN_PRIVATE;
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+      stripped &= ~(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
 
-   const enum gl_access_qualifier stripped =
-      access & ~(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
    if (stripped == access)
       return false;
 

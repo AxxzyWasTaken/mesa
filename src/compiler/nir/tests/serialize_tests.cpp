@@ -392,6 +392,56 @@ TEST_F(nir_deserialize_malformed_test, function)
    blob_finish(&blob);
 }
 
+TEST_F(nir_deserialize_malformed_test, object_limit_failure)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &options, "object_limit");
+   for (unsigned i = 0; i < (1u << 22); ++i)
+      nir_imm_int(&b, i);
+   nir_def *late = nir_imm_int(&b, 0x12345678);
+   nir_iadd(&b, late, late);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, b.shader, false);
+   EXPECT_TRUE(blob.out_of_memory);
+   blob_finish(&blob);
+   blob_init(&blob);
+   nir_serialize_function(&blob, b.impl->function);
+   EXPECT_TRUE(blob.out_of_memory);
+   blob_finish(&blob);
+   ralloc_free(b.shader);
+}
+
+TEST_F(nir_deserialize_malformed_test, large_source_roundtrip)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &options, "large_source");
+   /* Force the last ALU source above the old 20-bit object limit. */
+   for (unsigned i = 0; i < (1u << 20); ++i)
+      nir_imm_int(&b, i);
+   nir_def *late = nir_imm_int(&b, 0x12345678);
+   nir_iadd(&b, late, late);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, b.shader, false);
+   ralloc_free(b.shader);
+   ASSERT_FALSE(blob.out_of_memory);
+   ASSERT_GT(read_u32(&blob, 0), 1u << 20);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   nir_shader *dup = nir_deserialize(NULL, &options, &reader);
+   ASSERT_NE(dup, nullptr);
+   nir_block *block = nir_start_block(nir_shader_get_entrypoint(dup));
+   nir_instr *last = nir_block_last_instr(block);
+   ASSERT_EQ(last->type, nir_instr_type_alu);
+   EXPECT_EQ(nir_src_as_uint(nir_instr_as_alu(last)->src[0].src), 0x12345678u);
+   ralloc_free(dup);
+   blob_finish(&blob);
+}
+
 TEST_F(nir_deserialize_malformed_test, cmat_decode_stride_roundtrip)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
