@@ -19303,9 +19303,9 @@ agx_m5_compute_stream_full(const struct agx_batch *batch)
           batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
 }
 
-/* Whether a kernel counts the input assembly statistics of this draw. It runs
- * before tessellation is lowered, so it counts the patches and not what comes
- * out of them. The draw of the CPU stages' output is not the application's:
+/* Whether to count the input assembly statistics of this draw. This is before
+ * tessellation is lowered, so it counts the patches and not what comes out of
+ * them. The draw of the CPU stages' output is not the application's:
  * agx_swtnl_draw() counts that one. A draw that M5 repeats for each attachment
  * counts once. */
 static bool
@@ -19321,6 +19321,42 @@ agx_draw_needs_ia_update(const struct agx_context *ctx)
              ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
             !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
             !ctx->stage[MESA_SHADER_GEOMETRY].shader));
+}
+
+/* Whether only the GPU knows the input assembly statistics of this draw */
+static bool
+agx_ia_update_needs_kernel(const struct pipe_draw_info *info,
+                           const struct pipe_draw_indirect_info *indirect)
+{
+   return indirect || (info->primitive_restart && info->index_size);
+}
+
+/* Counts what agx_ia_update() counts, for a draw that needs no kernel. A kernel
+ * per draw would put a compute pass in front of nearly every render pass of an
+ * application that keeps a statistics query open. */
+static void
+agx_ia_update_cpu(struct agx_context *ctx, const struct pipe_draw_info *info,
+                  const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_query **stats = ctx->pipeline_statistics;
+   const uint64_t instances = info->instance_count;
+   const uint64_t vertices = draw->count * instances;
+   const uint64_t prims =
+      (info->mode == MESA_PRIM_PATCHES
+          ? draw->count / MAX2(ctx->patch_vertices, 1)
+          : u_decomposed_prims_for_vertices(info->mode, draw->count)) *
+      instances;
+
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_VERTICES], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_VS_INVOCATIONS], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_PRIMITIVES], prims);
+
+   /* With a geometry/tessellation shader, see agx_ia_update() */
+   if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader) {
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_PRIMITIVES], prims);
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_INVOCATIONS], prims);
+   }
 }
 
 static void
@@ -19384,6 +19420,11 @@ agx_ia_update_without_draw(struct agx_context *ctx,
                            const struct pipe_draw_info *info,
                            const struct pipe_draw_start_count_bias *draw)
 {
+   if (!agx_ia_update_needs_kernel(info, NULL)) {
+      agx_ia_update_cpu(ctx, info, draw);
+      return;
+   }
+
    struct agx_batch *batch = agx_get_batch(ctx);
    if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
@@ -24541,7 +24582,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * agx_draw_patches() and agx_draw_without_restart() stay in the outer
     * draw's batch (which already ensured 64 KiB of CDM headroom) so
     * batch->uniforms.tess_params and batch->heap remain valid. */
-   const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
+   const bool count_ia = agx_draw_needs_ia_update(ctx);
+   const bool needs_ia_update =
+      count_ia && agx_ia_update_needs_kernel(info, indirect);
    if (unlikely(agx_draw_should_flush_compute_stream(ctx, needs_ia_update) &&
                 agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
@@ -24580,6 +24623,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ib =
          agx_index_buffer_ptr(batch, info, indirect ? NULL : draws, &ib_extent);
    }
+
+   if (count_ia && !needs_ia_update)
+      agx_ia_update_cpu(ctx, info, draws);
 
    if (needs_ia_update) {
       uint64_t ptr;

@@ -1881,6 +1881,11 @@ struct agx_query {
    uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
+
+   /* What the driver counted itself, on top of what the GPU writes to ptr.
+    * Unlike a CPU write to ptr, adding here needs no wait for the GPU.
+    */
+   uint64_t cpu_value;
 };
 
 enum agx_native_sampler_entry {
@@ -2714,6 +2719,14 @@ void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
                              uint64_t increment);
+
+/* Counts without waiting for the GPU, see agx_query::cpu_value */
+static inline void
+agx_query_count_cpu(struct agx_query *query, uint64_t increment)
+{
+   if (query)
+      query->cpu_value += increment;
+}
 
 enum asahi_blitter_op /* bitmask */
 {
