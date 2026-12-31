@@ -1514,11 +1514,23 @@ enum hk_reopt_tier {
    HK_REOPT_TIER_HOT = 3,
 };
 
+enum hk_reopt_work_flags {
+   /* Compute or ray-tracing stage, or ray traversal inside the shader. */
+   HK_REOPT_WORK_COMPUTE_OR_RT = 1u << 0,
+   /* Fragment stage (pixel-rate heavy). */
+   HK_REOPT_WORK_FRAGMENT      = 1u << 1,
+   /* Tier-0 shader contains at least one loop. */
+   HK_REOPT_WORK_HAS_LOOPS     = 1u << 2,
+   /* Tier-0 shader spilled registers or used scratch memory. */
+   HK_REOPT_WORK_SPILLS        = 1u << 3,
+};
+
 struct hk_reopt_prio_key {
    uint32_t use_count;
    uint32_t last_use_epoch;
    size_t nir_size;
    uint64_t seq;
+   uint8_t work_flags;
 };
 
 static inline uint32_t
@@ -1541,6 +1553,29 @@ hk_reopt_tier_for(const struct hk_reopt_prio_key *k, uint32_t cur_epoch)
    return recent ? HK_REOPT_TIER_WARM : HK_REOPT_TIER_STALE_ONCE;
 }
 
+static inline uint64_t
+hk_reopt_work_weight(const struct hk_reopt_prio_key *k)
+{
+   /* Approximate per-invocation GPU work and Tier-0 -> Tier-1 speedup
+    * headroom. Large active compute/RT/fragment shaders with loops or Tier-0
+    * spills dominate frame time and benefit most from Tier-1 re-optimization,
+    * so prioritize heavy work rather than penalizing large NIRs by dividing
+    * by nir_size. Clamped to <= 163840 (< 2^18) so use_count * weight fits
+    * safely in uint64_t (32-bit * 18-bit <= 50 bits). */
+   const uint64_t size_kib =
+      CLAMP((uint64_t)(k->nir_size >> 10), 8ull, 16384ull);
+   uint64_t mult = 1u;
+   if (k->work_flags & HK_REOPT_WORK_COMPUTE_OR_RT)
+      mult += 3u;
+   else if (k->work_flags & HK_REOPT_WORK_FRAGMENT)
+      mult += 1u;
+   if (k->work_flags & HK_REOPT_WORK_HAS_LOOPS)
+      mult += 2u;
+   if (k->work_flags & HK_REOPT_WORK_SPILLS)
+      mult += 4u;
+   return size_kib * mult;
+}
+
 /* Return true when candidate `a` should be compiled before `b`. */
 static inline bool
 hk_reopt_outranks(const struct hk_reopt_prio_key *a,
@@ -1561,16 +1596,20 @@ hk_reopt_outranks(const struct hk_reopt_prio_key *a,
    }
 
    if (ta >= HK_REOPT_TIER_WARM) {
-      /* Cost-efficiency ratio: higher use_count / max(nir_size, 8 KiB) first
-       * so hot medium-sized shaders upgrade rapidly while keeping large active
-       * kernels ahead of all lower tiers. Cross-multiplication avoids integer
-       * truncation and cannot overflow uint64_t (32-bit * 30-bit <= 62 bits). */
-      const uint64_t a_cost = CLAMP((uint64_t)a->nir_size, 8192ull, 1ull << 30);
-      const uint64_t b_cost = CLAMP((uint64_t)b->nir_size, 8192ull, 1ull << 30);
-      const uint64_t lhs = (uint64_t)a->use_count * b_cost;
-      const uint64_t rhs = (uint64_t)b->use_count * a_cost;
-      if (lhs != rhs)
-         return lhs > rhs;
+      /* Prioritize hot heavy shaders by total expected work (use_count *
+       * work_weight) so large compute/RT/loop/spilling shaders upgrade ahead
+       * of tiny low-impact shaders instead of starving at the tail. */
+      const uint64_t wa = hk_reopt_work_weight(a);
+      const uint64_t wb = hk_reopt_work_weight(b);
+      const uint64_t sa = (uint64_t)a->use_count * wa;
+      const uint64_t sb = (uint64_t)b->use_count * wb;
+      if (sa != sb)
+         return sa > sb;
+      if (wa != wb)
+         return wa > wb;
+      if (a->nir_size != b->nir_size)
+         return a->nir_size > b->nir_size;
+      return a->seq < b->seq;
    }
 
    if (a->nir_size != b->nir_size)

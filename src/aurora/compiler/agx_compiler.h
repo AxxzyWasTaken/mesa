@@ -98,6 +98,67 @@ extern "C" {
  * the first program instead; a refused first compile still retries. */
 #define AGX_MAX_TRIAL_INSTRS 65536u
 
+/* Shared per-shader speculative Tier-1 trial budget for large shaders.
+ * Normal shaders (<= AGX_TRIAL_BUDGET_LARGE_INSTRS) keep the full search, and
+ * mandatory refusal rescues (!compiled) are never throttled. Past the large
+ * threshold, all nested outer retry layers (shifted_index, unroll_choice,
+ * coarse_ubo / preamble_480, frag_sink, diamond_share, try_hoist_loops) and
+ * inner function trials share one budget so a single 2k-10k-instruction looped
+ * shader cannot multiply into 100+ backend RA/spill/pack compiles. */
+#define AGX_TRIAL_BUDGET_LARGE_INSTRS  1536u
+#define AGX_TRIAL_BUDGET_HUGE_INSTRS   8192u
+#define AGX_LARGE_SHADER_TOTAL_TRIALS  18u
+#define AGX_LARGE_SHADER_INNER_TRIALS  6u
+#define AGX_LARGE_SHADER_OUTER_RETRIES 3u
+#define AGX_HUGE_SHADER_TOTAL_TRIALS   8u
+#define AGX_HUGE_SHADER_INNER_TRIALS   4u
+#define AGX_HUGE_SHADER_OUTER_RETRIES  2u
+
+static inline bool
+agx_trial_budget_limits(unsigned instrs, unsigned *total_cap,
+                        unsigned *inner_cap, unsigned *outer_cap)
+{
+   if (instrs <= AGX_TRIAL_BUDGET_LARGE_INSTRS)
+      return false;
+
+   if (instrs > AGX_TRIAL_BUDGET_HUGE_INSTRS) {
+      if (total_cap)
+         *total_cap = AGX_HUGE_SHADER_TOTAL_TRIALS;
+      if (inner_cap)
+         *inner_cap = AGX_HUGE_SHADER_INNER_TRIALS;
+      if (outer_cap)
+         *outer_cap = AGX_HUGE_SHADER_OUTER_RETRIES;
+   } else {
+      if (total_cap)
+         *total_cap = AGX_LARGE_SHADER_TOTAL_TRIALS;
+      if (inner_cap)
+         *inner_cap = AGX_LARGE_SHADER_INNER_TRIALS;
+      if (outer_cap)
+         *outer_cap = AGX_LARGE_SHADER_OUTER_RETRIES;
+   }
+   return true;
+}
+
+/* Visit budget for agx_spill()'s loop-header dry-run analysis so deeply nested
+ * multi-loop shaders cannot spend hundreds of milliseconds repeating
+ * min_algorithm() dry-runs over large outer loops. */
+#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS 128u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS 4096u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS      512u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS      16384u
+
+static inline bool
+agx_spill_hdr_dry_run_allowed(unsigned loop_blocks, unsigned loop_instrs,
+                              unsigned blocks_used, unsigned instrs_used)
+{
+   return loop_blocks <= AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS &&
+          loop_instrs <= AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS &&
+          blocks_used <= AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS &&
+          loop_blocks <= AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS - blocks_used &&
+          instrs_used <= AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS &&
+          loop_instrs <= AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS - instrs_used;
+}
+
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
                                  const struct agx_shader_info *current);
@@ -2201,6 +2262,8 @@ struct agx_outer_retry_counts {
    unsigned unroll_compact;
    unsigned shifted_index;
    unsigned preamble_480;
+   unsigned outer_retries;
+   unsigned speculative_trials;
 };
 void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 

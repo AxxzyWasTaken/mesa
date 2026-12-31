@@ -7078,6 +7078,25 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       ralloc_free(worklist);
    }
 
+   uint32_t *blk_instrs_prefix = NULL;
+   if (hdr_keep && ctx->num_blocks > 0) {
+      blk_instrs_prefix =
+         rzalloc_array(memctx, uint32_t, ctx->num_blocks + 1);
+      agx_foreach_block(ctx, blk) {
+         uint32_t cnt = 0;
+         agx_foreach_instr_in_block(blk, I) {
+            (void)I;
+            cnt++;
+         }
+         blk_instrs_prefix[blk->index + 1] = cnt;
+      }
+      for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
+         blk_instrs_prefix[bi] += blk_instrs_prefix[bi - 1];
+   }
+
+   unsigned hdr_dry_blocks_used = 0;
+   unsigned hdr_dry_instrs_used = 0;
+
    agx_foreach_block(ctx, block) {
       bool use_hdr_keep = false;
       if (hdr_keep && block->loop_header) {
@@ -7136,8 +7155,22 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
           * evicted before every backedge would otherwise be reloaded on every
           * iteration's backedge even if they are only used conditionally or
           * evicted again before reuse.
+          *
+          * Cap both single-loop span and cumulative dry-run visits so deeply
+          * nested multi-loop shaders cannot spend hundreds of milliseconds
+          * repeating min_algorithm() over giant outer loops.
           */
-         if (has_backedge) {
+         const unsigned loop_blocks = last - block->index + 1u;
+         const unsigned loop_instrs =
+            blk_instrs_prefix
+               ? (blk_instrs_prefix[last + 1] - blk_instrs_prefix[block->index])
+               : 0u;
+         if (has_backedge &&
+             agx_spill_hdr_dry_run_allowed(loop_blocks, loop_instrs,
+                                           hdr_dry_blocks_used,
+                                           hdr_dry_instrs_used)) {
+            hdr_dry_blocks_used += loop_blocks;
+            hdr_dry_instrs_used += loop_instrs;
             memset(hdr_dry_evicted, 0, BITSET_BYTES(n));
             memset(hdr_dry_gpr_hits, 0, n * sizeof(*hdr_dry_gpr_hits));
 
@@ -7335,7 +7368,12 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                sb2->nS_exit = 0;
             }
 
-            if (has_promote_cand) {
+            if (has_promote_cand &&
+                agx_spill_hdr_dry_run_allowed(loop_blocks, loop_instrs,
+                                              hdr_dry_blocks_used,
+                                              hdr_dry_instrs_used)) {
+               hdr_dry_blocks_used += loop_blocks;
+               hdr_dry_instrs_used += loop_instrs;
                memcpy(hdr_orig_keep, hdr_keep, BITSET_BYTES(n));
                for (unsigned w = 0; w < nwords; ++w)
                   hdr_keep[w] = hdr_orig_keep[w] | hdr_cand_promote[w];

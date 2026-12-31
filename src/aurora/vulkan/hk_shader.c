@@ -24324,6 +24324,7 @@ struct hk_tier1_reopt {
    size_t job_size;
    bool budget_recovered;
    size_t nir_size;
+   uint8_t work_flags;
 
    /* Hotness-prioritized scheduler and cache-key dedup state. link, queued,
     * evicted, on_recover_cold, in_hot_count, promoted_to_reopt, in_key_table,
@@ -24435,6 +24436,7 @@ hk_reopt_job_prio_key(const struct hk_tier1_reopt *reopt)
          __atomic_load_n(&reopt->last_use_epoch, __ATOMIC_RELAXED),
       .nir_size = reopt->nir_size,
       .seq = reopt->seq,
+      .work_flags = reopt->work_flags,
    };
 }
 
@@ -26622,6 +26624,20 @@ hk_tier1_reopt_alloc(struct hk_device *dev, struct hk_api_shader *obj,
    reopt->job_size = job_size;
    reopt->budget_recovered = recovered;
    reopt->nir_size = src ? src->nir_size : job_size;
+   const struct hk_shader *tier0 = hk_only_variant(obj);
+   uint8_t work_flags = 0;
+   if (obj->vk.stage == MESA_SHADER_COMPUTE ||
+       mesa_shader_stage_is_rt(obj->vk.stage) ||
+       tier0->b.info.uses_ray_traversal)
+      work_flags |= HK_REOPT_WORK_COMPUTE_OR_RT;
+   else if (obj->vk.stage == MESA_SHADER_FRAGMENT)
+      work_flags |= HK_REOPT_WORK_FRAGMENT;
+   if (tier0->b.info.has_loops)
+      work_flags |= HK_REOPT_WORK_HAS_LOOPS;
+   if (tier0->b.info.ra_spill_ops > 0 || tier0->b.info.stats.spills > 0 ||
+       tier0->b.info.stats.fills > 0 || tier0->b.info.scratch_size > 0)
+      work_flags |= HK_REOPT_WORK_SPILLS;
+   reopt->work_flags = work_flags;
    reopt->seq = p_atomic_inc_return(&dev->reopt.next_seq);
    return reopt;
 }
