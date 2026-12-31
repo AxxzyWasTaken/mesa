@@ -42829,8 +42829,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       if (mesa_shader_stage_is_compute(nir->info.stage) ||
           agx2_graphics_post ||
           ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-            (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             key->dev.emit_agx3d)) &&
+            key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
            !key->is_helper && !nir->info.internal &&
            (nir->info.stage == MESA_SHADER_FRAGMENT ||
             nir->info.stage == MESA_SHADER_VERTEX))) {
