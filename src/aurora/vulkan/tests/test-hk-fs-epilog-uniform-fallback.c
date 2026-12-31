@@ -256,7 +256,6 @@ fixture_init(struct test_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.large_bos, NULL);
    util_dynarray_init(&f->cmd.alias_sites, NULL);
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
-   util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
@@ -313,10 +312,12 @@ fixture_finish(struct test_fixture *f)
    agx_scratch_fini(&f->dev.scratch.fs);
    agx_scratch_fini(&f->dev.scratch.cs);
    util_dynarray_fini(&f->gfx_cs.render_resources);
+   hk_gfx_free_caches(&f->cmd.state.gfx);
    util_dynarray_fini(&f->cmd.large_bos);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
-   util_dynarray_fini(&f->cmd.lazy_twin_sites);
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   free(f->cmd.lazy_twin_sites.chunks);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
    util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);

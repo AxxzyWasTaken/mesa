@@ -640,6 +640,7 @@ test_render_scope_in_stream(void)
    const enum agx_chip split_chips[] = {
       AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G,
       AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C,
+      AGX_CHIP_G18G,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(split_chips); ++i) {
       c = new_cmd();
@@ -913,6 +914,43 @@ test_chip_gating(void)
    }
 }
 
+/* A sealed G18G compute stream already ends in its stream terminator and must
+ * not receive an appended flush; hk_sync_host_flush() defers it to the end of
+ * the submission instead. An unsealed G18G compute stream absorbs a pure
+ * compute -> HOST flush in place. */
+static void
+test_g18g_sealed_defers(void)
+{
+   const VkMemoryBarrier2 b = mem(CS, S_W, HOST, H_R);
+   const VkDependencyInfo d = dep(&b, 1);
+
+   struct hk_queue *q = new_queue(true);
+   struct hk_cmd_buffer *c = new_cmd();
+   set_chip(c, AGX_CHIP_G18G);
+   struct hk_cs *sealed = open_compute(c);
+   sealed->g18_dispatch_sealed = true;
+   T("G18G sealed stream: host flush deferred",
+     !pipeline_barrier(c, &d) && !sealed->has_host_flush &&
+        c->sync.host_flush_kinds == HK_SYNC_COMPUTE);
+   struct hk_cmd_buffer *cmds[] = {c};
+   const struct flush f = submit(q, cmds, 1, false);
+   T("G18G sealed stream: deferred flush follows compute command",
+     f.ok && f.kinds == HK_SYNC_COMPUTE && f.barrier[HK_SYNC_CDM] == 1 &&
+        f.barrier[HK_SYNC_VDM] == NONE && f.cdm_after == 2);
+
+   q = new_queue(true);
+   c = new_cmd();
+   set_chip(c, AGX_CHIP_G18G);
+   struct hk_cs *unsealed = open_compute(c);
+   T("G18G unsealed stream: compute -> HOST absorbed in stream",
+     pipeline_barrier(c, &d) == unsealed && unsealed->has_host_flush &&
+        c->sync.host_flush_kinds == 0);
+   cmds[0] = c;
+   const struct flush g = submit(q, cmds, 1, false);
+   T("G18G unsealed stream: no extra standalone flush command",
+     g.ok && g.kinds == 0 && g.cdm_after == 1);
+}
+
 int
 main(void)
 {
@@ -934,6 +972,7 @@ main(void)
    test_flush_stream_storage();
    test_flush_lists();
    test_chip_gating();
+   test_g18g_sealed_defers();
    ralloc_free(ctx);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

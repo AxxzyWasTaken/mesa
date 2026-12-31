@@ -1460,6 +1460,38 @@ test_fold(bool exact)
         cs->fragment_attachments.list[1].pointer == 0x20000 &&
         cs->fragment_attachments.complete);
 
+   /* 3-member pack: union middle member's fragment_attachments (not just
+    * first and last) and fail closed on middle-member incomplete sets. */
+   {
+      struct hk_cmd_buffer *p0 = split(4), *p1 = split(6), *p2 = split(8);
+      struct hk_cs *s0 = first_cs(p0), *s1 = first_cs(p1), *s2 = first_cs(p2);
+      hk_drm_attachment_set_init(&s0->fragment_attachments);
+      hk_drm_attachment_set_init(&s1->fragment_attachments);
+      hk_drm_attachment_set_init(&s2->fragment_attachments);
+      hk_drm_attachment_set_add(&s0->fragment_attachments, 0x10000, 0x4000);
+      hk_drm_attachment_set_add(&s1->fragment_attachments, 0x20000, 0x4000);
+      hk_drm_attachment_set_add(&s2->fragment_attachments, 0x30000, 0x4000);
+      struct hk_cmd_buffer *p012[] = {p0, p1, p2};
+      packet = pack(p012, 3, &cs);
+      bool saw0 = false, saw1 = false, saw2 = false;
+      for (unsigned i = 0; i < cs->fragment_attachments.count; ++i) {
+         if (cs->fragment_attachments.list[i].pointer == 0x10000)
+            saw0 = true;
+         if (cs->fragment_attachments.list[i].pointer == 0x20000)
+            saw1 = true;
+         if (cs->fragment_attachments.list[i].pointer == 0x30000)
+            saw2 = true;
+      }
+      T(N("3-member pack unions middle member fragment_attachments"),
+        cs->fragment_attachments.complete &&
+           cs->fragment_attachments.count == 3 && saw0 && saw1 && saw2);
+
+      s1->fragment_attachments.complete = false;
+      packet = pack(p012, 3, &cs);
+      T(N("3-member pack fails closed when middle member fragment_attachments is incomplete"),
+        !cs->fragment_attachments.complete);
+   }
+
    /* A clear that a member doesn't store has to survive a hardware split of
     * the packed render, whichever member it is. */
    for (unsigned i = 0; i < 4; ++i) {

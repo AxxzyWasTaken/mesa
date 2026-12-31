@@ -33,6 +33,8 @@ static unsigned failures = 0;
 
 static VkResult mock_signal_result = VK_SUCCESS;
 static uint64_t mock_query_done = 0;
+static uint32_t mock_query_handle_override = 0;
+static uint64_t mock_query_handle_done = 0;
 static int mock_query_ret = 0;
 static unsigned mock_query_calls = 0;
 static void (*mock_query_hook)(void *ctx) = NULL;
@@ -61,8 +63,13 @@ drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
    }
    if (mock_query_ret != 0)
       return mock_query_ret;
-   for (uint32_t i = 0; i < handle_count; ++i)
-      points[i] = mock_query_done;
+   for (uint32_t i = 0; i < handle_count; ++i) {
+      if (mock_query_handle_override &&
+          handles[i] == mock_query_handle_override)
+         points[i] = mock_query_handle_done;
+      else
+         points[i] = mock_query_done;
+   }
    return 0;
 }
 
@@ -1270,6 +1277,219 @@ test_take_batch_detailed(void)
    free_fixture(f);
 }
 
+static void
+test_ext_wait_backed_timeline_and_collect(void)
+{
+   struct fixture *f = new_fixture();
+   f->pdev.syncobj_base_type.finish = vk_drm_syncobj_finish;
+   f->pdev.syncobj_sync_type.finish = vk_drm_syncobj_finish;
+   f->dev.gpu_waits.done_enabled = true;
+   f->q1.drm.ext_wait_syncobj = 777;
+
+   /* 1. Ext-wait-backed timeline: while ext_wait_syncobj < ext_pt, timeline
+    * stays non-GPU-submitted and exposes its ext-wait source; once
+    * ext_wait_syncobj >= ext_pt (even with the timeline syncobj itself STILL
+    * at 0 on GPU!), both classify_waits and is_gpu_submitted immediately
+    * clear the external watermark. */
+   struct vk_drm_syncobj tl_ext;
+   init_drm_timeline(f, &tl_ext, 0);
+   tl_ext.syncobj = 7;
+   const struct hk_gpu_wait_ext_source ext_src = {
+      .queue = &f->q1,
+      .point = 5,
+      .is_empty = false,
+   };
+   {
+      const struct vk_sync_signal sig1 = {.sync = &tl_ext.base, .signal_value = 1};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig1);
+      hk_gpu_waits_taint_signals_ext(&f->dev, 1, &sig1, ext_src);
+      hk_gpu_waits_end_submit_ext(&f->dev, &f->q1, tok, 1, &sig1, VK_SUCCESS,
+                                  HK_GPU_WAITS_ORDERED_ALL, 10, ext_src);
+   }
+   submit_signal(f, &f->q1, 0, 2, &tl_ext.base, 2,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   mock_query_ret = 0;
+   mock_query_done = 0;
+   mock_query_handle_override = 777;
+   mock_query_handle_done = 4;
+   uint32_t got_so = 0;
+   uint64_t got_pt = 0;
+   T("ext-wait timeline: exposes ext_wait_syncobj source while pending",
+     hk_gpu_waits_get_ext_wait_source(&f->dev, &tl_ext.base, 2, &got_so,
+                                      &got_pt) &&
+        got_so == 777 && got_pt == 5);
+   T("ext-wait timeline: not GPU-submitted while ext_wait_syncobj < 5",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &tl_ext.base, 2));
+
+   struct vk_sync_wait w_ext = {
+      .sync = &tl_ext.base,
+      .wait_value = 2,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct hk_gpu_wait_class cls[1];
+   hk_gpu_waits_classify_waits(&f->dev, 1, &w_ext, cls);
+   T("ext-wait timeline: classify_waits stays external while ext_wait < 5",
+     !(cls[0].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED));
+
+   /* External wait completes while tl_ext GPU work is still in flight (0). */
+   mock_query_handle_done = 5;
+   hk_gpu_waits_classify_waits(&f->dev, 1, &w_ext, cls);
+   T("ext-wait timeline: classify_waits clears once ext_wait_syncobj >= 5",
+     (cls[0].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) != 0);
+   T("ext-wait timeline: is_gpu_submitted true while timeline syncobj is 0",
+     hk_gpu_waits_is_gpu_submitted(&f->dev, &tl_ext.base, 2));
+   T("ext-wait timeline: cleared source returns false",
+     !hk_gpu_waits_get_ext_wait_source(&f->dev, &tl_ext.base, 2, &got_so,
+                                       &got_pt));
+
+   /* 2. Uncovered taint (ext.queue == NULL) fails closed even when handle 777
+    * is already signalled, clearing only when the timeline itself retires. */
+   struct vk_drm_syncobj tl_uncov;
+   init_drm_timeline(f, &tl_uncov, 0);
+   tl_uncov.syncobj = 8;
+   {
+      const struct vk_sync_signal sig1 = {
+         .sync = &tl_uncov.base, .signal_value = 1,
+      };
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig1);
+      hk_gpu_waits_taint_signals_ext(&f->dev, 1, &sig1,
+                                     (struct hk_gpu_wait_ext_source){0});
+      hk_gpu_waits_end_submit_ext(&f->dev, &f->q1, tok, 1, &sig1, VK_SUCCESS,
+                                  HK_GPU_WAITS_ORDERED_ALL, 12,
+                                  (struct hk_gpu_wait_ext_source){0});
+   }
+   submit_signal(f, &f->q1, 0, 3, &tl_uncov.base, 2,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   T("uncovered taint: no ext_wait source exposed",
+     !hk_gpu_waits_get_ext_wait_source(&f->dev, &tl_uncov.base, 2, &got_so,
+                                       &got_pt));
+   T("uncovered taint: stays non-GPU-submitted while timeline syncobj is 0",
+     !hk_gpu_waits_is_gpu_submitted(&f->dev, &tl_uncov.base, 2));
+   mock_query_done = 1;
+   T("uncovered taint: clears once timeline syncobj reaches 1",
+     hk_gpu_waits_is_gpu_submitted(&f->dev, &tl_uncov.base, 2));
+   mock_query_done = 0;
+
+   /* 3. Queue teardown clears ext-wait backing and fails closed. */
+   struct vk_drm_syncobj tl_gone;
+   init_drm_timeline(f, &tl_gone, 0);
+   tl_gone.syncobj = 9;
+   mock_query_handle_done = 4;
+   {
+      const struct vk_sync_signal sig1 = {
+         .sync = &tl_gone.base, .signal_value = 1,
+      };
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig1);
+      hk_gpu_waits_taint_signals_ext(&f->dev, 1, &sig1, ext_src);
+      hk_gpu_waits_end_submit_ext(&f->dev, &f->q1, tok, 1, &sig1, VK_SUCCESS,
+                                  HK_GPU_WAITS_ORDERED_ALL, 13, ext_src);
+   }
+   hk_gpu_waits_clear_queue(&f->dev, &f->q1);
+   mock_query_handle_done = 99;
+   T("clear_queue: drops ext_wait source and fails closed",
+     !hk_gpu_waits_get_ext_wait_source(&f->dev, &tl_gone.base, 1, &got_so,
+                                       &got_pt) &&
+        !hk_gpu_waits_is_gpu_submitted(&f->dev, &tl_gone.base, 1));
+
+   /* 4. Per-timeline done_hist survives binary done_tags[] overflow &
+    *    done_timeline_disabled, and collect_ordered_points enforces strict
+    *    Vulkan sync2 stage masks (including rejecting stage_mask == 0). */
+   struct vk_drm_syncobj tl_ord;
+   init_drm_timeline(f, &tl_ord, 0);
+   {
+      const struct vk_sync_signal s1 = {.sync = &tl_ord.base, .signal_value = 1};
+      uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &s1);
+      hk_gpu_waits_end_submit(&f->dev, &f->q2, tok, 1, &s1, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL |
+                                 HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                              100);
+      const struct vk_sync_signal s2 = {.sync = &tl_ord.base, .signal_value = 2};
+      tok = hk_gpu_waits_begin_submit(&f->dev, 1, &s2);
+      hk_gpu_waits_end_submit(&f->dev, &f->q2, tok, 1, &s2, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL |
+                                 HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                              105);
+   }
+   /* Flood > HK_SYNC_DONE_TAGS binary signals to overflow done_tags[] and
+    * trip done_timeline_disabled. */
+   struct vk_sync churn[HK_SYNC_DONE_TAGS + 8];
+   memset(churn, 0, sizeof(churn));
+   for (unsigned i = 0; i < ARRAY_SIZE(churn); ++i) {
+      churn[i].type = f->type;
+      f->type->init(&f->dev.vk, &churn[i], 0);
+      const struct vk_sync_signal sb = {.sync = &churn[i], .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sb);
+      hk_gpu_waits_end_submit(&f->dev, &f->q2, tok, 1, &sb, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL |
+                                 HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                              200 + i);
+   }
+   T("binary churn trips done_timeline_disabled",
+     f->dev.gpu_waits.done_timeline_disabled);
+
+   struct hk_cover_wait_points pts;
+   const struct vk_sync_wait w_none = {
+      .sync = &tl_ord.base,
+      .wait_value = 1,
+      .stage_mask = VK_PIPELINE_STAGE_2_NONE,
+   };
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_none, &pts);
+   T("collect: stage_mask==0 (NONE) orders neither draw nor copy",
+     pts.count == 0);
+
+   const struct vk_sync_wait w_frag = {
+      .sync = &tl_ord.base,
+      .wait_value = 1,
+      .stage_mask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+   };
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_frag, &pts);
+   T("collect: FRAGMENT_SHADER_BIT orders neither draw inputs nor copy",
+     pts.count == 0);
+
+   const struct vk_sync_wait w_vi = {
+      .sync = &tl_ord.base,
+      .wait_value = 1,
+      .stage_mask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+   };
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_vi, &pts);
+   T("collect: VERTEX_INPUT_BIT survives churn and yields draw_point=100 only",
+     pts.count == 1 && pts.entries[0].queue == &f->q2 &&
+        pts.entries[0].draw_point == 100 && pts.entries[0].copy_point == 0);
+
+   const struct vk_sync_wait w_copy = {
+      .sync = &tl_ord.base,
+      .wait_value = 2,
+      .stage_mask = VK_PIPELINE_STAGE_2_COPY_BIT,
+   };
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_copy, &pts);
+   T("collect: COPY_BIT yields copy_point=105 only",
+     pts.count == 1 && pts.entries[0].queue == &f->q2 &&
+        pts.entries[0].draw_point == 0 && pts.entries[0].copy_point == 105);
+
+   const struct vk_sync_wait w_all = {
+      .sync = &tl_ord.base,
+      .wait_value = 2,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_all, &pts);
+   T("collect: ALL_COMMANDS_BIT yields draw_point=105 and copy_point=105",
+     pts.count == 1 && pts.entries[0].queue == &f->q2 &&
+        pts.entries[0].draw_point == 105 && pts.entries[0].copy_point == 105);
+
+   /* Host signal disqualifies done_hist ordering. */
+   T("host signal tl_ord succeeds",
+     f->type->signal(&f->dev.vk, &tl_ord.base, 3) == VK_SUCCESS);
+   hk_gpu_waits_collect_ordered_points(&f->dev, 1, &w_all, &pts);
+   T("collect: host-signalled timeline is rejected", pts.count == 0);
+
+   mock_query_handle_override = 0;
+   mock_query_handle_done = 0;
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -1290,6 +1510,7 @@ main(void)
    test_gpu_provenance_host_signal_and_toctou();
    test_batched_classify_and_take();
    test_take_batch_detailed();
+   test_ext_wait_backed_timeline_and_collect();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -23,6 +23,7 @@
 #include "aurora/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
+#include "gallium/auxiliary/util/u_framebuffer.h"
 #include "gallium/auxiliary/util/u_threaded_context.h"
 #include "gallium/include/pipe/p_context.h"
 #include "gallium/include/pipe/p_screen.h"
@@ -473,6 +474,7 @@ struct agx_uncompiled_shader {
       /* Samplers whose LOD bias the shader adds itself (nir_lower_tex's
        * sampler bias lowering), through a direct lod_bias query. */
       uint32_t lod_bias_samplers;
+      uint8_t clip_distance_size;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;
@@ -1808,6 +1810,21 @@ void agx_g17g_split_mrt_clear(struct agx_context *ctx, unsigned buffers,
                               double depth, unsigned stencil);
 bool agx_g17g_mrt_resident(struct agx_context *ctx);
 
+/* A render loads and stores depth and stencil for each of its layers, also for
+ * the ones that the attachment doesn't have. */
+static inline unsigned
+agx_fb_zs_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.last_layer - fb->zsbuf.first_layer + 1;
+}
+
+static inline bool
+agx_fb_zs_has_fewer_layers(const struct pipe_framebuffer_state *fb)
+{
+   return fb->zsbuf.texture &&
+          agx_fb_zs_layers(fb) < util_framebuffer_get_num_layers(fb);
+}
+
 static inline void
 agx_dirty_all(struct agx_context *ctx)
 {
@@ -1864,6 +1881,11 @@ struct agx_query {
    uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
+
+   /* What the driver counted itself, on top of what the GPU writes to ptr.
+    * Unlike a CPU write to ptr, adding here needs no wait for the GPU.
+    */
+   uint64_t cpu_value;
 };
 
 enum agx_native_sampler_entry {
@@ -2697,6 +2719,14 @@ void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
                              uint64_t increment);
+
+/* Counts without waiting for the GPU, see agx_query::cpu_value */
+static inline void
+agx_query_count_cpu(struct agx_query *query, uint64_t increment)
+{
+   if (query)
+      query->cpu_value += increment;
+}
 
 enum asahi_blitter_op /* bitmask */
 {

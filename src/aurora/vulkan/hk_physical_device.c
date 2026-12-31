@@ -52,6 +52,7 @@
 #include "util/u_debug.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/wsi/wsi_common.h"
+#include "vk_android.h"
 #include "vk_drm_syncobj.h"
 #include "vk_physical_device.h"
 #include "vk_shader_module.h"
@@ -61,9 +62,6 @@
 #include <xf86drm.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#if DETECT_OS_LINUX
-#include <sys/sysinfo.h>
-#endif
 
 static uint32_t
 hk_get_vk_version()
@@ -307,6 +305,9 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_vulkan_memory_model = true,
       .KHR_workgroup_memory_explicit_layout = true,
       .KHR_zero_initialize_workgroup_memory = true,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      .ANDROID_native_buffer = vk_android_get_ugralloc() != NULL,
+#endif
       .EXT_4444_formats = true,
       .EXT_attachment_feedback_loop_layout = true,
       /* Requires EXT_attachment_feedback_loop_layout plus the depth/stencil
@@ -1506,7 +1507,7 @@ hk_get_device_properties(const struct agx_device *dev,
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) ?
             HK_G17P_MAX_RAY_RECURSION_DEPTH : HK_MAX_RAY_RECURSION_DEPTH,
       .maxShaderGroupStride = 16384,
-      .shaderGroupBaseAlignment = 64,
+      .shaderGroupBaseAlignment = HK_MIN_SBT_ALIGNMENT,
       .shaderGroupHandleCaptureReplaySize = sizeof(uint32_t),
       .maxRayDispatchInvocationCount = 1u << 30,
       .shaderGroupHandleAlignment = 32,
@@ -2197,6 +2198,11 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
+      /* hktrace only logs queue packing and alias decisions. Keep mixed
+       * debug strings conservative: they may contain codegen flags. */
+      if (!strcmp(*e, "AURORA_MESA_DEBUG=hktrace") ||
+          !strcmp(*e, "ASAHI_MESA_DEBUG=hktrace"))
+         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
@@ -2480,12 +2486,22 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
 #endif
 }
 
-static bool
+bool
 hk_system_is_swapless(void)
 {
 #if DETECT_OS_LINUX
-   struct sysinfo info;
-   return sysinfo(&info) == 0 && info.totalswap == 0;
+   uint64_t swap_total = 0;
+   if (!hk_get_total_swap_memory(&swap_total) || swap_total > 0)
+      return false;
+
+   /* Dynamic on-demand swap daemons (such as aurora-pagerd.service) tear down
+    * idle swapfiles so SwapTotal == 0 at rest, then activate gigabytes of swap
+    * immediately under pressure. Avoid permanently clamping VkMemoryHeap::size
+    * to half of RAM when an active dynamic pager is present; live admission
+    * and VK_EXT_memory_budget still enforce physical RAM reserves whenever
+    * SwapFree is zero. */
+   return !hk_dynamic_swap_daemon_active(HK_DYNAMIC_SWAP_SOCKET_PATH,
+                                         HK_PROC_NET_UNIX_PATH);
 #else
    return false;
 #endif
@@ -2713,14 +2729,30 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
    hk_video_v4l2_probe(NULL, &pdev->video_encode);
+   hk_video_v4l2_dec_probe(NULL, &pdev->video_decode);
 
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
-   if (pdev->video_encode.supported) {
+   if (pdev->video_encode.supported || pdev->video_decode.supported) {
       supported_extensions.KHR_video_queue = true;
+      supported_extensions.KHR_video_maintenance1 = true;
+   }
+   if (pdev->video_encode.supported) {
       supported_extensions.KHR_video_encode_queue = true;
       supported_extensions.KHR_video_encode_h265 = true;
-      supported_extensions.KHR_video_maintenance1 = true;
+      if (pdev->video_encode.has_h264)
+         supported_extensions.KHR_video_encode_h264 = true;
+   }
+   if (pdev->video_decode.supported) {
+      supported_extensions.KHR_video_decode_queue = true;
+      if (pdev->video_decode.h264.supported)
+         supported_extensions.KHR_video_decode_h264 = true;
+      if (pdev->video_decode.hevc.supported)
+         supported_extensions.KHR_video_decode_h265 = true;
+      if (pdev->video_decode.av1.supported)
+         supported_extensions.KHR_video_decode_av1 = true;
+      if (pdev->video_decode.vp9.supported)
+         supported_extensions.KHR_video_decode_vp9 = true;
    }
    if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
@@ -3001,6 +3033,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
          .queue_count = 1,
       };
    }
+   if (pdev->video_decode.supported) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+         .queue_count = 1,
+      };
+   }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    unsigned st_idx = 0;
@@ -3125,12 +3163,12 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
          if (!os_get_total_physical_memory(&total_ram))
             total_ram = 0;
 
-         uint64_t swap_free;
-         if (!hk_get_free_swap_memory(&swap_free))
-            swap_free = 0;
+         uint64_t free_ram, swap_free;
+         if (!hk_get_free_memory(&free_ram, &swap_free))
+            free_ram = swap_free = 0;
 
-         *available = hk_effective_available_memory(avail_ram, swap_free,
-                                                    total_ram);
+         *available = hk_effective_available_memory(avail_ram, free_ram,
+                                                    swap_free, total_ram);
          if (!pdev->dev.is_virtio) {
             uint64_t cgroup_avail;
             if (hk_get_cgroup_memory_available("/proc/self/cgroup",
@@ -3280,14 +3318,18 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
 
    uint32_t non_video_mask = 0;
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
-      if (!(pdev->queue_families[i].queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+      if (!(pdev->queue_families[i].queue_flags &
+            (VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_VIDEO_DECODE_BIT_KHR)))
          non_video_mask |= BITFIELD_BIT(i);
    }
 
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
       const struct hk_queue_family *queue_family = &pdev->queue_families[i];
-      const bool is_video =
+      const bool is_enc =
          (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
+      const bool is_dec =
+         (queue_family->queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0;
+      const bool is_video = is_enc || is_dec;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
@@ -3300,8 +3342,29 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          VkQueueFamilyVideoPropertiesKHR *video = vk_find_struct(
             p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
          if (video) {
-            video->videoCodecOperations =
-               is_video ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : 0;
+            video->videoCodecOperations = 0;
+            if (is_enc) {
+               video->videoCodecOperations |=
+                  VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+               if (pdev->video_encode.has_h264) {
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+               }
+            }
+            if (is_dec) {
+               if (pdev->video_decode.h264.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+               if (pdev->video_decode.hevc.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+               if (pdev->video_decode.av1.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+               if (pdev->video_decode.vp9.supported)
+                  video->videoCodecOperations |=
+                     VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+            }
          }
 
          VkQueueFamilyQueryResultStatusPropertiesKHR *qrs = vk_find_struct(
@@ -3379,14 +3442,16 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
             .scope = VK_SCOPE_SUBGROUP_KHR,
          };
       }
-      /* The 16x16 GEMM form that the kernel COMPUTE_MATRIX feature unlocks is
-       * AGX3C (M5) only. AGX3B and AGX3D (G18G) build 16x16 floating-point
+      /* Hardware 16x16x16 GEMM (fGeMM16x16x16 / iGeMM16x16x16) is unlocked by
+       * DRM_ASAHI_FEATURE_COMPUTE_MATRIX on AGX3C (M5) and AGX3D (G18G / M6).
+       * AGX3B (and AGX3D without COMPUTE_MATRIX) build 16x16 floating-point
        * products from four 8x8 tiles of their 8x8 matmad (agx_nir_lower_cmat);
        * integer products remain GEMM16-only. */
       const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
       const bool gemm16 =
          (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-         mm_enc == AGX_ISA_ENCODING_AGX3C;
+         (mm_enc == AGX_ISA_ENCODING_AGX3C ||
+          mm_enc == AGX_ISA_ENCODING_AGX3D);
       unsigned max_size =
          gemm16 || mm_enc == AGX_ISA_ENCODING_AGX3B ||
          mm_enc == AGX_ISA_ENCODING_AGX3D ? 16 : 8;
@@ -3509,7 +3574,8 @@ hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    const enum agx_isa_encoding mm_enc = agx_chip_isa_encoding(pdev->dev.chip);
    const bool gemm16 =
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) &&
-      mm_enc == AGX_ISA_ENCODING_AGX3C;
+      (mm_enc == AGX_ISA_ENCODING_AGX3C ||
+       mm_enc == AGX_ISA_ENCODING_AGX3D);
    if (!pdev->vk.supported_features.cooperativeMatrixFlexibleDimensions ||
        (!gemm16 && mm_enc != AGX_ISA_ENCODING_AGX3D))
       return vk_outarray_status(&out);

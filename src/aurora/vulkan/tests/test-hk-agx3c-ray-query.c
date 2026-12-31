@@ -5289,6 +5289,45 @@ check_small_readonly_array_bcsel(void)
       ralloc_free(b.shader);
    }
 
+   /* 9. hk_nir_lower_small_readonly_temp_arrays skips cooperative-matrix
+    * arrays and structs without querying natural size. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "stage_ro_cmat_skip");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      struct glsl_cmat_description desc = {
+         .rows = 16,
+         .cols = 16,
+         .element_type = GLSL_TYPE_FLOAT16,
+         .scope = SCOPE_SUBGROUP,
+         .use = GLSL_CMAT_USE_ACCUMULATOR,
+      };
+      const struct glsl_type *cmat_t = glsl_cmat_type(&desc);
+      const struct glsl_type *cmat_arr_t = glsl_array_type(cmat_t, 4, 0);
+      struct glsl_struct_field fields[1] = {
+         { .type = cmat_t, .name = "m" },
+      };
+      const struct glsl_type *cmat_struct_t =
+         glsl_struct_type(fields, 1, "cmat_wrap", false);
+
+      nir_variable *v_arr = nir_local_variable_create(b.impl, cmat_arr_t, "ca");
+      nir_variable *v_st =
+         nir_local_variable_create(b.impl, cmat_struct_t, "cs");
+      nir_deref_instr *d0 =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, v_arr), 0);
+      nir_deref_instr *dm =
+         nir_build_deref_struct(&b, nir_build_deref_var(&b, v_st), 0);
+      nir_cmat_construct(&b, &d0->def, nir_imm_float16(&b, 0.0f));
+      nir_cmat_copy(&b, &dm->def, &d0->def);
+
+      unsigned expanded = 0;
+      CHECK(!hk_nir_lower_small_readonly_temp_arrays(b.shader, &expanded));
+      CHECK(expanded == 0);
+      nir_validate_shader(b.shader, "stage_ro_cmat_skip");
+      ralloc_free(b.shader);
+   }
+
    return true;
 }
 

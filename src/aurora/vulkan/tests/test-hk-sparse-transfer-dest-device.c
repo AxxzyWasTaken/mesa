@@ -29,6 +29,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_shader.h"
 #include "vk_meta.h"
 
 #undef NDEBUG
@@ -124,7 +125,7 @@ static VkDevice device;
 static PFN_vkGetDeviceProcAddr gdpa;
 #define PROC(name) ((PFN_vk##name)gdpa(device, "vk" #name))
 
-static VkDeviceMemory memory[8];
+static VkDeviceMemory memory[16];
 static unsigned nr_memory;
 static VkCommandPool pool;
 static VkCommandBuffer cb;
@@ -318,6 +319,12 @@ cmd_cs_cmds(void)
          total += cs->stats.cmds;
    }
    return total;
+}
+
+static bool
+is_cdm_launch(uint32_t word)
+{
+   return word >> 29 == AGX_CDM_BLOCK_TYPE_LAUNCH;
 }
 
 /* Check whether a memory-scoped visibility flush word (0x6000157c /
@@ -907,6 +914,420 @@ main(void)
              ok ? "ok  " : "FAIL");
       failed |= !ok;
    }
+
+   /* 16. Multi-region sparse source copies batch into a single clean dispatch
+    *     (both sparse_src -> ordinary_dst and sparse_src -> sparse_none, while
+    *     keeping deferred memory-scoped writeback for sparse_none). */
+   {
+      const VkBufferCopy regions[8] = {
+         {0, 0, 256},
+         {1024, 1024, 512},
+         {4096, 4096, 1024},
+         {8192, 8192, 2048},
+         {16384, 16384, 256},
+         {20480, 20480, 1024},
+         {32768, 32768, 4096},
+         {49152, 49152, 16384},
+      };
+      const uint32_t entries_before = dev->meta.cache->entries;
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, ARRAY_SIZE(regions),
+                          regions);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd_ord, cb);
+      const uint32_t entries_after_ord = dev->meta.cache->entries;
+      const bool ord_ok = copy_addr_calls == 0 && cmd_cs_cmds() == 1 &&
+                          !cmd_ord->state.cs.cdm_stream_has_images &&
+                          entries_after_ord > entries_before;
+      end_cb("8-region sparse_src -> ordinary_dst batches into 1 clean dispatch",
+             ord_ok);
+
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_src, sparse_none, ARRAY_SIZE(regions),
+                          regions);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd_sp, cb);
+      struct hk_cs *cs_sp = cmd_sp->current_cs.cs;
+      const bool sp_batched =
+         copy_addr_calls == 0 && cmd_cs_cmds() == 1 && cs_sp &&
+         !cmd_sp->state.cs.cdm_stream_has_images &&
+         dev->meta.cache->entries == entries_after_ord &&
+         cs_sp->has_unflushed_sparse_xfer_dst == (unmapped && !inline_g18_mem);
+      cts_transfer_to_compute_barrier(sparse_none);
+      const uint8_t *boundary = cs_sp ? (const uint8_t *)cs_sp->current : NULL;
+      dispatch_read();
+      const bool sp_flushed =
+         boundary_has_mem_flush(cs_sp, boundary) == expect_sparse_mem &&
+         !cs_sp->has_unflushed_sparse_xfer_dst;
+      end_cb("8-region sparse_src -> sparse_none reuses batch pipeline + deferred mem flush",
+             sp_batched && sp_flushed);
+   }
+
+   /* 17. Conflicting regions within a multi-region sparse source copy flush
+    *     and stay ordered (no overlap across the conflict). */
+   {
+      const VkBufferCopy first_two[2] = {
+         {0, 0, 1024},
+         {4096, 4096, 1024},
+      };
+      begin_cb();
+      PROC(CmdCopyBuffer)(cb, sparse_src, sparse_none, ARRAY_SIZE(first_two),
+                          first_two);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd0, cb);
+      CHECK(cmd0->current_cs.cs != NULL);
+      const size_t first_batch_len =
+         (const uint8_t *)cmd0->current_cs.cs->current -
+         (const uint8_t *)cmd0->current_cs.cs->start;
+      CHECK(first_batch_len >= sizeof(uint32_t));
+      end_cb("baseline 2-region sparse_src batch records trailing barrier",
+             cmd_cs_cmds() == 1);
+
+      const VkBufferCopy conflicting[3] = {
+         {0, 0, 1024},
+         {4096, 4096, 1024},
+         {8192, 512, 1024}, /* conflicts with region 0 dst [0..1024) */
+      };
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_src, sparse_none, ARRAY_SIZE(conflicting),
+                          conflicting);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      struct hk_cs *cs = cmd->current_cs.cs;
+      CHECK(cs != NULL);
+      const bool split_stream =
+         (size_t)((const uint8_t *)cs->current - (const uint8_t *)cs->start) <
+         first_batch_len;
+      const uint32_t *first_end =
+         (const uint32_t *)((const uint8_t *)cs->start + first_batch_len);
+      const bool barrier_kept = split_stream || !is_cdm_launch(first_end[-1]);
+      const bool ok = copy_addr_calls == 0 && cmd_cs_cmds() == 2 &&
+                      barrier_kept && cmd->xfer_overlap.count == 1 &&
+                      !cmd->state.cs.cdm_stream_has_images;
+      end_cb("conflicting regions in multi-region sparse_src copy flush to 2 ordered dispatches",
+             ok);
+   }
+
+   /* 18. Exact 32-page & cross-word windows reuse the preamble-windowed sparse
+    *     source pipeline with a non-empty preamble on preamble-capable chips,
+    *     while > 32-page (64-page / 1 MiB) copies use the general multi-word
+    *     indexed shader. */
+   const VkDeviceSize big_size = 64u * AIL_PAGESIZE; /* 1 MiB = 64 pages */
+   VkBuffer big_ord_dst = create_ordinary_buffer(big_size);
+   VkBuffer sparse_big_src = create_sparse_residency_buffer(big_size);
+   VkBuffer sparse_32p = create_sparse_residency_buffer(32u * AIL_PAGESIZE);
+   {
+      const bool has_preamble = hk_compute_preamble_enabled(&dev->dev);
+      const uint32_t entries_before_win = dev->meta.cache->entries;
+      /* Exact 32-page window on exact-size 32-page buffer (w1_shift == 0,
+       * word0 + 4 would be past end of 1-word bitmap if accessed). */
+      begin_cb();
+      copy_addr_calls = 0;
+      const VkBufferCopy r32p = {0, 0, 32u * AIL_PAGESIZE};
+      PROC(CmdCopyBuffer)(cb, sparse_32p, big_ord_dst, 1, &r32p);
+      /* Cross-word boundary window (pages 31..32, bit_off=31, w1_shift=1) and
+       * max-span cross-word window (pages 1..32, bit_off=1, w1_shift=31). */
+      const VkBufferCopy rcross = {31u * AIL_PAGESIZE, 31u * AIL_PAGESIZE,
+                                   2u * AIL_PAGESIZE};
+      const VkBufferCopy rspan32 = {1u * AIL_PAGESIZE, 1u * AIL_PAGESIZE,
+                                    32u * AIL_PAGESIZE};
+      PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &rcross);
+      PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &rspan32);
+      bool preamble_ok = true;
+      if (has_preamble) {
+         const struct {
+            uint32_t key_type;
+            uint32_t chunk_size;
+            uint32_t flags;
+         } win_key = {
+            .key_type = VK_META_OBJECT_KEY_DRIVER_OFFSET + 1,
+            .chunk_size = 16,
+            .flags = 0,
+         };
+         VkPipeline win_pipe =
+            vk_meta_lookup_pipeline(&dev->meta, &win_key, sizeof(win_key));
+         preamble_ok = win_pipe != VK_NULL_HANDLE;
+         if (preamble_ok) {
+            PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_COMPUTE, win_pipe);
+            VK_FROM_HANDLE(hk_cmd_buffer, cmd_win, cb);
+            struct hk_shader *win_shader =
+               hk_only_variant(cmd_win->state.cs.shader);
+            preamble_ok = win_shader != NULL &&
+                          win_shader->b.info.preamble_size > 0;
+         }
+      }
+      const bool win_ok = copy_addr_calls == 0 && cmd_cs_cmds() == 3 &&
+                          dev->meta.cache->entries == entries_before_win &&
+                          preamble_ok;
+      end_cb("32-page & cross-word sparse_src windows reuse preamble-windowed pipeline",
+             win_ok);
+
+      /* > 32-page copy (64 pages) compiles the general multi-word shader on
+       * preamble chips (which used the windowed shader above), while
+       * non-preamble chips (G18G / legacy G15) already reuse the general
+       * indexed shader across both sizes. */
+      const uint32_t entries_before_big = dev->meta.cache->entries;
+      begin_cb();
+      copy_addr_calls = 0;
+      const VkBufferCopy rbig = {0, 0, big_size};
+      PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &rbig);
+      const bool big_copy_ok =
+         copy_addr_calls == 0 && cmd_cs_cmds() == 1 &&
+         (has_preamble ? dev->meta.cache->entries > entries_before_big
+                       : dev->meta.cache->entries == entries_before_big);
+      end_cb("64-page (> 512 KiB) sparse_src copy uses multi-word guarded shader",
+             big_copy_ok);
+   }
+
+   /* 19. Independent sparse source copies overlap and preserve
+    *     xfer_upload_recording across TRANSFER_WRITE -> SHADER_READ barriers,
+    *     while VA-conflicting or TRANSFER_WRITE -> TRANSFER_READ barrier-
+    *     separated copies stay ordered. */
+   {
+      const bool can_elide = agx_chip_elide_app_dispatch_barrier(chip);
+      begin_cb();
+      const VkBufferCopy ra = {0, 0, 1024};
+      const VkBufferCopy rb = {4096, 4096, 1024};
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, 1, &ra);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      struct hk_cs *cs = cmd->current_cs.cs;
+      CHECK(cs);
+      const uint32_t *after_copy1 = cs->current;
+      CHECK(!is_cdm_launch(after_copy1[-1]));
+
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, 1, &rb);
+      const bool copy_overlapped =
+         cmd->current_cs.cs == cs && is_cdm_launch(after_copy1[-1]);
+      const uint32_t *after_copy2 = cs->current;
+      CHECK(!is_cdm_launch(after_copy2[-1]));
+
+      /* Conflicting copy overlapping dst [0..1024) must NOT overlap. */
+      const VkBufferCopy rconf = {1024, 512, 1024};
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, 1, &rconf);
+      const bool conf_blocked =
+         cmd->current_cs.cs != cs || !is_cdm_launch(after_copy2[-1]);
+
+      /* Barrier-separated disjoint copy must NOT overlap. */
+      cs = cmd->current_cs.cs;
+      const uint32_t *after_conf = cs->current;
+      transfer_to_transfer_barrier(ordinary_dst);
+      const VkBufferCopy rc = {20480, 20480, 1024};
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, 1, &rc);
+      const bool bar_blocked =
+         cmd->current_cs.cs != cs || !is_cdm_launch(after_conf[-1]);
+
+      const bool clean_stream = !cmd->state.cs.cdm_stream_has_images;
+      end_cb("sparse_src copies overlap independently and respect conflicts/barriers",
+             copy_overlapped == can_elide && conf_blocked && bar_blocked &&
+                clean_stream);
+
+      /* Back-to-back sparse_src copies separated by TRANSFER_WRITE ->
+       * SHADER_READ barriers keep xfer_upload_recording active (0 flushes
+       * between uploads) and defer memory flush for sparse_none to dispatch. */
+      begin_cb();
+      PROC(CmdCopyBuffer)(cb, sparse_src, sparse_none, 1, &ra);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb);
+      struct hk_cs *cs2 = cmd2->current_cs.cs;
+      CHECK(cs2);
+      const bool c1_ok = cs2->stats.flushes == 0 &&
+                         (inline_g18_mem || cs2->memory_flush_end == NULL) &&
+                         !cmd2->state.cs.cdm_stream_has_images;
+      cts_transfer_to_compute_barrier(sparse_none);
+      PROC(CmdCopyBuffer)(cb, sparse_src, ordinary_dst, 1, &rb);
+      const bool c2_ok = cmd2->current_cs.cs == cs2 &&
+                         cs2->stats.flushes == 0 &&
+                         (inline_g18_mem || cs2->memory_flush_end == NULL) &&
+                         !cmd2->state.cs.cdm_stream_has_images;
+      cts_transfer_to_compute_barrier(ordinary_dst);
+      const uint8_t *boundary = (const uint8_t *)cs2->current;
+      dispatch_read();
+      const bool disp_ok =
+         boundary_has_mem_flush(cs2, boundary) == expect_sparse_mem &&
+         !cs2->has_unflushed_sparse_xfer_dst;
+      end_cb("back-to-back sparse_src uploads keep xfer_upload_recording + deferred dst flush",
+             c1_ok && c2_ok && disp_ok);
+   }
+
+   /* 20. Post-record vkQueueBindSparse mutates the live GPU bitmap in place
+    *     (same BO VA) before submitting the already-recorded sparse_src copy
+    *     without invalidating or re-recording the command buffer. */
+   {
+      struct hk_buffer *pb = hk_buffer_from_handle(sparse_partial);
+      const uint64_t map_va_before = pb->sparse_map->va->addr;
+      const uint32_t *bits =
+         (const uint32_t *)((const uint8_t *)agx_bo_map(pb->sparse_map) +
+                            sizeof(struct hk_sparse_buffer_map_header));
+      CHECK((bits[0] & 1u) != 0);
+
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_partial, ordinary_dst, 1, &r64k);
+      const unsigned cmds = cmd_cs_cmds();
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      const VkSparseMemoryBind unbind = {
+         .resourceOffset = 0,
+         .size = AIL_PAGESIZE,
+         .memory = VK_NULL_HANDLE,
+      };
+      const VkSparseBufferMemoryBindInfo unbind_buf = {
+         .buffer = sparse_partial,
+         .bindCount = 1,
+         .pBinds = &unbind,
+      };
+      const VkBindSparseInfo unbind_info = {
+         .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+         .bufferBindCount = 1,
+         .pBufferBinds = &unbind_buf,
+      };
+      CHECK(PROC(QueueBindSparse)(queue, 1, &unbind_info, VK_NULL_HANDLE) ==
+            VK_SUCCESS);
+      CHECK(PROC(QueueWaitIdle)(queue) == VK_SUCCESS);
+      const bool bit_cleared = (bits[0] & 1u) == 0;
+      const bool same_va_after_unbind =
+         pb->sparse_map->va->addr == map_va_before;
+
+      bool submit_ok = true;
+      if (chip != AGX_CHIP_G18G) {
+         const VkSubmitInfo submit_info = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+         };
+         submit_ok =
+            PROC(QueueSubmit)(queue, 1, &submit_info, VK_NULL_HANDLE) ==
+               VK_SUCCESS &&
+            PROC(QueueWaitIdle)(queue) == VK_SUCCESS;
+      }
+
+      /* Rebind page 0 to restore initial state. */
+      CHECK(PROC(QueueBindSparse)(queue, 1, &bind_info, VK_NULL_HANDLE) ==
+            VK_SUCCESS);
+      CHECK(PROC(QueueWaitIdle)(queue) == VK_SUCCESS);
+      const bool bit_restored = (bits[0] & 1u) != 0;
+      const bool same_va_after_rebind =
+         pb->sparse_map->va->addr == map_va_before;
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      const bool ok = copy_addr_calls == 0 && cmds == 1 && bit_cleared &&
+                      same_va_after_unbind && submit_ok && bit_restored &&
+                      same_va_after_rebind;
+      printf("%s post-record vkQueueBindSparse updates sparse_src bitmap in-place\n",
+             ok ? "ok  " : "FAIL");
+      failed |= !ok;
+   }
+
+   /* 21. Contrasting/worst-case workloads: batch cutoff boundary (64 KiB vs
+    *     68 KiB), misaligned/partial-residency page-straddling sparse_src
+    *     copies, ordinary multi-region control, and 32-iteration cache churn. */
+   {
+      const VkBufferCopy at_cutoff[2] = {
+         {0, 0, 65536},
+         {131072, 131072, 65536},
+      };
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst,
+                          ARRAY_SIZE(at_cutoff), at_cutoff);
+      const unsigned at_cutoff_cmds = cmd_cs_cmds();
+      end_cb("2x 64 KiB sparse_src at batch cutoff batches into 1 dispatch",
+             copy_addr_calls == 0 && at_cutoff_cmds == 1);
+
+      const VkBufferCopy over_cutoff[2] = {
+         {0, 0, 65536 + 4096},
+         {131072, 131072, 65536 + 4096},
+      };
+      begin_cb();
+      copy_addr_calls = 0;
+      PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst,
+                          ARRAY_SIZE(over_cutoff), over_cutoff);
+      const unsigned over_cutoff_cmds = cmd_cs_cmds();
+      end_cb("2x 68 KiB sparse_src above batch cutoff falls back to standalone dispatches",
+             copy_addr_calls == 0 && over_cutoff_cmds == 2);
+
+      /* 21b. Misaligned offsets (1 B & 4 B chunk_size) + partially-resident
+       *      page-straddling sparse_src copies. */
+      begin_cb();
+      copy_addr_calls = 0;
+      const VkBufferCopy misalign_1b = {3, 5, 1029};
+      const VkBufferCopy misalign_4b = {4, 4, 65532};
+      const VkBufferCopy partial_straddle[2] = {
+         {16381, 16381, 32}, /* 1B-misaligned straddle across page 0 -> 1 */
+         {32764, 32764, 20}, /* 4B-aligned straddle across page 1 -> 2 */
+      };
+      PROC(CmdCopyBuffer)(cb, sparse_partial, ordinary_dst, 1, &misalign_1b);
+      const unsigned after_m1 = cmd_cs_cmds();
+      PROC(CmdCopyBuffer)(cb, sparse_partial, ordinary_dst, 1, &misalign_4b);
+      const unsigned after_m4 = cmd_cs_cmds();
+      PROC(CmdCopyBuffer)(cb, sparse_partial, sparse_none,
+                          ARRAY_SIZE(partial_straddle), partial_straddle);
+      const unsigned after_ps = cmd_cs_cmds();
+      cts_transfer_to_compute_barrier(sparse_none);
+      dispatch_read();
+      end_cb("misaligned 1B/4B and partial page-straddling sparse_src stay guarded",
+             copy_addr_calls == 0 && after_m1 == 1 && after_m4 == 2 &&
+                after_ps == 3);
+
+      /* 21c. Non-sparse multi-region ordinary -> ordinary keeps zero sparse
+       *      overhead. */
+      VkBuffer big_input = create_ordinary_buffer(big_size);
+      const VkBufferCopy ord_regions[4] = {
+         {0, 0, 1024},
+         {4096, 4096, 1024},
+         {8192, 8192, 2048},
+         {16384, 16384, 4096},
+      };
+      const uint32_t ord_entries_before = dev->meta.cache->entries;
+      begin_cb();
+      PROC(CmdCopyBuffer)(cb, big_input, big_ord_dst, ARRAY_SIZE(ord_regions),
+                          ord_regions);
+      const uint32_t ord_entries_warm = dev->meta.cache->entries;
+      PROC(CmdCopyBuffer)(cb, big_input, big_ord_dst, ARRAY_SIZE(ord_regions),
+                          ord_regions);
+      const bool ord_multi_ok =
+         cmd_cs_cmds() == 2 &&
+         ord_entries_warm <= ord_entries_before + 2 &&
+         dev->meta.cache->entries == ord_entries_warm;
+      end_cb("multi-region ordinary -> ordinary stays on zero-overhead fast path",
+             ord_multi_ok);
+      PROC(DestroyBuffer)(device, big_input, NULL);
+
+      /* 21d. Cache/key churn oscillation: repeatedly oscillate between small,
+       *      64 KiB, cross-word 32-page, >32-page general, misaligned, and
+       *      multi-region sparse_src copies; meta cache must stabilize with
+       *      zero new entries after warmup. */
+      const VkBufferCopy churn_small = {0, 0, 256};
+      const VkBufferCopy churn_64k = {0, 0, 65536};
+      const VkBufferCopy churn_cross = {31u * AIL_PAGESIZE, 31u * AIL_PAGESIZE,
+                                        2u * AIL_PAGESIZE};
+      const VkBufferCopy churn_big = {0, 0, big_size};
+      uint32_t entries_after_warmup = 0;
+      bool churn_zero_growth = true;
+      for (unsigned iter = 0; iter < 32; iter++) {
+         begin_cb();
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &churn_small);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &churn_64k);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &churn_cross);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &churn_big);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst, 1, &misalign_1b);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst,
+                             ARRAY_SIZE(at_cutoff), at_cutoff);
+         PROC(CmdCopyBuffer)(cb, sparse_big_src, big_ord_dst,
+                             ARRAY_SIZE(over_cutoff), over_cutoff);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+         if (iter == 0)
+            entries_after_warmup = dev->meta.cache->entries;
+         else if (dev->meta.cache->entries != entries_after_warmup)
+            churn_zero_growth = false;
+      }
+      printf("%s cache/key churn oscillation stabilizes with 0 new pipelines (entries=%u)\n",
+             churn_zero_growth ? "ok  " : "FAIL", entries_after_warmup);
+      failed |= !churn_zero_growth;
+   }
+
+   PROC(DestroyBuffer)(device, sparse_32p, NULL);
+   PROC(DestroyBuffer)(device, sparse_big_src, NULL);
+   PROC(DestroyBuffer)(device, big_ord_dst, NULL);
 
    PROC(DestroyQueryPool)(device, qpool, NULL);
    PROC(DestroyPipeline)(device, pipeline, NULL);

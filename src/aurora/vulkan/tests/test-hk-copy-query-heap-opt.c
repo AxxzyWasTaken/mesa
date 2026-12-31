@@ -529,7 +529,7 @@ test_hk_code_alloc_concurrent(void)
    simple_mtx_init(&dev.dev.bo_cache.lock, mtx_plain);
    simple_mtx_init(&dev.dev.vma_lock, mtx_plain);
    simple_mtx_init(&dev.dev.usc_vma_lock, mtx_plain);
-   simple_mtx_init(&dev.code_heap.lock, mtx_plain);
+   hk_code_heap_init(&dev.code_heap, UINT64_MAX);
    list_inithead(&dev.dev.bo_cache.lru);
    for (unsigned i = 0; i < ARRAY_SIZE(dev.dev.bo_cache.buckets); ++i)
       list_inithead(&dev.dev.bo_cache.buckets[i]);
@@ -576,13 +576,11 @@ test_hk_code_alloc_concurrent(void)
       assert(thrd_join(threads[t], &res) == thrd_success && res == 0);
    }
 
-   agx_bo_unreference(&dev.dev, dev.code_heap.chunk);
-   dev.code_heap.chunk = NULL;
+   hk_code_heap_finish(&dev);
    agx_bo_cache_evict_all(&dev.dev);
    assert(code_mock.alloc_calls > 0);
    assert(code_mock.alloc_calls == code_mock.free_calls);
 
-   simple_mtx_destroy(&dev.code_heap.lock);
    simple_mtx_destroy(&dev.dev.usc_vma_lock);
    simple_mtx_destroy(&dev.dev.vma_lock);
    simple_mtx_destroy(&dev.dev.bo_cache.lock);

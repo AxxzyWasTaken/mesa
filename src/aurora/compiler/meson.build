@@ -30,6 +30,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_run_length_threshold.c',
   'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_hoist_if_loads.c',
+  'agx_nir_opt_cse_guarded_ifs.c',
   'agx_nir_opt_readonly_array_copies.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
@@ -106,6 +107,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_sink_conditional_loads.c',
   'agx_nir_opt_sink_load_diamonds.c',
   'agx_nir_opt_uniform_stride_chains.c',
+  'agx_nir_lower_position_inf.c',
   'agx_nir_lower_clip_m1_1.c',
   'agx_nir_lower_viewport_remap.c',
   'agx_nir_lower_cull_distance.c',
@@ -134,6 +136,9 @@ libasahi_agx_files = files(
   'agx_nir_lower_math.c',
   'agx_nir_lower_shared_bitsize.c',
   'agx_nir_opt_shared_phase_cse.c',
+  'agx_nir_opt_shared_pingpong.c',
+  'agx_nir_opt_wave_id_prologue.c',
+  'agx_nir_workgroup_eval.c',
   'agx_nir_lower_subgroups.c',
   'agx_nir_lower_compute_derivatives.c',
   'agx_nir_lower_workgroup_split.c',
@@ -224,6 +229,7 @@ libasahi_agx_files = files(
   'agx_opt_break_if.c',
   'agx_opt_empty_else.c',
   'agx_opt_jmp_none.c',
+  'agx_opt_normflt_dot_scale.c',
   'agx_opt_compact_constants.c',
   'agx_opt_promote_constants.c',
   'agx_opt_register_cache.c',
@@ -998,6 +1004,7 @@ if with_tests
          'test/test-image-atomic-metadata.cpp',
          'test/test-ballot-count.cpp',
          'test/test-shuffle-uniform-index.cpp',
+         'test/test-subgroup-uniform-ids.cpp',
          'test/test-agx3-ballot-modifiers.cpp',
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',
@@ -1012,6 +1019,7 @@ if with_tests
          'test/test-lower-shared-atomic64.cpp',
          'test/test-lower-global-atomic64.cpp',
          'test/test-opt-jmp-none.cpp',
+         'test/test-normflt-dot-scale.cpp',
          'test/test-sink-frag-sample-uses.cpp',
          'test/test-byte-swap.cpp',
          'test/test-bitfield-u2f.cpp',
@@ -1055,6 +1063,7 @@ if with_tests
          'test/test-licm-cutset.cpp',
          'test/test-vtx-loop-const-split.cpp',
          'test/test-ra-split-phi.cpp',
+         'test/test-ra-split-pack.cpp',
          'test/test-liveness.cpp',
          'test/test-agx3b-mod3-ra.cpp',
          'test/test-nir-integer-licm.cpp',
@@ -1116,6 +1125,7 @@ if with_tests
          'test/test-agx3-register-copy.cpp',
          'test/test-agx3-uniform-alu.cpp',
          'test/test-position-order.cpp',
+         'test/test-position-inf.cpp',
          'test/test-clip-m1-1.cpp',
          'test/test-viewport-remap.cpp',
          'test/test-mixed-uniform-alu.cpp',
@@ -1162,6 +1172,7 @@ if with_tests
          'test/test-agx3c-byte-to-float.cpp',
          'test/test-agx3b-byte-unpack.cpp',
          'test/test-fold-narrowed-half.cpp',
+         'test/test-fold-u8-roundtrip.cpp',
          'test/test-fold-pixel-coord.cpp',
          'test/test-frag-shading-rate.cpp',
          'test/test-agx3c-float-minmax-reduce.cpp',
@@ -1187,6 +1198,8 @@ if with_tests
          'test/test-flatten-loads.cpp',
          'test/test-narrow-subword-loads.cpp',
          'test/test-shared-phase-cse.cpp',
+         'test/test-shared-pingpong.cpp',
+         'test/test-wave-id-prologue.cpp',
          'test/test-u8x4-hsum.cpp',
          'test/test-guard-chains.cpp',
       'test/test-workgroup-origin.cpp',
@@ -1781,6 +1794,21 @@ if with_tests
   )
 
   test(
+    'agx_cse_guarded_ifs',
+    executable(
+      'agx_cse_guarded_ifs_test',
+      files('test/test-cse-guarded-ifs.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  test(
     'agx_opt_readonly_array_copies',
     executable(
       'agx_opt_readonly_array_copies_test',
@@ -1848,6 +1876,21 @@ if with_tests
       link_with : [libasahi_compiler, libagx3_compose],
     ),
     suite : ['asahi'],
+  )
+
+  test(
+    'agx_late_extract_scalarize',
+    executable(
+      'agx_late_extract_scalarize_test',
+      files('test/test-late-extract-scalarize.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
   )
 
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU

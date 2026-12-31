@@ -1640,8 +1640,7 @@ main(void)
          if (has_custom_border &&
              hk_late_desc_lazy_twins_enabled(hk_dev, MESA_SHADER_FRAGMENT, 0)) {
             unsigned fs_lt_count = 0;
-            util_dynarray_foreach(&cmd->lazy_twin_sites,
-                                  struct hk_lazy_twin_site, lt) {
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, lt) {
                if (lt->cs != first ||
                    (lt->kind != HK_LAZY_TWIN_SITE_HAL200_PPP_FS &&
                     lt->kind != HK_LAZY_TWIN_SITE_HAL300_PPP_FS &&

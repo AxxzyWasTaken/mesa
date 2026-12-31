@@ -24,14 +24,19 @@ TYPE(hk_agx3_root_node, 8);
 vk_aabb calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix);
 
 vk_aabb
-hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
+hk_agx3_fine_instance_bounds_ex(uint64_t image, vk_aabb blas, vk_aabb coarse,
+                                mat3x4 otw_matrix)
 {
-   vk_aabb coarse = calculate_instance_node_bounds(
-      DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET)), otw_matrix);
    REF(hk_agx3_root_node) root = REF(hk_agx3_root_node)(image);
    uint count = LIBAGX_M5_NODE_CHILD_COUNT(DEREF(root).word[7].x);
    if (count == 0u || count > 8u)
       return coarse;
+
+   /* Compute slack before the child loop so `blas` dies before the loop's
+    * register-pressure peak. */
+   vec3 reach = vec4(max(abs(blas.min), abs(blas.max)), 1.0) *
+                mat3x4(abs(otw_matrix[0]), abs(otw_matrix[1]), abs(otw_matrix[2]));
+   vec3 slack = reach * 4.76837158203125e-7 /* 2^-21 */;
 
    vec3 base = uintBitsToFloat(
       uvec3(DEREF(root).word[1].x, DEREF(root).word[2].x, DEREF(root).word[3].x) << 16);
@@ -57,16 +62,21 @@ hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
 
    /* The coarse box has slack to hide the rounding of the transform far from
     * the origin. Keep a few units in the last place of it here. */
-   vk_aabb blas = DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET));
-   vec3 reach = vec4(max(abs(blas.min), abs(blas.max)), 1.0) *
-                mat3x4(abs(otw_matrix[0]), abs(otw_matrix[1]), abs(otw_matrix[2]));
-   vec3 slack = reach * 4.76837158203125e-7 /* 2^-21 */;
    fine.min = max(fine.min - slack, coarse.min);
    fine.max = min(fine.max + slack, coarse.max);
    if (!all(lessThanEqual(fine.min, fine.max)))
       return coarse;
    return fine;
 }
+
+vk_aabb
+hk_agx3_fine_instance_bounds(uint64_t image, mat3x4 otw_matrix)
+{
+   vk_aabb blas = DEREF(REF(vk_aabb)(image + BVH_BOUNDS_OFFSET));
+   vk_aabb coarse = calculate_instance_node_bounds(blas, otw_matrix);
+   return hk_agx3_fine_instance_bounds_ex(image, blas, coarse, otw_matrix);
+}
 #define CALCULATE_FINE_INSTANCE_NODE_BOUNDS hk_agx3_fine_instance_bounds
+#define CALCULATE_FINE_INSTANCE_NODE_BOUNDS_EX hk_agx3_fine_instance_bounds_ex
 
 #endif

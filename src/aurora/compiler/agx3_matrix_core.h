@@ -31,8 +31,13 @@ agx3_matrix_input_is_int8(unsigned type)
 /* matrix_type bit of a 16x16 GEMM whose B operand is in the transposed
  * register layout (transpose_b) */
 #define AGX3_MATRIX_TRANSPOSE_B (1u << 11)
+/* matrix_type bit of a 16x16 GEMM whose A operand is in the transposed
+ * register layout (transpose_a) */
+#define AGX3_MATRIX_TRANSPOSE_A (1u << 12)
 /* cmat_muladd_agx saturate index bit asking for AGX3_MATRIX_TRANSPOSE_B */
 #define AGX3_CMAT_MULADD_TRANSPOSE_B 2u
+/* cmat_muladd_agx saturate index bit asking for AGX3_MATRIX_TRANSPOSE_A */
+#define AGX3_CMAT_MULADD_TRANSPOSE_A 4u
 
 struct agx3_matrix_gemm16_desc {
    uint16_t dest;

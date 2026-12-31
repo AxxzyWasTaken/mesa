@@ -647,7 +647,7 @@ setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
    as->jobs = as->clusters ? as->clusters * 2u - 1u : 0u;
 
    struct hk_agx3_as_layout layout;
-   assert(hk_gen1_as_layout_init(capacity, &layout));
+   assert(hk_gen1_as_layout_init_no_qtb(capacity, records_first, &layout));
    as->nodes = layout.node_bound;
    as->root_offset = capacity * sizeof(struct vk_ir_triangle_node);
    const uint32_t box_bytes =
@@ -737,7 +737,8 @@ setup_as(struct context *ctx, struct gen1_as *as, enum refit_mode mode,
          job->node_kind = HK_AGX3_NODE_LEAF;
          job->child_count = MIN2(8u, active - id * 8u);
          job->child_slot = next_slot;
-         next_slot += job->child_count + DIV_ROUND_UP(job->child_count, 4u);
+         next_slot += job->child_count +
+                      (records_first ? 0u : DIV_ROUND_UP(job->child_count, 4u));
          for (uint32_t c = 0; c < job->child_count; ++c)
             job->triangle_offsets[c] =
                (id * 8u + c) * sizeof(struct vk_ir_triangle_node);

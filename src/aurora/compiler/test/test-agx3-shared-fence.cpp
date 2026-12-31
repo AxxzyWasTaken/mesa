@@ -25,6 +25,7 @@ namespace {
 
 struct counts {
    int threadgroup, execution, device_fence, threadgroup_fence;
+   int texture, texture_fence, texture_fence_wait;
 };
 
 enum shape {
@@ -36,7 +37,7 @@ enum shape {
 
 int
 occurrences(const agx_shader_part &part, enum agx_isa_encoding encoding,
-            enum agx3_barrier_scope scope)
+            enum agx3_barrier_scope scope, bool match_any_wait = true)
 {
    struct agx3_encoded_scoped_barrier bar;
    if (!agx3_pack_scoped_barrier(encoding, scope, &bar) || !bar.length)
@@ -45,7 +46,7 @@ occurrences(const agx_shader_part &part, enum agx_isa_encoding encoding,
    int n = 0;
    for (unsigned i = part.info.main_offset;
         i + bar.length <= part.info.main_offset + part.info.main_size; ++i) {
-      if (bar.length >= 6)
+      if (match_any_wait && bar.length >= 6)
          n += agx3_scoped_barrier_matches_any_wait(encoding, &bar, code + i);
       else
          n += !memcmp(code + i, bar.bytes, bar.length);
@@ -56,7 +57,9 @@ occurrences(const agx_shader_part &part, enum agx_isa_encoding encoding,
 counts
 compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
         enum shape shape, mesa_scope execution, mesa_scope memory,
-        nir_variable_mode modes)
+        nir_variable_mode modes,
+        nir_memory_semantics semantics = NIR_MEMORY_ACQ_REL,
+        bool with_image_ops = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "shared fence");
@@ -71,9 +74,14 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
    if (shape == DIVERGENT_FENCE)
       nif = nir_push_if(&b, nir_ult_imm(&b, i, 7));
 
+   if (with_image_ops) {
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_store_global(&b, i, nir_iadd(&b, base, nir_u2u64(&b, offset)),
+                       .align_mul = 4);
+   }
    nir_store_shared(&b, i, offset, .align_mul = 4);
    nir_barrier(&b, .execution_scope = execution, .memory_scope = memory,
-               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+               .memory_semantics = semantics, .memory_modes = modes);
    nir_def *value =
       shape == DIVERGENT_FENCE
          ? nir_imm_int(&b, 1)
@@ -81,11 +89,27 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
                            nir_ishl_imm(&b, nir_ixor(&b, i, nir_imm_int(&b, 1)),
                                         2),
                            .align_mul = 4);
+   if (with_image_ops) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 2;
+      tex->texture_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord, nir_vec2(&b, i, nir_imm_int(&b, 0)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      value = nir_iadd(&b, value, nir_channel(&b, &tex->def, 0));
+   }
    nir_store_shared(&b, value, nir_iadd_imm(&b, offset, 256), .align_mul = 4);
 
    if (nif)
       nir_pop_if(&b, nif);
 
+   if (with_image_ops)
+      agx_nir_lower_texture(b.shader);
    if (emit_agx3d)
       agx_preprocess_nir_m5_chip(b.shader, chip);
    else
@@ -95,7 +119,7 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
    key.reserved_preamble = 8;
    key.no_preamble = true;
    agx_shader_part part = {};
-   counts c = {-1, -1, -1, -1};
+   counts c = {-1, -1, -1, -1, -1, -1, -1};
    if (agx_compile_shader_nir(b.shader, &key, &part) && part.binary) {
       c.threadgroup =
          occurrences(part, encoding, AGX3_BARRIER_SCOPE_THREADGROUP);
@@ -104,6 +128,19 @@ compile(enum agx_chip chip, enum agx_isa_encoding encoding, bool emit_agx3d,
          occurrences(part, encoding, AGX3_BARRIER_SCOPE_DEVICE_FENCE);
       c.threadgroup_fence =
          occurrences(part, encoding, AGX3_BARRIER_SCOPE_THREADGROUP_FENCE);
+      c.texture = occurrences(part, encoding, AGX3_BARRIER_SCOPE_TEXTURE);
+      /* On AGX3B, TEXTURE_FENCE and TEXTURE_FENCE_WAIT differ only in the
+       * scoreboard wait bit (f16=0 vs f16=1), so match exact bytes rather
+       * than masking wait bits off. */
+      const bool exact_tex_fence = encoding == AGX_ISA_ENCODING_AGX3B;
+      c.texture_fence =
+         exact_tex_fence
+            ? occurrences(part, encoding, AGX3_BARRIER_SCOPE_TEXTURE_FENCE,
+                          false)
+            : 0;
+      c.texture_fence_wait = occurrences(
+         part, encoding, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT,
+         !exact_tex_fence);
    }
    free(part.binary);
    ralloc_free(b.shader);
@@ -408,4 +445,60 @@ TEST(AGX3SharedFence, G17PCoherentSpinPollKeepsLddevF77AndDeviceFence)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+/* A workgroup execution barrier with device or queue-family image memory scope
+ * (e.g. DeviceMemoryBarrierWithGroupSync() in SPD) must follow the
+ * threadgroup-local TEXTURE rendezvous (f39=1) with a device-scope texture
+ * fence (f39=0). Workgroup-only memory scope stays TEXTURE only. */
+TEST(AGX3SharedFence, DeviceImageRendezvousEmitsDeviceTextureFence)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned w = 0; w < 2; ++w) {
+         const auto tex = scope_fields(enc, AGX3_BARRIER_SCOPE_TEXTURE, w);
+         const auto tex_wait =
+            scope_fields(enc, AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT, w);
+         ASSERT_FALSE(tex.empty());
+         ASSERT_FALSE(tex_wait.empty());
+         EXPECT_EQ(tex.at(29), 1u);
+         EXPECT_EQ(tex.at(39), 1u);
+         EXPECT_EQ(tex_wait.count(29), 0u);
+         EXPECT_EQ(tex_wait.count(39), 0u);
+      }
+   }
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(::testing::Message() << "chip=" << t.chip);
+
+      for (mesa_scope memory : {SCOPE_QUEUE_FAMILY, SCOPE_DEVICE}) {
+         const counts acq_rel =
+            compile(t.chip, t.encoding, t.emit_agx3d, WORKGROUP_BARRIER,
+                    SCOPE_WORKGROUP, memory, nir_var_image, NIR_MEMORY_ACQ_REL,
+                    true);
+         EXPECT_EQ(acq_rel.texture, 1);
+         EXPECT_EQ(acq_rel.texture_fence_wait, 1);
+         EXPECT_EQ(acq_rel.texture_fence, 0);
+
+         const counts acq =
+            compile(t.chip, t.encoding, t.emit_agx3d, WORKGROUP_BARRIER,
+                    SCOPE_WORKGROUP, memory, nir_var_image, NIR_MEMORY_ACQUIRE,
+                    true);
+         EXPECT_EQ(acq.texture, 1);
+         if (t.encoding == AGX_ISA_ENCODING_AGX3B) {
+            EXPECT_EQ(acq.texture_fence, 1);
+            EXPECT_EQ(acq.texture_fence_wait, 0);
+         } else {
+            EXPECT_EQ(acq.texture_fence, 0);
+            EXPECT_EQ(acq.texture_fence_wait, 1);
+         }
+      }
+
+      const counts wg =
+         compile(t.chip, t.encoding, t.emit_agx3d, WORKGROUP_BARRIER,
+                 SCOPE_WORKGROUP, SCOPE_WORKGROUP, nir_var_image,
+                 NIR_MEMORY_ACQ_REL, true);
+      EXPECT_EQ(wg.texture, 1);
+      EXPECT_EQ(wg.texture_fence, 0);
+      EXPECT_EQ(wg.texture_fence_wait, 0);
+   }
 }

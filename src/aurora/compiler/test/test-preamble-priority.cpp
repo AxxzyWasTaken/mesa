@@ -262,6 +262,34 @@ TEST_F(PreamblePriority, FragmentReservesEpilogTailOnAGX3B)
    ralloc_free(b.shader);
 }
 
+TEST_F(PreamblePriority, RelocateUnorderedSlotsWithInteriorReads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "interior-preamble-read");
+   nir_function *pre = nir_function_create(b.shader, "preamble");
+   b.impl->preamble = pre;
+   nir_builder pb = nir_builder_at(nir_before_impl(nir_function_impl_create(pre)));
+
+   /* The high flag moves first. The remaining slots follow their original
+    * base order, regardless of store order. Read the second half of a vec2.
+    */
+   nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 300);
+   nir_store_preamble(&pb, nir_imm_ivec2(&pb, 2, 3), .base = 16);
+   nir_store_preamble(&pb, nir_imm_int(&pb, 4), .base = 8);
+   nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 300);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 18);
+   nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   consume(&b, x);
+   nir_pop_if(&b, nullptr);
+
+   unsigned size = 302;
+   ASSERT_TRUE(agx_nir_place_preamble_handles_low(
+      b.shader, 8, size, &size, 504, false, false, true, true, false));
+   EXPECT_EQ(nir_intrinsic_base(nir_def_as_intrinsic(flag)), 8u);
+   EXPECT_EQ(nir_intrinsic_base(nir_def_as_intrinsic(x)), 14u);
+   ralloc_free(b.shader);
+}
+
 /* Relocating a high preamble handle or flag must never grow an AGX3B/AGX3C
  * fragment shader's allocated uniform size past AGX3B_FRAGMENT_PREAMBLE_LIMIT
  * (500) through alignment padding: pack without alignment waste when possible,

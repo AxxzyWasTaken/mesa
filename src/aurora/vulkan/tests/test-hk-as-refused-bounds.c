@@ -1348,6 +1348,207 @@ test_gen1_refit_invalid_metadata(struct context *ctx)
    }
 }
 
+static float
+test_bf16_down(float x)
+{
+   uint32_t u = bits(x);
+   if ((u & 0x7fffffffu) == 0u || (u & 0x7f800000u) == 0x7f800000u)
+      return x;
+   uint32_t hi = u >> 16;
+   if ((u & 0x80000000u) != 0u && (u & 0xffffu) != 0u)
+      ++hi;
+   float out;
+   u = hi << 16;
+   memcpy(&out, &u, sizeof(out));
+   return out;
+}
+
+static float
+test_bf16_up(float x)
+{
+   return -test_bf16_down(-x);
+}
+
+/* M5 hardware rounds record bounds and ray origin outward to bfloat16 and
+ * rounds origin-to-bound distances up to 6 mantissa bits (max finite
+ * 0x1.fcp127). Check in binary64 (exact for all bfloat16 values when the
+ * difference is near 2^127, with explicit sign check for tiny subtrahends). */
+static bool
+m5_margin_stays_finite(float r_lo, float r_hi, float o)
+{
+   const float b_lo = test_bf16_down(r_lo);
+   const float b_hi = test_bf16_up(r_hi);
+   const float o_lo = test_bf16_down(o);
+   const float o_hi = test_bf16_up(o);
+   if (!isfinite(b_lo) || !isfinite(b_hi) || !isfinite(o_lo) || !isfinite(o_hi))
+      return false;
+   const double max_dist = (double)0x1.fcp127f;
+   /* Check exact a - b <= max_dist; when a == max_dist and b < 0, a - b > max_dist
+    * even if binary64 would round b away. */
+   const double pairs[4][2] = {
+      {b_hi, o_lo}, {o_hi, b_hi}, {o_hi, b_lo}, {b_lo, o_lo},
+   };
+   for (unsigned i = 0; i < 4; ++i) {
+      const double a = pairs[i][0], b = pairs[i][1];
+      if (a - b > max_dist)
+         return false;
+      if (a == max_dist && b < 0.0)
+         return false;
+      if (b == -max_dist && a > 0.0)
+         return false;
+   }
+   return true;
+}
+
+/* M5 instance records clamp overflowing BLAS bounds into a lossless margin
+ * range while keeping ordinary bounds bit-for-bit identical and leaving M6
+ * (HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS) untouched. */
+static void
+test_m5_instance_record_bounds(struct context *ctx)
+{
+   static const struct {
+      const char *name;
+      struct vk_aabb box;
+      struct vk_aabb expect_m5;
+      bool unchanged;
+   } cases[] = {
+      /* Ordinary boxes and boxes within +-0x1.fcp127 / span <= 0x1.fcp127:
+       * must remain bit-for-bit unchanged. */
+      {"ordinary +-1",
+       {{-1.0f, -2.5f, 0.25f}, {1.0f, 3.75f, 10.0f}},
+       {{-1.0f, -2.5f, 0.25f}, {1.0f, 3.75f, 10.0f}}, true},
+      {"row 1 (2^126..1.5*2^127)",
+       {{0x1.0p126f, 0.0f, 0.0f}, {0x1.8p127f, 1.0f, 1.0f}},
+       {{0x1.0p126f, 0.0f, 0.0f}, {0x1.8p127f, 1.0f, 1.0f}}, true},
+      {"row 2 (2^127..0x1.f8p127)",
+       {{0x1.0p127f, 0.0f, 0.0f}, {0x1.f8p127f, 1.0f, 1.0f}},
+       {{0x1.0p127f, 0.0f, 0.0f}, {0x1.f8p127f, 1.0f, 1.0f}}, true},
+      {"exact boundary 0..0x1.fcp127",
+       {{0.0f, -0x1.fcp127f, 0.0f}, {0x1.fcp127f, 0.0f, 1.0f}},
+       {{0.0f, -0x1.fcp127f, 0.0f}, {0x1.fcp127f, 0.0f, 1.0f}}, true},
+      /* #3739 / #3849 M5 hardware overflow cases: adjusted inward. */
+      {"row 3 (2^127..0x1.fffcp127)",
+       {{0x1.0p127f, 0.0f, 0.0f}, {0x1.fffcp127f, 1.0f, 1.0f}},
+       {{0x1.0p127f, 0.0f, 0.0f}, {0x1.fcp127f, 1.0f, 1.0f}}, false},
+      {"row 4 (2^127..FLT_MAX)",
+       {{0x1.0p127f, 0.0f, 0.0f}, {FLT_MAX, 1.0f, 1.0f}},
+       {{0x1.0p127f, 0.0f, 0.0f}, {0x1.fcp127f, 1.0f, 1.0f}}, false},
+      {"row 6a (0..FLT_MAX)",
+       {{0.0f, 0.0f, 0.0f}, {FLT_MAX, 1.0f, 1.0f}},
+       {{0x1.0p120f, 0.0f, 0.0f}, {0x1.fcp127f, 1.0f, 1.0f}}, false},
+      {"row 6b (-1..FLT_MAX)",
+       {{-1.0f, 0.0f, 0.0f}, {FLT_MAX, 1.0f, 1.0f}},
+       {{0x1.0p120f, 0.0f, 0.0f}, {0x1.fap127f, 1.0f, 1.0f}}, false},
+      {"row 10 (-2^120..0x1.fcfffep127)",
+       {{-0x1.0p120f, 0.0f, 0.0f}, {0x1.fcfffep127f, 1.0f, 1.0f}},
+       {{0x1.0p120f, 0.0f, 0.0f}, {0x1.fap127f, 1.0f, 1.0f}}, false},
+      {"row 11 (-2^123..0x1.ec0002p127)",
+       {{-0x1.0p123f, 0.0f, 0.0f}, {0x1.ec0002p127f, 1.0f, 1.0f}},
+       {{-0x1.cp122f, 0.0f, 0.0f}, {0x1.ecp127f, 1.0f, 1.0f}}, false},
+      {"row 12 (-2^127..0x1.fffp126)",
+       {{-0x1.0p127f, 0.0f, 0.0f}, {0x1.fffp126f, 1.0f, 1.0f}},
+       {{-0x1.f8p126f, 0.0f, 0.0f}, {0x1.f8p126f, 1.0f, 1.0f}}, false},
+      {"row 13 (-0x1.fep127..0)",
+       {{0.0f, -0x1.fep127f, 0.0f}, {1.0f, 0.0f, 1.0f}},
+       {{0.0f, -0x1.fcp127f, 0.0f}, {1.0f, -0x1.0p120f, 1.0f}}, false},
+      {"all three axes extreme (checks yzx rotation)",
+       {{0x1.0p127f, -0x1.0p127f, 0x1.fep127f},
+        {FLT_MAX, 0x1.fffp126f, FLT_MAX}},
+       {{0x1.0p127f, -0x1.f8p126f, 0x1.fcp127f},
+        {0x1.fcp127f, 0x1.f8p126f, 0x1.fcp127f}}, false},
+      {"below -0x1.fcp127",
+       {{-0x1.fep127f, 0.0f, 0.0f}, {-0x1.fdp127f, 1.0f, 1.0f}},
+       {{-0x1.fcp127f, 0.0f, 0.0f}, {-0x1.fcp127f, 1.0f, 1.0f}}, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      ctx->used = 0;
+      struct as blas = create_as(ctx, M5, AABBS);
+      struct as tlas = create_as(ctx, M5, INSTANCES);
+      const struct leaf box = {cases[i].box};
+      const struct leaf inst = {cases[i].box, va(ctx, blas.image)};
+
+      set_scope("M5 instance record bounds, %s", cases[i].name);
+      build(ctx, &blas, &box, 1, 1, false);
+      check_as(ctx, &blas, FITS);
+      build(ctx, &tlas, &inst, 1, 1, false);
+      check_as(ctx, &tlas, FITS);
+      check_instance(ctx, &tlas, 3, 0, &blas, &inst);
+
+      /* Slot 3 record holds BLAS bounds at words 16..21 (+64..+87). */
+      const uint32_t *rec = &tlas.image[3 * 16];
+      const float *exp_lo = &cases[i].expect_m5.min.x;
+      const float *exp_hi = &cases[i].expect_m5.max.x;
+      const float *in_lo = &cases[i].box.min.x;
+      const float *in_hi = &cases[i].box.max.x;
+      for (unsigned a = 0; a < 3; ++a) {
+         check(rec[16 + a] == bits(exp_lo[a]),
+               "axis %u min is 0x%08x, expected 0x%08x", a,
+               rec[16 + a], bits(exp_lo[a]));
+         check(rec[19 + a] == bits(exp_hi[a]),
+               "axis %u max is 0x%08x, expected 0x%08x", a,
+               rec[19 + a], bits(exp_hi[a]));
+         float r_lo, r_hi;
+         memcpy(&r_lo, &rec[16 + a], 4);
+         memcpy(&r_hi, &rec[19 + a], 4);
+         check(r_lo <= r_hi, "axis %u inverted: %a > %a", a, r_lo, r_hi);
+         const float lo_rep = fmaxf(in_lo[a], -0x1.fep127f);
+         const float hi_rep = fminf(in_hi[a], 0x1.fep127f);
+         check(m5_margin_stays_finite(r_lo, r_hi, 0.0f),
+               "axis %u overflows margin at origin", a);
+         if (lo_rep <= hi_rep) {
+            check(m5_margin_stays_finite(r_lo, r_hi, lo_rep),
+                  "axis %u overflows margin at lo=%a", a, lo_rep);
+            check(m5_margin_stays_finite(r_lo, r_hi, hi_rep),
+                  "axis %u overflows margin at hi=%a", a, hi_rep);
+         }
+      }
+
+      /* Verify M6 (HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS) preserves exact BLAS
+       * header bounds unchanged in the instance record. */
+      if (!cases[i].unchanged) {
+         set_scope("M6 full instance record bounds, %s", cases[i].name);
+         struct vk_ir_instance_node *ir = reserve(ctx, sizeof(*ir));
+         struct hk_agx3_leaf_job *job = reserve(ctx, sizeof(*job));
+         struct hk_agx3_plan_state *state = reserve(ctx, sizeof(*state));
+         uint32_t *status = reserve(ctx, 4);
+         uint32_t *m6_img = reserve(ctx, IMAGE_BYTES);
+         *ir = (struct vk_ir_instance_node){
+            .base.aabb = cases[i].box, .base_ptr = va(ctx, blas.image),
+            .otw_matrix = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
+            .custom_instance_and_mask = 0xffu << 24,
+         };
+         *job = (struct hk_agx3_leaf_job){
+            .intermediate_bvh = va(ctx, ir), .output_bvh = va(ctx, m6_img),
+            .root_slot = 0, .child_slot = 3, .child_count = 1,
+            .node_kind = HK_AGX3_NODE_INSTANCES,
+         };
+         *state = (struct hk_agx3_plan_state){
+            .job_count = 1, .groups_y = 1, .groups_z = 1, .next_slot = 5, .depth = 1,
+         };
+         *status = UINT32_MAX;
+         const struct hk_agx3_leaf_args push = {
+            .jobs = va(ctx, job), .status = va(ctx, status), .job_count = 1,
+            .counts = va(ctx, state), .leaf_bound = 1,
+            .flags = HK_M5_LEAF_FLAG_G18_AABB | HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS,
+         };
+         begin(ctx);
+         dispatch(ctx, M5_NODE, &push, sizeof(push), 1);
+         submit(ctx);
+         check(*status == 0, "M6 encode status %u", *status);
+         const uint32_t *m6_rec = &m6_img[3 * 16];
+         for (unsigned a = 0; a < 3; ++a) {
+            check(m6_rec[16 + a] == bits(in_lo[a]),
+                  "M6 axis %u min changed: 0x%08x != 0x%08x", a,
+                  m6_rec[16 + a], bits(in_lo[a]));
+            check(m6_rec[19 + a] == bits(in_hi[a]),
+                  "M6 axis %u max changed: 0x%08x != 0x%08x", a,
+                  m6_rec[19 + a], bits(in_hi[a]));
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -1364,6 +1565,7 @@ main(void)
          test_refits(&ctx, family);
    }
    if (ctx.can_encode) {
+      test_m5_instance_record_bounds(&ctx);
       test_gen1_null_blas_instance(&ctx);
       test_gen1_refit_grids(&ctx);
       test_gen1_prepare_writes(&ctx, true);

@@ -34,7 +34,7 @@ gen1_vertex_table(global uint32_t *entry, uint64_t image, uint64_t image_bytes,
        table - image > image_bytes || bytes > image_bytes - (table - image) ||
        vertices > UINT32_MAX)
       return 0;
-   global uint32_t *header = (global uint32_t *)table;
+   global uint32_t *header = (global uint32_t *)(uintptr_t)table;
    if (header[0] != LIBAGX_GEN1_VERTEX_TABLE_MAGIC || header[1] != geometries ||
        header[2] != vertices || header[3] != primitives)
       return 0;
@@ -68,7 +68,7 @@ libagx_gen1_as_property(global uint64_t *image, global uint64_t *metadata,
       *report = handles;
    else {
       uint64_t offset = 0;
-      uint64_t table = gen1_vertex_table(table_entry, (uint64_t)image,
+      uint64_t table = gen1_vertex_table(table_entry, (uint64_t)(uintptr_t)image,
                                          image_bytes, live, &offset);
       if (kind == 0)
          *report = table ? gen1_compacted_table_offset(live) + table
@@ -94,13 +94,13 @@ gen1_vertex_table_copy(global uint32_t *destination, global uint32_t *source,
                        uint32_t compact, uint64_t *offset, uint64_t *target)
 {
    *offset = 0;
-   uint64_t bytes = gen1_vertex_table(source_entry, (uint64_t)source,
+   uint64_t bytes = gen1_vertex_table(source_entry, (uint64_t)(uintptr_t)source,
                                       source_bytes, live, offset);
    *target = compact ? gen1_compacted_table_offset(live) : *offset;
    if (*target > destination_bytes || bytes > destination_bytes - *target)
       bytes = 0;
    if (cl_global_id.x == 0 && destination_entry) {
-      uint64_t table = bytes ? (uint64_t)destination + *target : 0;
+      uint64_t table = bytes ? (uint64_t)(uintptr_t)destination + *target : 0;
       destination_entry[0] = (uint32_t)table;
       destination_entry[1] = (uint32_t)(table >> 32);
       destination_entry[2] = bytes ? source_entry[2] : 0;
@@ -213,7 +213,7 @@ libagx_gen1_as_deserialize(global uint64_t *image, global uint64_t *serialized,
       uint64_t word = first + i;
       if (word * 8 < live.image_bytes)
          image[word] = libagx_gen1_as_relocate_word(input[word], word,
-            header_size, (uint64_t)image, destination_id);
+            header_size, (uint64_t)(uintptr_t)image, destination_id);
    }
    global uint32_t *src_ir = (global uint32_t *)((global uint8_t *)input + live.retained_offset);
    global uint32_t *dst_ir = (global uint32_t *)((global uint8_t *)image + live.retained_offset);
@@ -223,7 +223,7 @@ libagx_gen1_as_deserialize(global uint64_t *image, global uint64_t *serialized,
       if (word * 4 < live.retained_bytes) dst_ir[word] = src_ir[word];
    }
    if (cl_global_id.x == 0) {
-      live.native_base = (uint64_t)image;
+      live.native_base = (uint64_t)(uintptr_t)image;
       live.resource_id = destination_id;
       *(global struct libagx_gen1_as_metadata *)metadata = live;
    }
@@ -293,13 +293,13 @@ libagx_gen1_as_copy(global uint64_t *destination, global uint64_t *source,
          uint64_t word = first / 8 + i;
          if (word * 8 < live.image_bytes)
             destination[word] = libagx_gen1_as_relocate_word(
-               source[word], word, size, (uint64_t)destination, destination_id);
+               source[word], word, size, (uint64_t)(uintptr_t)destination, destination_id);
       }
       gen1_copy_piece(dst_ir, src_ir, first, live.retained_bytes);
       gen1_copy_piece(dst_table, src_table, first, table_bytes);
    }
    if (cl_global_id.x == 0) {
-      live.native_base = (uint64_t)destination;
+      live.native_base = (uint64_t)(uintptr_t)destination;
       live.retained_offset = live.retained_bytes ? retained_offset : 0;
       live.storage_bytes = compact ? libagx_gen1_as_compacted_span(&live)
                                     : live.storage_bytes;
@@ -387,10 +387,10 @@ libagx_gen1_as_empty(global uint64_t *image, global uint64_t *metadata,
    global uint32_t *header = (global uint32_t *)image;
    for (uint32_t i = 0; i < LIBAGX_GEN1_AS_EMPTY_BYTES / 4; ++i)
       header[i] = i >= 20 && i < 26 ? 0x7fc00000u : 0;
-   image[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)image;
+   image[LIBAGX_GEN1_AS_BASE_WORD] = (uint64_t)(uintptr_t)image;
    image[LIBAGX_GEN1_AS_ID_WORD] = resource_id;
    struct libagx_gen1_as_metadata live = {
-      .native_base = (uint64_t)image,
+      .native_base = (uint64_t)(uintptr_t)image,
       .image_bytes = LIBAGX_GEN1_AS_EMPTY_BYTES,
       .storage_bytes = LIBAGX_GEN1_AS_EMPTY_BYTES,
       .build_flags = build_flags,

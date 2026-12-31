@@ -1984,7 +1984,7 @@ bool agx_chip_needs_scheduling_stalls(enum agx_chip chip);
 
 /* AGX2 (G13/G14 via simd_matrix_fmadd and software fallback for partial
  * subgroups; G15P is an uncharacterized A16 part), every AGX3B part
- * (8x8 matmad), M5 (AGX3C matrix16/matmad8), and G18G (AGX3D 8x8 matmad)
+ * (8x8 matmad), M5 (AGX3C matrix16/matmad8), and G18G (AGX3D matrix16/matmad8)
  * support subgroup-scope cooperative matrices. */
 static inline bool
 agx_chip_cooperative_matrix_supported(enum agx_chip chip)

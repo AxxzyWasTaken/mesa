@@ -397,6 +397,28 @@ TEST(UboGranuleZeroPage, Collapses64BGranulesAndRespectsBoundaryEdges)
       nir_store_global(&b, acc, out_ptr, .write_mask = 1, .align_mul = 4);
 
       EXPECT_EQ(count_bounds_in_cf_list(&b.impl->body), 64u);
+
+      /* Compile the unmodified loads through the AGX2 preamble path too.
+       * The marked checks should disappear from both programs.
+       */
+      {
+         nir_shader *nir = nir_shader_clone(NULL, b.shader);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+         key.reserved_preamble = 32;
+         agx_preprocess_nir_for_encoding(nir, key.dev.encoding);
+
+         struct agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(nir, &key, &part));
+         EXPECT_GT(part.info.main_size, 0u);
+         EXPECT_GT(part.info.preamble_size, 0u);
+         nir_foreach_function_impl(impl, nir) {
+            EXPECT_EQ(count_bounds_in_cf_list(&impl->body), 0u);
+         }
+         free(part.binary);
+         ralloc_free(nir);
+      }
+
       bool progress = false;
       NIR_PASS(progress, b.shader, agx_nir_opt_ubo_granule_zero_page);
       EXPECT_TRUE(progress);

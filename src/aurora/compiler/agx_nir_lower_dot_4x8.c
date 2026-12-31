@@ -92,33 +92,30 @@ lower_udot(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc)
  * then summed by a sign-extending add, with no shift.
  */
 static nir_def *
-lower_sdot(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc)
+lower_sdot(nir_builder *b, nir_def *x, nir_def *y, nir_def *acc,
+           bool standalone)
 {
    nir_def *xe, *xo, *ye, *yo;
    split_signed_x256(b, x, &xe, &xo);
    split_signed_x256(b, y, &ye, &yo);
 
-   if (!acc) {
-      nir_def *pair[2];
-      for (unsigned i = 0; i < 2; ++i) {
-         nir_def *t = nir_iadd_imm(
-            b, nir_imul(b, half(b, xe, i), half(b, ye, i)), -65536);
-         t = nir_iadd(b, nir_imul(b, half(b, xo, i), half(b, yo, i)), t);
-         pair[i] = half(b, t, 1);
-      }
-      return nir_iadd_imm(b, nir_iadd(b, pair[0], pair[1]), 2);
-   }
+   /* A chain accounts for the bias once per chunk. Keep the running
+    * accumulator so the first pair dies before forming the second. Without
+    * an accumulator add the two halves first: adding an immediate to a
+    * single half would require widening it on AGX3C.
+    */
+   const bool bias_after = standalone && !acc;
+   if (standalone && acc)
+      acc = nir_iadd_imm(b, acc, 2);
 
-   /* Accumulate pair 0 before computing pair 1 so pair 0's 32-bit temporary
-    * dies before pair 1 is formed. */
-   acc = nir_iadd_imm(b, acc, 2);
    for (unsigned i = 0; i < 2; ++i) {
       nir_def *t =
          nir_iadd_imm(b, nir_imul(b, half(b, xe, i), half(b, ye, i)), -65536);
       t = nir_iadd(b, nir_imul(b, half(b, xo, i), half(b, yo, i)), t);
-      acc = nir_iadd(b, acc, half(b, t, 1));
+      nir_def *pair = half(b, t, 1);
+      acc = acc ? nir_iadd(b, acc, pair) : pair;
    }
-   return acc;
+   return bias_after ? nir_iadd_imm(b, acc, 2) : acc;
 }
 
 /*
@@ -197,10 +194,13 @@ chain_prev(const nir_alu_instr *alu)
    return chain_next(prev) == alu ? prev : NULL;
 }
 
+/* Chains are collected from the last use back to the first definition.
+ * Consume them from the end to avoid reversing potentially long chains.
+ */
 static void
 lower_sudot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
 {
-   nir_alu_instr *first = chain[0];
+   nir_alu_instr *first = chain[len - 1];
    const bool acc_is_const = nir_src_is_const(first->src[2].src);
    const uint32_t acc_const =
       acc_is_const
@@ -216,7 +216,7 @@ lower_sudot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
       nir_def *sum256 = NULL;
 
       for (unsigned i = 0; i < chunk; ++i) {
-         nir_alu_instr *cur = chain[start + i];
+         nir_alu_instr *cur = chain[len - 1 - start - i];
          b->cursor = nir_before_instr(&cur->instr);
          nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
          nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
@@ -231,15 +231,15 @@ lower_sudot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
       start += chunk;
    }
 
-   nir_def_rewrite_uses(&chain[len - 1]->def, acc);
-   for (unsigned i = len; i-- > 0;)
+   nir_def_rewrite_uses(&chain[0]->def, acc);
+   for (unsigned i = 0; i < len; ++i)
       nir_instr_remove(&chain[i]->instr);
 }
 
 static void
 lower_sdot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
 {
-   nir_alu_instr *first = chain[0];
+   nir_alu_instr *first = chain[len - 1];
    const bool acc_is_const = nir_src_is_const(first->src[2].src);
    const uint32_t acc_const =
       acc_is_const
@@ -253,43 +253,18 @@ lower_sdot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
    for (unsigned start = 0; start < len;) {
       const unsigned chunk = MIN2(MAX_SDOT_CHAIN_CHUNK, len - start);
       if (acc) {
-         b->cursor = nir_before_instr(&chain[start]->instr);
+         b->cursor = nir_before_instr(&chain[len - 1 - start]->instr);
          acc = nir_iadd_imm(b, acc, 2u * chunk);
       } else {
          pending_const += 2u * chunk;
       }
 
       for (unsigned i = 0; i < chunk; ++i) {
-         nir_alu_instr *cur = chain[start + i];
+         nir_alu_instr *cur = chain[len - 1 - start - i];
          b->cursor = nir_before_instr(&cur->instr);
          nir_def *x = nir_ssa_for_alu_src(b, cur, 0);
          nir_def *y = nir_ssa_for_alu_src(b, cur, 1);
-         nir_def *xe, *xo, *ye, *yo;
-         split_signed_x256(b, x, &xe, &xo);
-         split_signed_x256(b, y, &ye, &yo);
-
-         if (!acc) {
-            /* First term with constant acc_init: add both signed 16-bit pairs
-             * into a 32-bit accumulator so we never emit iadd(h16, #imm),
-             * which M5/G18G must widen. */
-            nir_def *pair[2];
-            for (unsigned p = 0; p < 2; ++p) {
-               nir_def *t = nir_iadd_imm(
-                  b, nir_imul(b, half(b, xe, p), half(b, ye, p)), -65536);
-               t = nir_iadd(b, nir_imul(b, half(b, xo, p), half(b, yo, p)), t);
-               pair[p] = half(b, t, 1);
-            }
-            acc = nir_iadd(b, pair[0], pair[1]);
-         } else {
-            /* Accumulate pair 0 before forming pair 1 so pair 0's 32-bit
-             * temporary dies immediately instead of overlapping pair 1. */
-            for (unsigned p = 0; p < 2; ++p) {
-               nir_def *t = nir_iadd_imm(
-                  b, nir_imul(b, half(b, xe, p), half(b, ye, p)), -65536);
-               t = nir_iadd(b, nir_imul(b, half(b, xo, p), half(b, yo, p)), t);
-               acc = nir_iadd(b, acc, half(b, t, 1));
-            }
-         }
+         acc = lower_sdot(b, x, y, acc, false);
       }
 
       if (pending_const != 0) {
@@ -299,8 +274,8 @@ lower_sdot_chain(nir_builder *b, nir_alu_instr **chain, unsigned len)
       start += chunk;
    }
 
-   nir_def_rewrite_uses(&chain[len - 1]->def, acc);
-   for (unsigned i = len; i-- > 0;)
+   nir_def_rewrite_uses(&chain[0]->def, acc);
+   for (unsigned i = 0; i < len; ++i)
       nir_instr_remove(&chain[i]->instr);
 }
 
@@ -345,7 +320,7 @@ lower_single(nir_builder *b, nir_alu_instr *alu, bool half_operands)
    else if (!sx)
       r = lower_udot(b, x, y, add);
    else if (sy)
-      r = lower_sdot(b, x, y, add);
+      r = lower_sdot(b, x, y, add, true);
    else
       r = lower_sudot(b, x, y, add);
 
@@ -376,19 +351,14 @@ lower_impl(nir_function_impl *impl, bool half_operands)
             nir_alu_instr *prev = chain_prev(alu);
             if (prev != NULL) {
                util_dynarray_clear(&chain);
-               for (nir_alu_instr *cur = alu; cur != NULL;
+               util_dynarray_append(&chain, alu);
+               for (nir_alu_instr *cur = prev; cur != NULL;
                     cur = chain_prev(cur))
                   util_dynarray_append(&chain, cur);
 
                nir_alu_instr **nodes = chain.data;
                const unsigned len =
                   util_dynarray_num_elements(&chain, nir_alu_instr *);
-               for (unsigned i = 0; i < len / 2; ++i) {
-                  nir_alu_instr *tmp = nodes[i];
-                  nodes[i] = nodes[len - 1 - i];
-                  nodes[len - 1 - i] = tmp;
-               }
-
                if (alu->op == nir_op_sudot_4x8_iadd)
                   lower_sudot_chain(&b, nodes, len);
                else

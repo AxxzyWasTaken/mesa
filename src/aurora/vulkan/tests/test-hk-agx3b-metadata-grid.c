@@ -421,6 +421,67 @@ check_g18g_meta_copy_admission(void)
              slice.extent.depth == 1 && slice.srcOffset.z == 2 &&
              slice.dstOffset.z == 2,
           "G18G 3D image copy slice helper refused");
+
+   /* AGX2 admits B10G11R11_UFLOAT_PACK32 in the bit-exact compressed R11
+    * transfer path while continuing to refuse other AGX2 formats here. */
+   struct hk_g17p_buffer_to_image_copy agx2_r11 = color;
+   agx2_r11.chip = AGX_CHIP_G14G;
+   agx2_r11.image_type = VK_IMAGE_TYPE_2D;
+   agx2_r11.image_extent = (VkExtent3D){64, 64, 1};
+   agx2_r11.copy_extent = (VkExtent3D){64, 64, 1};
+   agx2_r11.array_layers = 2;
+   agx2_r11.layer_count = 2;
+   agx2_r11.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   EXPECT(hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 B10G11R11 buffer-to-image copy refused");
+   agx2_r11.image_type = VK_IMAGE_TYPE_3D;
+   agx2_r11.array_layers = 1;
+   agx2_r11.layer_count = 1;
+   EXPECT(!hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 3D B10G11R11 unexpectedly accepted");
+   agx2_r11.image_type = VK_IMAGE_TYPE_2D;
+   agx2_r11.array_layers = 2;
+   agx2_r11.layer_count = 2;
+   agx2_r11.format = VK_FORMAT_R8G8B8A8_UNORM;
+   EXPECT(!hk_g17p_buffer_to_image_copy_supported(&agx2_r11),
+          "AGX2 non-B10G11R11 unexpectedly accepted");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_3D,
+                                   VK_IMAGE_TYPE_3D, 4, 4, &region, 2, &slice) &&
+             slice.extent.depth == 1 && slice.srcOffset.z == 2 &&
+             slice.dstOffset.z == 2,
+          "AGX2 image copy slice helper refused");
+
+   const VkImageCopy2 array_1d_2d = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 4},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 4},
+      .extent = {16, 1, 1},
+   };
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_1D,
+                                   VK_IMAGE_TYPE_2D, 4, 4, &array_1d_2d, 3,
+                                   &slice) &&
+             slice.extent.depth == 1 &&
+             slice.srcSubresource.baseArrayLayer == 4 &&
+             slice.srcSubresource.layerCount == 1 &&
+             slice.dstSubresource.baseArrayLayer == 5 &&
+             slice.dstSubresource.layerCount == 1,
+          "AGX2 1D_ARRAY -> 2D_ARRAY image copy slice refused");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_2D,
+                                   VK_IMAGE_TYPE_1D, 4, 4, &array_1d_2d, 2,
+                                   &slice) &&
+             slice.srcSubresource.baseArrayLayer == 3 &&
+             slice.dstSubresource.baseArrayLayer == 4,
+          "AGX2 2D_ARRAY -> 1D_ARRAY image copy slice refused");
+   EXPECT(hk_g17p_image_copy_slice(AGX_CHIP_G18G, VK_IMAGE_TYPE_1D,
+                                   VK_IMAGE_TYPE_2D, 4, 4, &array_1d_2d, 1,
+                                   &slice) &&
+             slice.srcSubresource.baseArrayLayer == 2 &&
+             slice.dstSubresource.baseArrayLayer == 3,
+          "G18G 1D_ARRAY -> 2D_ARRAY image copy slice refused");
+   EXPECT(!hk_g17p_image_copy_slice(AGX_CHIP_G14G, VK_IMAGE_TYPE_1D,
+                                    VK_IMAGE_TYPE_2D, 4, 2, &array_1d_2d, 0,
+                                    &slice),
+          "mismatched 1D_ARRAY -> 2D_ARRAY layer count accepted");
 }
 
 static void
@@ -804,6 +865,301 @@ check_raw_resolve_unorm8x4_formats(void)
    }
 }
 
+/* Verify strict VUID-VkCopyBufferToImageInfo2-dstImage-07975 validation stays
+ * intact in the core planners while the bounded unaligned-compat planners
+ * accept spec-invalid unaligned offsets (such as stock RTX Remix / HL2 RTX
+ * streaming .rtex.dds staging uploads with a 148-byte DDS+DX10 header) without
+ * weakening extent, stride, or buffer-size bounds checks. */
+static void
+check_unaligned_buffer_offset_compat_planners(void)
+{
+   static const struct {
+      const char *name;
+      VkFormat format;
+      uint32_t block_B;
+      uint32_t w, h;
+      uint64_t offsets[5];
+      uint32_t row_lens[5];
+      uint32_t expected_blocks_x[5];
+      uint32_t expected_blocks_y[5];
+   } hl2rtx_cases[] = {
+      {
+         "BC7 16x16 5-mip (1024+148)",
+         VK_FORMAT_BC7_UNORM_BLOCK, 16, 16, 16,
+         { 1172, 1428, 1492, 1508, 1524 },
+         { 16, 8, 4, 4, 4 },
+         { 4, 2, 1, 1, 1 },
+         { 4, 2, 1, 1, 1 },
+      },
+      {
+         "BC5 16x16 5-mip (5120+148)",
+         VK_FORMAT_BC5_UNORM_BLOCK, 16, 16, 16,
+         { 5268, 5524, 5588, 5604, 5620 },
+         { 16, 8, 4, 4, 4 },
+         { 4, 2, 1, 1, 1 },
+         { 4, 2, 1, 1, 1 },
+      },
+      {
+         "BC4 16x16 5-mip (10752+148)",
+         VK_FORMAT_BC4_UNORM_BLOCK, 8, 16, 16,
+         { 10900, 11028, 11060, 11068, 11076 },
+         { 16, 8, 4, 4, 4 },
+         { 4, 2, 1, 1, 1 },
+         { 4, 2, 1, 1, 1 },
+      },
+      {
+         "BC7 16x8 5-mip (18944+148)",
+         VK_FORMAT_BC7_UNORM_BLOCK, 16, 16, 8,
+         { 19092, 19220, 19252, 19268, 19284 },
+         { 16, 8, 4, 4, 4 },
+         { 4, 2, 1, 1, 1 },
+         { 2, 1, 1, 1, 1 },
+      },
+   };
+
+   const uint64_t buf_va = 0x10000000ull;
+   const uint64_t dst_va = 0x20000000ull;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(hl2rtx_cases); ++c) {
+      for (uint32_t mip = 0; mip < 5; ++mip) {
+         const uint32_t mw = (hl2rtx_cases[c].w >> mip) ? (hl2rtx_cases[c].w >> mip) : 1;
+         const uint32_t mh = (hl2rtx_cases[c].h >> mip) ? (hl2rtx_cases[c].h >> mip) : 1;
+         const uint64_t off = hl2rtx_cases[c].offsets[mip];
+         const uint64_t expected_span =
+            (uint64_t)hl2rtx_cases[c].expected_blocks_x[mip] *
+            hl2rtx_cases[c].expected_blocks_y[mip] * hl2rtx_cases[c].block_B;
+
+         const struct hk_g17p_buffer_to_image_copy b2i = {
+            .chip = AGX_CHIP_G17P,
+            .format = hl2rtx_cases[c].format,
+            .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .image_type = VK_IMAGE_TYPE_2D,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .plane_count = 1,
+            .mip_levels = 5,
+            .array_layers = 1,
+            .image_extent = { hl2rtx_cases[c].w, hl2rtx_cases[c].h, 1 },
+            .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mip_level = mip,
+            .base_array_layer = 0,
+            .layer_count = 1,
+            .image_offset = { 0, 0, 0 },
+            .copy_extent = { mw, mh, 1 },
+            .buffer_row_length = hl2rtx_cases[c].row_lens[mip],
+            .buffer_image_height = 0,
+         };
+         struct hk_g17p_buffer_to_image_copy i2b = b2i;
+         i2b.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+         struct hk_g17p_compressed_copy_plan plan;
+         /* Strict planners must continue rejecting block-unaligned offsets. */
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan(
+                   &b2i, off, off + expected_span + 64, &plan),
+                "%s mip %u: strict B2I planner must reject unaligned offset %llu",
+                hl2rtx_cases[c].name, mip, (unsigned long long)off);
+         EXPECT(!hk_g17p_compressed_image_to_buffer_copy_plan(
+                   &i2b, off, off + expected_span + 64, &plan),
+                "%s mip %u: strict I2B planner must reject unaligned offset %llu",
+                hl2rtx_cases[c].name, mip, (unsigned long long)off);
+
+         /* Aligned control offset must continue passing strict planners. */
+         const uint64_t aligned_off = off - 148;
+         EXPECT(hk_g17p_compressed_buffer_to_image_copy_plan(
+                   &b2i, aligned_off, aligned_off + expected_span, &plan),
+                "%s mip %u: strict B2I planner rejected aligned control",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(hk_copy_image_width_variant(
+                   plan.block_size_B, buf_va + aligned_off,
+                   (uint32_t)plan.buffer_row_stride_B, dst_va, 0) ==
+                   (hl2rtx_cases[c].block_B == 16 ? 5u : 4u),
+                "%s mip %u: aligned control must keep wide copy variant",
+                hl2rtx_cases[c].name, mip);
+
+         /* Bounded compat planners accept the exact tight-fit unaligned span
+          * and route to general byte-safe variant 0. */
+         EXPECT(hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &b2i, off, off + expected_span, &plan),
+                "%s mip %u: compat B2I planner rejected valid unaligned offset",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(plan.block_size_B == hl2rtx_cases[c].block_B &&
+                   plan.blocks_x == hl2rtx_cases[c].expected_blocks_x[mip] &&
+                   plan.blocks_y == hl2rtx_cases[c].expected_blocks_y[mip] &&
+                   plan.buffer_span_B == expected_span,
+                "%s mip %u: compat B2I plan geometry mismatch",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(hk_copy_image_width_variant(
+                   plan.block_size_B, buf_va + off,
+                   (uint32_t)plan.buffer_row_stride_B, dst_va, 0) == 0,
+                "%s mip %u: unaligned B2I must select general variant 0",
+                hl2rtx_cases[c].name, mip);
+
+         EXPECT(hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+                   &i2b, off, off + expected_span, &plan),
+                "%s mip %u: compat I2B planner rejected valid unaligned offset",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(plan.buffer_span_B == expected_span,
+                "%s mip %u: compat I2B span mismatch", hl2rtx_cases[c].name,
+                mip);
+         EXPECT(hk_copy_image_width_variant(
+                   plan.block_size_B, dst_va, 0, buf_va + off,
+                   (uint32_t)plan.buffer_row_stride_B) == 0,
+                "%s mip %u: unaligned I2B must select general variant 0",
+                hl2rtx_cases[c].name, mip);
+
+         /* Off-by-1 OOB and overflow offsets must still be rejected. */
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &b2i, off, off + expected_span - 1, &plan),
+                "%s mip %u: compat B2I accepted off-by-1 OOB",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(!hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+                   &i2b, off, off + expected_span - 1, &plan),
+                "%s mip %u: compat I2B accepted off-by-1 OOB",
+                hl2rtx_cases[c].name, mip);
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &b2i, UINT64_MAX, UINT64_MAX, &plan),
+                "%s mip %u: compat B2I accepted UINT64_MAX offset",
+                hl2rtx_cases[c].name, mip);
+      }
+   }
+
+   /* Odd byte-aligned offsets (3, 17) across compressed & uncompressed
+    * formats, plus strict rejection of invalid rowLength / imageHeight / OOB. */
+   const uint64_t odd_offsets[] = { 3, 17 };
+   const VkFormat comp_fmts[] = {
+      VK_FORMAT_BC4_UNORM_BLOCK,
+      VK_FORMAT_BC5_UNORM_BLOCK,
+      VK_FORMAT_BC7_UNORM_BLOCK,
+      VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+      VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(comp_fmts); ++f) {
+      for (unsigned o = 0; o < ARRAY_SIZE(odd_offsets); ++o) {
+         const struct hk_g17p_buffer_to_image_copy copy = {
+            .chip = AGX_CHIP_G17P,
+            .format = comp_fmts[f],
+            .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .image_type = VK_IMAGE_TYPE_2D,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .plane_count = 1,
+            .mip_levels = 1,
+            .array_layers = 1,
+            .image_extent = { 16, 16, 1 },
+            .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mip_level = 0,
+            .base_array_layer = 0,
+            .layer_count = 1,
+            .image_offset = { 0, 0, 0 },
+            .copy_extent = { 16, 16, 1 },
+            .buffer_row_length = 0,
+            .buffer_image_height = 0,
+         };
+         struct hk_g17p_compressed_copy_plan plan;
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan(
+                   &copy, odd_offsets[o], 4096, &plan),
+                "strict compressed planner accepted odd offset %llu",
+                (unsigned long long)odd_offsets[o]);
+         EXPECT(hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &copy, odd_offsets[o], 4096, &plan),
+                "compat compressed planner rejected odd offset %llu",
+                (unsigned long long)odd_offsets[o]);
+         EXPECT(hk_copy_image_width_variant(
+                   plan.block_size_B, buf_va + odd_offsets[o],
+                   (uint32_t)plan.buffer_row_stride_B, dst_va, 0) == 0,
+                "odd compressed offset must select general variant 0");
+
+         /* Invalid bufferRowLength / bufferImageHeight / imageOffset. */
+         struct hk_g17p_buffer_to_image_copy bad = copy;
+         bad.buffer_row_length = 12; /* < width */
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &bad, odd_offsets[o], 4096, &plan),
+                "compat compressed planner accepted bufferRowLength < width");
+         bad = copy;
+         bad.buffer_row_length = 18; /* not multiple of block_w=4 */
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &bad, odd_offsets[o], 4096, &plan),
+                "compat compressed planner accepted misaligned bufferRowLength");
+         bad = copy;
+         bad.buffer_image_height = 12; /* < height */
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &bad, odd_offsets[o], 4096, &plan),
+                "compat compressed planner accepted bufferImageHeight < height");
+         bad = copy;
+         bad.image_offset.x = 2; /* not multiple of block_w=4 */
+         bad.copy_extent.width = 12;
+         EXPECT(!hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &bad, odd_offsets[o], 4096, &plan),
+                "compat compressed planner accepted misaligned imageOffset.x");
+      }
+   }
+
+   /* Uncompressed formats: strict vs bounded compat planners (B2I & I2B). */
+   static const struct {
+      VkFormat format;
+      uint32_t block_B;
+   } uncomp_fmts[] = {
+      { VK_FORMAT_R16_UINT, 2 },
+      { VK_FORMAT_R8G8B8A8_UNORM, 4 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, 8 },
+      { VK_FORMAT_R32G32B32A32_SFLOAT, 16 },
+   };
+   for (unsigned f = 0; f < ARRAY_SIZE(uncomp_fmts); ++f) {
+      const struct hk_g17p_buffer_to_image_copy b2i = {
+         .chip = AGX_CHIP_G17P,
+         .plane_format_renderable = true,
+         .format = uncomp_fmts[f].format,
+         .layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .image_type = VK_IMAGE_TYPE_2D,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .plane_count = 1,
+         .mip_levels = 5,
+         .array_layers = 1,
+         .image_extent = { 16, 16, 1 },
+         .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mip_level = 0,
+         .base_array_layer = 0,
+         .layer_count = 1,
+         .image_offset = { 0, 0, 0 },
+         .copy_extent = { 16, 16, 1 },
+         .buffer_row_length = 0,
+         .buffer_image_height = 0,
+      };
+      struct hk_g17p_buffer_to_image_copy i2b = b2i;
+      i2b.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+      const uint64_t expected_span = 16ull * 16ull * uncomp_fmts[f].block_B;
+      for (unsigned o = 0; o < ARRAY_SIZE(odd_offsets); ++o) {
+         struct hk_g17p_uncompressed_copy_plan uplan;
+         EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan(
+                   &b2i, odd_offsets[o], odd_offsets[o] + expected_span, &uplan),
+                "strict uncompressed B2I accepted odd offset %llu",
+                (unsigned long long)odd_offsets[o]);
+         EXPECT(hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &b2i, odd_offsets[o], odd_offsets[o] + expected_span, &uplan),
+                "compat uncompressed B2I rejected tight-fit odd offset %llu",
+                (unsigned long long)odd_offsets[o]);
+         EXPECT(uplan.buffer_span_B == expected_span,
+                "compat uncompressed B2I span mismatch");
+         EXPECT(!hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+                   &b2i, odd_offsets[o], odd_offsets[o] + expected_span - 1, &uplan),
+                "compat uncompressed B2I accepted off-by-1 OOB");
+         EXPECT(hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+                   &i2b, odd_offsets[o], odd_offsets[o] + expected_span, &uplan),
+                "compat uncompressed I2B rejected tight-fit odd offset %llu",
+                (unsigned long long)odd_offsets[o]);
+         EXPECT(!hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+                   &i2b, odd_offsets[o], odd_offsets[o] + expected_span - 1, &uplan),
+                "compat uncompressed I2B accepted off-by-1 OOB");
+         EXPECT(!hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+                   &b2i, odd_offsets[o], odd_offsets[o] + expected_span, &uplan),
+                "compat uncompressed I2B accepted TRANSFER_DST layout");
+         EXPECT(hk_copy_image_width_variant(
+                   uplan.block_size_B, buf_va + odd_offsets[o],
+                   (uint32_t)uplan.buffer_row_stride_B, dst_va, 0) == 0,
+                "odd uncompressed offset must select general variant 0");
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -813,6 +1169,7 @@ main(void)
    check_fp16_mip_blit_core();
    check_comp_src_copy_core();
    check_raw_resolve_unorm8x4_formats();
+   check_unaligned_buffer_offset_compat_planners();
    check_layered_layouts();
    check_mip_split();
    check_exact_2x2_rounding();

@@ -78,6 +78,10 @@ typedef enum {
    nir_divergence_uniform_load_tears = (1 << 7),
    /* If used, this allows phis for divergent merges with undef and a uniform source to be considered uniform */
    nir_divergence_ignore_undef_if_phi_srcs = (1 << 8),
+   /* Writable ACCESS_ATOMIC / ACCESS_VOLATILE loads from uniform addresses can
+    * observe concurrent writes differently across subgroup invocations and
+    * must be treated as divergent without penalizing ordinary writable loads. */
+   nir_divergence_uniform_atomic_volatile_load_tears = (1 << 9),
 
    /* Whether to compute vertex divergence (meaning between vertices
     * of the same primitive) instead of subgroup invocation divergence
@@ -101,6 +105,20 @@ typedef enum {
 
    /* Whether InvocationID in TCS is considered uniform */
    nir_divergence_tcs_invocation_id_uniform = (1 << 14),
+
+   /* Whether local_invocation_id.y is considered uniform, under the same
+    * conditions as nir_divergence_uniform_local_invocation_id_z.
+    */
+   nir_divergence_uniform_local_invocation_id_y = (1 << 15),
+
+   /* Whether each subgroup of a compute shader holds max_subgroup_size
+    * invocations with consecutive values of local_invocation_index (X varies
+    * fastest). The analysis then derives which components of
+    * local_invocation_id are uniform from the workgroup size of the shader,
+    * see nir_uniform_local_invocation_id_components(). A static property of
+    * the driver, unlike the two per-shader options above.
+    */
+   nir_divergence_linear_compute_subgroups = (1 << 16),
 } nir_divergence_options;
 
 /** An instruction filtering callback

@@ -147,6 +147,15 @@ main(void)
    CHECK(strstr(buf, "bar_in=") == NULL);
    CHECK(strstr(buf, "bar_ro=") == NULL);
    CHECK(strstr(buf, "bar_flush=") == NULL);
+   CHECK(strstr(buf, " rt=1") == NULL);
+
+   /* Classic AS work may carry neither an RQ table nor M5 phase counts. */
+   plain.as_build = true;
+   hk_frame_anatomy_format_compute(buf, sizeof(buf), NULL, 1, 0, 0, &plain,
+                                   false, 0);
+   CHECK(strstr(buf, " rq=0 m5_rq=0 ") != NULL);
+   CHECK(strstr(buf, " rt=1 as_build=1") != NULL);
+   plain.as_build = false;
 
    /* 2. M5 native ray-query + TraceRays stream (gen1_native_rq == false):
     * rq=1 and m5_rq=1 must both be set, and TraceRays must not double-count

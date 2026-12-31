@@ -377,9 +377,11 @@ compile_mma8_loop_ra(enum agx_isa_encoding encoding, const char *name)
    /* Without cross-block accumulator collect sinking, loop-phi copyprop, and
     * in-place matmad8_agx3 coalescing, RA emits 48+ accumulator mov1 copies
     * (>=193 instrs, >=92 GPRs); with all fixes, all 16 loop + 8 tail matmad8
-    * instructions coalesce in place (~151-153 instrs, 88 GPRs). */
+    * instructions coalesce in place (~104 instrs / 96 GPRs on AGX3B with
+    * 16-bit ldtg offsets hoisting loads within the 96-half max-occupancy
+    * tier, ~151-153 instrs / 88 GPRs on AGX3C). */
    const bool ok = part.binary != NULL && part.info.binary_size > 0 &&
-                   part.info.scratch_size == 0 && part.info.nr_gprs <= 90 &&
+                   part.info.scratch_size == 0 && part.info.nr_gprs <= 96 &&
                    part.info.stats.instrs <= 165;
    fprintf(ok ? stdout : stderr,
            "%s: instrs=%u binary_size=%u scratch=%u gprs=%u\n", name,

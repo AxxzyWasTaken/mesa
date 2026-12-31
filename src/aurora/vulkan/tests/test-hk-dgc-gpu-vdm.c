@@ -2060,7 +2060,7 @@ test_device_lazy_twin_and_beamng_scale(void)
       orig_fs_desc_gpu[c] = vdesc->fs_desc;
 
       unsigned dgc_fs_sites = 0;
-      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, s) {
+      hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, s) {
          /* Zero dead libagx_dgc_root reservations anywhere in GPU-built DGC! */
          CHECK(s->generated_root == NULL);
          if (s->kind == HK_LAZY_TWIN_SITE_AGX3_DGC_FS)
@@ -2409,8 +2409,7 @@ test_device_lazy_twin_and_beamng_scale(void)
             CHECK(vdesc->fs_ppp_out == 0 && vdesc->fs_ppp_compact == 0);
             CHECK(vdesc->vdm_fs_ppp_word_off == UINT32_MAX);
             unsigned dgc_fs_sites = 0;
-            util_dynarray_foreach(&cmd->lazy_twin_sites,
-                                  struct hk_lazy_twin_site, s) {
+            hk_lazy_twin_sites_foreach(&cmd->lazy_twin_sites, s) {
                if (s->kind == HK_LAZY_TWIN_SITE_AGX3_DGC_FS)
                   dgc_fs_sites++;
             }

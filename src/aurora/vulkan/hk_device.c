@@ -43,12 +43,16 @@
 #endif
 #include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "util/os_file.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
+#include "util/u_call_once.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
+#include "util/u_memory.h"
 #include "util/u_process.h"
+#include "util/u_queue.h"
 #include "vulkan/vulkan_core.h"
 #include "vulkan/wsi/wsi_common.h"
 #include "layout.h"
@@ -63,6 +67,11 @@
 
 #include <errno.h>
 #include <stdio.h>
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <fcntl.h>
 #include <xf86drm.h>
@@ -720,11 +729,10 @@ struct hk_code_dedup_key {
 };
 
 struct hk_code_dedup_entry {
-   struct list_head bo_link;
    struct hk_code_dedup_key key;
-   struct hk_code_dedup_bo *dbo;
-   uint32_t hash;
    uint32_t offset;
+   struct agx_bo *bo;
+   struct list_head bo_link;
 };
 
 static uint32_t
@@ -745,44 +753,107 @@ hk_code_dedup_equal(const void *a, const void *b)
           memcmp(ka->blake3, kb->blake3, sizeof(ka->blake3)) == 0;
 }
 
-/* Reclaim any dedup-tracked BO whose only remaining reference belongs to the
- * dedup table itself (neither heap->chunk nor any live shader references it).
- * Race-free because dedup hits take their reference under heap->lock. */
+struct hk_code_waiter {
+   struct hk_code_waiter *next;
+   struct util_queue_fence ready;
+};
+
+/* A hash entry with NULL data points to the uploader's stack key. Only
+ * callers requesting those same bytes wait, each on its own stack fence. */
+struct hk_code_pending {
+   struct hk_code_dedup_key key;
+   struct hk_code_waiter *waiters;
+};
+
+struct hk_code_shard {
+   /* Keep the contended lock off the lookup table's read-mostly lines. */
+   alignas(128) simple_mtx_t lock;
+   alignas(128) struct hash_table ht;
+};
+
+struct hk_code_dedup {
+   struct hk_code_shard shards[16];
+};
+
+static struct hk_code_shard *
+hk_code_shard_for(struct hk_code_dedup *dedup, uint32_t hash)
+{
+   return &dedup->shards[hash % ARRAY_SIZE(dedup->shards)];
+}
+
+/* Refill checks two BOs in rotation, so it can reclaim dead BOs faster
+ * than they are added without rescanning all live shaders at each roll.
+ * Under USC pressure or after allocation failure, check the entire list.
+ * Lock order is refill (if held), shards in ascending order, then heap.
+ * Hits take their reference under a shard lock, so refcnt == 1 is stable
+ * until removal. Release BOs outside the lookup and allocator locks. */
 static bool
-hk_code_heap_sweep_dead(struct hk_device *dev)
+hk_code_heap_sweep_dead(struct hk_device *dev, bool full)
 {
    struct hk_code_heap *heap = &dev->code_heap;
+   struct hk_code_dedup *dedup = heap->dedup;
+   if (!dedup)
+      return false;
+
+   /* Cold refills normally see only live BOs. Rotate past them without
+    * stopping lookups. Carry no pointers across the unlock: a concurrent
+    * sweep can reclaim a candidate and a hit can revive it. */
+   simple_mtx_lock(&heap->lock);
+   unsigned count = heap->dedup_bo_ht->entries;
+   if (!full)
+      count = MIN2(count, 2u);
+   while (count) {
+      struct hk_code_dedup_bo *dbo =
+         list_first_entry(&heap->dedup_bos, struct hk_code_dedup_bo, link);
+      if (p_atomic_read(&dbo->bo->refcnt) == 1)
+         break;
+      list_del(&dbo->link);
+      list_addtail(&dbo->link, &heap->dedup_bos);
+      --count;
+   }
+   simple_mtx_unlock(&heap->lock);
+   if (!count)
+      return false;
+
    struct list_head dead_bos;
    list_inithead(&dead_bos);
 
+   for (unsigned i = 0; i < ARRAY_SIZE(dedup->shards); ++i)
+      simple_mtx_lock(&dedup->shards[i].lock);
    simple_mtx_lock(&heap->lock);
-   if (heap->dedup_ht && heap->dedup_bo_ht) {
-      list_for_each_entry_safe(struct hk_code_dedup_bo, dbo, &heap->dedup_bos,
-                               link) {
-         if (p_atomic_read(&dbo->bo->refcnt) != 1)
-            continue;
-         list_for_each_entry_safe(struct hk_code_dedup_entry, ent,
-                                  &dbo->entries, bo_link) {
-            struct hash_entry *he = _mesa_hash_table_search_pre_hashed(
-               heap->dedup_ht, ent->hash, &ent->key);
-            if (he && he->data == ent)
-               _mesa_hash_table_remove(heap->dedup_ht, he);
-            list_del(&ent->bo_link);
-            free(ent);
-         }
-         _mesa_hash_table_remove_key(heap->dedup_bo_ht, dbo->bo);
-         list_del(&dbo->link);
-         list_addtail(&dbo->link, &dead_bos);
+   count = full ? heap->dedup_bo_ht->entries
+                : MIN2(count, heap->dedup_bo_ht->entries);
+   for (unsigned i = 0; i < count; ++i) {
+      struct hk_code_dedup_bo *dbo =
+         list_first_entry(&heap->dedup_bos, struct hk_code_dedup_bo, link);
+      list_del(&dbo->link);
+      if (p_atomic_read(&dbo->bo->refcnt) != 1) {
+         list_addtail(&dbo->link, &heap->dedup_bos);
+         continue;
       }
+      list_for_each_entry_safe(struct hk_code_dedup_entry, ent,
+                               &dbo->entries, bo_link) {
+         const uint32_t hash = hk_code_dedup_hash(&ent->key);
+         struct hash_table *ht = &hk_code_shard_for(dedup, hash)->ht;
+         struct hash_entry *he =
+            _mesa_hash_table_search_pre_hashed(ht, hash, &ent->key);
+         if (he && he->data == ent)
+            _mesa_hash_table_remove(ht, he);
+         list_del(&ent->bo_link);
+         free(ent);
+      }
+      _mesa_hash_table_remove_key(heap->dedup_bo_ht, dbo->bo);
+      list_addtail(&dbo->link, &dead_bos);
    }
    simple_mtx_unlock(&heap->lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(dedup->shards); ++i)
+      simple_mtx_unlock(&dedup->shards[i].lock);
 
-   bool freed_any = false;
+   const bool freed_any = !list_is_empty(&dead_bos);
    list_for_each_entry_safe(struct hk_code_dedup_bo, dbo, &dead_bos, link) {
       list_del(&dbo->link);
       agx_bo_unreference(&dev->dev, dbo->bo);
       free(dbo);
-      freed_any = true;
    }
    return freed_any;
 }
@@ -791,15 +862,15 @@ static bool
 hk_code_heap_clear_dedup(struct hk_device *dev)
 {
    struct hk_code_heap *heap = &dev->code_heap;
-   struct hash_table *old_ht = NULL;
+   struct hk_code_dedup *dedup;
    struct hash_table *old_bo_ht = NULL;
    struct list_head old_bos;
    list_inithead(&old_bos);
 
    simple_mtx_lock(&heap->lock);
-   old_ht = heap->dedup_ht;
+   dedup = heap->dedup;
    old_bo_ht = heap->dedup_bo_ht;
-   heap->dedup_ht = NULL;
+   heap->dedup = NULL;
    heap->dedup_bo_ht = NULL;
    if (heap->dedup_bos.next) {
       list_splicetail(&heap->dedup_bos, &old_bos);
@@ -821,8 +892,13 @@ hk_code_heap_clear_dedup(struct hk_device *dev)
    }
    if (old_bo_ht)
       _mesa_hash_table_destroy(old_bo_ht, NULL);
-   if (old_ht)
-      _mesa_hash_table_destroy(old_ht, NULL);
+   if (dedup) {
+      for (unsigned i = 0; i < ARRAY_SIZE(dedup->shards); ++i) {
+         _mesa_hash_table_fini(&dedup->shards[i].ht, NULL);
+         simple_mtx_destroy(&dedup->shards[i].lock);
+      }
+      align_free(dedup);
+   }
    return freed_any;
 }
 
@@ -867,23 +943,30 @@ void
 hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B)
 {
    simple_mtx_init(&heap->lock, mtx_plain);
+   simple_mtx_init(&heap->refill_lock, mtx_plain);
    heap->chunk = NULL;
    heap->offset = 0;
    heap->max_chunk_size = hk_code_heap_max_chunk_size(sysmem_B);
    heap->next_chunk_size =
       MIN2(HK_CODE_CHUNK_INITIAL_SIZE, heap->max_chunk_size);
    list_inithead(&heap->dedup_bos);
-   heap->dedup_ht =
-      _mesa_hash_table_create(NULL, hk_code_dedup_hash, hk_code_dedup_equal);
+   heap->dedup =
+      align_malloc(sizeof(*heap->dedup), alignof(struct hk_code_dedup));
    heap->dedup_bo_ht =
       _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
-   if (!heap->dedup_ht || !heap->dedup_bo_ht) {
-      if (heap->dedup_ht)
-         _mesa_hash_table_destroy(heap->dedup_ht, NULL);
+   if (!heap->dedup || !heap->dedup_bo_ht) {
+      align_free(heap->dedup);
       if (heap->dedup_bo_ht)
          _mesa_hash_table_destroy(heap->dedup_bo_ht, NULL);
-      heap->dedup_ht = NULL;
+      heap->dedup = NULL;
       heap->dedup_bo_ht = NULL;
+      return;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(heap->dedup->shards); ++i) {
+      struct hk_code_shard *shard = &heap->dedup->shards[i];
+      simple_mtx_init(&shard->lock, mtx_plain);
+      _mesa_hash_table_init(&shard->ht, NULL, hk_code_dedup_hash,
+                            hk_code_dedup_equal);
    }
 }
 
@@ -894,6 +977,7 @@ hk_code_heap_finish(struct hk_device *dev)
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    dev->code_heap.chunk = NULL;
    dev->code_heap.offset = 0;
+   simple_mtx_destroy(&dev->code_heap.refill_lock);
    simple_mtx_destroy(&dev->code_heap.lock);
 }
 
@@ -902,13 +986,13 @@ hk_code_create_bo(struct hk_device *dev, size_t size)
 {
    /* Slow path (new chunk or oversized shader): reclaim chunks whose shaders
     * have all been destroyed so destroyed pipelines do not pin USC space. */
-   hk_code_heap_sweep_dead(dev);
+   hk_code_heap_sweep_dead(dev, false);
 
    uint64_t usc_free = 0;
    if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
       agx_bo_cache_evict_all(&dev->dev);
       if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
-         if (hk_code_heap_sweep_dead(dev))
+         if (hk_code_heap_sweep_dead(dev, true))
             agx_bo_cache_evict_all(&dev->dev);
          if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
             mesa_loge_once(
@@ -924,7 +1008,7 @@ hk_code_create_bo(struct hk_device *dev, size_t size)
       agx_bo_create(&dev->dev, size, 0,
                     AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
                     "Shader code");
-   if (!bo && hk_code_heap_sweep_dead(dev)) {
+   if (!bo && hk_code_heap_sweep_dead(dev, true)) {
       agx_bo_cache_evict_all(&dev->dev);
       bo = agx_bo_create(&dev->dev, size, 0,
                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
@@ -933,16 +1017,27 @@ hk_code_create_bo(struct hk_device *dev, size_t size)
    return bo;
 }
 
-struct agx_bo *
-hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
+static struct agx_bo *
+hk_code_try_alloc_locked(struct hk_code_heap *heap, size_t size, uint32_t *offset)
+{
+   const uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
+   if (!heap->chunk || (heap->max_chunk_size && size > heap->max_chunk_size) ||
+       size > heap->chunk->size || at > heap->chunk->size - size)
+      return NULL;
+
+   heap->offset = at + (uint32_t)size;
+   *offset = at;
+   agx_bo_reference(heap->chunk);
+   return heap->chunk;
+}
+
+static struct agx_bo *
+hk_code_alloc_slow(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
    const uint32_t max_chunk =
       heap->max_chunk_size ? heap->max_chunk_size : HK_CODE_CHUNK_MAX_SIZE;
 
-   /* Oversized allocations exceed the chunk cap: allocate a dedicated BO
-    * outside heap->lock so we neither stall concurrent shader uploads nor
-    * discard the active chunk's remaining USC window space. */
    if (size > max_chunk) {
       struct agx_bo *bo = hk_code_create_bo(dev, size);
       if (!bo || !agx_bo_map(bo)) {
@@ -953,64 +1048,79 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
       return bo;
    }
 
+   /* Only one thread needs to create the next chunk. Keep GEM_CREATE,
+    * VM_BIND and mmap outside both the allocator and lookup locks. */
+   simple_mtx_lock(&heap->refill_lock);
    simple_mtx_lock(&heap->lock);
-   uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (likely(heap->chunk && size <= heap->chunk->size &&
-              at <= heap->chunk->size - size)) {
-      heap->offset = at + (uint32_t)size;
-      *offset = at;
-      struct agx_bo *bo = heap->chunk;
-      agx_bo_reference(bo);
-      simple_mtx_unlock(&heap->lock);
-      return bo;
-   }
+   struct agx_bo *bo = hk_code_try_alloc_locked(heap, size, offset);
    uint32_t chunk_size = heap->next_chunk_size
                             ? heap->next_chunk_size
                             : MIN2(HK_CODE_CHUNK_INITIAL_SIZE, max_chunk);
-   if (chunk_size > max_chunk)
-      chunk_size = max_chunk;
-   while (chunk_size < size && chunk_size < max_chunk)
-      chunk_size = chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
    simple_mtx_unlock(&heap->lock);
+   if (bo) {
+      simple_mtx_unlock(&heap->refill_lock);
+      return bo;
+   }
 
-   /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
-    * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
+   chunk_size = MIN2(chunk_size, max_chunk);
+   while (chunk_size < size)
+      chunk_size = chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
+
    struct agx_bo *new_chunk = hk_code_create_bo(dev, chunk_size);
    if (!new_chunk || !agx_bo_map(new_chunk)) {
+      simple_mtx_unlock(&heap->refill_lock);
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
    }
 
-   struct agx_bo *drop_bo = NULL;
-   struct agx_bo *bo = NULL;
    simple_mtx_lock(&heap->lock);
-   at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (heap->chunk && size <= heap->chunk->size &&
-       at <= heap->chunk->size - size) {
-      /* Another thread installed a fresh chunk while we were allocating. */
-      heap->offset = at + (uint32_t)size;
-      *offset = at;
-      bo = heap->chunk;
-      agx_bo_reference(bo);
-      drop_bo = new_chunk;
-   } else {
-      drop_bo = heap->chunk;
-      heap->chunk = new_chunk;
-      heap->offset = (uint32_t)size;
-      uint32_t next =
-         chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
-      if (next > heap->next_chunk_size)
-         heap->next_chunk_size = next;
-      *offset = 0;
-      bo = new_chunk;
-      agx_bo_reference(bo);
-   }
+   struct agx_bo *old = heap->chunk;
+   heap->chunk = new_chunk;
+   heap->offset = (uint32_t)size;
+   heap->next_chunk_size =
+      chunk_size <= max_chunk / 2u ? chunk_size * 2u : max_chunk;
+   *offset = 0;
+   agx_bo_reference(new_chunk);
    simple_mtx_unlock(&heap->lock);
+   simple_mtx_unlock(&heap->refill_lock);
+   agx_bo_unreference(&dev->dev, old);
+   return new_chunk;
+}
 
-   if (drop_bo)
-      agx_bo_unreference(&dev->dev, drop_bo);
+struct agx_bo *
+hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
+{
+   struct hk_code_heap *heap = &dev->code_heap;
+   simple_mtx_lock(&heap->lock);
+   struct agx_bo *bo = hk_code_try_alloc_locked(heap, size, offset);
+   simple_mtx_unlock(&heap->lock);
+   return bo ? bo : hk_code_alloc_slow(dev, size, offset);
+}
 
-   return bo;
+/* The caller's allocation reference pins the BO until publication.
+ * Only the heap lock is needed to update its reverse index. */
+static bool
+hk_code_track_locked(struct hk_code_heap *heap, struct agx_bo *bo,
+                     struct hk_code_dedup_entry *ent)
+{
+   struct hash_entry *he = _mesa_hash_table_search(heap->dedup_bo_ht, bo);
+   struct hk_code_dedup_bo *dbo = he ? he->data : NULL;
+   if (!dbo) {
+      dbo = malloc(sizeof(*dbo));
+      if (!dbo)
+         return false;
+      if (!_mesa_hash_table_insert(heap->dedup_bo_ht, bo, dbo)) {
+         free(dbo);
+         return false;
+      }
+      dbo->bo = bo;
+      agx_bo_reference(bo);
+      list_inithead(&dbo->entries);
+      list_addtail(&dbo->link, &heap->dedup_bos);
+   }
+   ent->bo = bo;
+   list_addtail(&ent->bo_link, &dbo->entries);
+   return true;
 }
 
 struct agx_bo *
@@ -1021,98 +1131,96 @@ hk_code_upload(struct hk_device *dev, const void *data, size_t size,
       return NULL;
 
    struct hk_code_heap *heap = &dev->code_heap;
-   if (size > UINT32_MAX) {
+   if (unlikely(!heap->dedup || size > UINT32_MAX)) {
       struct agx_bo *bo = hk_code_alloc(dev, size, offset);
       if (!bo)
          return NULL;
-      memcpy((uint8_t *)agx_bo_map(bo) + *offset, data, size);
       agx_bo_assert_range(bo, *offset, size);
+      memcpy((uint8_t *)agx_bo_map(bo) + *offset, data, size);
       return bo;
    }
 
-   struct hk_code_dedup_key key;
-   _mesa_blake3_compute(data, size, key.blake3);
-   key.size = (uint32_t)size;
-   const uint32_t hash = hk_code_dedup_hash(&key);
+   struct hk_code_pending pending;
+   _mesa_blake3_compute(data, size, pending.key.blake3);
+   pending.key.size = (uint32_t)size;
+   const uint32_t hash = hk_code_dedup_hash(&pending.key);
+   struct hk_code_shard *shard = hk_code_shard_for(heap->dedup, hash);
 
-   simple_mtx_lock(&heap->lock);
-   if (likely(heap->dedup_ht)) {
-      struct hash_entry *he =
-         _mesa_hash_table_search_pre_hashed(heap->dedup_ht, hash, &key);
-      if (he) {
-         struct hk_code_dedup_entry *ent = he->data;
-         struct agx_bo *bo = ent->dbo->bo;
+   simple_mtx_lock(&shard->lock);
+   struct hash_entry *he;
+   for (;;) {
+      he = _mesa_hash_table_search_pre_hashed(&shard->ht, hash, &pending.key);
+      if (!he)
+         break;
+
+      struct hk_code_dedup_entry *ent = he->data;
+      if (ent) {
+         struct agx_bo *bo = ent->bo;
          agx_bo_reference(bo);
          *offset = ent->offset;
-         simple_mtx_unlock(&heap->lock);
+         simple_mtx_unlock(&shard->lock);
          return bo;
       }
+
+      /* Recheck the table after waking. The uploader may have failed or
+       * its BO may already have been reclaimed. Reacquire the lock before
+       * destroying the fence so the publisher has finished signalling it. */
+      struct hk_code_pending *owner =
+         container_of(he->key, struct hk_code_pending, key);
+      struct hk_code_waiter waiter = {.next = owner->waiters};
+      util_queue_fence_init(&waiter.ready);
+      util_queue_fence_reset(&waiter.ready);
+      owner->waiters = &waiter;
+      simple_mtx_unlock(&shard->lock);
+      util_queue_fence_wait(&waiter.ready);
+      simple_mtx_lock(&shard->lock);
+      util_queue_fence_destroy(&waiter.ready);
    }
-   simple_mtx_unlock(&heap->lock);
 
-   uint32_t off = 0;
-   struct agx_bo *bo = hk_code_alloc(dev, size, &off);
-   if (!bo)
-      return NULL;
+   pending.waiters = NULL;
+   const bool reserved = _mesa_hash_table_insert_pre_hashed(
+      &shard->ht, hash, &pending.key, NULL) != NULL;
+   simple_mtx_unlock(&shard->lock);
 
-   memcpy((uint8_t *)agx_bo_map(bo) + off, data, size);
-   agx_bo_assert_range(bo, off, size);
-
-   struct hk_code_dedup_entry *new_ent = malloc(sizeof(*new_ent));
-   if (!new_ent) {
-      *offset = off;
-      return bo;
-   }
-   new_ent->key = key;
-   new_ent->dbo = NULL;
-   new_ent->hash = hash;
-   new_ent->offset = off;
-
-   struct agx_bo *drop_bo = NULL;
+   struct hk_code_dedup_entry *ent = reserved ? malloc(sizeof(*ent)) : NULL;
    simple_mtx_lock(&heap->lock);
-   if (likely(heap->dedup_ht && heap->dedup_bo_ht)) {
-      struct hash_entry *he =
-         _mesa_hash_table_search_pre_hashed(heap->dedup_ht, hash, &key);
-      if (he) {
-         struct hk_code_dedup_entry *ent = he->data;
-         drop_bo = bo;
-         bo = ent->dbo->bo;
-         agx_bo_reference(bo);
-         *offset = ent->offset;
-         free(new_ent);
-      } else {
-         struct hash_entry *bo_he =
-            _mesa_hash_table_search(heap->dedup_bo_ht, bo);
-         struct hk_code_dedup_bo *dbo = bo_he ? bo_he->data : NULL;
-         if (!dbo) {
-            dbo = malloc(sizeof(*dbo));
-            if (dbo) {
-               dbo->bo = bo;
-               agx_bo_reference(bo);
-               list_inithead(&dbo->entries);
-               list_addtail(&dbo->link, &heap->dedup_bos);
-               _mesa_hash_table_insert(heap->dedup_bo_ht, bo, dbo);
-            }
-         }
-         if (dbo) {
-            new_ent->dbo = dbo;
-            list_addtail(&new_ent->bo_link, &dbo->entries);
-            _mesa_hash_table_insert_pre_hashed(heap->dedup_ht, hash,
-                                               &new_ent->key, new_ent);
-         } else {
-            free(new_ent);
-         }
-         *offset = off;
-      }
-   } else {
-      free(new_ent);
-      *offset = off;
+   struct agx_bo *bo = hk_code_try_alloc_locked(heap, size, offset);
+   if (!bo) {
+      simple_mtx_unlock(&heap->lock);
+      bo = hk_code_alloc_slow(dev, size, offset);
+      simple_mtx_lock(&heap->lock);
    }
+   const bool tracked = bo && ent && hk_code_track_locked(heap, bo, ent);
    simple_mtx_unlock(&heap->lock);
 
-   if (drop_bo)
-      agx_bo_unreference(&dev->dev, drop_bo);
+   if (bo) {
+      agx_bo_assert_range(bo, *offset, size);
+      memcpy((uint8_t *)agx_bo_map(bo) + *offset, data, size);
+   }
+   if (!reserved)
+      return bo;
 
+   if (tracked) {
+      ent->key = pending.key;
+      ent->offset = *offset;
+   } else {
+      free(ent);
+   }
+
+   /* Other keys may have resized the table. Replace the reservation only
+    * after the copy is complete, or remove it so a waiter can retry. */
+   simple_mtx_lock(&shard->lock);
+   he = _mesa_hash_table_search_pre_hashed(&shard->ht, hash, &pending.key);
+   assert(he && he->key == &pending.key && !he->data);
+   if (tracked) {
+      he->key = &ent->key;
+      he->data = ent;
+   } else {
+      _mesa_hash_table_remove(&shard->ht, he);
+   }
+   for (struct hk_code_waiter *w = pending.waiters; w; w = w->next)
+      util_queue_fence_signal(&w->ready);
+   simple_mtx_unlock(&shard->lock);
    return bo;
 }
 
@@ -1550,7 +1658,8 @@ hk_device_may_alias_memory(const struct hk_device *dev,
        f->sparseResidencyAliased || f->bufferDeviceAddressCaptureReplayEXT)
       return true;
 
-   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf)
+   if (ext->KHR_external_memory_fd || ext->EXT_external_memory_dma_buf ||
+       ext->ANDROID_native_buffer)
       return true;
 
    return ext->EXT_external_memory_host &&
@@ -1585,6 +1694,7 @@ hk_device_trace_alias_reasons(const struct hk_device *dev,
                    "bufferDeviceAddressCaptureReplayEXT");
    HK_ALIAS_REASON(ext->KHR_external_memory_fd, "KHR_external_memory_fd");
    HK_ALIAS_REASON(ext->EXT_external_memory_dma_buf, "EXT_external_memory_dma_buf");
+   HK_ALIAS_REASON(ext->ANDROID_native_buffer, "ANDROID_native_buffer");
    HK_ALIAS_REASON(ext->EXT_external_memory_host &&
                       !instance->drirc.misc.host_memory_import_read_only,
                    "EXT_external_memory_host(writable)");
@@ -1790,6 +1900,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
    dev->host_qcopy_enabled = hk_queue_host_qcopy_supported(&dev->dev);
+   dev->host_qcopy_kernel_signals =
+      dev->host_qcopy_enabled &&
+      hk_gpu_waits_type_is_wrapped(&pdev->syncobj_sync_type);
+   dev->host_qcopy_flush_ready =
+      dev->host_qcopy_kernel_signals ? hk_device_flush_ready_host_qcopies
+                                     : NULL;
+   dev->host_qcopy_wait_clock =
+      dev->host_qcopy_kernel_signals ? hk_device_wait_host_qcopy_clock
+                                     : NULL;
    dev->host_qcopy_stats =
       dev->host_qcopy_enabled && (dev->dev.debug & AGX_DBG_PERF) != 0;
    dev->host_qreset_enabled = hk_queue_host_qreset_supported(&dev->dev);
@@ -1990,6 +2109,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
+   dev->heap_queue_serialized =
+      dev->heap_slot_reuse_enabled && hk_queue_serialized(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(heap_capacity);
 
@@ -2084,7 +2205,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const unsigned mono_threads = MAX2(util_get_cpu_caps()->nr_cpus / 4, 1);
    dev->fs_mono_queue_ok = util_queue_init(
       &dev->fs_mono_queue, "hk_fs_mono", 64, mono_threads,
-      UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+      UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+         UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
       NULL);
    dev->fs_mono_at_creation =
       HK_PERF(dev, PRELINKFS) ||
@@ -2117,8 +2239,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (workers > 1)
          dev->rt_compile_queue_ok = util_queue_init(
             &dev->rt_compile_queue, "hk:rt", 1, workers, 0, dev);
-      if (dev->rt_compile_queue_ok)
-         hk_twin_prebuild_init(dev);
    }
 
    /* A replay has no workers, but reserves its jobs all the same. */
@@ -2134,7 +2254,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       const unsigned nr_cpus = util_get_cpu_caps()->nr_cpus;
       const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
       const unsigned reopt_flags = UTIL_QUEUE_INIT_RESIZE_IF_FULL |
-                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY;
+                                   UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                                   UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY;
       const bool queue_ok = util_queue_init(&dev->reopt.queue, "hk:reopt",
                                             HK_REOPT_MAX_PENDING_JOBS,
                                             reopt_threads, reopt_flags, NULL);
@@ -2161,6 +2282,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->reopt.replay =
       !dev->reopt.initialized &&
       hk_device_is_replay(&instance->vk.app_info, util_get_process_name());
+   if (dev->rt_compile_queue_ok)
+      hk_twin_prebuild_init(dev);
+
+   hk_bvh_prewarm_start(dev);
 
    return VK_SUCCESS;
 
@@ -2225,6 +2350,7 @@ fail_init:
    vk_device_finish(&dev->vk);
 fail_alloc:
    hk_code_heap_clear_dedup(dev);
+   simple_mtx_destroy(&dev->code_heap.refill_lock);
    simple_mtx_destroy(&dev->code_heap.lock);
    vk_free(&dev->vk.alloc, dev);
    return result;
@@ -2270,6 +2396,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
          hk_host_qcopy_worker_finish(dev, queue);
       }
    }
+
+   /* Stop and drain BVH meta-pipeline pre-warming before tearing down
+    * background compile coordination, reopt, disk cache, and twin prebuild. */
+   hk_bvh_prewarm_finish(dev);
 
    /* Stop and drain any background Tier 1 re-optimization jobs before tearing
     * down fs_mono_queue, pipeline caches, shader heaps, and device memory. */
@@ -2461,9 +2591,12 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    vk_free(&dev->vk.alloc, dev);
 }
 
+static void hk_bg_compile_ensure_small_cpu_mask(void);
+
 void
 hk_device_bg_compile_init(struct hk_device *dev)
 {
+   hk_bg_compile_ensure_small_cpu_mask();
    const unsigned nr_cpus = MAX2(util_get_cpu_caps()->nr_cpus, 1u);
    const unsigned reopt_threads = CLAMP(nr_cpus / 4u, 1u, 4u);
    const unsigned recover_threads = MAX2(reopt_threads / 2u, 1u);
@@ -2606,4 +2739,133 @@ hk_device_bg_compile_release(struct hk_device *dev)
    __atomic_sub_fetch(&dev->bg_compile.active, 1, __ATOMIC_RELAXED);
    u_cnd_monotonic_broadcast(&dev->bg_compile.cnd);
    mtx_unlock(&dev->bg_compile.lock);
+}
+
+bool
+hk_bg_compile_build_small_cpu_mask(const uint64_t *caps, unsigned num_cpus,
+                                   const uint32_t *initial_mask,
+                                   unsigned mask_bits, uint32_t *out_mask)
+{
+   if (!caps || !num_cpus || !out_mask || mask_bits < 32u)
+      return false;
+
+   const unsigned words = mask_bits / 32u;
+   memset(out_mask, 0, words * sizeof(uint32_t));
+
+   uint64_t min_cap = caps[0];
+   uint64_t max_cap = caps[0];
+   for (unsigned i = 1; i < num_cpus; ++i) {
+      min_cap = MIN2(min_cap, caps[i]);
+      max_cap = MAX2(max_cap, caps[i]);
+   }
+   if (min_cap >= max_cap)
+      return false;
+
+   const unsigned limit = MIN2(num_cpus, words * 32u);
+   bool any = false;
+   for (unsigned i = 0; i < limit; ++i) {
+      if (caps[i] >= max_cap)
+         continue;
+      if (initial_mask && !(initial_mask[i / 32u] & (1u << (i % 32u))))
+         continue;
+      out_mask[i / 32u] |= 1u << (i % 32u);
+      any = true;
+   }
+   return any;
+}
+
+#if defined(__linux__)
+static once_flag hk_bg_small_cpu_once = ONCE_FLAG_INIT;
+static uint32_t hk_bg_small_cpu_mask[UTIL_MAX_CPUS / 32u];
+static unsigned hk_bg_small_cpu_mask_bits;
+static bool hk_bg_has_small_cpu_mask;
+
+static void
+hk_bg_compile_init_small_cpu_mask(void)
+{
+   const struct util_cpu_caps_t *cpu_caps = util_get_cpu_caps();
+   if (!cpu_caps->min_cpu_capacity || !cpu_caps->max_cpus)
+      return;
+
+   const unsigned max_cpus = MIN2((unsigned)cpu_caps->max_cpus, UTIL_MAX_CPUS);
+   const unsigned mask_bits =
+      MIN2((unsigned)cpu_caps->num_cpu_mask_bits, UTIL_MAX_CPUS);
+   uint64_t *caps = malloc(sizeof(*caps) * max_cpus);
+   if (!caps)
+      return;
+
+   bool ok = true;
+   for (unsigned i = 0; i < max_cpus; ++i) {
+      char path[PATH_MAX];
+      snprintf(path, sizeof(path),
+               "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+      size_t size = 0;
+      char *text = os_read_file(path, &size);
+      if (!text) {
+         ok = false;
+         break;
+      }
+      errno = 0;
+      caps[i] = strtoull(text, NULL, 10);
+      free(text);
+      if (errno || !caps[i]) {
+         ok = false;
+         break;
+      }
+   }
+
+   if (ok &&
+       hk_bg_compile_build_small_cpu_mask(caps, max_cpus,
+                                          cpu_caps->initial_affinity_mask,
+                                          mask_bits, hk_bg_small_cpu_mask)) {
+      hk_bg_small_cpu_mask_bits = mask_bits;
+      hk_bg_has_small_cpu_mask = true;
+   }
+   free(caps);
+}
+#endif
+
+static void
+hk_bg_compile_ensure_small_cpu_mask(void)
+{
+#if defined(__linux__)
+   call_once(&hk_bg_small_cpu_once, hk_bg_compile_init_small_cpu_mask);
+#endif
+}
+
+/* Keep continuous background shader compiler workers (hk:recover, hk:reopt,
+ * hk_fs_mono) on efficiency CPUs when heterogeneous capacities exist.
+ * uclamp.max alone only guides EAS wakeup placement and does not prevent CFS
+ * from pulling busy background threads onto idle performance cores under
+ * non-EAS governors (such as performance). */
+void
+hk_device_bg_compile_apply_thread_placement(void)
+{
+#if defined(__linux__)
+   static _Thread_local bool applied = false;
+   if (likely(applied))
+      return;
+   applied = true;
+
+   hk_bg_compile_ensure_small_cpu_mask();
+   if (hk_bg_has_small_cpu_mask) {
+      util_set_current_thread_affinity(hk_bg_small_cpu_mask, NULL,
+                                       hk_bg_small_cpu_mask_bits);
+   }
+#endif
+}
+
+void
+hk_device_bg_compile_apply_low_priority(void)
+{
+#if defined(__linux__)
+   util_set_current_thread_initial_affinity();
+#if defined(SCHED_BATCH)
+   struct sched_param sched_param = {0};
+   sched_setscheduler(0, SCHED_BATCH, &sched_param);
+#endif
+   setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
+   util_thread_lower_max_util_clamp(util_get_cpu_caps()->min_cpu_capacity);
+#endif
+   hk_device_bg_compile_apply_thread_placement();
 }

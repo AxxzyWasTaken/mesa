@@ -883,6 +883,7 @@ unsigned glsl_atomic_size(const glsl_type *type);
 bool glsl_type_contains_32bit(const glsl_type *t);
 bool glsl_type_contains_64bit(const glsl_type *t);
 bool glsl_type_contains_image(const glsl_type *t);
+bool glsl_type_contains_cmat(const glsl_type *t);
 bool glsl_contains_atomic(const glsl_type *t);
 bool glsl_contains_double(const glsl_type *t);
 bool glsl_contains_integer(const glsl_type *t);

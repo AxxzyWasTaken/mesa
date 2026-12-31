@@ -1081,6 +1081,52 @@ test_g17p_discard_word(void)
               const_part.info.stats.instrs, const_part.info.binary_size,
               dyn_part.info.stats.instrs, dyn_part.info.binary_size);
    }
+   ok &= !zero_part.info.writes_sample_mask;
+
+   /* An explicit-early fragment whose discards fold away ends with
+    * sample_mask(0, 0) (or another target whose low 8 sample bits are 0).
+    * Every AGX3 encoding drops it cleanly instead of emitting a MOVMSK with an
+    * immediate zero target that the AGX3B packer refuses. */
+   const enum agx_chip empty_chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   const unsigned empty_samples[] = {1, 4};
+   const uint16_t empty_targets[] = {0, 0x100};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(empty_chips); ++ci) {
+      for (unsigned si = 0; si < ARRAY_SIZE(empty_samples); ++si) {
+         for (unsigned ti = 0; ti < ARRAY_SIZE(empty_targets); ++ti) {
+            nir_builder eb = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options,
+               "AGX3 empty-target sample_mask FS");
+            nir_sample_mask_agx(&eb, nir_imm_intN_t(&eb, empty_targets[ti], 16),
+                                nir_imm_intN_t(&eb, 0, 16));
+            fs_store_colour(&eb, nir_imm_vec4(&eb, 0.25f, 0.5f, 0.75f, 1.0f));
+            nir_shader *empty_nir = fs_finish(&eb);
+            struct agx_shader_key ekey = {
+               .no_preamble = true,
+               .fs.nr_samples = empty_samples[si],
+            };
+            agx_device_key_set_target(&ekey.dev, empty_chips[ci]);
+            struct agx_shader_part epart = {0};
+            const bool compiled =
+               agx_compile_shader_nir(empty_nir, &ekey, &epart);
+            if (!compiled || epart.binary == NULL ||
+                epart.info.writes_sample_mask) {
+               fprintf(stderr,
+                       "AGX3 empty sample_mask failed: chip=%u samples=%u "
+                       "target=0x%x compiled=%u writes_sm=%u\n",
+                       empty_chips[ci], empty_samples[si], empty_targets[ti],
+                       compiled, epart.info.writes_sample_mask);
+               ok = false;
+            }
+            free(epart.binary);
+            ralloc_free(empty_nir);
+         }
+      }
+   }
+
    free(const_part.binary);
    free(dyn_part.binary);
    free(zero_part.binary);
@@ -12749,6 +12795,134 @@ test_agx_16bit_tex_src_legalize(void)
    return true;
 }
 
+static bool
+test_agx_late_const_fold_store_scratch(void)
+{
+   /* Late nir_opt_constant_folding() passes after agx_optimize_nir() (e.g.
+    * loop-invariant FMA reassociation or sqrt threshold guards) can re-fold
+    * nir_op_vec4 of scalar constants back into a 4-component nir_load_const.
+    * Without re-running nir_lower_load_const_to_scalar(), agx_emit_load_const()
+    * fails its scalar invariant and agx_emit_store_scratch() crashes in
+    * agx_emit_extract() on a NULL allocated_vec entry. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
+   bool all_ok = true;
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned ti = 0; ti < ARRAY_SIZE(chips); ++ti) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         "agx-late-const-fold-store-scratch");
+      b.shader->info.internal = false;
+      b.shader->scratch_size = 32;
+
+      nir_def *count = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *inv_a = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *inv_b = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *inv_c = nir_load_preamble(&b, 1, 32, .base = 6);
+
+      nir_def *c0 = nir_imm_vec4(&b, -0.3419f, 0.3014f, 0.8901f, 0.2f);
+      nir_def *c1 = nir_imm_vec4(&b, 0.2592f, 0.4586f, 0.8500f, 0.12f);
+      nir_store_scratch(&b, c0, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
+      nir_store_scratch(&b, c1, nir_imm_int(&b, 16), .align_mul = 16,
+                        .write_mask = 0xf);
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+      nir_variable *i_var =
+         nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, acc_var, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f), 0xf);
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 0x1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_ige(&b, i, count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, i, 1), 4);
+      nir_def *v = nir_load_scratch(&b, 4, 32, off, .align_mul = 16);
+      nir_def *xf = nir_i2f32(&b, i);
+      nir_def *fma = nir_ffma(&b, inv_b, xf, inv_c);
+      nir_def *sum = nir_fadd(&b, inv_a, fma);
+      nir_def *prev = nir_load_var(&b, acc_var);
+      nir_store_var(&b, acc_var, nir_fadd(&b, prev, nir_fmul(&b, v, sum)), 0xf);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 0x1);
+      nir_pop_loop(&b, loop);
+
+      fs_store_colour(&b, nir_load_var(&b, acc_var));
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, chips[ti]);
+      key.reserved_preamble = 8;
+      key.has_scratch = true;
+      key.fs.nr_samples = 1;
+      key.agx3_native_cprog = agx_isa_is_agx3(key.dev.encoding);
+      key.g17p_native_uniforms = agx_isa_is_agx3(key.dev.encoding);
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      if (!ok || part.info.binary_size == 0 || part.info.scratch_size == 0) {
+         fprintf(stderr,
+                 "late const-fold store_scratch chip=%u failed (ok=%d sz=%u scratch=%u)\n",
+                 ti, ok, part.info.binary_size, part.info.scratch_size);
+         free(part.binary);
+         all_ok = false;
+         goto out;
+      }
+      free(part.binary);
+   }
+
+   /* Also verify the postopt path directly when handed a vector load_const. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "agx-postopt-vec-const");
+      b.shader->info.internal = false;
+      b.shader->info.io_lowered = true;
+      b.shader->scratch_size = 16;
+
+      nir_def *c0 = nir_imm_vec4(&b, -0.3419f, 0.3014f, 0.8901f, 0.2f);
+      nir_store_scratch(&b, c0, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
+      nir_def *v = nir_load_scratch(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .align_mul = 16);
+      fs_store_colour(&b, v);
+      b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+      nir_divergence_analysis(b.shader);
+
+      struct agx_shader_key key = {0};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      key.has_scratch = true;
+      key.fs.nr_samples = 1;
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+
+      struct agx_shader_part part = {0};
+      bool ok = agx_compile_shader_nir_postopt(b.shader, &key, &part);
+      ralloc_free(b.shader);
+      if (!ok || part.info.binary_size == 0) {
+         fprintf(stderr,
+                 "postopt vector load_const store_scratch failed (ok=%d sz=%u)\n",
+                 ok, part.info.binary_size);
+         free(part.binary);
+         all_ok = false;
+         goto out;
+      }
+      free(part.binary);
+   }
+
+out:
+   glsl_type_singleton_decref();
+   return all_ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -13270,6 +13444,7 @@ main(int argc, char **argv)
    RUN(test_per_vertex_inputs_slots);
    RUN(test_barycentric_first_fan);
    RUN(test_agx_16bit_tex_src_legalize);
+   RUN(test_agx_late_const_fold_store_scratch);
 #undef RUN
 
    for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {

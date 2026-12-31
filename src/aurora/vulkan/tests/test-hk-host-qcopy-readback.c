@@ -812,6 +812,39 @@ create_timeline_sem(uint64_t initial)
    return sem;
 }
 
+/* Minimal ray generation shader for SBT host_qcopy tests (same SPIR-V as
+ * test-hk-rt-multi-raygen-device.c: writes 1 to push-constant BDA). */
+static const uint32_t rt_raygen_code[] = {
+   0x07230203, 0x00010600, 0x0008000b, 0x0000001c, 0x00000000, 0x00020011,
+   0x0000117f, 0x00020011, 0x000014e3, 0x0006000a, 0x5f565053, 0x5f52484b,
+   0x5f796172, 0x63617274, 0x00676e69, 0x0006000b, 0x00000001, 0x4c534c47,
+   0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x000014e4, 0x00000001,
+   0x0007000f, 0x000014c1, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c,
+   0x00000014, 0x00030047, 0x00000007, 0x00000002, 0x00050048, 0x00000007,
+   0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000009, 0x00000006,
+   0x00000004, 0x00030047, 0x0000000a, 0x00000002, 0x00050048, 0x0000000a,
+   0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x00000014, 0x0000000b,
+   0x000014c7, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+   0x00030027, 0x00000006, 0x000014e5, 0x0003001e, 0x00000007, 0x00000006,
+   0x00040015, 0x00000008, 0x00000020, 0x00000000, 0x0003001d, 0x00000009,
+   0x00000008, 0x0003001e, 0x0000000a, 0x00000009, 0x00040020, 0x00000006,
+   0x000014e5, 0x0000000a, 0x00040020, 0x0000000b, 0x00000009, 0x00000007,
+   0x0004003b, 0x0000000b, 0x0000000c, 0x00000009, 0x00040015, 0x0000000d,
+   0x00000020, 0x00000001, 0x0004002b, 0x0000000d, 0x0000000e, 0x00000000,
+   0x00040020, 0x0000000f, 0x00000009, 0x00000006, 0x00040017, 0x00000012,
+   0x00000008, 0x00000003, 0x00040020, 0x00000013, 0x00000001, 0x00000012,
+   0x0004003b, 0x00000013, 0x00000014, 0x00000001, 0x0004002b, 0x00000008,
+   0x00000015, 0x00000000, 0x00040020, 0x00000016, 0x00000001, 0x00000008,
+   0x0004002b, 0x00000008, 0x00000019, 0x00000001, 0x00040020, 0x0000001a,
+   0x000014e5, 0x00000008, 0x00050036, 0x00000002, 0x00000004, 0x00000000,
+   0x00000003, 0x000200f8, 0x00000005, 0x00050041, 0x0000000f, 0x00000010,
+   0x0000000c, 0x0000000e, 0x0004003d, 0x00000006, 0x00000011, 0x00000010,
+   0x00050041, 0x00000016, 0x00000017, 0x00000014, 0x00000015, 0x0004003d,
+   0x00000008, 0x00000018, 0x00000017, 0x00060041, 0x0000001a, 0x0000001b,
+   0x00000011, 0x0000000e, 0x00000018, 0x0005003e, 0x0000001b, 0x00000019,
+   0x00000002, 0x00000004, 0x000100fd, 0x00010038,
+};
+
 int
 main(void)
 {
@@ -838,8 +871,18 @@ main(void)
    VkPhysicalDeviceMemoryProperties mem_props;
    IPROC(GetPhysicalDeviceMemoryProperties)(pdev, &mem_props);
 
+   VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maint1_avail = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+   };
+   VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipe_avail = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+      .pNext = &rt_maint1_avail,
+   };
    VkPhysicalDeviceVulkan12Features v12_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &rt_pipe_avail,
    };
    VkPhysicalDeviceFeatures2 feats_avail = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -847,8 +890,61 @@ main(void)
    };
    IPROC(GetPhysicalDeviceFeatures2)(pdev, &feats_avail);
 
+   uint32_t ext_count = 0;
+   VK(IPROC(EnumerateDeviceExtensionProperties)(pdev, NULL, &ext_count, NULL));
+   VkExtensionProperties *ext_props = calloc(ext_count, sizeof(*ext_props));
+   CHECK(ext_props != NULL);
+   VK(IPROC(EnumerateDeviceExtensionProperties)(pdev, NULL, &ext_count,
+                                                ext_props));
+   bool has_desc_buf = false;
+   bool has_as = false;
+   bool has_dho = false;
+   bool has_rt_pipe_ext = false;
+   bool has_rt_maint1_ext = false;
+   for (uint32_t i = 0; i < ext_count; ++i) {
+      if (!strcmp(ext_props[i].extensionName,
+                  VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
+         has_desc_buf = true;
+      else if (!strcmp(ext_props[i].extensionName,
+                       VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME))
+         has_as = true;
+      else if (!strcmp(ext_props[i].extensionName,
+                       VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME))
+         has_dho = true;
+      else if (!strcmp(ext_props[i].extensionName,
+                       VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME))
+         has_rt_pipe_ext = true;
+      else if (!strcmp(ext_props[i].extensionName,
+                       VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME))
+         has_rt_maint1_ext = true;
+   }
+   free(ext_props);
+
+   const bool has_rt_pipeline =
+      has_as && has_dho && has_rt_pipe_ext && rt_pipe_avail.rayTracingPipeline;
+   const bool has_rt_indirect =
+      has_rt_pipeline && rt_pipe_avail.rayTracingPipelineTraceRaysIndirect;
+   const bool has_rt_indirect2 =
+      has_rt_pipeline && has_rt_maint1_ext &&
+      rt_maint1_avail.rayTracingMaintenance1 &&
+      rt_maint1_avail.rayTracingPipelineTraceRaysIndirect2;
+
+   VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maint1 = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+      .rayTracingMaintenance1 = has_rt_indirect2,
+      .rayTracingPipelineTraceRaysIndirect2 = has_rt_indirect2,
+   };
+   VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipe = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+      .pNext = has_rt_indirect2 ? &rt_maint1 : NULL,
+      .rayTracingPipeline = has_rt_pipeline,
+      .rayTracingPipelineTraceRaysIndirect = has_rt_indirect,
+   };
    VkPhysicalDeviceVulkan13Features v13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = has_rt_pipeline ? &rt_pipe : NULL,
       .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
    };
@@ -860,25 +956,24 @@ main(void)
       .bufferDeviceAddressCaptureReplay =
          v12_avail.bufferDeviceAddressCaptureReplay,
    };
-   uint32_t ext_count = 0;
-   VK(IPROC(EnumerateDeviceExtensionProperties)(pdev, NULL, &ext_count, NULL));
-   VkExtensionProperties *ext_props = calloc(ext_count, sizeof(*ext_props));
-   CHECK(ext_props != NULL);
-   VK(IPROC(EnumerateDeviceExtensionProperties)(pdev, NULL, &ext_count,
-                                                ext_props));
-   bool has_desc_buf = false;
-   for (uint32_t i = 0; i < ext_count; ++i) {
-      if (!strcmp(ext_props[i].extensionName,
-                  VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME))
-         has_desc_buf = true;
-   }
-   free(ext_props);
 
    VkPhysicalDeviceFeatures feats = {
       .shaderInt64 = VK_TRUE,
       .sparseBinding = feats_avail.features.sparseBinding,
    };
-   const char *exts[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+   const char *exts[8];
+   uint32_t enabled_ext_count = 0;
+   if (has_desc_buf)
+      exts[enabled_ext_count++] = VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
+   if (has_rt_pipeline) {
+      exts[enabled_ext_count++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+      exts[enabled_ext_count++] =
+         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+      exts[enabled_ext_count++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+      if (has_rt_indirect2)
+         exts[enabled_ext_count++] =
+            VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME;
+   }
    VK(IPROC(CreateDevice)(
       pdev,
       &(VkDeviceCreateInfo){
@@ -891,8 +986,8 @@ main(void)
                .queueCount = 1,
                .pQueuePriorities = (float[]){1.0f},
             },
-         .enabledExtensionCount = has_desc_buf ? ARRAY_SIZE(exts) : 0,
-         .ppEnabledExtensionNames = has_desc_buf ? exts : NULL,
+         .enabledExtensionCount = enabled_ext_count,
+         .ppEnabledExtensionNames = enabled_ext_count ? exts : NULL,
          .pEnabledFeatures = &feats,
       },
       NULL, &device));
@@ -2625,6 +2720,10 @@ main(void)
       printf("ok   %s\n", context);
    }
 
+   /* Keep bloom-poisoned 4d slabs alive across scenario 17 so the VMA allocator
+    * does not hand their 64 KB VA window back to 17's fresh slabs. */
+   VkBuffer wbuf_4d = VK_NULL_HANDLE, pbuf_4d = VK_NULL_HANDLE;
+   VkDeviceMemory wmem_4d = VK_NULL_HANDLE, pmem_4d = VK_NULL_HANDLE;
    context = "4d. raw-address descriptor note takes zero locks on non-qcopy & demoted VAs + bloom catches pre-reg";
    {
       /* Hold image_va_binds_lock across a non-qcopy_dst VA call: if it tried to
@@ -2685,8 +2784,8 @@ main(void)
       simple_mtx_unlock(&dev->image_va_binds_lock);
 
       PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb);
-      PROC(DestroyBuffer)(device, wbuf, NULL);
-      PROC(FreeMemory)(device, wmem, NULL);
+      wbuf_4d = wbuf;
+      wmem_4d = wmem;
 
       /* Pre-registration ordering: raw-addr called BEFORE first query copy on a
        * fresh slab is caught by the 64 Kbit bloom filter at registration time. */
@@ -2733,9 +2832,541 @@ main(void)
       CHECK(!p_atomic_read(&hk_pmem->qcopy_dst_watched));
 
       PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_p);
-      PROC(DestroyBuffer)(device, pbuf, NULL);
-      PROC(FreeMemory)(device, pmem, NULL);
+      pbuf_4d = pbuf;
+      pmem_4d = pmem;
       printf("ok   %s\n", context);
+   }
+
+   /* =========================================================================
+    * 17. DXR 1.0+ vkd3d-proton readback buffer (SHADER_BINDING_TABLE_BIT_KHR)
+    *     + SBT bind demotion and TraceRaysIndirect2 BDA hazard coverage
+    * ========================================================================= */
+   context = "17. DXR 1.0+ SBT-flagged readback offload + SBT bind/Indirect2 demotion";
+   {
+      /* Drain any unpublished CDM writes left on queue by earlier tests (e.g.
+       * 4c's cb_wait) so 17a verifies both query-copy stripping and host_flush
+       * elision (cdm_count == 0) on chips where hk_cdm_host_flush_needed(). */
+      {
+         VkCommandBuffer cb_drain = alloc_begin_cb(cmd_pool);
+         PROC(CmdPipelineBarrier2)(
+            cb_drain,
+            &(VkDependencyInfo){
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1,
+               .pMemoryBarriers =
+                  &(VkMemoryBarrier2){
+                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                     .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                     .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+                  },
+            });
+         VK(PROC(EndCommandBuffer)(cb_drain));
+         VK(PROC(QueueSubmit)(
+            queue, 1,
+            &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1,
+               .pCommandBuffers = &cb_drain,
+            },
+            fence));
+         VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+         VK(PROC(ResetFences)(device, 1, &fence));
+         PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_drain);
+      }
+
+      const VkBufferUsageFlags dxr_readback_usage =
+         readback_usage | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+         VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+         VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+         VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+         VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
+
+      /* 17a. Positive: full DXR 1.0+ vkd3d-proton READBACK buffer offloads. */
+      VkBuffer dxr_buf;
+      VK(PROC(CreateBuffer)(
+         device,
+         &(VkBufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 65536,
+            .usage = dxr_readback_usage,
+         },
+         NULL, &dxr_buf));
+      VkMemoryRequirements req;
+      PROC(GetBufferMemoryRequirements)(device, dxr_buf, &req);
+      VkDeviceMemory dxr_mem;
+      VK(PROC(AllocateMemory)(
+         device,
+         &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &bda_alloc_flags,
+            .allocationSize = req.size,
+            .memoryTypeIndex = host_coherent_idx,
+         },
+         NULL, &dxr_mem));
+      VK(PROC(BindBufferMemory)(device, dxr_buf, dxr_mem, 0));
+      void *dxr_map_void = NULL;
+      VK(PROC(MapMemory)(device, dxr_mem, 0, 65536, 0, &dxr_map_void));
+      uint64_t *dxr_map = dxr_map_void;
+      memset(dxr_map, 0, 256);
+
+      const VkDeviceAddress dxr_va = PROC(GetBufferDeviceAddress)(
+         device,
+         &(VkBufferDeviceAddressInfo){
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = dxr_buf,
+         });
+      CHECK(dxr_va != 0);
+      struct hk_device_memory *hk_dxr_mem =
+         hk_device_memory_from_handle(dxr_mem);
+      CHECK(p_atomic_read(&hk_dxr_mem->qcopy_bda_queried));
+      CHECK(!p_atomic_read(&hk_dxr_mem->qcopy_gpu_conflict_demoted));
+
+      set_query_timestamps(qpool, 0x5566778899aabbccull, 0x11223344aabbccddull);
+      VkCommandBuffer cb = alloc_begin_cb(cmd_pool);
+      PROC(CmdCopyQueryPoolResults)(
+         cb, qpool, 0, 2, dxr_buf, 0, sizeof(uint64_t),
+         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+      PROC(CmdPipelineBarrier2)(
+         cb,
+         &(VkDependencyInfo){
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers =
+               &(VkMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                  .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                  .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                  .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+               },
+         });
+      VK(PROC(EndCommandBuffer)(cb));
+
+      const uint64_t ops_before = hq->host_qcopy.stats_offloaded_ops;
+      reset_submit_log();
+      VK(PROC(QueueSubmit)(
+         queue, 1,
+         &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+         },
+         fence));
+      VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+      VK(PROC(ResetFences)(device, 1, &fence));
+      CHECK(submit_log.cdm_count == 0);
+      CHECK(hq->host_qcopy.stats_offloaded_ops == ops_before + 1);
+      CHECK(dxr_map[0] == 0x5566778899aabbccull);
+      CHECK(dxr_map[1] == 0x11223344aabbccddull);
+      CHECK(!p_atomic_read(&hk_dxr_mem->qcopy_gpu_conflict_demoted));
+      CHECK(p_atomic_read(&hk_dxr_mem->qcopy_dst_watched));
+      PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb);
+
+      /* 17b. Negative: ACCELERATION_STRUCTURE_STORAGE_BIT_KHR stays rejected. */
+      {
+         VkBuffer as_buf;
+         VK(PROC(CreateBuffer)(
+            device,
+            &(VkBufferCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+               .size = 4096,
+               .usage = dxr_readback_usage |
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+            },
+            NULL, &as_buf));
+         VkMemoryRequirements as_req;
+         PROC(GetBufferMemoryRequirements)(device, as_buf, &as_req);
+         VkDeviceMemory as_mem;
+         VK(PROC(AllocateMemory)(
+            device,
+            &(VkMemoryAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+               .pNext = &bda_alloc_flags,
+               .allocationSize = as_req.size,
+               .memoryTypeIndex = host_coherent_idx,
+            },
+            NULL, &as_mem));
+         VK(PROC(BindBufferMemory)(device, as_buf, as_mem, 0));
+
+         VkCommandBuffer cb_as = alloc_begin_cb(cmd_pool);
+         PROC(CmdCopyQueryPoolResults)(
+            cb_as, qpool, 0, 1, as_buf, 0, sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+         VK(PROC(EndCommandBuffer)(cb_as));
+         const uint64_t ops_as = hq->host_qcopy.stats_offloaded_ops;
+         reset_submit_log();
+         VK(PROC(QueueSubmit)(
+            queue, 1,
+            &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1,
+               .pCommandBuffers = &cb_as,
+            },
+            fence));
+         VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+         VK(PROC(ResetFences)(device, 1, &fence));
+         CHECK(submit_log.cdm_count >= 1);
+         CHECK(hq->host_qcopy.stats_offloaded_ops == ops_as);
+         PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_as);
+         PROC(DestroyBuffer)(device, as_buf, NULL);
+         PROC(FreeMemory)(device, as_mem, NULL);
+      }
+
+      if (has_rt_pipeline) {
+         const VkPushConstantRange rt_push = {
+            .stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .offset = 0,
+            .size = sizeof(VkDeviceAddress),
+         };
+         VkPipelineLayout rt_layout;
+         VK(PROC(CreatePipelineLayout)(
+            device,
+            &(VkPipelineLayoutCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+               .pushConstantRangeCount = 1,
+               .pPushConstantRanges = &rt_push,
+            },
+            NULL, &rt_layout));
+         VkShaderModule rt_mod;
+         VK(PROC(CreateShaderModule)(
+            device,
+            &(VkShaderModuleCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+               .codeSize = sizeof(rt_raygen_code),
+               .pCode = rt_raygen_code,
+            },
+            NULL, &rt_mod));
+         VkPipelineShaderStageCreateInfo rt_stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+            .module = rt_mod,
+            .pName = "main",
+         };
+         VkRayTracingShaderGroupCreateInfoKHR rt_group = {
+            .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+            .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+            .generalShader = 0,
+            .closestHitShader = VK_SHADER_UNUSED_KHR,
+            .anyHitShader = VK_SHADER_UNUSED_KHR,
+            .intersectionShader = VK_SHADER_UNUSED_KHR,
+         };
+         VkPipeline rt_pipe_handle;
+         VK(PROC(CreateRayTracingPipelinesKHR)(
+            device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1,
+            &(VkRayTracingPipelineCreateInfoKHR){
+               .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+               .stageCount = 1,
+               .pStages = &rt_stage,
+               .groupCount = 1,
+               .pGroups = &rt_group,
+               .maxPipelineRayRecursionDepth = 1,
+               .layout = rt_layout,
+            },
+            NULL, &rt_pipe_handle));
+         PROC(DestroyShaderModule)(device, rt_mod, NULL);
+
+         const uint64_t scratch_va =
+            hk_buffer_address(hk_buffer_from_handle(scratch_buf), 0, true);
+         const VkStridedDeviceAddressRegionKHR none = {0};
+         const VkStridedDeviceAddressRegionKHR scratch_sbt = {
+            .deviceAddress = scratch_va,
+            .stride = 64,
+            .size = 64,
+         };
+
+         /* 17c. Negative: vkCmdTraceRaysKHR binding an SBT region inside an
+          * already-registered qcopy_dst slab demotes it immediately and forces
+          * subsequent query copies back to the GPU. */
+         {
+            const VkStridedDeviceAddressRegionKHR slab_sbt = {
+               .deviceAddress = dxr_va + 256,
+               .stride = 64,
+               .size = 64,
+            };
+            VkCommandBuffer cb_tr = alloc_begin_cb(cmd_pool);
+            PROC(CmdPushConstants)(cb_tr, rt_layout,
+                                   VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                                   sizeof(scratch_va), &scratch_va);
+            PROC(CmdBindPipeline)(cb_tr, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                  rt_pipe_handle);
+            PROC(CmdTraceRaysKHR)(cb_tr, &scratch_sbt, &slab_sbt, &none, &none,
+                                  1, 1, 1);
+            VK(PROC(EndCommandBuffer)(cb_tr));
+            CHECK(p_atomic_read(&hk_dxr_mem->qcopy_gpu_conflict_demoted));
+            CHECK(!p_atomic_read(&hk_dxr_mem->qcopy_dst_watched));
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_tr);
+
+            VkCommandBuffer cb_after = alloc_begin_cb(cmd_pool);
+            PROC(CmdCopyQueryPoolResults)(
+               cb_after, qpool, 0, 1, dxr_buf, 0, sizeof(uint64_t),
+               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            VK(PROC(EndCommandBuffer)(cb_after));
+            const uint64_t ops_dem = hq->host_qcopy.stats_offloaded_ops;
+            reset_submit_log();
+            VK(PROC(QueueSubmit)(
+               queue, 1,
+               &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1,
+                  .pCommandBuffers = &cb_after,
+               },
+               fence));
+            VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK(PROC(ResetFences)(device, 1, &fence));
+            CHECK(submit_log.cdm_count >= 1);
+            CHECK(hq->host_qcopy.stats_offloaded_ops == ops_dem);
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_after);
+         }
+
+         /* 17d. Negative: vkCmdTraceRaysIndirectKHR with hit SBT in a second
+          * registered slab (while indirectDeviceAddress is in scratch) demotes
+          * that slab too. */
+         VkBuffer ind_buf = VK_NULL_HANDLE;
+         VkDeviceMemory ind_mem = VK_NULL_HANDLE;
+         if (has_rt_indirect) {
+            VK(PROC(CreateBuffer)(
+               device,
+               &(VkBufferCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                  .size = 65536,
+                  .usage = dxr_readback_usage,
+               },
+               NULL, &ind_buf));
+            VkMemoryRequirements ind_req;
+            PROC(GetBufferMemoryRequirements)(device, ind_buf, &ind_req);
+            VK(PROC(AllocateMemory)(
+               device,
+               &(VkMemoryAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                  .pNext = &bda_alloc_flags,
+                  .allocationSize = ind_req.size,
+                  .memoryTypeIndex = host_coherent_idx,
+               },
+               NULL, &ind_mem));
+            VK(PROC(BindBufferMemory)(device, ind_buf, ind_mem, 0));
+            const VkDeviceAddress ind_va = PROC(GetBufferDeviceAddress)(
+               device,
+               &(VkBufferDeviceAddressInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                  .buffer = ind_buf,
+               });
+            struct hk_device_memory *hk_ind_mem =
+               hk_device_memory_from_handle(ind_mem);
+
+            VkCommandBuffer cb_reg = alloc_begin_cb(cmd_pool);
+            PROC(CmdCopyQueryPoolResults)(
+               cb_reg, qpool, 0, 1, ind_buf, 0, sizeof(uint64_t),
+               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            VK(PROC(EndCommandBuffer)(cb_reg));
+            CHECK(!p_atomic_read(&hk_ind_mem->qcopy_gpu_conflict_demoted));
+            CHECK(p_atomic_read(&hk_ind_mem->qcopy_dst_watched));
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_reg);
+
+            const VkStridedDeviceAddressRegionKHR hit_sbt = {
+               .deviceAddress = ind_va + 512,
+               .stride = 64,
+               .size = 64,
+            };
+            VkCommandBuffer cb_tri = alloc_begin_cb(cmd_pool);
+            PROC(CmdPushConstants)(cb_tri, rt_layout,
+                                   VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                                   sizeof(scratch_va), &scratch_va);
+            PROC(CmdBindPipeline)(cb_tri,
+                                  VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                  rt_pipe_handle);
+            PROC(CmdTraceRaysIndirectKHR)(cb_tri, &scratch_sbt, &none, &hit_sbt,
+                                          &none, scratch_va + 1024);
+            VK(PROC(EndCommandBuffer)(cb_tri));
+            CHECK(p_atomic_read(&hk_ind_mem->qcopy_gpu_conflict_demoted));
+            CHECK(!p_atomic_read(&hk_ind_mem->qcopy_dst_watched));
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_tri);
+         }
+
+         /* 17e. Negative: pre-registration vkCmdTraceRaysKHR callable SBT on a
+          * fresh slab is caught by the 64 KB bloom filter at first qcopy. */
+         VkBuffer pre_buf = VK_NULL_HANDLE;
+         VkDeviceMemory pre_mem = VK_NULL_HANDLE;
+         {
+            VK(PROC(CreateBuffer)(
+               device,
+               &(VkBufferCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                  .size = 65536,
+                  .usage = dxr_readback_usage,
+               },
+               NULL, &pre_buf));
+            VkMemoryRequirements pre_req;
+            PROC(GetBufferMemoryRequirements)(device, pre_buf, &pre_req);
+            VK(PROC(AllocateMemory)(
+               device,
+               &(VkMemoryAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                  .pNext = &bda_alloc_flags,
+                  .allocationSize = pre_req.size,
+                  .memoryTypeIndex = host_coherent_idx,
+               },
+               NULL, &pre_mem));
+            VK(PROC(BindBufferMemory)(device, pre_buf, pre_mem, 0));
+            const VkDeviceAddress pre_va = PROC(GetBufferDeviceAddress)(
+               device,
+               &(VkBufferDeviceAddressInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                  .buffer = pre_buf,
+               });
+            struct hk_device_memory *hk_pre_mem =
+               hk_device_memory_from_handle(pre_mem);
+
+            const VkStridedDeviceAddressRegionKHR call_sbt = {
+               .deviceAddress = pre_va + 128,
+               .stride = 64,
+               .size = 64,
+            };
+            VkCommandBuffer cb_pre_tr = alloc_begin_cb(cmd_pool);
+            PROC(CmdPushConstants)(cb_pre_tr, rt_layout,
+                                   VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                                   sizeof(scratch_va), &scratch_va);
+            PROC(CmdBindPipeline)(cb_pre_tr,
+                                  VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                  rt_pipe_handle);
+            PROC(CmdTraceRaysKHR)(cb_pre_tr, &scratch_sbt, &none, &none,
+                                  &call_sbt, 1, 1, 1);
+            VK(PROC(EndCommandBuffer)(cb_pre_tr));
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_pre_tr);
+
+            VkCommandBuffer cb_pre_qc = alloc_begin_cb(cmd_pool);
+            PROC(CmdCopyQueryPoolResults)(
+               cb_pre_qc, qpool, 0, 1, pre_buf, 0, sizeof(uint64_t),
+               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            VK(PROC(EndCommandBuffer)(cb_pre_qc));
+            CHECK(p_atomic_read(&hk_pre_mem->qcopy_gpu_conflict_demoted));
+            CHECK(!p_atomic_read(&hk_pre_mem->qcopy_dst_watched));
+
+            const uint64_t ops_pre = hq->host_qcopy.stats_offloaded_ops;
+            reset_submit_log();
+            VK(PROC(QueueSubmit)(
+               queue, 1,
+               &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1,
+                  .pCommandBuffers = &cb_pre_qc,
+               },
+               fence));
+            VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK(PROC(ResetFences)(device, 1, &fence));
+            CHECK(submit_log.cdm_count >= 1);
+            CHECK(hq->host_qcopy.stats_offloaded_ops == ops_pre);
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_pre_qc);
+         }
+
+         /* 17f. Negative: vkCmdTraceRaysIndirect2KHR (GPU-supplied SBT) after
+          * COPY/TRANSFER_WRITE -> RAY_TRACING_SHADER barrier on a BDA-queried
+          * slab refuses same-submit host_qcopy offload. */
+         if (has_rt_indirect2) {
+            VkBuffer i2_buf;
+            VK(PROC(CreateBuffer)(
+               device,
+               &(VkBufferCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                  .size = 65536,
+                  .usage = dxr_readback_usage,
+               },
+               NULL, &i2_buf));
+            VkMemoryRequirements i2_req;
+            PROC(GetBufferMemoryRequirements)(device, i2_buf, &i2_req);
+            VkDeviceMemory i2_mem;
+            VK(PROC(AllocateMemory)(
+               device,
+               &(VkMemoryAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                  .pNext = &bda_alloc_flags,
+                  .allocationSize = i2_req.size,
+                  .memoryTypeIndex = host_coherent_idx,
+               },
+               NULL, &i2_mem));
+            VK(PROC(BindBufferMemory)(device, i2_buf, i2_mem, 0));
+            const VkDeviceAddress i2_va = PROC(GetBufferDeviceAddress)(
+               device,
+               &(VkBufferDeviceAddressInfo){
+                  .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                  .buffer = i2_buf,
+               });
+            CHECK(i2_va != 0);
+
+            VkCommandBuffer cb_i2 = alloc_begin_cb(cmd_pool);
+            PROC(CmdCopyQueryPoolResults)(
+               cb_i2, qpool, 0, 1, i2_buf, 0, sizeof(uint64_t),
+               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            PROC(CmdPipelineBarrier2)(
+               cb_i2,
+               &(VkDependencyInfo){
+                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                  .memoryBarrierCount = 1,
+                  .pMemoryBarriers =
+                     &(VkMemoryBarrier2){
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        .dstStageMask =
+                           VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                        .dstAccessMask =
+                           VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR,
+                     },
+               });
+            PROC(CmdPushConstants)(cb_i2, rt_layout,
+                                   VK_SHADER_STAGE_RAYGEN_BIT_KHR, 0,
+                                   sizeof(scratch_va), &scratch_va);
+            PROC(CmdBindPipeline)(cb_i2,
+                                  VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                  rt_pipe_handle);
+            PROC(CmdTraceRaysIndirect2KHR)(cb_i2, scratch_va + 2048);
+            VK(PROC(EndCommandBuffer)(cb_i2));
+
+            const uint64_t ops_i2 = hq->host_qcopy.stats_offloaded_ops;
+            reset_submit_log();
+            VK(PROC(QueueSubmit)(
+               queue, 1,
+               &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1,
+                  .pCommandBuffers = &cb_i2,
+               },
+               fence));
+            VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK(PROC(ResetFences)(device, 1, &fence));
+            CHECK(submit_log.cdm_count >= 1);
+            CHECK(hq->host_qcopy.stats_offloaded_ops == ops_i2);
+            PROC(FreeCommandBuffers)(device, cmd_pool, 1, &cb_i2);
+            PROC(DestroyBuffer)(device, i2_buf, NULL);
+            PROC(FreeMemory)(device, i2_mem, NULL);
+         }
+
+         if (ind_buf != VK_NULL_HANDLE)
+            PROC(DestroyBuffer)(device, ind_buf, NULL);
+         if (ind_mem != VK_NULL_HANDLE)
+            PROC(FreeMemory)(device, ind_mem, NULL);
+         if (pre_buf != VK_NULL_HANDLE)
+            PROC(DestroyBuffer)(device, pre_buf, NULL);
+         if (pre_mem != VK_NULL_HANDLE)
+            PROC(FreeMemory)(device, pre_mem, NULL);
+         PROC(DestroyPipeline)(device, rt_pipe_handle, NULL);
+         PROC(DestroyPipelineLayout)(device, rt_layout, NULL);
+      }
+
+      PROC(UnmapMemory)(device, dxr_mem);
+      PROC(DestroyBuffer)(device, dxr_buf, NULL);
+      PROC(FreeMemory)(device, dxr_mem, NULL);
+      PROC(DestroyBuffer)(device, wbuf_4d, NULL);
+      PROC(FreeMemory)(device, wmem_4d, NULL);
+      PROC(DestroyBuffer)(device, pbuf_4d, NULL);
+      PROC(FreeMemory)(device, pmem_4d, NULL);
+      printf("ok   %s (rt=%s, indirect=%s, indirect2=%s)\n", context,
+             has_rt_pipeline ? "yes" : "no",
+             has_rt_indirect ? "yes" : "no",
+             has_rt_indirect2 ? "yes" : "no");
    }
 
    VK(PROC(DeviceWaitIdle)(device));

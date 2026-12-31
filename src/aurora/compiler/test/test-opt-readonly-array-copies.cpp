@@ -1395,4 +1395,85 @@ TEST_F(AgxOptReadonlyArrayCopies, EndToEndCrossGpuZeroScratchCompile)
    }
 }
 
+TEST_F(AgxOptReadonlyArrayCopies, SkipsCooperativeMatrixVariables)
+{
+   struct glsl_cmat_description cmat_desc = {};
+   cmat_desc.rows = 16;
+   cmat_desc.cols = 16;
+   cmat_desc.element_type = GLSL_TYPE_FLOAT16;
+   cmat_desc.scope = SCOPE_SUBGROUP;
+   cmat_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+
+   const struct glsl_type *cmat_t = glsl_cmat_type(&cmat_desc);
+   const struct glsl_type *cmat_1d_t = glsl_array_type(cmat_t, 4, 0);
+   const struct glsl_type *cmat_2d_t = glsl_array_type(cmat_1d_t, 2, 0);
+
+   struct glsl_struct_field fields[2] = {};
+   fields[0].type = cmat_t;
+   fields[0].name = "m";
+   fields[1].type = glsl_array_type(glsl_float_type(), 8, 0);
+   fields[1].name = "vals";
+   const struct glsl_type *cmat_struct_t =
+      glsl_struct_type(fields, 2, "cmat_holder", false);
+   const struct glsl_type *cmat_struct_arr_t =
+      glsl_array_type(cmat_struct_t, 2, 0);
+
+   const struct glsl_type *plain_arr_t = glsl_array_type(glsl_float_type(), 8, 0);
+   struct glsl_struct_field plain_field = {};
+   plain_field.type = plain_arr_t;
+   plain_field.name = "vals";
+   const struct glsl_type *plain_struct_t =
+      glsl_struct_type(&plain_field, 1, "plain_holder", false);
+
+   EXPECT_TRUE(glsl_type_contains_cmat(cmat_t));
+   EXPECT_TRUE(glsl_type_contains_cmat(cmat_1d_t));
+   EXPECT_TRUE(glsl_type_contains_cmat(cmat_2d_t));
+   EXPECT_TRUE(glsl_type_contains_cmat(cmat_struct_t));
+   EXPECT_TRUE(glsl_type_contains_cmat(cmat_struct_arr_t));
+   EXPECT_FALSE(glsl_type_contains_cmat(glsl_float_type()));
+   EXPECT_FALSE(glsl_type_contains_cmat(plain_arr_t));
+   EXPECT_FALSE(glsl_type_contains_cmat(plain_struct_t));
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_local_arrays");
+   b.shader->info.cs.has_cooperative_matrix = true;
+
+   nir_variable *v1d = nir_local_variable_create(b.impl, cmat_1d_t, "tile1d");
+   nir_variable *v2d = nir_local_variable_create(b.impl, cmat_2d_t, "tile2d");
+   nir_variable *vs =
+      nir_local_variable_create(b.impl, cmat_struct_arr_t, "holders");
+
+   nir_deref_instr *d1d = nir_build_deref_array_imm(&b, nir_build_deref_var(&b, v1d), 0);
+   nir_deref_instr *d2d = nir_build_deref_array_imm(
+      &b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, v2d), 0), 0);
+   nir_cmat_construct(&b, &d1d->def, nir_imm_float16(&b, 0.0f));
+   nir_cmat_copy(&b, &d2d->def, &d1d->def);
+
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_deref_instr *ds_elem =
+      nir_build_deref_array_imm(&b, nir_build_deref_var(&b, vs), 0);
+   nir_deref_instr *ds_m = nir_build_deref_struct(&b, ds_elem, 0);
+   nir_cmat_copy(&b, &ds_m->def, &d2d->def);
+
+   nir_deref_instr *ds_vals = nir_build_deref_struct(&b, ds_elem, 1);
+   nir_store_deref(&b, nir_build_deref_array_imm(&b, ds_vals, 0),
+                   nir_imm_float(&b, 1.0f), 0x1);
+   nir_def *val = nir_load_deref(&b, nir_build_deref_array(&b, ds_vals, lane));
+   nir_store_global(&b, val, nir_load_preamble(&b, 1, 64, .base = 4),
+                    .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before cmat readonly-array-copies");
+   EXPECT_FALSE(agx_nir_opt_readonly_array_copies(b.shader));
+   nir_validate_shader(b.shader, "after cmat readonly-array-copies");
+
+   /* agx_nir_lower_indexed_temps() runs both agx_nir_opt_readonly_array_copies()
+    * and nir_lower_vars_to_scratch(); neither may query natural size on
+    * variables containing cooperative matrices. */
+   agx_nir_lower_indexed_temps(b.shader, true);
+   EXPECT_EQ(b.shader->scratch_size, 0u);
+   nir_validate_shader(b.shader, "after cmat lower_indexed_temps");
+
+   ralloc_free(b.shader);
+}
+
 } // namespace

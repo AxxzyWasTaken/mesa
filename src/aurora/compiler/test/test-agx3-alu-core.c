@@ -205,6 +205,47 @@ test_native_popcount(void)
 }
 
 static void
+test_agx3b_bitrev(void)
+{
+   /* AGX3B's rev has the fields of its popcount above, so these are the word
+    * vectors of test_native_popcount with rev's opcode. An M3 Pro (G15S)
+    * reverses the bits with them. */
+   static const struct {
+      uint16_t dest, src;
+      enum agx3_alu_hint hint;
+      bool dest_cache;
+      uint16_t wait;
+      uint8_t bytes[8];
+   } vectors[] = {
+      {2, 2, AGX3_ALU_HINT_DISCARD, false, 1u << 0,
+       {0xa7, 0x14, 0x54, 0x02, 0x02, 0x04, 0x5c, 0x04}},
+      {4, 0, AGX3_ALU_HINT_CACHE, true, 0,
+       {0xa7, 0x04, 0x54, 0x04, 0x03, 0x00, 0x4e, 0x04}},
+      {128, 128, AGX3_ALU_HINT_DISCARD, true, 0,
+       {0xa7, 0x04, 0x54, 0x80, 0x03, 0x00, 0x5d, 0x04}},
+      {144, 0, AGX3_ALU_HINT_DISCARD, true, 0,
+       {0xa7, 0x04, 0x54, 0x90, 0x03, 0x00, 0x5c, 0x04}},
+   };
+   uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+   for (unsigned i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+      assert(agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, vectors[i].dest,
+                             vectors[i].src, false, vectors[i].hint,
+                             vectors[i].dest_cache, vectors[i].wait, bytes,
+                             &len));
+      assert(len == 8 && !memcmp(bytes, vectors[i].bytes, len));
+   }
+
+   /* No half source, six wait slots, and no AGX2 form. */
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, 0, 0, true,
+                           AGX3_ALU_HINT_DISCARD, false, 0, bytes, &len));
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX3B, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, false, 1u << 6, bytes,
+                           &len));
+   assert(!agx3_alu_bitrev(AGX_ISA_ENCODING_AGX2, 0, 0, false,
+                           AGX3_ALU_HINT_DISCARD, false, 0, bytes, &len));
+}
+
+static void
 test_gpu1_popcount(void)
 {
    /* Apple applegpu_g17g, uint4/ushort4 popcount and popcount(v) + v. */
@@ -3132,6 +3173,90 @@ test_native_narrow_int_to_float(void)
                                         0, out, &len));
    assert(!agx3_alu_narrow_int_to_float(B, 2, true, 192, false, true, D,
                                         false, 0, out, &len));
+}
+
+static void
+test_native_u16_shift_left_immediate(void)
+{
+   uint8_t out[AGX3_ALU_MAX_LENGTH], len;
+
+   /* Direct applegpu_g17p witness (agx3_rt_gen1_triangle_ops.h:310):
+    * sll $h11, ^h2, #10 with half dest/src and immediate count f30=10. */
+   assert(agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 11, 2, 10,
+                             AGX3_ALU_HINT_DISCARD, true, 0, out, &len));
+   assert(len == 12);
+   uint64_t f[AGX3_MAX_FIELDS] = {0};
+   int32_t form = agx3_decode(&agx3b_table, out, len, AGX3_MN_sll, f);
+   assert(form >= 0 && agx3b_table.forms[form].mnemonic == AGX3_MN_sll);
+   assert(f[2] == 11 && f[9] == 2 && f[10] == 1 && f[11] == 1);
+   assert(f[16] == 2 && f[23] == 2 && f[24] == 1 && f[25] == 0 && f[27] == 1);
+   assert(f[30] == 10 && f[38] == 1 && f[39] == 2);
+   assert(f[52] == 1 && f[53] == 2 && f[57] == 0);
+
+   /* Sweep shifts 1..15 across AGX3B and AGX3C, including in-place dst == src
+    * (e.g. h137 <- h137 << #11 and h1 <- ^h1 << #11), hints, and waits. */
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   for (unsigned e = 0; e < 2; ++e) {
+      const enum agx_isa_encoding enc = encs[e];
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      const agx3_table *tbl = m5 ? &agx3c_table : &agx3b_table;
+      const uint16_t pairs[][2] = {
+         {137, 137},
+         {1, 1},
+         {m5 ? 255 : 191, m5 ? 254 : 190},
+      };
+      for (unsigned p = 0; p < sizeof(pairs) / sizeof(pairs[0]); ++p) {
+         for (unsigned shift = 1; shift <= 15; ++shift) {
+            const enum agx3_alu_hint hint =
+               (enum agx3_alu_hint)((p + shift) % 3);
+            const bool dcache = ((p ^ shift) & 1) != 0;
+            const uint16_t wait =
+               m5 ? (uint16_t)(1u << (shift & 7)) : (uint16_t)(1u << (shift % 6));
+            assert(agx3_alu_sll_imm16(enc, pairs[p][0], pairs[p][1], shift,
+                                      hint, dcache, wait, out, &len));
+            assert(len == (m5 ? 14 : 12));
+            memset(f, 0, sizeof(f));
+            form = agx3_decode(tbl, out, len, AGX3_MN_sll, f);
+            assert(form >= 0 && tbl->forms[form].mnemonic == AGX3_MN_sll);
+            assert(f[2] == pairs[p][0] && f[10] == 1 && f[11] == dcache);
+            assert(f[16] == pairs[p][1] && f[24] == 1);
+            assert(f[25] == (hint == AGX3_ALU_HINT_CACHE));
+            assert(f[27] == (hint == AGX3_ALU_HINT_DISCARD));
+            assert(f[30] == shift && f[38] == 1 && f[39] == 2);
+            assert(f[52] == 1 && f[53] == 2 && f[57] == 0);
+            if (m5)
+               assert(f[58] == 3 && f[59] == 162);
+            for (unsigned s = 0; s < (m5 ? 8u : 6u); ++s)
+               assert(f[60 + s] == !!(wait & (1u << s)));
+         }
+      }
+   }
+
+   /* Refusals: out-of-range shifts, register limits, hints, waits, AGX2. */
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX2, 0, 0, 11,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 0, 0,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 0, 16,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 192, 0, 11,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 192, 11,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3C, 256, 0, 11,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3C, 0, 256, 11,
+                              AGX3_ALU_HINT_NONE, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 0, 11,
+                              (enum agx3_alu_hint)3, false, 0, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3B, 0, 0, 11,
+                              AGX3_ALU_HINT_NONE, false, 1u << 6, out, &len));
+   assert(!agx3_alu_sll_imm16(AGX_ISA_ENCODING_AGX3C, 0, 0, 11,
+                              AGX3_ALU_HINT_NONE, false, 1u << 8, out, &len));
+   puts("Native u16 immediate SLL: witness, sweep, and refusals PASS");
 }
 
 static void
@@ -7650,6 +7775,7 @@ int main(void){
    test_gpu1_float_compare_select();
    test_native_immediate_shifts32();
    test_native_popcount();
+   test_agx3b_bitrev();
    test_native_minifloat_half_select();
    test_native_bit_not();
    test_native_bit_andc();
@@ -7716,6 +7842,7 @@ int main(void){
    test_native_narrow_int_to_float();
    test_native_select_negated_comparator();
    test_native_float_to_int16();
+   test_native_u16_shift_left_immediate();
    test_native_u16_shift_right_immediate();
    test_native_fma_minifloat();
    test_int_to_float_liveness();

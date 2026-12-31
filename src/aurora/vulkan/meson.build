@@ -180,12 +180,18 @@ hk_files = files(
   'hk_shader.h',
   'hk_sync.c',
   'hk_sync.h',
+  'hk_sync_dag.c',
+  'hk_sync_dag.h',
   'hk_tess_batch.c',
   'hk_tess_batch.h',
   'hk_video.c',
   'hk_video.h',
+  'hk_video_av1_fgs.c',
+  'hk_video_av1_fgs.h',
   'hk_video_v4l2.c',
   'hk_video_v4l2.h',
+  'hk_video_v4l2_dec.c',
+  'hk_video_v4l2_dec.h',
   'hk_wsi.c',
   'hk_wsi.h'
 )
@@ -340,7 +346,7 @@ if with_tests
 
   test('hk_memory_budget', executable('hk_memory_budget_test',
     files('tests/test-hk-memory-budget.c', 'hk_memory_budget.c'),
-    include_directories : include_directories('.'),
+    include_directories : [include_directories('.'), inc_src],
     dependencies : [dep_thread]),
     suite : ['asahi'])
   test('hk_host_alias', executable('hk_host_alias_test',
@@ -513,7 +519,7 @@ if with_tests
       'hk_sync_prior',
       executable(
         'hk_sync_prior_test',
-        files('tests/test-hk-sync-prior.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-prior.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -535,7 +541,7 @@ if with_tests
       'hk_sync_chain',
       executable(
         'hk_sync_chain_test',
-        files('tests/test-hk-sync-chain.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-chain.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -558,7 +564,7 @@ if with_tests
       'hk_sync_stamps',
       executable(
         'hk_sync_stamps_test',
-        files('tests/test-hk-sync-stamps.c', 'hk_sync.c'),
+        files('tests/test-hk-sync-stamps.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -581,7 +587,7 @@ if with_tests
       'hk_host_flush',
       executable(
         'hk_host_flush_test',
-        files('tests/test-hk-host-flush.c', 'hk_sync.c'),
+        files('tests/test-hk-host-flush.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -650,7 +656,7 @@ if with_tests
       'hk_pack',
       executable(
         'hk_pack_test',
-        files('tests/test-hk-pack.c', 'hk_pack.c', 'hk_sync.c'),
+        files('tests/test-hk-pack.c', 'hk_pack.c', 'hk_sync.c', 'hk_sync_dag.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -675,7 +681,7 @@ if with_tests
       executable(
         'hk_render_pack_test',
         files('tests/test-hk-render-pack.c', 'hk_render_pack.c',
-              'hk_drm_render_core.c', 'hk_sync.c'),
+              'hk_drm_render_core.c', 'hk_sync.c', 'hk_sync_dag.c'),
         link_with : [libasahi_lib],
         include_directories : [
           include_directories('.'),
@@ -705,7 +711,7 @@ if with_tests
       executable(
         'hk_vdm_hoist_pack_test',
         files('tests/test-hk-vdm-hoist-pack.c', 'hk_render_pack.c',
-              'hk_drm_render_core.c', 'hk_sync.c'),
+              'hk_drm_render_core.c', 'hk_sync.c', 'hk_sync_dag.c'),
         link_with : [libasahi_lib],
         include_directories : [
           include_directories('.'),
@@ -729,7 +735,7 @@ if with_tests
       'hk_query_oq',
       executable(
         'hk_query_oq_test',
-        files('tests/test-hk-query-oq.c', 'hk_query_oq.c', 'hk_sync.c',
+        files('tests/test-hk-query-oq.c', 'hk_query_oq.c', 'hk_sync.c', 'hk_sync_dag.c',
               'hk_event.c'),
         hk_entrypoints[0],
         include_directories : [
@@ -1293,6 +1299,13 @@ libhk = static_library(
 hk_wrap_test_link_args = cc.get_supported_link_arguments('-fno-lto')
 
 if with_tests
+  test('hk_sync_dag', executable('test-hk-sync-dag',
+    files('tests/test-hk-sync-dag.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
+
   # These run on a device under the no-op DRM shim (src/aurora/meson.build).
   hk_query_final_device_test = executable('hk_query_final_device_test',
     files('tests/test-hk-query-final-device.c'),
@@ -1837,9 +1850,21 @@ if with_tests
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
-    link_args : [hk_test_ld_args])
+    link_args : [hk_test_ld_args,
+      '-Wl,-u,hk_CmdTraceRaysKHR',
+      '-Wl,-u,hk_CmdTraceRaysIndirectKHR',
+      '-Wl,-u,hk_CmdTraceRaysIndirect2KHR'])
   hk_tier1_recovery_test = executable('hk_tier1_recovery_test',
     files('tests/test-hk-tier1-recovery.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=agx_compile_shader_nir',
+      '-Wl,--wrap=agx_compile_shader_nir_capture',
+      '-Wl,--wrap=agx_compile_shader_nir_capture_ex'])
+  hk_lazy_first_fan_test = executable('hk_lazy_first_fan_test',
+    files('tests/test-hk-lazy-first-fan.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -2017,7 +2042,7 @@ if with_tests
       '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=agx_bo_bind',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
-      '-Wl,--wrap=hk_get_free_swap_memory']),
+      '-Wl,--wrap=hk_get_free_memory']),
     suite : ['asahi'])
   hk_memory_types_env = environment()
   hk_memory_types_env.set('DRIRC_CONFIGDIR', meson.current_source_dir())
@@ -2043,7 +2068,7 @@ if with_tests
       '-Wl,--wrap=agx_bo_export', '-Wl,--wrap=agx_bo_import',
       '-Wl,--wrap=agx_bo_import_host_ptr',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_swap_memory', '-Wl,--wrap=__vk_errorf',
+      '-Wl,--wrap=hk_get_free_memory', '-Wl,--wrap=__vk_errorf',
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=os_time_get_nano']),
@@ -2495,7 +2520,8 @@ if with_tests
       '-Wl,--wrap=agx3_g17p_compute_program_generate',
       '-Wl,--wrap=hk_agx3_g17p_graphics_program_template_generate',
       '-Wl,--wrap=hk_agx3_g17g_basic_graphics_program_generate',
-      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate'])
+      '-Wl,--wrap=hk_agx3_g18g_graphics_program_template_generate',
+      '-Wl,--wrap=agx_compile_shader_nir'])
   test('hk_late_desc_lazy_twin_patch', lazy_twin_patch_test, suite : ['asahi'])
   test('hk_batch_indirect_late_lazy', lazy_twin_patch_test,
     args : ['batched_indirect'], suite : ['asahi'])
@@ -3342,6 +3368,15 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
+  brl_vulkan_bvh_prewarm = executable(
+    'brl-vulkan-bvh-prewarm',
+    files('tests/brl_vulkan_bvh_prewarm.c'),
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   # Serves Wayland itself, so it needs the linux-dmabuf server code.
   if with_platform_wayland
     # The loader names the protocol 'linux-dmabuf-v1' once it uses the stable XML.
@@ -3841,6 +3876,31 @@ if with_tests
     hk_vulkan_pass_merge_barrier_layout_spv,
     include_directories : [inc_include],
     dependencies : [cc.find_library('vulkan'), dep_m],
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+  )
+
+  hk_vulkan_pass_merge_unaccessed_spv = []
+  foreach name, args : {
+    'vert' : ['-S', 'vert', '-DVERT=1'],
+    'frag_write1' : ['-S', 'frag', '-DFRAG_WRITE1=1'],
+    'frag_write_red' : ['-S', 'frag', '-DFRAG_WRITE_RED=1'],
+    'frag_local_read' : ['-S', 'frag', '-DFRAG_LOCAL_READ=1'],
+  }
+    hk_vulkan_pass_merge_unaccessed_spv += custom_target(
+      'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      input : 'tests/hk_vulkan_pass_merge_unaccessed.glsl',
+      output : 'hk_vulkan_pass_merge_unaccessed_' + name + '.spv.h',
+      command : [prog_glslang, '-V', '--target-env', 'vulkan1.3', args,
+                 '--vn', name + '_spv', '-o', '@OUTPUT@', '@INPUT@'] +
+                glslang_quiet)
+  endforeach
+  hk_vulkan_pass_merge_unaccessed = executable(
+    'hk-vulkan-pass-merge-unaccessed',
+    files('tests/hk_vulkan_pass_merge_unaccessed.c'),
+    hk_vulkan_pass_merge_unaccessed_spv,
+    include_directories : [inc_include],
+    dependencies : [cc.find_library('vulkan')],
     c_args : [c_msvc_compat_args],
     gnu_symbol_visibility : 'hidden',
   )
@@ -4478,7 +4538,9 @@ if with_tests
       '-Wl,--wrap=os_get_available_system_memory',
       '-Wl,--wrap=os_get_total_physical_memory',
       '-Wl,--wrap=hk_get_cgroup_memory_available',
-      '-Wl,--wrap=hk_get_free_swap_memory']),
+      '-Wl,--wrap=hk_get_free_memory',
+      '-Wl,--wrap=hk_get_total_swap_memory',
+      '-Wl,--wrap=hk_dynamic_swap_daemon_active']),
     timeout : 30, suite : ['asahi'])
 
   # Entry points are declared weak, and a weak reference does not take its
@@ -5221,6 +5283,24 @@ if with_tests
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
     dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_ta_flush_slayer', executable('hk_ta_flush_slayer_test',
+    files('tests/test-hk-ta-flush-slayer.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args]),
+    timeout : 30, suite : ['asahi'])
+
+  test('hk_bg_compile_placement', executable('hk_bg_compile_placement_test',
+    files('tests/test-hk-bg-compile-placement.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
     link_args : [hk_test_ld_args]),
     timeout : 30, suite : ['asahi'])
 endif

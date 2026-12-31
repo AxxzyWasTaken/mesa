@@ -13,27 +13,67 @@
  * VK_KHR_shader_atomic_int64 (shaderBufferInt64Atomics) and 64-bit float
  * buffer atomics (lowered via 64-bit global cmpxchg loops), lower 64-bit
  * integer global atomics and 64-bit ACCESS_ATOMIC global loads/stores to a
- * striped 32-bit spinlock array in device memory (65536 dwords = 256 KiB),
- * whose GPU virtual address is published through the root descriptor table.
+ * striped 32-bit sequence-lock array in device memory (65536 dwords = 256 KiB,
+ * with slots [0, 1024) reserved for shared-atomic64 overflow spinlocks and
+ * [1024, 65536) used by global seqlocks), whose GPU virtual address is
+ * published through the root descriptor table.
  *
- * SIMT deadlock freedom & starvation avoidance: each active lane performs a
- * test-and-test-and-set (coherent load == 0 before issuing cmpxchg 0 -> 1).
- * The device acquire fence, 2x32-bit coherent/volatile critical section,
- * device release fence, and atomic xchg unlock (1 -> 0) complete within the
- * acquired branch, setting a per-lane completion flag.  Winning lanes break
- * out via a shallow top-level loop exit before any backoff runs, while
- * contending lanes execute bounded exponential device-fence backoff (1..64)
- * before retrying so spinning subgroups yield the core scheduler and never
- * saturate the L2 atomic unit or starve the lock holder.
+ * Seqlock encoding & 1-shot read/mismatch fast path:
+ * Each 32-bit stripe lock word encodes `(seq << 1) | locked` (zero-initialized
+ * to 0 = unlocked, seq 0).  Writers acquire `even -> even | 1` via 32-bit
+ * cmpxchg and release to `even + 2` (wrapping mod 2^32) via 32-bit atomic xchg
+ * after a device release fence.  Before ever touching the spinlock, 64-bit
+ * ACCESS_ATOMIC loads and 64-bit cmpxchg perform a single tear-free lock-free
+ * seqlock snapshot (`s1` even -> acquire fence -> coherent/volatile 2x32 load
+ * -> acquire fence -> `s2 == s1`).  atomic_load64 completes lock-free on
+ * `s1 == s2`; cmpxchg completes lock-free whenever `old != cmp` (and skips the
+ * second fence + `s2` load immediately if `old == cmp`).  On any contention
+ * (`(s1 & 1) != 0` or `s1 != s2`) or cmpxchg match, lanes fall straight through
+ * to the subgroup-safe spinlock with zero indefinite seqlock spinning.
+ *
+ * Subgroup coalescing for same-(addr, cmp) cmpxchg:
+ * Non-volatile 64-bit cmpxchg peels up to 8 duplicate `(addr, cmp)` groups in
+ * pure registers (breaking early after 3 unique misses or <= 1 unclaimed lane
+ * so distinct-address waves execute in full 32-wide parallel without
+ * serialization).  One elected leader per duplicate group plus all distinct
+ * lanes execute the seqlock/spinlock path in parallel.  If the leader fails
+ * (`old != cmp`), followers linearly observe `old`; if the leader succeeds
+ * (`old == cmp`) with `rep != cmp`, `*addr` now holds `rep != cmp` so followers
+ * linearly fail right after the leader and observe `rep`.  In the rare no-op
+ * CAS case (`old == cmp && rep == cmp`), the leader and any no-op followers
+ * (`rep == cmp`) complete on iteration 1 while non-no-op followers (`rep !=
+ * cmp`) re-enter the outer loop for a single second round (bounding outer
+ * iterations to <= 2 while preserving lock-protected release ordering and
+ * exact Vulkan Memory Model linearizability).
+ *
+ * SIMT deadlock freedom & starvation avoidance:
+ * Inside the spinlock retry loop, each active lane performs TTAS (`(cur & 1)
+ * == 0` before `cmpxchg(cur -> cur | 1)`).  Winning lanes break out via a
+ * shallow top-level loop exit before backoff runs.  When another lane in the
+ * same subgroup acquired on this iteration (`ballot(done_now) != 0`), remaining
+ * contending lanes reset backoff to 1 and skip the backoff fence loop
+ * altogether, eliminating intra-subgroup exponential fence storms while
+ * preserving bounded exponential device-fence backoff (1..64) for genuine
+ * inter-workgroup contention.  Failed cmpxchg inside the critical section
+ * (`old != cmp`) performs no payload store and skips the redundant device
+ * release fence before unlocking.
  *
  * Unused-result 64-bit min/max atomics (such as UE5 Nanite VisBuffer depth
  * tests) additionally perform a lock-free coherent 32-bit high-word early-out
- * before acquiring the spinlock and after each backoff retry, and all 64-bit
- * min/max atomics skip redundant coherent stores when the value is unchanged.
+ * before acquiring the spinlock and after each retry, and all 64-bit min/max
+ * atomics skip redundant coherent stores when the value is unchanged.
  *
- * Fragment shaders guard the entire spinlock with !nir_is_helper_invocation()
+ * Fragment shaders guard the entire lowering with !nir_is_helper_invocation()
  * so helper and demoted lanes never spin on or mutate memory (returning 0).
  */
+
+/* Slots [0, 1024) of dev->shared_atomic64_locks are shared with
+ * agx_nir_lower_shared_atomic64_ex() overflow spinlocks, which expect 0 to
+ * mean unlocked and unlock by writing 0.  Keep monotonic even/odd global
+ * seqlocks strictly disjoint in [1024, AGX_GLOBAL_ATOMIC64_LOCKS). */
+#define AGX_GLOBAL_ATOMIC64_RESERVED_SLOTS 1024u
+#define AGX_GLOBAL_ATOMIC64_MAX_COALESCE_GROUPS 8u
+#define AGX_GLOBAL_ATOMIC64_MAX_COALESCE_MISSES 3u
 
 
 static bool
@@ -159,6 +199,10 @@ store_value(nir_builder *b, nir_def *value, nir_def *addr, nir_def *addr_hi,
 static nir_def *
 build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
 {
+   static_assert(AGX_GLOBAL_ATOMIC64_LOCKS >=
+                    2u * AGX_GLOBAL_ATOMIC64_RESERVED_SLOTS,
+                 "Global atomic64 seqlock table must exceed reserved slots");
+
    nir_def *root_ptr =
       nir_iadd_imm(b, nir_load_root_agx(b), lock_table_root_offset);
    nir_def *table_va = nir_load_global(
@@ -172,14 +216,66 @@ build_lock_va(nir_builder *b, nir_def *addr, uint32_t lock_table_root_offset)
    nir_def *h = nir_imul_imm(b, nir_ixor(b, lo, hi), 0x9e3779b1u);
    nir_def *slot = nir_iand_imm(b, nir_ixor(b, h, nir_ushr_imm(b, h, 16)),
                                 AGX_GLOBAL_ATOMIC64_LOCKS - 1u);
+   slot = nir_bcsel(b, nir_ult_imm(b, slot, AGX_GLOBAL_ATOMIC64_RESERVED_SLOTS),
+                    nir_ior_imm(b, slot, AGX_GLOBAL_ATOMIC64_RESERVED_SLOTS),
+                    slot);
    return nir_iadd(b, table_va, nir_u2u64(b, nir_ishl_imm(b, slot, 2)));
 }
 
+/* Elect the lowest active lane in the current subgroup execution mask using
+ * only AGX-native intrinsics so lowering works both before and after
+ * agx_nir_lower_subgroups_for_target() (e.g. deferred geometry shaders). */
 static nir_def *
-emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
-                   uint32_t lock_table_root_offset,
-                   enum gl_access_qualifier extra_access)
+emit_subgroup_elect(nir_builder *b)
 {
+   switch (b->shader->info.stage) {
+   case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_VERTEX:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_FRAGMENT:
+   case MESA_SHADER_MESH:
+      return nir_ieq_imm(b, nir_load_active_subgroup_invocation_agx(b, 16), 0);
+   default: {
+      nir_def *active = nir_ballot(b, 1, 32, nir_imm_true(b));
+      nir_def *lowest = nir_iand(b, active, nir_ineg(b, active));
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *my_bit = nir_ishl(b, nir_imm_int(b, 1), lane);
+      return nir_ieq(b, my_bit, lowest);
+   }
+   }
+}
+
+/* Broadcast a 32-bit scalar from the unique active lane where `elect` is true
+ * using a native whole-subgroup integer sum reduction (no shuffle and no
+ * divergent-shuffle scratch register). */
+static nir_def *
+broadcast_elected_u32(nir_builder *b, nir_def *elect, nir_def *x)
+{
+   if (nir_def_is_const(x))
+      return x;
+   nir_def *masked = nir_bcsel(b, elect, x, nir_imm_int(b, 0));
+   return nir_reduce(b, masked, .reduction_op = nir_op_iadd);
+}
+
+static nir_def *
+broadcast_elected_u64(nir_builder *b, nir_def *elect, nir_def *x)
+{
+   if (nir_def_is_const(x))
+      return x;
+   nir_def *lo =
+      broadcast_elected_u32(b, elect, nir_unpack_64_2x32_split_x(b, x));
+   nir_def *hi =
+      broadcast_elected_u32(b, elect, nir_unpack_64_2x32_split_y(b, x));
+   return nir_pack_64_2x32_split(b, lo, hi);
+}
+
+static nir_def *
+emit_seqlock_and_spinlock(nir_builder *b, nir_intrinsic_instr *intr,
+                          nir_def *addr, uint32_t lock_table_root_offset,
+                          enum gl_access_qualifier extra_access)
+{
+   const bool load = intr->intrinsic == nir_intrinsic_load_global;
    const bool store = intr->intrinsic == nir_intrinsic_store_global;
    const bool swap = intr->intrinsic == nir_intrinsic_global_atomic_swap;
    const bool rmw = intr->intrinsic == nir_intrinsic_global_atomic;
@@ -219,28 +315,73 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       nir_local_variable_create(b->impl, glsl_bool_type(), "atomic64_done");
    nir_store_var(b, done_var, nir_imm_false(b), 1);
 
+   /* 1-shot lock-free seqlock fast path for atomic_load64 and cmpxchg
+    * mismatch: never spins on the seqlock so SIMT livelock/starvation is
+    * impossible.  Coherent/volatile s1, (lo, hi), and s2 separated by device
+    * acquire fences guarantee a tear-free linearizable snapshot whenever s1
+    * is even and s1 == s2. */
+   if (load || swap) {
+      nir_def *s1 = load_word(b, lock_addr, extra_access);
+      nir_if *even =
+         nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, s1, 1u), 0u));
+      {
+         emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+         nir_def *lo = load_word(b, addr, extra_access);
+         nir_def *hi = load_word(b, addr_hi, extra_access);
+         nir_def *old_val = nir_pack_64_2x32_split(b, lo, hi);
+
+         nir_if *mismatch_if = NULL;
+         if (swap) {
+            /* If old_val == cmp we must fall through to the spinlock anyway,
+             * so skip the trailing acquire fence and s2 validation load. */
+            mismatch_if =
+               nir_push_if(b, nir_ine(b, old_val, intr->src[1].ssa));
+         }
+
+         emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+         nir_def *s2 = load_word(b, lock_addr, extra_access);
+         nir_if *consistent = nir_push_if(b, nir_ieq(b, s1, s2));
+         {
+            nir_store_var(b, result_var, old_val, 1);
+            nir_store_var(b, done_var, nir_imm_true(b), 1);
+         }
+         nir_pop_if(b, consistent);
+
+         if (mismatch_if)
+            nir_pop_if(b, mismatch_if);
+      }
+      nir_pop_if(b, even);
+   }
+
+   nir_if *need_spin =
+      (load || swap) ? nir_push_if(b, nir_inot(b, nir_load_var(b, done_var)))
+                     : NULL;
+
    nir_variable *backoff_var =
       nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_backoff");
    nir_store_var(b, backoff_var, nir_imm_int(b, 1), 1);
 
    nir_loop *loop = nir_push_loop(b);
    {
-      /* Test-and-test-and-set: read the lock word with a coherent load before
-       * issuing a write-intent cmpxchg so spinning subgroups do not saturate
-       * the L2 atomic unit while another subgroup holds the lock. */
+      /* Test-and-test-and-set on the even/odd seqlock word: read with a
+       * coherent load before issuing write-intent cmpxchg(even -> even | 1). */
       nir_def *cur = load_word(b, lock_addr, extra_access);
-      nir_if *maybe_free = nir_push_if(b, nir_ieq_imm(b, cur, 0));
+      nir_if *maybe_free =
+         nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, cur, 1u), 0u));
       {
+         nir_def *locked = nir_ior_imm(b, cur, 1u);
          nir_def *prev = nir_global_atomic_swap(
-            b, 32, lock_addr, nir_imm_int(b, 0), nir_imm_int(b, 1),
+            b, 32, lock_addr, cur, locked,
             .atomic_op = nir_atomic_op_cmpxchg, .access = lock_access);
 
-         nir_if *acquired = nir_push_if(b, nir_ieq_imm(b, prev, 0));
+         nir_if *acquired = nir_push_if(b, nir_ieq(b, prev, cur));
          {
             emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
 
             if (store) {
                store_value(b, intr->src[0].ssa, addr, addr_hi, extra_access);
+               emit_device_fence(b, NIR_MEMORY_RELEASE |
+                                    NIR_MEMORY_MAKE_AVAILABLE);
             } else {
                nir_def *lo = load_word(b, addr, extra_access);
                nir_def *hi = load_word(b, addr_hi, extra_access);
@@ -250,9 +391,15 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                if (swap) {
                   nir_def *cmp = intr->src[1].ssa;
                   nir_def *rep = intr->src[2].ssa;
+                  /* old_val == cmp consumes both lo and hi before the branch,
+                   * so on mismatch both loads have already completed and no
+                   * payload store occurred; only the matching path needs the
+                   * device release fence before unlocking. */
                   nir_if *match = nir_push_if(b, nir_ieq(b, old_val, cmp));
                   {
                      store_value(b, rep, addr, addr_hi, extra_access);
+                     emit_device_fence(b, NIR_MEMORY_RELEASE |
+                                          NIR_MEMORY_MAKE_AVAILABLE);
                   }
                   nir_pop_if(b, match);
                } else if (rmw) {
@@ -270,7 +417,8 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                                            old_val, rhs);
                   }
                   if (minmax) {
-                     nir_if *changed = nir_push_if(b, nir_ine(b, next, old_val));
+                     nir_if *changed =
+                        nir_push_if(b, nir_ine(b, next, old_val));
                      {
                         store_value(b, next, addr, addr_hi, extra_access);
                      }
@@ -278,13 +426,20 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
                   } else {
                      store_value(b, next, addr, addr_hi, extra_access);
                   }
+                  emit_device_fence(b, NIR_MEMORY_RELEASE |
+                                       NIR_MEMORY_MAKE_AVAILABLE);
+               } else {
+                  /* atomic_load64 fallback: retire (lo, hi) before unlocking
+                   * so no subsequent writer can overwrite the payload before
+                   * both words land. */
+                  emit_device_fence(b, NIR_MEMORY_RELEASE |
+                                       NIR_MEMORY_MAKE_AVAILABLE);
                }
             }
 
-            emit_device_fence(b, NIR_MEMORY_RELEASE |
-                                 NIR_MEMORY_MAKE_AVAILABLE);
-
-            nir_global_atomic(b, 32, lock_addr, nir_imm_int(b, 0),
+            /* Unlock to the next even sequence number (cur + 2, wrapping mod
+             * 2^32 so 0xfffffffe -> 0xffffffff -> 0x00000000 stays even). */
+            nir_global_atomic(b, 32, lock_addr, nir_iadd_imm(b, cur, 2u),
                               .atomic_op = nir_atomic_op_xchg,
                               .access = lock_access);
 
@@ -294,26 +449,44 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
       }
       nir_pop_if(b, maybe_free);
 
+      /* Check subgroup progress BEFORE breaking winning lanes out so losing
+       * lanes in the same subgroup know the lock just changed hands locally. */
+      nir_def *done_now = nir_load_var(b, done_var);
+      nir_def *subgroup_progress =
+         nir_ine_imm(b, nir_ballot(b, 1, 32, done_now), 0u);
+
       /* Shallow top-level break: lanes that completed exit immediately without
-       * paying any backoff; contending lanes yield before retrying. */
-      nir_break_if(b, nir_load_var(b, done_var));
+       * paying any backoff; contending lanes yield only on external contention. */
+      nir_break_if(b, done_now);
 
-      nir_def *delay = nir_load_var(b, backoff_var);
-      nir_variable *cnt_var =
-         nir_local_variable_create(b->impl, glsl_uint_type(), "atomic64_cnt");
-      nir_store_var(b, cnt_var, delay, 1);
-      nir_loop *backoff_loop = nir_push_loop(b);
+      nir_if *need_backoff = nir_push_if(b, nir_inot(b, subgroup_progress));
       {
-         emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
-         nir_def *rem = nir_iadd_imm(b, nir_load_var(b, cnt_var), -1);
-         nir_store_var(b, cnt_var, rem, 1);
-         nir_break_if(b, nir_ieq_imm(b, rem, 0));
-      }
-      nir_pop_loop(b, backoff_loop);
+         nir_def *delay = nir_load_var(b, backoff_var);
+         nir_variable *cnt_var = nir_local_variable_create(
+            b->impl, glsl_uint_type(), "atomic64_cnt");
+         nir_store_var(b, cnt_var, delay, 1);
+         nir_loop *backoff_loop = nir_push_loop(b);
+         {
+            emit_device_fence(b, NIR_MEMORY_ACQUIRE | NIR_MEMORY_MAKE_VISIBLE);
+            nir_def *rem = nir_iadd_imm(b, nir_load_var(b, cnt_var), -1);
+            nir_store_var(b, cnt_var, rem, 1);
+            nir_break_if(b, nir_ieq_imm(b, rem, 0));
+         }
+         nir_pop_loop(b, backoff_loop);
 
-      nir_store_var(b, backoff_var,
-                    nir_umin(b, nir_ishl_imm(b, delay, 1), nir_imm_int(b, 64)),
-                    1);
+         nir_store_var(b, backoff_var,
+                       nir_umin(b, nir_ishl_imm(b, delay, 1),
+                                nir_imm_int(b, 64)),
+                       1);
+      }
+      nir_push_else(b, need_backoff);
+      {
+         /* Another lane in this subgroup acquired and released the lock on
+          * this iteration: reset backoff to 1 and retry immediately without
+          * burning device fences. */
+         nir_store_var(b, backoff_var, nir_imm_int(b, 1), 1);
+      }
+      nir_pop_if(b, need_backoff);
 
       /* Re-check the high word after yielding so losing lanes exit lock-free
        * as soon as a winning lane publishes a strictly better value. */
@@ -324,10 +497,215 @@ emit_spinlock_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
    }
    nir_pop_loop(b, loop);
 
+   if (need_spin)
+      nir_pop_if(b, need_spin);
+
    if (fast_if)
       nir_pop_if(b, fast_if);
 
    return store ? NULL : nir_load_var(b, result_var);
+}
+
+static nir_def *
+emit_coalesced_cmpxchg(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
+                       uint32_t lock_table_root_offset,
+                       enum gl_access_qualifier extra_access)
+{
+   nir_def *cmp = intr->src[1].ssa;
+   nir_def *rep = intr->src[2].ssa;
+
+   nir_variable *result_var = nir_local_variable_create(
+      b->impl, glsl_uint64_t_type(), "atomic64_cas_old");
+   nir_store_var(b, result_var, nir_imm_int64(b, 0), 1);
+
+   nir_variable *cas_done_var =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "atomic64_cas_done");
+   nir_store_var(b, cas_done_var, nir_imm_false(b), 1);
+
+   /* Outer loop retires all lanes on iteration 1 for every normal case
+    * (leader_old != cmp || leader_rep != cmp).  In the rare no-op CAS edge
+    * case where a peeled leader succeeds with leader_rep == cmp (leaving
+    * *addr == cmp), the leader and any no-op followers (rep == cmp) complete
+    * on iteration 1 while non-no-op followers (rep != cmp) re-enter for a
+    * single second round (bounding outer iterations to <= 2). */
+   nir_loop *outer = nir_push_loop(b);
+   {
+      nir_variable *claimed_var = nir_local_variable_create(
+         b->impl, glsl_bool_type(), "atomic64_claimed");
+      nir_store_var(b, claimed_var, nir_imm_false(b), 1);
+
+      nir_variable *is_leader_var = nir_local_variable_create(
+         b->impl, glsl_bool_type(), "atomic64_leader");
+      nir_store_var(b, is_leader_var, nir_imm_true(b), 1);
+
+      nir_variable *group_id_var = nir_local_variable_create(
+         b->impl, glsl_uint_type(), "atomic64_group");
+      nir_store_var(b, group_id_var, nir_imm_int(b, 0), 1);
+
+      nir_variable *num_groups_var = nir_local_variable_create(
+         b->impl, glsl_uint_type(), "atomic64_ngroups");
+      nir_store_var(b, num_groups_var, nir_imm_int(b, 0), 1);
+
+      nir_variable *misses_var = nir_local_variable_create(
+         b->impl, glsl_uint_type(), "atomic64_misses");
+      nir_store_var(b, misses_var, nir_imm_int(b, 0), 1);
+
+      /* Pure-register peeling of up to AGX_GLOBAL_ATOMIC64_MAX_COALESCE_GROUPS
+       * duplicate (addr, cmp) groups.  Distinct-address lanes stay
+       * is_leader=true, group_id=0 and execute in full parallel alongside all
+       * peeled leaders. */
+      nir_loop *peel_loop = nir_push_loop(b);
+      {
+         nir_def *unclaimed = nir_inot(b, nir_load_var(b, claimed_var));
+         nir_def *unclaimed_mask = nir_ballot(b, 1, 32, unclaimed);
+         nir_def *has_two_unclaimed = nir_ine_imm(
+            b, nir_iand(b, unclaimed_mask, nir_iadd_imm(b, unclaimed_mask, -1)),
+            0u);
+         nir_break_if(b, nir_inot(b, has_two_unclaimed));
+
+         nir_def *ng = nir_load_var(b, num_groups_var);
+         nir_def *ms = nir_load_var(b, misses_var);
+         nir_break_if(
+            b, nir_ior(
+                  b, nir_uge_imm(b, ng, AGX_GLOBAL_ATOMIC64_MAX_COALESCE_GROUPS),
+                  nir_uge_imm(b, ms, AGX_GLOBAL_ATOMIC64_MAX_COALESCE_MISSES)));
+
+         nir_variable *found_dup_var = nir_local_variable_create(
+            b->impl, glsl_bool_type(), "atomic64_dup");
+         nir_store_var(b, found_dup_var, nir_imm_false(b), 1);
+
+         nir_if *in_unclaimed = nir_push_if(b, unclaimed);
+         {
+            nir_def *elect = emit_subgroup_elect(b);
+            nir_def *l_addr = broadcast_elected_u64(b, elect, addr);
+            nir_def *l_cmp = broadcast_elected_u64(b, elect, cmp);
+            nir_def *same =
+               nir_iand(b, nir_ieq(b, addr, l_addr), nir_ieq(b, cmp, l_cmp));
+            nir_def *has_dup = nir_ine_imm(
+               b, nir_ballot(b, 1, 32, nir_iand(b, same, nir_inot(b, elect))),
+               0u);
+
+            nir_if *dup_if = nir_push_if(b, has_dup);
+            {
+               nir_if *match_if = nir_push_if(b, same);
+               {
+                  nir_store_var(b, claimed_var, nir_imm_true(b), 1);
+                  nir_store_var(b, is_leader_var, elect, 1);
+                  nir_store_var(b, group_id_var, nir_iadd_imm(b, ng, 1u), 1);
+               }
+               nir_pop_if(b, match_if);
+               nir_store_var(b, found_dup_var, nir_imm_true(b), 1);
+            }
+            nir_push_else(b, dup_if);
+            {
+               nir_if *elect_if = nir_push_if(b, elect);
+               {
+                  nir_store_var(b, claimed_var, nir_imm_true(b), 1);
+               }
+               nir_pop_if(b, elect_if);
+            }
+            nir_pop_if(b, dup_if);
+         }
+         nir_pop_if(b, in_unclaimed);
+
+         nir_def *dup_uniform = nir_ine_imm(
+            b, nir_ballot(b, 1, 32, nir_load_var(b, found_dup_var)), 0u);
+         nir_store_var(b, num_groups_var,
+                       nir_bcsel(b, dup_uniform, nir_iadd_imm(b, ng, 1u), ng),
+                       1);
+         nir_store_var(b, misses_var,
+                       nir_bcsel(b, dup_uniform, ms, nir_iadd_imm(b, ms, 1u)),
+                       1);
+      }
+      nir_pop_loop(b, peel_loop);
+
+      nir_variable *follower_val_var = nir_local_variable_create(
+         b->impl, glsl_uint64_t_type(), "atomic64_fval");
+      nir_store_var(b, follower_val_var, nir_imm_int64(b, 0), 1);
+
+      nir_variable *follower_ok_var = nir_local_variable_create(
+         b->impl, glsl_bool_type(), "atomic64_fok");
+      nir_store_var(b, follower_ok_var, nir_imm_false(b), 1);
+
+      nir_def *is_leader = nir_load_var(b, is_leader_var);
+      nir_if *run_leader = nir_push_if(b, is_leader);
+      {
+         nir_def *old_val = emit_seqlock_and_spinlock(
+            b, intr, addr, lock_table_root_offset, extra_access);
+         nir_store_var(b, result_var, old_val, 1);
+         nir_store_var(b, cas_done_var, nir_imm_true(b), 1);
+
+         nir_def *won = nir_ieq(b, old_val, cmp);
+         nir_def *fval = nir_bcsel(b, won, rep, old_val);
+         nir_def *fok = nir_ior(b, nir_inot(b, won), nir_ine(b, rep, cmp));
+         nir_store_var(b, follower_val_var, fval, 1);
+         nir_store_var(b, follower_ok_var, fok, 1);
+      }
+      nir_pop_if(b, run_leader);
+
+      nir_def *total_groups = nir_load_var(b, num_groups_var);
+      nir_if *has_groups = nir_push_if(b, nir_ine_imm(b, total_groups, 0u));
+      {
+         nir_variable *g_var = nir_local_variable_create(
+            b->impl, glsl_uint_type(), "atomic64_g");
+         nir_store_var(b, g_var, nir_imm_int(b, 1), 1);
+
+         nir_loop *bcast_loop = nir_push_loop(b);
+         {
+            nir_def *g = nir_load_var(b, g_var);
+            nir_break_if(b, nir_ult(b, total_groups, g));
+
+            nir_def *in_g = nir_ieq(b, nir_load_var(b, group_id_var), g);
+            nir_if *g_if = nir_push_if(b, in_g);
+            {
+               nir_def *fval = broadcast_elected_u64(
+                  b, is_leader, nir_load_var(b, follower_val_var));
+               nir_def *fok = nir_ine_imm(
+                  b,
+                  nir_ballot(b, 1, 32,
+                             nir_iand(b, is_leader,
+                                      nir_load_var(b, follower_ok_var))),
+                  0u);
+
+               nir_def *noop = nir_ieq(b, rep, cmp);
+               nir_if *set_follower = nir_push_if(
+                  b, nir_iand(b, nir_inot(b, is_leader), nir_ior(b, fok, noop)));
+               {
+                  nir_store_var(b, result_var, fval, 1);
+                  nir_store_var(b, cas_done_var, nir_imm_true(b), 1);
+               }
+               nir_pop_if(b, set_follower);
+            }
+            nir_pop_if(b, g_if);
+
+            nir_store_var(b, g_var, nir_iadd_imm(b, g, 1u), 1);
+         }
+         nir_pop_loop(b, bcast_loop);
+      }
+      nir_pop_if(b, has_groups);
+
+      nir_break_if(b, nir_load_var(b, cas_done_var));
+   }
+   nir_pop_loop(b, outer);
+
+   return nir_load_var(b, result_var);
+}
+
+static nir_def *
+emit_atomic64_body(nir_builder *b, nir_intrinsic_instr *intr, nir_def *addr,
+                   uint32_t lock_table_root_offset,
+                   enum gl_access_qualifier extra_access)
+{
+   /* Coalesce non-volatile 64-bit cmpxchg across same-(addr, cmp) subgroup
+    * lanes; ACCESS_VOLATILE falls back conservatively to per-lane execution. */
+   if (intr->intrinsic == nir_intrinsic_global_atomic_swap &&
+       !(nir_intrinsic_access(intr) & ACCESS_VOLATILE)) {
+      return emit_coalesced_cmpxchg(b, intr, addr, lock_table_root_offset,
+                                    extra_access);
+   }
+
+   return emit_seqlock_and_spinlock(b, intr, addr, lock_table_root_offset,
+                                    extra_access);
 }
 
 static void
@@ -341,7 +719,7 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *old_val = NULL;
 
    if (b->shader->info.stage == MESA_SHADER_FRAGMENT) {
-      /* Guard the entire spinlock with !is_helper_invocation so helper and
+      /* Guard the entire lowering with !is_helper_invocation so helper and
        * demoted lanes never spin on or mutate memory. Mark the inner lock
        * atomics and payload accesses ACCESS_INCLUDE_HELPERS so
        * nir_lower_helper_writes() does not re-wrap them individually. */
@@ -349,7 +727,7 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *zero = NULL;
       nir_if *active_if = nir_push_if(b, active);
       {
-         old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset,
+         old_val = emit_atomic64_body(b, intr, addr, lock_table_root_offset,
                                       ACCESS_INCLUDE_HELPERS);
       }
       if (!store) {
@@ -361,7 +739,7 @@ lower_global_atomic64_intr(nir_builder *b, nir_intrinsic_instr *intr,
       if (!store)
          old_val = nir_if_phi(b, old_val, zero);
    } else {
-      old_val = emit_spinlock_body(b, intr, addr, lock_table_root_offset, 0);
+      old_val = emit_atomic64_body(b, intr, addr, lock_table_root_offset, 0);
    }
 
    if (store) {

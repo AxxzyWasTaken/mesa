@@ -907,9 +907,17 @@ hk_fa_position_op(unsigned op)
 }
 
 static bool
-hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+hk_fa_first_vs_miss_key(struct hk_frame_anatomy *fa, const struct hk_shader *vs,
+                        uint64_t extra_key)
 {
-   uint32_t hash = vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   uint32_t hash =
+      vs->code_size ? _mesa_hash_data(vs->code_ptr, vs->code_size) : 0;
+   if (extra_key) {
+      uint32_t mix[3] = {
+         hash, (uint32_t)extra_key, (uint32_t)(extra_key >> 32),
+      };
+      hash = _mesa_hash_data(mix, sizeof(mix));
+   }
    simple_mtx_lock(&fa->lock);
    bool first = fa->vs_miss_count < ARRAY_SIZE(fa->vs_misses);
    for (unsigned i = 0; first && i < fa->vs_miss_count; ++i)
@@ -918,6 +926,12 @@ hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
       fa->vs_misses[fa->vs_miss_count++] = hash;
    simple_mtx_unlock(&fa->lock);
    return first;
+}
+
+static bool
+hk_fa_first_vs_miss(struct hk_frame_anatomy *fa, const struct hk_shader *vs)
+{
+   return hk_fa_first_vs_miss_key(fa, vs, 0);
 }
 
 void
@@ -1086,10 +1100,20 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       } else {
          bool bda_miss = !strcmp(cover_miss, "gpu_written(bda)");
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
-         if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
-            const struct hk_cover_draw *d = &cs->cover_draw;
-            HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
-                         detail->text, d->first_instance, d->format, d->stride);
+         if (detail && detail->text[0] && vs) {
+            /* Deduplicate no_static_copy/unmapped per (vs, cb, i) so distinct
+             * cover-clear passes sharing one VS (e.g. cb=10 i=18 and cb=12
+             * i=22) each report their exact miss details once. */
+            const uint64_t detail_key =
+               (!strcmp(cover_miss, "no_static_copy") ||
+                !strcmp(cover_miss, "unmapped"))
+                  ? (((uint64_t)cmdbuf_index << 32) | (command_index + 1u))
+                  : 0;
+            if (hk_fa_first_vs_miss_key(fa, vs, detail_key)) {
+               const struct hk_cover_draw *d = &cs->cover_draw;
+               HK_FA_APPEND("(%s first_inst=%u attr_fmt=%u stride=%u)",
+                            detail->text, d->first_instance, d->format, d->stride);
+            }
          }
          if (!strcmp(cover_miss, "gpu_written(copy)")) {
             const struct hk_cover_draw *d = &cs->cover_draw;
@@ -1204,6 +1228,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (cs->anatomy_api_barriers)
       HK_FA_APPEND(" apibar_n=m%u:b%u:i%u", cs->anatomy_api_mem,
                    cs->anatomy_api_buf, cs->anatomy_api_img);
+
+   if (hk_cs_uses_rt(cs))
+      HK_FA_APPEND(" rt=1");
+   HK_FA_APPEND(" fs_active=%u mem_write=%u alias_att=%u exact_att=%u",
+                cs->sync.has_fs, !!(cs->sync.kind & HK_SYNC_GFX_MEM),
+                cs->sync.alias_image_render, cs->sync.atts_exact);
 
    /* The vertex (tiling) half's own requirement, resolved for this ioctl
     * like bar=/prior=, the stream's sync kinds and whether they differ. */
@@ -1360,6 +1390,11 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
              (cs->gen1_native_rq || cs->m5_native_rq) ? 1 : 0,
              cs->m5_native_rq ? 1 : 0,
              cs->m5_matrix_ops ? 1 : 0, has_helper ? 'c' : '-');
+   /* Tag every protected stream, including Classic builds without SCS. */
+   if (hk_cs_uses_rt(cs))
+      HK_FA_FMT(" rt=1");
+   if (cs->as_build)
+      HK_FA_FMT(" as_build=1");
    if (cs->anatomy_m5_rt_trace_rays)
       HK_FA_FMT(" m5_rt_trace_rays=%u", cs->anatomy_m5_rt_trace_rays);
    if (cs->anatomy_m5_rt_inline_rq)
@@ -1421,6 +1456,16 @@ hk_frame_anatomy_format_compute(char *buf, size_t cap,
    }
    if (cs->anatomy_precomp_other)
       HK_FA_FMT(" pre_other=%u", cs->anatomy_precomp_other);
+   /* Stage masks alone cannot tell an image-free shader from an
+    * unclassified helper or distinguish a local cut from an inherited
+    * requirement. Report evidence without exposing GPU addresses. */
+   HK_FA_FMT(" kind=0x%x images=r%u:w%u:tracked%u/%u"
+             " cut=v%u,c%u scope=v%x,c%x",
+             cs->sync.kind, cs->sync.reads_images, cs->sync.writes_images,
+             cs->sync.cdm_img_access_cmds, cs->stats.cmds,
+             cs->sync.dep[HK_SYNC_VDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_CDM].cut != NULL,
+             cs->sync.dep[HK_SYNC_VDM].prior, cs->sync.dep[HK_SYNC_CDM].prior);
 #undef HK_FA_FMT
    return len;
 }

@@ -614,9 +614,9 @@ for shift in (1, 2):
              ('ult', ('ushr', folded_offset, shift), ('ushr', b, shift))))
 
 # D3D float-to-integer conversions saturate and map NaN to 0. DXVK spells them
-# out as a conversion plus clamping selects; the AGX3 hardware conversion
-# already does exactly this (verified for both signs of NaN, infinities and
-# every boundary). Fold the selects into NIR's saturating conversions
+# out as a conversion plus clamping selects. The hardware conversion already
+# does exactly this (verified on AGX2 G14G and AGX3 for both signs of NaN,
+# infinities and the boundaries). Fold into NIR's saturating conversions
 # (f2i32_sat/f2u32_sat) so subsequent constant folding preserves saturation and
 # NaN-to-zero semantics rather than treating out-of-range inputs as poison.
 fold_d3d_float_to_int = [
@@ -956,6 +956,43 @@ fold_aligned_masks = [
      'b'),
 ]
 
+# nir_opt_algebraic folds u2u32(u2u8(a@32)) to extract_u8(a, 0) only when
+# !options->lower_extract_byte. Aurora sets lower_extract_byte = true, so
+# unsigned 8-bit downcast-upcast round-trips survive into AGX IR as dead
+# 16-bit masks and zero-extends unless folded to explicit masks here. Also
+# collapse 8->16->ushr->32 widening chains while preserving 16-bit shift-count
+# modulo-16 semantics.
+fold_u8_roundtrip = [
+    (('u2u32', ('u2u8', 'a@32')), ('iand', a, 0xff)),
+    (('u2u32', ('u2u8', 'a@16')), ('u2u32', ('iand', a, 0xff))),
+    (('iand', ('ushr', ('u2u16', 'a@8'), 'b@32'), 0xff),
+     ('ushr', ('u2u16', a), b)),
+    (('iand', ('u2u32', ('iand', 'a@16', '#c')), '#d'),
+     ('iand', ('u2u32', a), ('iand', ('u2u32', c), d))),
+    (('u2u32', ('ushr', ('u2u16', 'a@8'), 'b@32')),
+     ('ushr', ('u2u32', a), ('iand', b, 15))),
+]
+
+# Packed 2x3-bit signed dequantization:
+#   q_lo in [0, 3], q_hi_inv = ((hb & 1) ^ 1) << 2 in {0, 4}
+#   float(q_lo) - float(q_hi_inv) == float(q_lo | ((hb & 1) << 2)) - 4.0f
+# Bit-exact (including signed zero) for all 3-bit signed values in [-4, 3].
+# Merging both fields into one 16-bit byte pair lets AGX3C/G18G unpack both
+# lanes with a single normflt (U8NORM) and fold the -4.0 bias into a shared
+# scale FMA.
+_hi_inv_3bit = ('ishl', ('ixor', ('iand', 'b@32', 0x101), 0x101), 2)
+_packed16_3bit = ('u2u16', ('ior', ('iand', a, 0x303),
+                                   ('ishl', ('iand', b, 0x101), 2)))
+
+fold_packed_3bit_signed = [
+    (('fadd', ('u2f32', ('u2u8', ('iand', 'a@32', 0x303))),
+              ('fneg', ('u2f32', ('u2u8', _hi_inv_3bit)))),
+     ('fadd', ('u2f32', ('u2u8', _packed16_3bit)), -4.0)),
+    (('fadd', ('u2f32', ('u2u8', ('ushr', ('iand', 'a@32', 0x303), 8))),
+              ('fneg', ('u2f32', ('u2u8', ('ushr', _hi_inv_3bit, 8))))),
+     ('fadd', ('u2f32', ('ushr', _packed16_3bit, 8)), -4.0)),
+]
+
 m5_narrow_to_float = [
     (('i2f32', ('u2u32', 'a@8')), ('u2f32', a)),
     (('u2f32', ('u2u32', 'a@8')), ('u2f32', a)),
@@ -1209,6 +1246,57 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
 }
 
 static bool
+agx_is_u24_bounded(UNUSED const nir_search_state *state,
+                   const nir_alu_instr *instr, unsigned src,
+                   unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; ++i) {
+      nir_scalar s = nir_scalar_chase_movs(
+         nir_scalar_resolved(instr->src[src].src.ssa, swizzle[i]));
+      if (nir_scalar_is_const(s)) {
+         if (nir_scalar_as_uint(s) > 0xffffffu)
+            return false;
+         continue;
+      }
+      if (!nir_scalar_is_alu(s))
+         return false;
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_u2u32: {
+         nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+         if (inner.def->bit_size > 16)
+            return false;
+         break;
+      }
+      case nir_op_iand: {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         bool ok =
+            (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) <= 0xffffffu) ||
+            (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0xffffffu);
+         if (!ok)
+            return false;
+         break;
+      }
+      case nir_op_ushr: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh) || (nir_scalar_as_uint(sh) & 31u) < 8u)
+            return false;
+         break;
+      }
+      case nir_op_ubitfield_extract: {
+         nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+         if (!nir_scalar_is_const(bits) || nir_scalar_as_uint(bits) > 24u)
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
 agx_is_finite_float_const(UNUSED const nir_search_state *state,
                           const nir_alu_instr *instr, unsigned src,
                           unsigned num_components, const uint8_t *swizzle)
@@ -1262,6 +1350,12 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       fold_byte_to_float).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_ubyte_to_float",
                                       fold_ubyte_to_float).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u8_roundtrip",
+                                      fold_u8_roundtrip).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_packed_3bit_signed",
+                                      fold_packed_3bit_signed).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u2f_cmp",
+                                      fold_u2f_cmp).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_d3d_float_to_int",
                                       fold_d3d_float_to_int).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_opt_u8_absdiff",
@@ -1308,6 +1402,37 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       opt_ffma_offset_cancel +
                                       fold_signed_pow2_idiv).render())
 
+
+# Comparing u2f32(a) against u2f32(b) or i2f32(b) when b is provably an
+# unsigned integer <= 2^24 - 1 (0xffffff) is bit-for-bit identical to comparing
+# the underlying 32-bit unsigned integers directly, eliminating int-to-float
+# conversions before agx_nir_lower_bitfield_u2f() expands u2f32(bitfield).
+fold_u2f_cmp = [
+    (('fge', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+    (('fge', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+]
 
 if __name__ == '__main__':
     main()

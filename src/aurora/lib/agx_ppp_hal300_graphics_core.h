@@ -8,6 +8,9 @@
 #define AGX_PPP_HAL300_GRAPHICS_RECORDS 9u
 #define AGX_PPP_HAL300_GRAPHICS_BYTES 172u
 
+/* Seven-bit CF binding count in the fragment shader record (cmdbuf.xml). */
+#define AGX_PPP_HAL300_MAX_CF_BINDINGS 127u
+
 /* Fields are ordered by descending alignment with an explicit tail _pad so
  * there are zero unnamed padding holes: hk_m5_ppp_pack_memo and
  * cs->m5_ppp_emitted hash and compare this struct as raw bytes. */

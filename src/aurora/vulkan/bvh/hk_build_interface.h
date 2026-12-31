@@ -131,13 +131,15 @@ TYPE(hk_agx3_retained_job, 4);
 /* The 64-byte slots of a GEN1 triangle leaf's children, counted from its
  * child slot: `blocks` quantized triangle blocks (QTB) and one record per
  * child. The G16 and G17 RT units find a leaf's QTBs at its child slot and
- * its records after them. The G15 unit hands the triangle program
- * child slot + child for each candidate, so G15 leaves put the records
- * first and the QTBs after them, in the same slots. */
+ * its records after them. The G15 RT unit hands the triangle program child
+ * slot + child for each candidate and never reads QTB slots, so G15 leaves
+ * store only their `count` full-precision triangle records (`blocks = 0`). */
 #define HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, child) ((blocks) + (child))
 #define HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, block) (block)
 #define HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, child) (child)
 #define HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, block) ((count) + (block))
+#define HK_AGX3_LEAF_SLOTS_BLOCKS_FIRST(count) ((count) + HK_AGX3_M5_QTB_BLOCK_COUNT(count))
+#define HK_AGX3_LEAF_SLOTS_RECORDS_FIRST(count) (count)
 
 #define HK_AGX3_RETAINED_STATE_BYTES 32u
 #define HK_AGX3_RETAINED_JOB_BYTES 24u
@@ -441,6 +443,9 @@ struct hk_m5_refit_batch_args {
 struct hk_m5_leaf_task {
    VOID_REF jobs;
    REF(uint32_t) status;
+   /* HK_M5_LEAF_FLAG_*, on top of those of the batch. */
+   uint32_t flags;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
@@ -791,7 +796,12 @@ struct hk_agx3_leaf_args {
 
 /* AGX3D (G18G / M6) procedural AABB leaf clusters use word0 kind 0x80
  * (count mode) rather than M5's 0x81 (indexed lane mode). */
-#define HK_M5_LEAF_FLAG_G18_AABB (1u << 0)
+#define HK_M5_LEAF_FLAG_G18_AABB              (1u << 0)
+/* M6 (AGX3D) hardware traversal accepts full float32 BLAS bounds in instance
+ * records up to FLT_MAX without overflowing its ray error margin. */
+#define HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS  (1u << 1)
+/* The jobs are those of a structure of instances (agx3_as_margin.h). */
+#define HK_M5_LEAF_FLAG_TOP_LEVEL             (1u << 2)
 
 /* Node jobs per encoding workgroup, eight lanes each. */
 #define HK_AGX3_NODE_JOBS_PER_GROUP 4u
@@ -806,6 +816,16 @@ struct hk_agx3_leaf_args {
 #define HK_AGX3_NODE_INSTANCES 2
 /* Procedural (AABB) leaf cluster: 48-byte native bounding-box records. */
 #define HK_AGX3_NODE_AABBS 3
+/* GEN1 G15 (records-first) mixed inner+leaf triangle node: child_count packs
+ * inner_count (bits 0..2, 1..7) and leaf_count (bits 3..5, 1..7, sum <= 8),
+ * matching the hardware control byte. triangle_offsets[0..inner_count-1] hold
+ * inner children (slots child_slot + 0..inner_count-1) and
+ * triangle_offsets[inner_count..inner_count+leaf_count-1] hold inline leaf
+ * triangles or pairs (slots child_slot + inner_count..inner_count+leaf_count-1). */
+#define HK_AGX3_NODE_MIXED 4
+#define HK_AGX3_MIXED_COUNTS(inner, leaf) (((inner) & 7u) | (((leaf) & 7u) << 3))
+#define HK_AGX3_MIXED_INNER_COUNT(packed) ((packed) & 7u)
+#define HK_AGX3_MIXED_LEAF_COUNT(packed) (((packed) >> 3) & 7u)
 
 /* Finish a single opaque triangle geometry after the node jobs. Bounds name
  * a vk_ir_node from the common builder; metadata offsets remain AS-relative. */
@@ -982,6 +1002,10 @@ struct hk_agx3_plan_args {
     * VK_GEOMETRY_OPAQUE_BIT_KHR flag, letting the planner skip per-triangle
     * opacity reads. */
    uint32_t homogeneous_opacity;
+   /* Nonzero when GEN1 triangle leaves omit QTB blocks (G15 records-first
+    * layout, hk_agx3_gen1_records_first()), allocating only `count` slots. */
+   uint32_t records_first;
+   uint32_t pad;
 };
 
 #ifdef VULKAN

@@ -22,6 +22,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_physical_device.h"
 #include "hk_ray_tracing_pipeline.h"
 #include "libagx_shaders.h"
@@ -610,6 +611,139 @@ test_single_kick(enum agx_chip chip, uint64_t features, bool aurora,
    fixture_fini(&f);
 }
 
+/* Three consecutive unbarriered single-kick traces coalesce into three select
+ * launches sharing one strong barrier before all three returning Stream Links,
+ * while an intervening barrier (even an elided pure-SSBO one) breaks the
+ * batch. */
+static void
+test_single_kick_coalesce(enum agx_chip chip, uint64_t features)
+{
+   static struct fixture f;
+   fixture_init(&f, chip, features);
+   f.dev.dev.aurora_v2 = &f.aurora;
+   programs_init(&f);
+
+   struct hk_rt_kernel kernels[] = {
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 0},
+      {.shader = create_raygen(&f, false), .raygen_handle_index = 5},
+   };
+   struct hk_ray_tracing_pipeline pipeline = {
+      .kernel_count = ARRAY_SIZE(kernels),
+      .kernels = kernels,
+   };
+   f.cmd->rt.pipeline = &pipeline;
+
+   const VkStridedDeviceAddressRegionKHR sbt = {
+      .deviceAddress = 0x40000,
+      .stride = 64,
+      .size = 64,
+   };
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(f.cmd);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 640, 480, 1);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 320, 240, 1);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 160, 120, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+
+   const unsigned launch_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const unsigned link_words = AGX3_CDM_STREAM_LINK_SIZE / 4;
+   const uint32_t *words = f.stream;
+   assert(f.cs.rt_batch_count == 3);
+   assert(f.cs.current == words + 3 * launch_words + 3 * link_words);
+   /* Select 1 and 2 downgraded to weak; select 3 keeps the shared strong tail. */
+   assert(words[launch_words - 1] == weak_word);
+   assert(words[2 * launch_words - 1] == weak_word);
+   assert(words[3 * launch_words - 1] == strong_word(chip));
+   uint64_t targets[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      struct agx3_cdm_stream_link_info link;
+      assert(agx3_cdm_stream_link_unpack(
+         chip, &words[3 * launch_words + i * link_words],
+         AGX3_CDM_STREAM_LINK_SIZE, &link));
+      assert(link.with_return);
+      targets[i] = link.target;
+      const uint32_t *slot = bo_map(link.target);
+      assert(slot[0] == 0x60000000u && slot[12] == 0x80000000u);
+   }
+   assert(targets[0] != targets[1] && targets[1] != targets[2] &&
+          targets[0] != targets[2]);
+
+   /* An intervening barrier prevents the 4th trace from coalescing. */
+   app_barrier(&f);
+   assert(f.cs.rt_batch_count == 0);
+   const uint32_t *before_fourth = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 80, 60, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == before_fourth + launch_words + link_words);
+   assert(before_fourth[launch_words - 1] == strong_word(chip));
+
+   /* An intervening vkCmdWaitEvents2 breaks single-kick coalescing without
+    * advancing cs->current. */
+   struct hk_event event = {.addr = 0x100000};
+   vk_object_base_init(&f.dev.vk, &event.base, VK_OBJECT_TYPE_EVENT);
+   const VkEvent ev_handle = hk_event_to_handle(&event);
+   const VkMemoryBarrier2 ev_mem = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo ev_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ev_mem,
+   };
+   const uint32_t *before_wait = f.cs.current;
+   hk_CmdWaitEvents2(cb, 1, &ev_handle, &ev_dep);
+   assert(f.cs.current == before_wait);
+   assert(f.cs.rt_batch_count == 0 && !f.cs.rt_batch_end);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 80, 60, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == before_wait + launch_words + link_words);
+   assert(before_fourth[launch_words - 1] == strong_word(chip));
+   assert(before_wait[launch_words - 1] == strong_word(chip));
+
+   /* Pinning the single-kick link_tail via hk_CmdSetEvent2() /
+    * hk_cdm_note_alias_site() clears rt_batch state and prevents a subsequent
+    * trace from overwriting the pinned barrier word. */
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = strong_word(chip);
+   const uint32_t *before_set = f.cs.current;
+   f.cmd->vk.record_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+   hk_CmdSetEvent2(cb, ev_handle, &ev_dep);
+   f.cmd->vk.record_result = VK_SUCCESS;
+   assert(f.cs.current == before_set);
+   assert(f.cs.alias_pin == before_set);
+   assert(f.cs.rt_batch_count == 0 && !f.cs.rt_batch_end);
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 80, 60, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == before_set + launch_words + link_words);
+   assert(before_wait[launch_words - 1] == strong_word(chip));
+   assert(before_set[launch_words - 1] == strong_word(chip));
+
+   /* Direct alias_pin guard: even with an active rt_batch at cs->current,
+    * coalescing must not rewind or downgrade a pinned tail word. */
+   const uint32_t *before_pin = f.cs.current;
+   assert(f.cs.rt_batch_count == 1 && f.cs.rt_batch_end == before_pin);
+   f.cs.alias_pin = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 80, 60, 1);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.rt_batch_count == 1);
+   assert(f.cs.current == before_pin + launch_words + link_words);
+   assert(before_set[launch_words - 1] == strong_word(chip));
+   assert(before_pin[launch_words - 1] == strong_word(chip));
+   f.dev.host_alias.dynamic = false;
+
+   f.cmd->rt.pipeline = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(kernels); ++i)
+      free(kernels[i].shader);
+   programs_fini(&f);
+   fixture_fini(&f);
+}
+
 /* Reads the stream as drm/asahi does at submit on G15 and G16G (g15/gate.rs,
  * g16/gate.rs): these are the records it admits, and the only link among them
  * is the one without return. Returns the number of launches. */
@@ -884,6 +1018,7 @@ main(void)
             test_single_kick(devices[i].chip, devices[i].features, false, j & 1,
                              j & 2);
       }
+      test_single_kick_coalesce(devices[i].chip, devices[i].features);
       if (!devices[i].asahi_returning_link)
          test_multi_dispatch(devices[i].chip, devices[i].features);
       test_indirect_trace(devices[i].chip, devices[i].features, false);

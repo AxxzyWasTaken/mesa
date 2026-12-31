@@ -896,6 +896,13 @@ cso_set_framebuffer(struct cso_context *cso,
 }
 
 
+const struct pipe_framebuffer_state *
+cso_get_framebuffer(const struct cso_context *cso)
+{
+   return &((const struct cso_context_priv *)cso)->fb;
+}
+
+
 static void
 cso_save_framebuffer(struct cso_context_priv *ctx)
 {

@@ -1397,6 +1397,251 @@ check_chip(enum agx_chip chip)
       free(l_ssbo);
    }
 
+   /* 11c. Per-shader img_read_sets_mask / img_write_sets_mask: exact set bits
+    *      across multiple descriptor sets, ignoring texel buffers and unused
+    *      sets, preserved across serialize/deserialize, and fail-closed on
+    *      use_lowered_image_to_global. */
+   {
+      const VkDescriptorType tex_tbuf_types[] = {
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      };
+      const VkDescriptorType img_types[] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      };
+      struct hk_descriptor_set_layout *l0 = make_layout(&f, 2, tex_tbuf_types);
+      struct hk_descriptor_set_layout *l1 = make_layout(&f, 2, img_types);
+      struct vk_descriptor_set_layout *layouts2[2] = {&l0->vk, &l1->vk};
+
+      /* CS writing Set 1 storage image only (no image reads in Set 0). */
+      {
+         const nir_shader_compiler_options *opts =
+            hk_device_shader_ops.get_nir_options(
+               &f.pdev->vk, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs set1 write only");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *img = nir_variable_create(
+            b.shader, nir_var_image,
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+            "dst_set1");
+         img->data.descriptor_set = 1;
+         img->data.binding = 0;
+         img->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         nir_deref_instr *deref = nir_build_deref_var(&b, img);
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                   nir_channel(&b, gid, 1),
+                                   nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0),
+                               nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 1.0f),
+                               nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .src_type = nir_type_float32,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .nir = b.shader,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_cs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_cs) == VK_SUCCESS &&
+               vk_cs != NULL);
+         struct hk_api_shader *cs =
+            container_of(vk_cs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &hk_only_variant(cs)->info;
+         CHECK(si->img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(si->img_write_sets_mask == BITFIELD_BIT(1));
+         struct hk_api_shader *rt = round_trip(&f, cs);
+         CHECK(hk_only_variant(rt)->info.img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(hk_only_variant(rt)->info.img_write_sets_mask == BITFIELD_BIT(1));
+         hk_api_shader_destroy(&f.dev->vk, &rt->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &cs->vk, &f.dev->vk.alloc);
+      }
+
+      /* CS sampling Set 0 tex + writing Set 1 storage image: read mask has
+       * bits 0|1, write mask has ONLY bit 1 (Set 0 UAB cannot poison wb!). */
+      {
+         const nir_shader_compiler_options *opts =
+            hk_device_shader_ops.get_nir_options(
+               &f.pdev->vk, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs read0 write1");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *tex = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false,
+                              GLSL_TYPE_FLOAT),
+            "src_set0");
+         tex->data.descriptor_set = 0;
+         tex->data.binding = 0;
+         nir_deref_instr *td = nir_build_deref_var(&b, tex);
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->coord_components = 2;
+         txl->dest_type = nir_type_float32;
+         txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &td->def);
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &td->def);
+         txl->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            nir_vec2(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)),
+                     nir_u2f32(&b, nir_channel(&b, gid, 1))));
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+
+         nir_variable *img = nir_variable_create(
+            b.shader, nir_var_image,
+            glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+            "dst_set1");
+         img->data.descriptor_set = 1;
+         img->data.binding = 0;
+         img->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         nir_deref_instr *id = nir_build_deref_var(&b, img);
+         nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                   nir_channel(&b, gid, 1),
+                                   nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_image_deref_store(&b, &id->def, coord, nir_imm_int(&b, 0),
+                               &txl->def, nir_imm_int(&b, 0),
+                               .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .src_type = nir_type_float32,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_COMPUTE,
+            .nir = b.shader,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_cs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_cs) == VK_SUCCESS &&
+               vk_cs != NULL);
+         struct hk_api_shader *cs =
+            container_of(vk_cs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &hk_only_variant(cs)->info;
+         CHECK(si->img_read_sets_mask == (BITFIELD_BIT(0) | BITFIELD_BIT(1)));
+         CHECK(si->img_write_sets_mask == BITFIELD_BIT(1));
+         hk_api_shader_destroy(&f.dev->vk, &cs->vk, &f.dev->vk.alloc);
+      }
+
+      /* VS reading Set 0 texel buffer + Set 1 2D image -> img_read_sets_mask
+       * is strictly BIT(1) (texel buffer in Set 0 does not pollute set mask). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "vs tbuf0 img1");
+         b.shader->info.internal = false;
+         nir_variable *tbuf = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false,
+                              GLSL_TYPE_FLOAT),
+            "tbuf0");
+         tbuf->data.descriptor_set = 0;
+         tbuf->data.binding = 1;
+         nir_variable *tex = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false,
+                              GLSL_TYPE_FLOAT),
+            "tex1");
+         tex->data.descriptor_set = 1;
+         tex->data.binding = 1;
+
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_deref_instr *bd = nir_build_deref_var(&b, tbuf);
+         nir_tex_instr *txf = nir_tex_instr_create(b.shader, 2);
+         txf->op = nir_texop_txf;
+         txf->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+         txf->coord_components = 1;
+         txf->dest_type = nir_type_float32;
+         txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &bd->def);
+         txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, vid);
+         nir_def_init(&txf->instr, &txf->def, 4, 32);
+         nir_builder_instr_insert(&b, &txf->instr);
+
+         nir_deref_instr *td = nir_build_deref_var(&b, tex);
+         nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+         txl->op = nir_texop_txl;
+         txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         txl->coord_components = 2;
+         txl->dest_type = nir_type_float32;
+         txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &td->def);
+         txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &td->def);
+         txl->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            nir_vec2(&b, nir_u2f32(&b, vid), nir_imm_float(&b, 0.0f)));
+         txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         nir_def_init(&txl->instr, &txl->def, 4, 32);
+         nir_builder_instr_insert(&b, &txl->instr);
+
+         emit_pos_out(&b, nir_fadd(&b, &txf->def, &txl->def));
+
+         hk_device_shader_ops.preprocess_nir(&f.pdev->vk, b.shader,
+                                             &vk_robustness_disabled);
+         struct vk_shader_compile_info info = {
+            .stage = MESA_SHADER_VERTEX,
+            .nir = b.shader,
+            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .robustness = &vk_robustness_disabled,
+            .set_layout_count = 2,
+            .set_layouts = layouts2,
+         };
+         struct vk_shader *vk_vs = NULL;
+         CHECK(hk_device_shader_ops.compile(
+                  &f.dev->vk, 1, &info, NULL, &f.dev->vk.enabled_features,
+                  &f.dev->vk.alloc, &vk_vs) == VK_SUCCESS &&
+               vk_vs != NULL);
+         struct hk_api_shader *vs =
+            container_of(vk_vs, struct hk_api_shader, vk);
+         const struct hk_shader_info *si = &vs->variants[HK_VS_VARIANT_HW].info;
+         CHECK(si->img_read_sets_mask == BITFIELD_BIT(1));
+         CHECK(si->img_write_sets_mask == 0);
+         struct hk_api_shader *rt = round_trip(&f, vs);
+         CHECK(rt->variants[HK_VS_VARIANT_HW].info.img_read_sets_mask ==
+               BITFIELD_BIT(1));
+         CHECK(rt->variants[HK_VS_VARIANT_HW].info.img_write_sets_mask == 0);
+         hk_api_shader_destroy(&f.dev->vk, &rt->vk, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &vs->vk, &f.dev->vk.alloc);
+      }
+
+      /* Negative: use_lowered_image_to_global fails closed to all sets. */
+      {
+         nir_shader *n = build_storage_image_vs();
+         n->info.use_lowered_image_to_global = true;
+         CHECK(hk_shader_img_read_sets_mask(n) ==
+               (uint16_t)BITFIELD_MASK(HK_MAX_SETS));
+         CHECK(hk_shader_img_write_sets_mask(n) ==
+               (uint16_t)BITFIELD_MASK(HK_MAX_SETS));
+         ralloc_free(n);
+      }
+
+      free(l0);
+      free(l1);
+   }
+
    /* 12. Tier-1 background reopt, serialized recovery, and disk-cache reload
     *     preserve reads_external_memory, reads_ubo, cover_no_physical_writes,
     *     and no_physical_access on fragment and compute shaders. */
@@ -1842,6 +2087,562 @@ check_chip(enum agx_chip chip)
       p_atomic_set(&f.pdev->min_lod_emulation_mask, saved_min_lod_mask);
       f.dev->vk.enabled_features.minLod = saved_min_lod_feat;
       f.dev->vk.enabled_features.customBorderColors = saved_border_feat;
+   }
+
+   /* Verify load_global_invocation_id does NOT trigger reads_global_memory,
+    * per-shader UBO/SSBO set masks and Set-0 per-binding SSBO read/write
+    * masks distinguish RO vs RW SSBOs across compile + serialize/deserialize
+    * (including bindings 32..63), real BDA load_global still sets
+    * reads_global_memory, and binding >= 64 / phi / texel-buffer fail closed. */
+   {
+      const uint16_t all_sets = (uint16_t)BITFIELD_MASK(HK_MAX_SETS);
+      const VkDescriptorType ssbo_types[2] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      };
+      struct hk_descriptor_set_layout *ssbo_layout =
+         make_layout(&f, 2, ssbo_types);
+      const nir_shader_compiler_options *opts =
+         hk_device_shader_ops.get_nir_options(&f.pdev->vk, MESA_SHADER_COMPUTE,
+                                              &vk_robustness_disabled);
+      const nir_address_format ssbo_fmt = hk_buffer_addr_format(
+         vk_robustness_disabled.storage_buffers, false,
+         hk_ssbo_addr_has_map(chip), false);
+      const unsigned comps = nir_address_format_num_components(ssbo_fmt);
+      const unsigned bits = nir_address_format_bit_size(ssbo_fmt);
+      const nir_address_format ubo_fmt =
+         hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
+      const unsigned ubo_comps = nir_address_format_num_components(ubo_fmt);
+      const unsigned ubo_bits = nir_address_format_bit_size(ubo_fmt);
+
+      /* Case 1: CS reads Set-0 binding 0 (RO) + writes Set-0 binding 1 (RW)
+       * using load_global_invocation_id -> cover_no_physical_writes == true,
+       * ssbo_write_set0_bindings_mask == BITFIELD_BIT(1) (load_global_invocation_id
+       * does not poison buf-sets or set-0 binding tracking). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_ro_rw_gid");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *idx0 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc0 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d0 = nir_build_deref_cast_with_alignment(
+            &b, desc0, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_def *val = nir_load_deref(&b, d0);
+
+         nir_def *idx1 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 1,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc1 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx1,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d1 = nir_build_deref_cast_with_alignment(
+            &b, desc1, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d1, nir_iadd(&b, val, nir_channel(&b, gid, 0)), 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         struct hk_api_shader *api =
+            compile_cs_via_ops(&f, b.shader, ssbo_layout);
+         struct hk_shader *s = hk_only_variant(api);
+         CHECK(api->cover_no_physical_writes);
+         CHECK(s->info.writes_external_memory);
+         CHECK(s->info.buf_sets_valid);
+         CHECK(s->info.buf_sets_mask == BITFIELD_BIT(0));
+         CHECK(s->info.ubo_sets_mask == 0);
+         CHECK(s->info.ssbo_read_sets_mask == BITFIELD_BIT(0));
+         CHECK(s->info.ssbo_write_sets_mask == BITFIELD_BIT(0));
+         CHECK(s->info.ssbo_read_set0_bindings_mask ==
+               (BITFIELD_BIT(0) | BITFIELD_BIT(1)));
+         CHECK(s->info.ssbo_write_set0_bindings_mask == BITFIELD_BIT(1));
+
+         /* Serialize/deserialize roundtrip must preserve the binding mask. */
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(api->vk.ops->serialize(&f.dev->vk, &api->vk, &blob));
+         struct blob_reader reader;
+         blob_reader_init(&reader, blob.data, blob.size);
+         struct vk_shader *vk_deser = NULL;
+         CHECK(hk_device_shader_ops.deserialize(
+                  &f.dev->vk, &reader,
+                  hk_shader_binary_version(f.pdev->dev.chip),
+                  &f.dev->vk.alloc, &vk_deser) == VK_SUCCESS);
+         struct hk_api_shader *deser =
+            container_of(vk_deser, struct hk_api_shader, vk);
+         struct hk_shader *sd = hk_only_variant(deser);
+         CHECK(deser->cover_no_physical_writes);
+         CHECK(sd->info.buf_sets_valid);
+         CHECK(sd->info.buf_sets_mask == BITFIELD_BIT(0));
+         CHECK(sd->info.ubo_sets_mask == 0);
+         CHECK(sd->info.ssbo_read_sets_mask == BITFIELD_BIT(0));
+         CHECK(sd->info.ssbo_write_sets_mask == BITFIELD_BIT(0));
+         CHECK(sd->info.ssbo_read_set0_bindings_mask ==
+               (BITFIELD_BIT(0) | BITFIELD_BIT(1)));
+         CHECK(sd->info.ssbo_write_set0_bindings_mask == BITFIELD_BIT(1));
+         blob_finish(&blob);
+         hk_api_shader_destroy(&f.dev->vk, vk_deser, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &api->vk, &f.dev->vk.alloc);
+      }
+
+      /* Case 2: CS with load_global_invocation_id AND real BDA load_global
+       * still sets reads_global_memory and fails closed on all masks. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_bda_load_global");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0),
+                                               .base = 0, .range = 8);
+         nir_deref_instr *g = nir_build_deref_cast_with_alignment(
+            &b, ptr, nir_var_mem_global, glsl_uint_type(), 0, 4, 0);
+         nir_def *v = nir_iadd(&b, nir_load_deref(&b, g),
+                               nir_channel(&b, gid, 0));
+         nir_def *idx1 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 1,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc1 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx1,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d1 = nir_build_deref_cast_with_alignment(
+            &b, desc1, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d1, v, 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(hk_shader_reads_global_memory(b.shader));
+         struct hk_api_shader *api =
+            compile_cs_via_ops(&f, b.shader, ssbo_layout);
+         struct hk_shader *s = hk_only_variant(api);
+         CHECK(s->info.reads_global_memory);
+         CHECK(s->info.buf_sets_valid);
+         CHECK(s->info.buf_sets_mask == all_sets);
+         CHECK(s->info.ssbo_read_set0_bindings_mask == UINT64_MAX);
+         CHECK(s->info.ssbo_write_set0_bindings_mask == UINT64_MAX);
+         hk_api_shader_destroy(&f.dev->vk, &api->vk, &f.dev->vk.alloc);
+      }
+
+      /* Case 3: Set-0 SSBO bindings 32..63 (BeamNG b32/b37/b38/b57/b63)
+       * track exact 64-bit read/write masks through compile and
+       * serialize/deserialize. */
+      {
+         VkDescriptorType ssbo64_types[64];
+         for (unsigned i = 0; i < 64; ++i)
+            ssbo64_types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+         struct hk_descriptor_set_layout *ssbo64_layout =
+            make_layout(&f, 64, ssbo64_types);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_high_binding_ssbo_64");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+
+         nir_def *idx57 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 57,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc57 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx57,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d57 = nir_build_deref_cast_with_alignment(
+            &b, desc57, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_def *v57 = nir_load_deref(&b, d57);
+
+         nir_def *idx33 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 33,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc33 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx33,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d33 = nir_build_deref_cast_with_alignment(
+            &b, desc33, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d33, nir_iadd(&b, v57, nir_channel(&b, gid, 0)), 1);
+
+         nir_def *idx63 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 63,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc63 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx63,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d63 = nir_build_deref_cast_with_alignment(
+            &b, desc63, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d63, v57, 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         const uint64_t exp_rd =
+            BITFIELD64_BIT(33) | BITFIELD64_BIT(57) | BITFIELD64_BIT(63);
+         const uint64_t exp_wr = BITFIELD64_BIT(33) | BITFIELD64_BIT(63);
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) == exp_rd);
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == exp_wr);
+
+         struct hk_api_shader *api =
+            compile_cs_via_ops(&f, b.shader, ssbo64_layout);
+         struct hk_shader *s = hk_only_variant(api);
+         CHECK(s->info.buf_sets_valid);
+         CHECK(s->info.ssbo_read_set0_bindings_mask == exp_rd);
+         CHECK(s->info.ssbo_write_set0_bindings_mask == exp_wr);
+
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(api->vk.ops->serialize(&f.dev->vk, &api->vk, &blob));
+         struct blob_reader reader;
+         blob_reader_init(&reader, blob.data, blob.size);
+         struct vk_shader *vk_deser = NULL;
+         CHECK(hk_device_shader_ops.deserialize(
+                  &f.dev->vk, &reader,
+                  hk_shader_binary_version(f.pdev->dev.chip),
+                  &f.dev->vk.alloc, &vk_deser) == VK_SUCCESS);
+         struct hk_api_shader *deser =
+            container_of(vk_deser, struct hk_api_shader, vk);
+         struct hk_shader *sd = hk_only_variant(deser);
+         CHECK(sd->info.buf_sets_valid);
+         CHECK(sd->info.ssbo_read_set0_bindings_mask == exp_rd);
+         CHECK(sd->info.ssbo_write_set0_bindings_mask == exp_wr);
+         blob_finish(&blob);
+         hk_api_shader_destroy(&f.dev->vk, vk_deser, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &api->vk, &f.dev->vk.alloc);
+         free(ssbo64_layout);
+      }
+
+      /* Case 3b: SSBO write to binding >= 64 fails closed to UINT64_MAX. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_high_binding_ssbo_64_overflow");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *idx = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 64,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d = nir_build_deref_cast_with_alignment(
+            &b, desc, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d, nir_channel(&b, gid, 0), 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) == UINT64_MAX);
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == UINT64_MAX);
+         ralloc_free(b.shader);
+      }
+
+      /* Case 4: Pure read-only compute NIR using load_global_invocation_id
+       * and Set-0 binding 0 reports reads_global_memory == false,
+       * ssbo_read_set0_bindings_mask == BITFIELD_BIT(0), and
+       * ssbo_write_set0_bindings_mask == 0. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_ro_b0_only");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *idx0 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc0 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d0 = nir_build_deref_cast_with_alignment(
+            &b, desc0, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_deref_instr *d0_el = nir_build_deref_ptr_as_array(
+            &b, d0, nir_u2uN(&b, nir_channel(&b, gid, 0), bits));
+         (void)nir_load_deref(&b, d0_el);
+         nir_shader_gather_info(b.shader, b.impl);
+         CHECK(!hk_shader_reads_global_memory(b.shader));
+         CHECK(hk_shader_reads_ssbo_sets_mask(b.shader) == BITFIELD_BIT(0));
+         CHECK(hk_shader_writes_ssbo_sets_mask(b.shader) == 0);
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) ==
+               BITFIELD_BIT(0));
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == 0);
+         ralloc_free(b.shader);
+      }
+
+      /* Case 5: Fragment shader reading only Set-0 binding 0 (leaving
+       * binding 1 untouched) records reads_global_memory == false,
+       * ssbo_read_set0_bindings_mask == BITFIELD_BIT(0), and
+       * ssbo_write_set0_bindings_mask == 0 across serialize/deserialize. */
+      {
+         const nir_shader_compiler_options *fs_opts =
+            hk_device_shader_ops.get_nir_options(&f.pdev->vk,
+                                                 MESA_SHADER_FRAGMENT,
+                                                 &vk_robustness_disabled);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, fs_opts, "fs_ro_b0_only");
+         b.shader->info.internal = false;
+         nir_def *idx0 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc0 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx0,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *d0 = nir_build_deref_cast_with_alignment(
+            &b, desc0, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_def *v = nir_u2f32(&b, nir_load_deref(&b, d0));
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+         out->data.location = FRAG_RESULT_DATA0;
+         nir_store_var(&b, out, nir_vec4(&b, v, v, v, nir_imm_float(&b, 1.0f)),
+                       0xf);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         struct hk_api_shader *api =
+            compile_fs_via_ops(&f, b.shader, ssbo_layout);
+         struct hk_shader *s = hk_only_variant(api);
+         CHECK(!s->info.reads_global_memory);
+         CHECK(s->info.buf_sets_valid);
+         CHECK(s->info.ssbo_read_sets_mask == BITFIELD_BIT(0));
+         CHECK(s->info.ssbo_write_sets_mask == 0);
+         CHECK(s->info.ssbo_read_set0_bindings_mask == BITFIELD_BIT(0));
+         CHECK(s->info.ssbo_write_set0_bindings_mask == 0);
+
+         struct blob blob;
+         blob_init(&blob);
+         CHECK(api->vk.ops->serialize(&f.dev->vk, &api->vk, &blob));
+         struct blob_reader reader;
+         blob_reader_init(&reader, blob.data, blob.size);
+         struct vk_shader *vk_deser = NULL;
+         CHECK(hk_device_shader_ops.deserialize(
+                  &f.dev->vk, &reader,
+                  hk_shader_binary_version(f.pdev->dev.chip),
+                  &f.dev->vk.alloc, &vk_deser) == VK_SUCCESS);
+         struct hk_api_shader *deser =
+            container_of(vk_deser, struct hk_api_shader, vk);
+         struct hk_shader *sd = hk_only_variant(deser);
+         CHECK(!sd->info.reads_global_memory);
+         CHECK(sd->info.buf_sets_valid);
+         CHECK(sd->info.ssbo_read_set0_bindings_mask == BITFIELD_BIT(0));
+         CHECK(sd->info.ssbo_write_set0_bindings_mask == 0);
+         blob_finish(&blob);
+         hk_api_shader_destroy(&f.dev->vk, vk_deser, &f.dev->vk.alloc);
+         hk_api_shader_destroy(&f.dev->vk, &api->vk, &f.dev->vk.alloc);
+      }
+
+      /* Case 6: Multi-set UBO (set 1, dynamic array index) + SSBO read (set 2)
+       * + SSBO write (set 0 binding 3) isolates per-kind set masks and keeps
+       * set-0 binding mask exact under dynamic array indexing. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_multiset_dyn_idx");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *dyn_idx = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                                   .base = 0, .range = 4);
+         nir_def *u_idx = nir_vulkan_resource_index(
+            &b, ubo_comps, ubo_bits, dyn_idx, .desc_set = 1, .binding = 0,
+            .desc_type = nir_descriptor_type_uniform_buffer);
+         nir_def *u_desc = nir_load_vulkan_descriptor(
+            &b, ubo_comps, ubo_bits, u_idx,
+            .desc_type = nir_descriptor_type_uniform_buffer);
+         nir_deref_instr *u_d = nir_build_deref_cast_with_alignment(
+            &b, u_desc, nir_var_mem_ubo, glsl_uint_type(), 4, 4, 0);
+         nir_def *uv = nir_load_deref(&b, u_d);
+
+         nir_def *r_idx = nir_vulkan_resource_index(
+            &b, comps, bits, dyn_idx, .desc_set = 2, .binding = 7,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *r_desc = nir_load_vulkan_descriptor(
+            &b, comps, bits, r_idx,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *r_d = nir_build_deref_cast_with_alignment(
+            &b, r_desc, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_def *rv = nir_load_deref(&b, r_d);
+
+         nir_def *w_idx = nir_vulkan_resource_index(
+            &b, comps, bits, dyn_idx, .desc_set = 0, .binding = 3,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *w_desc = nir_load_vulkan_descriptor(
+            &b, comps, bits, w_idx,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_deref_instr *w_d = nir_build_deref_cast_with_alignment(
+            &b, w_desc, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, w_d, nir_iadd(&b, uv, rv), 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(hk_shader_reads_ubo_sets_mask(b.shader) == BITFIELD_BIT(1));
+         CHECK(hk_shader_reads_ssbo_sets_mask(b.shader) ==
+               (BITFIELD_BIT(0) | BITFIELD_BIT(2)));
+         CHECK(hk_shader_writes_ssbo_sets_mask(b.shader) == BITFIELD_BIT(0));
+         CHECK(hk_shader_reads_buf_sets_mask(b.shader) ==
+               (BITFIELD_BIT(0) | BITFIELD_BIT(1) | BITFIELD_BIT(2)));
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) ==
+               BITFIELD64_BIT(3));
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) ==
+               BITFIELD64_BIT(3));
+         ralloc_free(b.shader);
+      }
+
+      /* Case 7: bcsel between two Set-0 SSBO bindings (2 and 5) unions both
+       * bindings cleanly, whereas a phi-selected SSBO binding fails closed. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_bcsel_ssbo");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *cond = nir_ine_imm(
+            &b,
+            nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .range = 4),
+            0);
+         nir_def *idx2 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 2,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc2 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx2,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *idx5 = nir_vulkan_resource_index(
+            &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 5,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *desc5 = nir_load_vulkan_descriptor(
+            &b, comps, bits, idx5,
+            .desc_type = nir_descriptor_type_storage_buffer);
+         nir_def *sel = nir_bcsel(&b, cond, desc2, desc5);
+         nir_deref_instr *d = nir_build_deref_cast_with_alignment(
+            &b, sel, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d, nir_imm_int(&b, 1), 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         const uint64_t exp = BITFIELD64_BIT(2) | BITFIELD64_BIT(5);
+         CHECK(hk_shader_writes_ssbo_sets_mask(b.shader) == BITFIELD_BIT(0));
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == exp);
+         ralloc_free(b.shader);
+      }
+
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_phi_ssbo_fail_closed");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *cond = nir_ine_imm(
+            &b,
+            nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .range = 4),
+            0);
+         nir_def *desc2, *desc5;
+         nir_push_if(&b, cond);
+         {
+            nir_def *idx2 = nir_vulkan_resource_index(
+               &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 2,
+               .desc_type = nir_descriptor_type_storage_buffer);
+            desc2 = nir_load_vulkan_descriptor(
+               &b, comps, bits, idx2,
+               .desc_type = nir_descriptor_type_storage_buffer);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *idx5 = nir_vulkan_resource_index(
+               &b, comps, bits, nir_imm_int(&b, 0), .desc_set = 0, .binding = 5,
+               .desc_type = nir_descriptor_type_storage_buffer);
+            desc5 = nir_load_vulkan_descriptor(
+               &b, comps, bits, idx5,
+               .desc_type = nir_descriptor_type_storage_buffer);
+         }
+         nir_pop_if(&b, NULL);
+         nir_def *phi = nir_if_phi(&b, desc2, desc5);
+         nir_deref_instr *d = nir_build_deref_cast_with_alignment(
+            &b, phi, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+         nir_store_deref(&b, d, nir_imm_int(&b, 1), 1);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(hk_shader_writes_ssbo_sets_mask(b.shader) == all_sets);
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == UINT64_MAX);
+         ralloc_free(b.shader);
+      }
+
+      /* Case 8: Pure ALU / push-constant compute shader with
+       * load_global_invocation_id reports buf_sets_valid == true, all buffer
+       * set/binding masks == 0, and reads_global_memory == false. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_zero_buf");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                              .base = 0, .range = 4);
+         (void)nir_iadd(&b, nir_channel(&b, gid, 0), pc);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(!hk_shader_reads_global_memory(b.shader));
+         CHECK(!hk_shader_reads_external_memory(b.shader));
+         CHECK(!hk_shader_reads_buffer_memory(b.shader));
+         CHECK(hk_shader_reads_buf_sets_mask(b.shader) == 0);
+         CHECK(hk_shader_reads_ubo_sets_mask(b.shader) == 0);
+         CHECK(hk_shader_reads_ssbo_sets_mask(b.shader) == 0);
+         CHECK(hk_shader_writes_ssbo_sets_mask(b.shader) == 0);
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) == 0);
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == 0);
+
+         struct hk_api_shader *api =
+            compile_cs_via_ops(&f, b.shader, ssbo_layout);
+         struct hk_shader *s = hk_only_variant(api);
+         CHECK(s->info.buf_sets_valid);
+         CHECK(s->info.buf_sets_mask == 0);
+         CHECK(s->info.ubo_sets_mask == 0);
+         CHECK(s->info.ssbo_read_sets_mask == 0);
+         CHECK(s->info.ssbo_write_sets_mask == 0);
+         CHECK(s->info.ssbo_read_set0_bindings_mask == 0);
+         CHECK(s->info.ssbo_write_set0_bindings_mask == 0);
+         hk_api_shader_destroy(&f.dev->vk, &api->vk, &f.dev->vk.alloc);
+      }
+
+      /* Case 9: Texel buffer access fails closed on all buffer masks. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, opts, "cs_texel_buf_fail_closed");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 64;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         nir_variable *tbuf = nir_variable_create(
+            b.shader, nir_var_uniform,
+            glsl_sampler_type(GLSL_SAMPLER_DIM_BUF, false, false,
+                              GLSL_TYPE_FLOAT),
+            "tbuf");
+         tbuf->data.descriptor_set = 0;
+         tbuf->data.binding = 0;
+         nir_deref_instr *tbuf_deref = nir_build_deref_var(&b, tbuf);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+         tex->op = nir_texop_txf;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_BUF;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 1;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                           &tbuf_deref->def);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_imm_int(&b, 0));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_shader_gather_info(b.shader, b.impl);
+
+         CHECK(hk_shader_reads_buf_sets_mask(b.shader) == all_sets);
+         CHECK(hk_shader_reads_ssbo_set0_bindings_mask(b.shader) == UINT64_MAX);
+         CHECK(hk_shader_writes_ssbo_set0_bindings_mask(b.shader) == UINT64_MAX);
+         ralloc_free(b.shader);
+      }
+
+      free(ssbo_layout);
    }
 
    fixture_fini(&f);

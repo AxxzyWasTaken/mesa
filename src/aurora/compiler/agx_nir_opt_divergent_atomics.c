@@ -234,6 +234,10 @@ is_atomic_single_lane(const nir_shader *shader, const nir_intrinsic_instr *intr)
                          shader->info.workgroup_size[i] > 1)
                         << i;
       }
+      /* As in nir_opt_uniform_atomics(): a component that is uniform does not
+       * tell lanes of the subgroup apart. */
+      dims_needed &= ~nir_uniform_local_invocation_id_components(
+         shader, shader->options->divergence_analysis_options);
       if ((dims & dims_needed) == dims_needed)
          return true;
    }

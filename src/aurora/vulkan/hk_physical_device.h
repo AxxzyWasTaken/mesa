@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include "hk_private.h"
 #include "hk_video_v4l2.h"
+#include "hk_video_v4l2_dec.h"
 #include "util/os_misc.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
@@ -102,11 +103,14 @@ struct hk_physical_device {
       uint64_t invalidate_delta;
    } budget_sample;
 
-   struct hk_queue_family queue_families[4];
+   struct hk_queue_family queue_families[5];
    uint8_t queue_family_count;
 
-   /* Probed V4L2 M2M hardware HEVC encoder capabilities (apple-ave, etc.). */
+   /* Probed V4L2 M2M hardware encoder capabilities (apple-ave, etc.). */
    struct hk_video_encode_caps video_encode;
+
+   /* Probed V4L2 Request API hardware decoder capabilities (apple-avd, etc.). */
+   struct hk_video_decode_caps video_decode;
 
    /* Kernel queue limits with DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES, zero
     * when the kernel does not report them. */
@@ -301,6 +305,8 @@ void hk_get_device_properties(const struct agx_device *dev,
 
 void hk_init_memory_types(struct hk_physical_device *pdev,
                           uint32_t sysmem_heap_idx);
+
+bool hk_system_is_swapless(void);
 
 void hk_init_sysmem_heap(struct hk_physical_device *pdev,
                          struct hk_memory_heap *heap, bool swapless,

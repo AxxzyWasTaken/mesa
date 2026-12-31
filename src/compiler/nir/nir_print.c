@@ -920,6 +920,7 @@ print_access(enum gl_access_qualifier access, print_state *state, const char *se
       { ACCESS_ROBUST_PER_ELEMENT, "robust-per-element" },
       { ACCESS_ROBUST_PER_COMPONENT, "robust-per-component" },
       { ACCESS_COMPOSITE_PART, "composite-part" },
+      { ACCESS_VULKAN_PRIVATE, "vulkan-private" },
    };
 
    bool first = true;

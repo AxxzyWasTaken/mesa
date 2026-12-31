@@ -385,6 +385,8 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       env : [
         'ASAHI_SHIM_CHIP=' + chip,
         'HK_FS2CS_STATS=true',
+        # M5 renders blended quads this small unless told not to.
+        'HK_FS2CS_TINY_QUADS=true',
         'MESA_SHADER_CACHE_DISABLE=true',
       ],
       suite : ['asahi'],
@@ -584,9 +586,9 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
-  # Array views of linear images can be stored to. (M5 and M6 can't yet.)
+  # Array views of linear images can be stored to across AGX2, Gen9 and Gen10.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
-                  't6041']
+                  'g17g-compile-only', 'g17s', 'g17d', 'g18g', 't6041']
     test(
       'hk-' + chip + '-linear-array-view',
       prog_python,
@@ -784,6 +786,20 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
       )
     endforeach
   endif
+
+  # Lazy compilation of first_fan_variant on AGX3 and AGX2 invariance.
+  foreach chip : ['g13g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-lazy-first-fan',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_lazy_first_fan_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip],
+      suite : ['asahi'],
+    )
+  endforeach
 
   # Descriptors written on the GPU are flushed before a dispatch fetches them,
   # also when the barriers in between go through graphics stages, and also where
@@ -1364,6 +1380,28 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
         files('../gallium/drivers/aurora/tests/run-shim.py'),
         libasahi_noop_drm_shim,
         hk_vulkan_pass_merge_barrier_layout,
+        '--shim',
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'MESA_SHADER_CACHE_DISABLE=true',
+        'VK_DRIVER_FILES=' + _dev_icd.full_path(),
+      ],
+      depends : [_dev_icd, libvulkan_aurora],
+      suite : ['asahi'],
+    )
+  endforeach
+
+  # A pass that leaves a render target alone (LOAD_OP_NONE, STORE_OP_NONE)
+  # continues the pass before it, also with its draws in a secondary.
+  foreach chip : ['g13g', 'g14g', 'g15s', 'g16g', 'g17p', 'g17s', 'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-pass-merge-unaccessed',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim,
+        hk_vulkan_pass_merge_unaccessed,
         '--shim',
       ],
       env : [

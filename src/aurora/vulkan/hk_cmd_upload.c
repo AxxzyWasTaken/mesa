@@ -184,9 +184,73 @@ hk_root_bytes_equal_for_size(const void *uploaded_cpu,
                               tail_head_end_B, g16_off_B, size);
 }
 
+static inline bool
+hk_root_history_should_probe(uint16_t miss_streak)
+{
+   /* Probe every draw until the 8-entry LRU (MRU + 7 history) has had a full
+    * window to capture cyclic root sets. Once streaming is detected, probe in
+    * 2-draw bursts (so the first draw demotes prev MRU and the second draw
+    * demotes the first draw's root while checking history) at exponential
+    * backoff points 24..25 and 72..73, then every 168 draws. Because 168 is
+    * lcm(2,3,4,6,7,8) and 169 = -1 (mod 5), any switch from streaming back to
+    * a repeating cycle of length 2..8 recovers within <= 338 draws (2 strides)
+    * from any burst phase while running only 2 probes (3 hashes including the
+    * lazy demoted MRU hash) per 168 draws in steady-state streaming (56x fewer
+    * hashes vs per-draw hashing). */
+   if (likely(miss_streak < 8u))
+      return true;
+   if (miss_streak < 72u)
+      return (uint32_t)(miss_streak - 24u) <= 1u;
+   return ((uint32_t)(miss_streak - 72u) % 168u) <= 1u;
+}
+
+/* Cheap O(1) early-reject before scanning unchanged head bytes in
+ * hk_root_bytes_equal(): probe one word/slot from the dirty category most
+ * likely to differ. Returns true only when an in-span byte actually differs;
+ * returns false on equality or unknown dirty state so exact comparison runs. */
+static inline bool
+hk_root_mru_dirty_hint_differs(const struct hk_descriptor_state *desc,
+                               const void *uploaded_cpu,
+                               VkPipelineBindPoint bind_point, size_t root_size)
+{
+   const uint8_t dm = desc->root_change.dirty_mask;
+   if (!dm)
+      return false;
+
+   const uint8_t *a = uploaded_cpu;
+   const uint8_t *b = (const uint8_t *)&desc->root;
+   if ((dm & HK_ROOT_DIRTY_PUSH) && desc->root_change.push_dirty_dwords) {
+      const unsigned dw = (unsigned)ffsll(desc->root_change.push_dirty_dwords) - 1u;
+      const size_t off =
+         hk_root_descriptor_offset(push) + (size_t)dw * sizeof(uint32_t);
+      if (off + sizeof(uint32_t) <= root_size &&
+          memcmp(a + off, b + off, sizeof(uint32_t)) != 0)
+         return true;
+   }
+   if ((dm & HK_ROOT_DIRTY_DYNBUF) && desc->root_change.dynbuf_dirty_mask) {
+      const unsigned slot =
+         (unsigned)ffsll(desc->root_change.dynbuf_dirty_mask) - 1u;
+      if (slot < desc->dynamic_buffer_end) {
+         const size_t off =
+            hk_root_descriptor_offset(dynamic_buffers) +
+            (size_t)slot * sizeof(desc->root.dynamic_buffers[0]);
+         if (off + sizeof(desc->root.dynamic_buffers[0]) <= root_size &&
+             memcmp(a + off, b + off, sizeof(desc->root.dynamic_buffers[0])) != 0)
+            return true;
+      }
+   }
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+       (dm & HK_ROOT_DIRTY_BLEND_CONST)) {
+      const size_t off = hk_root_descriptor_offset(draw.blend_constant);
+      if (off + sizeof(desc->root.draw.blend_constant) <= root_size &&
+          memcmp(a + off, b + off, sizeof(desc->root.draw.blend_constant)) != 0)
+         return true;
+   }
+   return false;
+}
+
 static inline void
-hk_root_history_demote_mru(struct hk_descriptor_state *desc,
-                           VkPipelineBindPoint bind_point)
+hk_root_history_demote_mru(struct hk_descriptor_state *desc)
 {
    if (!desc->root_history_count) {
       for (unsigned i = 0; i < HK_ROOT_UPLOAD_HISTORY_SLOTS; ++i)
@@ -199,20 +263,49 @@ hk_root_history_demote_mru(struct hk_descriptor_state *desc,
       desc->root_history_order[i] = desc->root_history_order[i - 1];
    desc->root_history_order[0] = slot;
 
-   const uint32_t mru_hash =
-      desc->uploaded_root_hash_valid
-         ? desc->uploaded_root_hash
-         : hk_root_compute_hash(desc->uploaded_root.cpu, bind_point,
-                                desc->uploaded_root_size,
-                                desc->uploaded_dynamic_buffer_end);
    desc->root_history[slot] = (struct hk_root_upload_history_entry){
       .ptr = desc->uploaded_root,
       .size = desc->uploaded_root_size,
-      .hash = mru_hash,
+      .hash = desc->uploaded_root_hash,
       .dynamic_buffer_end = desc->uploaded_dynamic_buffer_end,
       .cpu_cached = desc->uploaded_root_cpu_cached,
+      .hash_valid = desc->uploaded_root_hash_valid,
    };
    desc->root_history_count = (uint8_t)(keep + 1u);
+}
+
+static inline void
+hk_root_propagate_fs_proof(struct hk_graphics_state *gfx, uint64_t new_gpu,
+                           const struct hk_root_descriptor_table *new_cpu,
+                           size_t root_size, uint64_t new_push_clean,
+                           uint64_t new_dynbuf_clean, bool verify)
+{
+   if (new_gpu == gfx->fs_root) {
+      gfx->fs_root_checked_root = 0;
+      gfx->fs_root_checked_push_mask = 0;
+      gfx->fs_root_checked_dynbuf_mask = 0;
+      return;
+   }
+
+   if (unlikely(verify)) {
+      const uint32_t fs_size =
+         gfx->fs_root_size ? MIN2(gfx->fs_root_size, (uint32_t)sizeof(*new_cpu))
+                           : (uint32_t)sizeof(*new_cpu);
+      if (!gfx->fs_root_cpu ||
+          !hk_root_matches_for_fragment(gfx->fs_root_cpu, fs_size, new_cpu,
+                                        root_size) ||
+          !hk_root_matches_push_mask(gfx->fs_root_cpu, fs_size, new_cpu,
+                                     root_size, new_push_clean) ||
+          !hk_root_matches_dynbuf_mask(gfx->fs_root_cpu, fs_size, new_cpu,
+                                       root_size, new_dynbuf_clean)) {
+         mesa_loge("AGX3 propagated fs_root proof mismatch");
+         abort();
+      }
+   }
+
+   gfx->fs_root_checked_root = new_gpu;
+   gfx->fs_root_checked_push_mask = new_push_clean;
+   gfx->fs_root_checked_dynbuf_mask = new_dynbuf_clean;
 }
 
 static inline void
@@ -236,6 +329,7 @@ hk_root_finish_reuse(struct hk_cmd_buffer *cmd, struct hk_device *dev,
       if (unlikely(size_changed || cpu_changed)) {
          cmd->state.gfx.fs_root_checked_root = 0;
          cmd->state.gfx.fs_root_checked_push_mask = 0;
+         cmd->state.gfx.fs_root_checked_dynbuf_mask = 0;
       }
       cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
       cmd->state.gfx.root_size = desc->uploaded_root_size;
@@ -289,8 +383,23 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(shared_atomic64_locks) >=
             hk_root_descriptor_offset(printf_buffer_address),
       "cold device-constant root fields must sit at or past printf_buffer_address");
-   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address)))
+   bool dev_consts_changed = false;
+   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address))) {
+      const uint64_t old_printf = root->printf_buffer_address;
+      const uint64_t old_sampler = root->sampler_heap_address;
+      const uint64_t old_sparse_map = root->physical_sparse_map;
+      const uint64_t old_sparse_base = root->physical_sparse_base;
+      const uint64_t old_sparse_size = root->physical_sparse_size;
+      const uint64_t old_atomic64 = root->shared_atomic64_locks;
       hk_root_set_device_constants(root, dev);
+      dev_consts_changed =
+         old_printf != root->printf_buffer_address ||
+         old_sampler != root->sampler_heap_address ||
+         old_sparse_map != root->physical_sparse_map ||
+         old_sparse_base != root->physical_sparse_base ||
+         old_sparse_size != root->physical_sparse_size ||
+         old_atomic64 != root->shared_atomic64_locks;
+   }
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.
@@ -341,12 +450,65 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       inval_gen == desc->uploaded_root_inval_gen &&
       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end;
 
+   /* If the prior uploaded graphics root was already proven fragment-equivalent
+    * to gfx->fs_root and only hidden bypassable spans (push, dynbuf, VB
+    * base/clamp) changed since then, propagate the positive fs_root proof in
+    * O(1) to the new root so hk_agx3_fragment_root_select() skips all 7
+    * visible-span memcmps. */
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const uint8_t dm = desc->root_change.dirty_mask;
+   const bool can_prove_fs_root =
+      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && !generated &&
+      !dev_consts_changed && gfx->fs_root != 0 && gfx->fs_root_cpu != NULL &&
+      gfx->root != 0 && gfx->root_cpu != NULL &&
+      desc->uploaded_root.gpu == gfx->root &&
+      desc->uploaded_root.cpu == gfx->root_cpu &&
+      desc->uploaded_root_size == gfx->root_size &&
+      gfx->fs_root_size == gfx->root_size &&
+      root_size == desc->uploaded_root_size &&
+      inval_gen == desc->uploaded_root_inval_gen &&
+      desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end &&
+      dm != 0 && !(dm & (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST)) &&
+      (gfx->root == gfx->fs_root || gfx->fs_root_checked_root == gfx->root);
+   uint64_t fs_new_push_clean = 0;
+   uint64_t fs_new_dynbuf_clean = 0;
+   if (can_prove_fs_root) {
+      const uint64_t valid_dynbuf_mask =
+         desc->dynamic_buffer_end >= 64u
+            ? UINT64_MAX
+            : BITFIELD64_MASK(desc->dynamic_buffer_end);
+      const bool same_as_fs = gfx->root == gfx->fs_root;
+      const uint64_t prev_push_clean =
+         same_as_fs ? UINT64_MAX : gfx->fs_root_checked_push_mask;
+      const uint64_t prev_dynbuf_clean =
+         same_as_fs ? valid_dynbuf_mask
+                    : (gfx->fs_root_checked_dynbuf_mask & valid_dynbuf_mask);
+      const uint64_t dirty_push =
+         (dm & HK_ROOT_DIRTY_PUSH)
+            ? (desc->root_change.push_dirty_dwords
+                  ? desc->root_change.push_dirty_dwords
+                  : UINT64_MAX)
+            : 0;
+      const uint64_t dirty_dynbuf =
+         (dm & HK_ROOT_DIRTY_DYNBUF)
+            ? (desc->root_change.dynbuf_dirty_mask
+                  ? desc->root_change.dynbuf_dirty_mask
+                  : UINT64_MAX)
+            : 0;
+      fs_new_push_clean = prev_push_clean & ~dirty_push;
+      fs_new_dynbuf_clean = prev_dynbuf_clean & ~dirty_dynbuf;
+   }
+
    uint32_t root_hash = 0;
    bool root_hash_valid = false;
    bool skip_history = false;
    if (can_reuse) {
-      /* Fast path: check MRU without computing a hash. */
+      /* Fast path: check MRU without computing a hash, using a 1-word dirty
+       * hint to reject streaming push/dynbuf/blend misses before memcmp scans
+       * ~500 unchanged head bytes. */
       if (desc->uploaded_root_size >= root_size &&
+          !hk_root_mru_dirty_hint_differs(desc, desc->uploaded_root.cpu,
+                                          bind_point, root_size) &&
           hk_root_bytes_equal(desc->uploaded_root.cpu, root, skip_draw_gap,
                               cs_end_B, push_off_B, head_B, head_copy_B, tail_B,
                               tail_head_end_B, g16_off_B, root_size)) {
@@ -367,13 +529,11 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          return desc->uploaded_root.gpu;
       }
 
-      /* Streaming per-draw unique roots (push constants / dynbufs / VBs)
-       * miss the 7-slot LRU on every draw. After 16 consecutive history
-       * misses (strictly > LRU capacity so cyclic sets up to 8 roots always
-       * hit), probe history every 16th draw instead of hashing ~1 KiB on
-       * every draw, and resume full probing immediately on any hit. */
-      const uint16_t miss_streak = desc->root_history_miss_streak;
-      skip_history = miss_streak >= 16u && (miss_streak & 15u) != 0;
+      /* Streaming per-draw unique roots miss the 7-slot LRU on every draw.
+       * Use adaptive 2-draw backoff bursts (hk_root_history_should_probe())
+       * so streaming skips hashing while any switch back to a 2..8-root cycle
+       * recovers reliably without power-of-2 aliasing. */
+      skip_history = !hk_root_history_should_probe(desc->root_history_miss_streak);
 
       if (desc->root_history_count && !skip_history) {
          root_hash = hk_root_compute_hash(root, bind_point, root_size,
@@ -381,12 +541,19 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          root_hash_valid = true;
          for (unsigned h = 0; h < desc->root_history_count; ++h) {
             const uint8_t slot = desc->root_history_order[h];
-            const struct hk_root_upload_history_entry *e =
+            struct hk_root_upload_history_entry *e =
                &desc->root_history[slot];
             if (e->size < root_size)
                continue;
-            if (e->size == root_size && likely(e->hash != root_hash))
-               continue;
+            if (e->size == root_size) {
+               if (unlikely(!e->hash_valid)) {
+                  e->hash = hk_root_compute_hash(e->ptr.cpu, bind_point, e->size,
+                                                 e->dynamic_buffer_end);
+                  e->hash_valid = true;
+               }
+               if (likely(e->hash != root_hash))
+                  continue;
+            }
             if (!hk_root_bytes_equal(e->ptr.cpu, root, skip_draw_gap, cs_end_B,
                                      push_off_B, head_B, head_copy_B, tail_B,
                                      tail_head_end_B, g16_off_B, root_size))
@@ -397,18 +564,13 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
                desc->root_history_order[i] = desc->root_history_order[i - 1];
             desc->root_history_order[0] = slot;
 
-            const uint32_t mru_hash =
-               desc->uploaded_root_hash_valid
-                  ? desc->uploaded_root_hash
-                  : hk_root_compute_hash(desc->uploaded_root.cpu, bind_point,
-                                         desc->uploaded_root_size,
-                                         desc->uploaded_dynamic_buffer_end);
             desc->root_history[slot] = (struct hk_root_upload_history_entry){
                .ptr = desc->uploaded_root,
                .size = desc->uploaded_root_size,
-               .hash = mru_hash,
+               .hash = desc->uploaded_root_hash,
                .dynamic_buffer_end = desc->uploaded_dynamic_buffer_end,
                .cpu_cached = desc->uploaded_root_cpu_cached,
+               .hash_valid = desc->uploaded_root_hash_valid,
             };
 
             const bool full_match =
@@ -420,10 +582,21 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
             desc->uploaded_dynamic_buffer_end = hit.dynamic_buffer_end;
             desc->uploaded_root_cpu_cached = hit.cpu_cached;
             desc->uploaded_root_inval_gen = inval_gen;
-            desc->uploaded_root_hash = full_match ? hit.hash : root_hash;
-            desc->uploaded_root_hash_valid = true;
+            if (full_match) {
+               desc->uploaded_root_hash = hit.hash;
+               desc->uploaded_root_hash_valid = hit.hash_valid;
+            } else {
+               desc->uploaded_root_hash = root_hash;
+               desc->uploaded_root_hash_valid = true;
+            }
             desc->root_history_miss_streak = 0;
             hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
+            if (can_prove_fs_root && desc->uploaded_root_size == root_size) {
+               hk_root_propagate_fs_proof(gfx, desc->uploaded_root.gpu,
+                                          desc->uploaded_root.cpu, root_size,
+                                          fs_new_push_clean,
+                                          fs_new_dynbuf_clean, verify);
+            }
             return desc->uploaded_root.gpu;
          }
       }
@@ -457,7 +630,6 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    if ((!root_cached || verify) &&
        bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
        agx_chip_agx3bc_path(dev->dev.chip)) {
-      struct hk_graphics_state *gfx = &cmd->state.gfx;
       hk_root_fragment_snapshot_publish(gfx, root_ptr.cpu, root, root_size);
    }
 
@@ -477,13 +649,25 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      if (can_prove_fs_root) {
+         hk_root_propagate_fs_proof(gfx, root_ptr.gpu, root_ptr.cpu, root_size,
+                                    fs_new_push_clean, fs_new_dynbuf_clean,
+                                    verify);
+      } else {
+         gfx->fs_root_checked_root = 0;
+         gfx->fs_root_checked_push_mask = 0;
+         gfx->fs_root_checked_dynbuf_mask = 0;
+      }
+   }
+
    if (can_reuse && root_cached) {
       if (!skip_history)
-         hk_root_history_demote_mru(desc, bind_point);
-      if (desc->root_history_miss_streak < UINT16_MAX - 16u)
+         hk_root_history_demote_mru(desc);
+      if (desc->root_history_miss_streak < 72u + 168u * 380u - 1u)
          desc->root_history_miss_streak++;
       else
-         desc->root_history_miss_streak = 16u;
+         desc->root_history_miss_streak = 72u;
    } else {
       desc->root_history_count = 0;
       desc->root_history_miss_streak = 0;

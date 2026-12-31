@@ -521,6 +521,7 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
 
    uint64_t *ptr = query->ptr.cpu;
    ptr[0] = 0;
+   query->cpu_value = 0;
 
    if (query->type == PIPE_QUERY_TIME_ELAPSED) {
       /* Timestamp begin in second record, the timestamp end in the first */
@@ -707,7 +708,7 @@ agx_get_query_result_inner(struct pipe_context *pctx, struct pipe_query *pquery,
       return false;
 
    uint64_t *ptr = query->ptr.cpu;
-   agx_query_format_result(dev, query->type, ptr[0],
+   agx_query_format_result(dev, query->type, ptr[0] + query->cpu_value,
                            is_timer(query) ? ptr[1] : 0, vresult);
    return true;
 }
@@ -815,7 +816,7 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
 
       if (!pending_count) {
          uint64_t *ptr = query->ptr.cpu;
-         uint64_t value = ptr[0];
+         uint64_t value = ptr[0] + query->cpu_value;
          uint64_t begin_val = is_timer(query) ? ptr[1] : 0;
 
          if (is_timer(query)) {
@@ -972,6 +973,10 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
       return false;
 
    if (is_occlusion(query) && (!ctx->oq || !ctx->oq->bo))
+      return false;
+
+   /* The kernel sees only what the GPU counted. */
+   if (query->cpu_value)
       return false;
 
    /* M5 does not launch this kernel: refusing it would drop the batch */

@@ -1890,6 +1890,153 @@ test_dual_store_eot_r11g11b10_selector(void)
    return 0;
 }
 
+static void
+init_test_msaa_image(struct hk_image *img, struct hk_device_memory *mem,
+                     VkFormat fmt, VkSampleCountFlagBits samples, uint32_t w,
+                     uint32_t h, uint64_t addr)
+{
+   memset(img, 0, sizeof(*img));
+   img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img->vk.image_type = VK_IMAGE_TYPE_2D;
+   img->vk.format = fmt;
+   img->vk.samples = samples;
+   img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img->vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   img->vk.extent = (VkExtent3D){w, h, 1};
+   img->vk.mip_levels = 1;
+   img->vk.array_layers = 1;
+   img->plane_count = 1;
+   img->planes[0].addr = addr;
+   img->planes[0].layout = (struct ail_layout){
+      .width_px = w,
+      .height_px = h,
+      .depth_px = 1,
+      .sample_count_sa = samples,
+      .levels = 1,
+      .tiling = AIL_TILING_TWIDDLED,
+      .format = vk_format_to_pipe_format(fmt),
+      .renderable = true,
+   };
+   ail_make_miptree(&img->planes[0].layout);
+   img->planes[0].mem = mem;
+}
+
+static __attribute__((noinline)) int
+test_agx2_msaa_store_and_resolve_fold(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   const struct {
+      VkFormat fmt;
+      VkSampleCountFlagBits samples;
+      bool skip_srgb;
+      bool expect_fold;
+   } cases[] = {
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_2_BIT, false, true},
+      {VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_4_BIT, true, true},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_SAMPLE_COUNT_4_BIT, false, true},
+      {VK_FORMAT_R32_SFLOAT, VK_SAMPLE_COUNT_4_BIT, false, false},
+      {VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_4_BIT, false, false},
+      {VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_SAMPLE_COUNT_4_BIT, false, false},
+   };
+
+   struct fold_fixture *fp = calloc(1, sizeof(*fp));
+   CHECK(fp != NULL);
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct fold_fixture *f = fp;
+         fold_fixture_init_format(f, chips[ci], cases[i].fmt);
+         f->cmd.state.pending_dual_store.cs = NULL;
+
+         init_test_msaa_image(&f->src, &f->mem, cases[i].fmt, cases[i].samples,
+                              256, 256, 0x2000000);
+         init_test_msaa_image(&f->dst, &f->mem, cases[i].fmt,
+                              VK_SAMPLE_COUNT_1_BIT, 256, 256, 0x3000000);
+
+         const enum pipe_format pfmt = vk_format_to_pipe_format(cases[i].fmt);
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout(&pfmt, 1, cases[i].samples, false);
+         struct hk_native_pbe_descriptor src_pbe = {0};
+         CHECK(hk_image_pack_eot_pbe_ex(&f->dev, &f->src, 0, 0, false, &src_pbe));
+
+         f->cmd.state.pending_msaa_resolve = (struct hk_pending_msaa_resolve){
+            .cs = &f->cs,
+            .src_image = &f->src,
+            .z_image = &f->z_img,
+            .src_eot_pbe = src_pbe,
+            .tib = tib,
+            .src_format = cases[i].fmt,
+            .src_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .src_mip_level = 0,
+            .src_base_layer = 0,
+            .next_seq = f->cmd.sync.next_seq,
+            .alias_gen = f->dev.image_va_alias_gen,
+         };
+
+         VkResolveImageModeInfoKHR mode_info = {
+            .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR,
+            .flags = cases[i].skip_srgb
+                        ? VK_RESOLVE_IMAGE_SKIP_TRANSFER_FUNCTION_BIT_KHR
+                        : 0,
+            .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+         };
+         VkImageResolve2 region = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .extent = {256, 256, 1},
+         };
+         VkResolveImageInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+            .pNext = cases[i].skip_srgb ? &mode_info : NULL,
+            .srcImage = hk_image_to_handle(&f->src),
+            .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstImage = hk_image_to_handle(&f->dst),
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &region,
+         };
+
+         const bool folded = hk_try_fold_msaa_resolve(&f->cmd, &info);
+         CHECK(folded == cases[i].expect_fold);
+         CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+         if (cases[i].expect_fold) {
+            CHECK(f->cs.cr.eot.main.usc != 0);
+            CHECK(f->cs.cr.process_empty_tiles);
+            const struct agx_bg_eot_shader *shader =
+               find_sole_bg_eot_shader(&f->dev.bg_eot);
+            CHECK(shader != NULL);
+            CHECK(shader->key.store_and_resolve);
+            CHECK(shader->key.multisample_store);
+            CHECK(!shader->key.tib.layered);
+            CHECK(shader->key.tib.nr_samples == cases[i].samples);
+            /* Verify PBE1 (uploaded right after PBE0 in main_upload) sets bit
+             * 125 (sRGB) iff logical format is sRGB and !skip_srgb. */
+            const unsigned pbe_size = hk_pbe_descriptor_size(
+               agx_chip_descriptor_generation(chips[ci]));
+            const uint8_t *dst_pbe_bytes =
+               f->main_upload + align(pbe_size, 8);
+            const bool expect_srgb =
+               util_format_is_srgb(pfmt) && !cases[i].skip_srgb;
+            CHECK(((dst_pbe_bytes[15] & 0x20) != 0) == expect_srgb);
+         } else {
+            CHECK(f->cs.cr.eot.main.usc == 0);
+         }
+         fold_fixture_fini(f);
+      }
+   }
+   free(fp);
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1901,6 +2048,7 @@ main(void)
    ret |= test_sync_strip_fused_copy_vdms();
    ret |= test_try_fold_image_copy();
    ret |= test_dual_store_eot_r11g11b10_selector();
+   ret |= test_agx2_msaa_store_and_resolve_fold();
    glsl_type_singleton_decref();
 
    if (ret == 0)

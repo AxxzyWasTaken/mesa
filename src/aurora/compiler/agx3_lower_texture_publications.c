@@ -2092,26 +2092,27 @@ texture_publications_fit(agx_context *ctx)
                goto done;
             if (array_pub) {
                active_halves = 8;
-               values[active].alignment = 8;
             } else if (scalar && !agx_is_null(I->src[2])) {
                active_halves = 6;
             }
-            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)
+            if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+                active_halves > 4)
                values[active].alignment = 8;
             values[active].halves = active_halves;
             values[active].fixed_base = UINT16_MAX;
             ids[I->imm] = active + 1;
             active = UINT32_MAX;
          } else {
+            const unsigned halves = array_pub
+               ? 8
+               : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6);
             ids[I->imm] = ++value_count;
             values[value_count - 1] = (struct agx3_resource_value){
                .producer = k,
-               .halves = array_pub
-                  ? 8
-                  : (agx_is_null(I->src[scalar ? 2 : 1]) ? 4 : 6),
+               .halves = halves,
                .alignment =
                   (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
-                   array_pub) ? 8 : 4,
+                   halves > 4) ? 8 : 4,
                .fixed_base = UINT16_MAX,
             };
          }

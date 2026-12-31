@@ -410,7 +410,7 @@ static void
 hk_zclear_add_layers(struct hk_cmd_buffer *cmd, const struct hk_image *image,
                      unsigned plane, unsigned first, unsigned count,
                      uint32_t value, bool exposed, bool layout_hidden,
-                     bool hidden_shader, uint64_t alias_gen,
+                     uint8_t sync_reach, bool hidden_shader, uint64_t alias_gen,
                      bool alias_gen_valid)
 {
    struct hk_zclear_state *z = &cmd->zclear;
@@ -421,6 +421,8 @@ hk_zclear_add_layers(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 
    bool eff_exposed = exposed;
    bool eff_hidden = false;
+   bool eff_sync_hidden = false;
+   uint8_t eff_sync_reach = 0;
    bool eff_hidden_shader = false;
    bool eff_gen_valid = false;
    uint64_t eff_gen = 0;
@@ -430,19 +432,29 @@ hk_zclear_add_layers(struct hk_cmd_buffer *cmd, const struct hk_image *image,
          eff_hidden_shader = true;
          eff_gen = alias_gen;
          eff_gen_valid = true;
-         if (layout_hidden && hk_cclear_image_is_non_aliased(image))
+         if (layout_hidden && hk_cclear_image_is_non_aliased(image)) {
             eff_hidden = true;
+         } else if (!layout_hidden && !exposed && sync_reach != 0 &&
+                    hk_cclear_image_is_non_aliased(image)) {
+            eff_sync_hidden = true;
+            eff_sync_reach = sync_reach;
+         }
       } else {
          eff_exposed = true;
       }
-   } else if (layout_hidden) {
+   } else if (layout_hidden || (!exposed && sync_reach != 0)) {
       struct hk_device *dev =
          cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
       if (dev) {
          const uint64_t gen =
             __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
          if (hk_cclear_image_is_non_aliased(image)) {
-            eff_hidden = true;
+            if (layout_hidden) {
+               eff_hidden = true;
+            } else {
+               eff_sync_hidden = true;
+               eff_sync_reach = sync_reach;
+            }
             eff_gen = gen;
             eff_gen_valid = true;
          }
@@ -457,6 +469,8 @@ hk_zclear_add_layers(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       layer.value = value;
       layer.exposed = eff_exposed;
       layer.layout_hidden = eff_hidden;
+      layer.sync_hidden = eff_sync_hidden;
+      layer.sync_reach = eff_sync_reach;
       layer.hidden_shader = eff_hidden_shader;
       layer.alias_gen = eff_gen;
       layer.alias_gen_valid = eff_gen_valid;
@@ -500,7 +514,7 @@ hk_zclear_set_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       return;
 
    hk_zclear_add_layers(cmd, image, plane, first, count, value, false,
-                        layout_hidden, false, 0, false);
+                        layout_hidden, 0, false, 0, false);
 }
 
 void
@@ -511,11 +525,12 @@ hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 }
 
 void
-hk_zclear_note_clear_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
-                        unsigned plane, unsigned first, unsigned count,
-                        uint32_t value, bool exposed, bool layout_hidden,
-                        bool hidden_shader, uint64_t alias_gen,
-                        bool alias_gen_valid)
+hk_zclear_note_clear_sync(struct hk_cmd_buffer *cmd,
+                          const struct hk_image *image, unsigned plane,
+                          unsigned first, unsigned count, uint32_t value,
+                          bool exposed, bool layout_hidden, uint8_t sync_reach,
+                          bool hidden_shader, uint64_t alias_gen,
+                          bool alias_gen_valid)
 {
    struct hk_zclear_state *z = &cmd->zclear;
    if (!z->enabled || z->pass_depth || cmd->state.conditional.active ||
@@ -524,8 +539,20 @@ hk_zclear_note_clear_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       return;
 
    hk_zclear_add_layers(cmd, image, plane, first, count, value, exposed,
-                        layout_hidden, hidden_shader, alias_gen,
+                        layout_hidden, sync_reach, hidden_shader, alias_gen,
                         alias_gen_valid);
+}
+
+void
+hk_zclear_note_clear_ex(struct hk_cmd_buffer *cmd, const struct hk_image *image,
+                        unsigned plane, unsigned first, unsigned count,
+                        uint32_t value, bool exposed, bool layout_hidden,
+                        bool hidden_shader, uint64_t alias_gen,
+                        bool alias_gen_valid)
+{
+   hk_zclear_note_clear_sync(cmd, image, plane, first, count, value, exposed,
+                             layout_hidden, 0, hidden_shader, alias_gen,
+                             alias_gen_valid);
 }
 
 void
@@ -538,14 +565,14 @@ hk_zclear_note_clear(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 }
 
 void
-hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
-                               const struct hk_image *image,
-                               VkImageAspectFlags aspect, unsigned first,
-                               unsigned count,
-                               const VkClearDepthStencilValue *value,
-                               bool exposed, bool layout_hidden,
-                               bool hidden_shader, uint64_t alias_gen,
-                               bool alias_gen_valid)
+hk_zclear_note_clear_aspect_sync(struct hk_cmd_buffer *cmd,
+                                 const struct hk_image *image,
+                                 VkImageAspectFlags aspect, unsigned first,
+                                 unsigned count,
+                                 const VkClearDepthStencilValue *value,
+                                 bool exposed, bool layout_hidden,
+                                 uint8_t sync_reach, bool hidden_shader,
+                                 uint64_t alias_gen, bool alias_gen_valid)
 {
    if (!cmd->zclear.enabled || !image || !value)
       return;
@@ -553,14 +580,14 @@ hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
    if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && image->plane_count > 0) {
       const enum pipe_format fmt = image->planes[0].layout.format;
       if (fmt == PIPE_FORMAT_Z16_UNORM) {
-         hk_zclear_note_clear_ex(cmd, image, 0, first, count,
-                                 hk_pack_z16_unorm(value->depth), exposed,
-                                 layout_hidden, hidden_shader, alias_gen,
-                                 alias_gen_valid);
+         hk_zclear_note_clear_sync(cmd, image, 0, first, count,
+                                   hk_pack_z16_unorm(value->depth), exposed,
+                                   layout_hidden, sync_reach, hidden_shader,
+                                   alias_gen, alias_gen_valid);
       } else if (fmt == PIPE_FORMAT_Z32_FLOAT) {
-         hk_zclear_note_clear_ex(cmd, image, 0, first, count, fui(value->depth),
-                                 exposed, layout_hidden, hidden_shader,
-                                 alias_gen, alias_gen_valid);
+         hk_zclear_note_clear_sync(cmd, image, 0, first, count, fui(value->depth),
+                                   exposed, layout_hidden, sync_reach,
+                                   hidden_shader, alias_gen, alias_gen_valid);
       }
    }
    if (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -570,11 +597,27 @@ hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
             : 0;
       if (plane < image->plane_count &&
           image->planes[plane].layout.format == PIPE_FORMAT_S8_UINT) {
-         hk_zclear_note_clear_ex(cmd, image, plane, first, count,
-                                 value->stencil & 0xffu, exposed, layout_hidden,
-                                 hidden_shader, alias_gen, alias_gen_valid);
+         hk_zclear_note_clear_sync(cmd, image, plane, first, count,
+                                   value->stencil & 0xffu, exposed,
+                                   layout_hidden, sync_reach, hidden_shader,
+                                   alias_gen, alias_gen_valid);
       }
    }
+}
+
+void
+hk_zclear_note_clear_aspect_ex(struct hk_cmd_buffer *cmd,
+                               const struct hk_image *image,
+                               VkImageAspectFlags aspect, unsigned first,
+                               unsigned count,
+                               const VkClearDepthStencilValue *value,
+                               bool exposed, bool layout_hidden,
+                               bool hidden_shader, uint64_t alias_gen,
+                               bool alias_gen_valid)
+{
+   hk_zclear_note_clear_aspect_sync(cmd, image, aspect, first, count, value,
+                                    exposed, layout_hidden, 0, hidden_shader,
+                                    alias_gen, alias_gen_valid);
 }
 
 void
@@ -636,14 +679,17 @@ hk_zclear_try_aspect(const struct hk_cmd_buffer *cmd,
                                  &want))
       return;
 
-   const bool att_layout_hides =
-      hk_clear_layout_hides_storage(att->imageLayout);
+   const bool att_layout_hides = hk_cclear_image_layout_hides_storage(
+      image, image->vk.usage, att->imageLayout);
+   const bool att_general = att->imageLayout == VK_IMAGE_LAYOUT_GENERAL;
 
    for (unsigned i = 0; i < z->layer_count; ++i) {
       if (hk_zclear_same_layer(&z->layers[i], &want)) {
          out->use = HK_ZCLEAR_USE_LOCAL;
          out->layer = z->layers[i];
          out->layer.layout_hidden &= att_layout_hides;
+         out->layer.sync_hidden &=
+            att_general && (out->layer.sync_reach & HK_CSYNC_SHADERS) == 0;
          break;
       }
    }
@@ -656,14 +702,19 @@ hk_zclear_try_aspect(const struct hk_cmd_buffer *cmd,
             hk_zclear_overlaps(&want.meta, z->ranges[i].lo, z->ranges[i].hi);
       }
       if (!written) {
+         const bool not_exposed_by_range =
+            !c->expose_all &&
+            !hk_cclear_ranges_overlap(hk_cclear_expose_ranges_ro(c),
+                                      c->expose_range_count, want.data.lo,
+                                      want.data.hi, want.meta.lo, want.meta.hi);
          out->use = HK_ZCLEAR_USE_ENTRY;
          out->layer = want;
          out->layer.exposed = z->wrote_shader;
-         out->layer.layout_hidden =
-            att_layout_hides && !c->expose_all &&
-            !hk_cclear_ranges_overlap(c->expose_ranges, c->expose_range_count,
-                                      want.data.lo, want.data.hi, want.meta.lo,
-                                      want.meta.hi);
+         out->layer.layout_hidden = att_layout_hides && not_exposed_by_range;
+         out->layer.sync_hidden =
+            !att_layout_hides && att_general && not_exposed_by_range;
+         out->layer.sync_shader_hit = c->shader_hit_from;
+         out->layer.sync_reaches_shader = hk_csync_stages_reaching_shaders(c);
       }
    }
 
@@ -739,20 +790,30 @@ hk_zclear_resolve_aspect(const struct hk_device *dev,
          dev, a->layer.alias_gen, a->layer.alias_gen_valid);
       filled = true;
       exposed = a->layer.exposed || (a->layer.hidden_shader && !gen_ok);
-      hidden = a->layer.layout_hidden && !a->layer.exposed && gen_ok;
+      hidden = (a->layer.layout_hidden || a->layer.sync_hidden) &&
+               !a->layer.exposed && gen_ok;
       a->value = a->layer.value;
    } else {
       for (unsigned i = 0; i < live_count; ++i) {
          if (hk_zclear_same_layer(&live[i], &a->layer)) {
             const bool gen_ok = hk_zclear_alias_gen_matches(
                dev, live[i].alias_gen, live[i].alias_gen_valid);
-            const bool still_hidden =
+            const bool still_layout_hidden =
                live[i].layout_hidden && a->layer.layout_hidden && gen_ok;
+            const bool still_sync_hidden =
+               live[i].sync_hidden && a->layer.sync_hidden && gen_ok &&
+               (live[i].sync_reach & a->layer.sync_reaches_shader) == 0;
+            const bool sync_shader_safe =
+               live[i].sync_hidden && a->layer.sync_hidden && gen_ok &&
+               (live[i].sync_reach & a->layer.sync_shader_hit) == 0;
             const bool have_exposed =
                live[i].exposed || (live[i].hidden_shader && !gen_ok);
             filled = true;
-            exposed = have_exposed || (a->layer.exposed && !still_hidden);
-            hidden = still_hidden && !have_exposed;
+            exposed =
+               have_exposed ||
+               (a->layer.exposed && !still_layout_hidden && !sync_shader_safe);
+            hidden =
+               (still_layout_hidden || still_sync_hidden) && !have_exposed;
             a->value = live[i].value;
             break;
          }
@@ -848,21 +909,32 @@ hk_zclear_resolve_mode(struct hk_device *dev,
                continue;
             if (kept != i)
                live[kept] = live[i];
-            if (live[kept].layout_hidden &&
+            if ((live[kept].layout_hidden || live[kept].sync_hidden) &&
                 (cc->expose_all ||
                  hk_cclear_ranges_overlap(
-                    cc->expose_ranges, cc->expose_range_count,
+                    hk_cclear_expose_ranges_ro(cc), cc->expose_range_count,
                     live[kept].data.lo, live[kept].data.hi, live[kept].meta.lo,
-                    live[kept].meta.hi)))
+                    live[kept].meta.hi))) {
                live[kept].layout_hidden = false;
+               live[kept].sync_hidden = false;
+            }
+            const bool gen_ok = hk_zclear_alias_gen_matches(
+               dev, live[kept].alias_gen, live[kept].alias_gen_valid);
             /* Wherever in the command buffer its dispatches are. */
             if (z->wrote_shader) {
-               if (live[kept].layout_hidden &&
-                   hk_zclear_alias_gen_matches(dev, live[kept].alias_gen,
-                                               live[kept].alias_gen_valid))
+               if (live[kept].layout_hidden && gen_ok) {
                   live[kept].hidden_shader = true;
-               else
+               } else if (live[kept].sync_hidden && gen_ok &&
+                          (live[kept].sync_reach & cc->shader_hit_from) == 0) {
+                  live[kept].hidden_shader = true;
+               } else {
                   live[kept].exposed = true;
+                  live[kept].sync_hidden = false;
+               }
+            }
+            if (live[kept].sync_hidden) {
+               live[kept].sync_reach =
+                  hk_csync_apply(cc, live[kept].sync_reach);
             }
             kept++;
          }
@@ -877,8 +949,10 @@ hk_zclear_resolve_mode(struct hk_device *dev,
             if (out.hidden_shader && !gen_ok) {
                out.exposed = true;
                out.layout_hidden = false;
-            } else if (out.layout_hidden && !gen_ok) {
+               out.sync_hidden = false;
+            } else if ((out.layout_hidden || out.sync_hidden) && !gen_ok) {
                out.layout_hidden = false;
+               out.sync_hidden = false;
             }
             hk_zclear_add(live, &live_count, &out);
          }

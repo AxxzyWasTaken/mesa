@@ -186,6 +186,11 @@ struct spirv_to_nir_options {
     * must support nir_intrinsic_load_constant for the shader stage.
     */
    uint32_t large_constant_store_threshold_bytes;
+
+   /* Preserve Vulkan private physical loads and stores until
+    * nir_lower_memory_model has processed MakeAvailable/MakeVisible.
+    */
+   bool mark_private_physical_access;
 };
 
 enum spirv_verify_result {

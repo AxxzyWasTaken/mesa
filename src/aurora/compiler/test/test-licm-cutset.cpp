@@ -1108,3 +1108,199 @@ TEST(LicmCutset, RejectsUnsafeAndPeakGrowingExtendedConstLoads)
                 false, false),
              1u);
 }
+
+/* Versioned fast/fallback loops: when hoisting the heavier fallback loop would
+ * cross the shader's baseline occupancy tier (so whole-shader LICM refuses),
+ * per-loop LICM still hoists the lighter fast loop while keeping both loops
+ * strictly inside the baseline occupancy tier. */
+static void
+check_per_loop_licm(bool large)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, agx_get_nir_options(AGX_ISA_ENCODING_AGX3C,
+                                               MESA_SHADER_COMPUTE),
+      "per_loop_licm_versioned");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *cond =
+      nir_ine_imm(&b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4), 0);
+   nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = nir_imm_int64(&b, 0x100000000ULL);
+
+   /* 57 live 32-bit values (= 114 halves + ~10h loop state/reserve = 124h,
+    * inside the 128-half occupancy tier; hoisting 6 new 32-bit invariants
+    * (+12h) in the heavy loop crosses the 128-half occupancy cliff). */
+   nir_def *heavy_live[57];
+   for (unsigned i = 0; i < ARRAY_SIZE(heavy_live); ++i)
+      heavy_live[i] = nir_iadd_imm(&b, lid, i + 1u);
+
+   nir_if *nif = nir_push_if(&b, cond);
+
+   /* Fast loop: lighter live set (only uses heavy_live[0..19]), has 6
+    * exit-dominating loop-invariant imul values that easily fit inside 128h. */
+   nir_def *zero_f = nir_imm_int(&b, 0);
+   nir_loop *fast_loop = nir_push_loop(&b);
+   nir_block *fast_pre = nir_loop_predecessor_block(fast_loop);
+   nir_phi_instr *fast_iv = nir_phi_instr_create(b.shader);
+   nir_def_init(&fast_iv->instr, &fast_iv->def, 1, 32);
+   nir_phi_instr_add_src(fast_iv, fast_pre, zero_f);
+
+   nir_def *f_inv[6];
+   for (unsigned i = 0; i < 6; ++i)
+      f_inv[i] = nir_imul_imm(&b, nir_iadd_imm(&b, lid, i + 100u), 40u);
+   nir_def *f_acc = &fast_iv->def;
+   for (unsigned i = 0; i < 20; ++i)
+      f_acc = nir_iadd(&b, f_acc, heavy_live[i]);
+   for (unsigned i = 0; i < 6; ++i)
+      f_acc = nir_iadd(&b, f_acc, f_inv[i]);
+   nir_store_global(&b, f_acc, base, .align_mul = 4);
+
+   nir_def *fast_next = nir_iadd_imm(&b, &fast_iv->def, 1);
+   nir_push_if(&b, nir_uge(&b, fast_next, lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(fast_iv, nir_cursor_current_block(b.cursor), fast_next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(fast_loop)),
+                    &fast_iv->instr);
+   nir_pop_loop(&b, fast_loop);
+
+   /* Fallback loop: consumes all 57 live values and adds 6 loop-invariant
+    * imuls one at a time (only 1 temporary live at once -> ~124h peak, inside
+    * the 128h tier). Hoisting all 6 makes them live simultaneously (+10h ->
+    * crosses the 128h occupancy cliff). */
+   nir_push_else(&b, nif);
+   nir_def *zero_s = nir_imm_int(&b, 0);
+   nir_loop *slow_loop = nir_push_loop(&b);
+   nir_block *slow_pre = nir_loop_predecessor_block(slow_loop);
+   nir_phi_instr *slow_iv = nir_phi_instr_create(b.shader);
+   nir_def_init(&slow_iv->instr, &slow_iv->def, 1, 32);
+   nir_phi_instr_add_src(slow_iv, slow_pre, zero_s);
+
+   nir_def *s_acc = &slow_iv->def;
+   for (unsigned i = 0; i < ARRAY_SIZE(heavy_live); ++i)
+      s_acc = nir_iadd(&b, s_acc, heavy_live[i]);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *inv = nir_imul_imm(&b, nir_iadd_imm(&b, lid, i + 200u), 40u);
+      s_acc = nir_iadd(&b, s_acc, inv);
+   }
+   nir_store_global(&b, s_acc, base, .align_mul = 4);
+
+   nir_def *slow_next = nir_iadd_imm(&b, &slow_iv->def, 1);
+   nir_push_if(&b, nir_uge(&b, slow_next, lim));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_phi_instr_add_src(slow_iv, nir_cursor_current_block(b.cursor), slow_next);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(slow_loop)),
+                    &slow_iv->instr);
+   nir_pop_loop(&b, slow_loop);
+   nir_pop_if(&b, nif);
+
+   if (large) {
+      /* Generated state machines can have thousands of sequential loops.
+       * Keep values local so the extra loops do not raise register pressure.
+       */
+      for (unsigned i = 0; i < 1024; ++i) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *v = lid;
+         for (unsigned j = 0; j < 10; ++j)
+            v = nir_iadd_imm(&b, v, j + 1);
+         nir_store_global(&b, v, base, .align_mul = 4);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+   }
+
+   nir_validate_shader(b.shader, "per_loop_licm pre");
+   bool progress = agx_nir_opt_licm_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                                 256, false);
+   if (!large)
+      EXPECT_TRUE(progress);
+   nir_validate_shader(b.shader, "per_loop_licm post");
+
+   /* Only the small function gets a per-loop retry for the fast loop.
+    * The heavy loop must always stay inside its occupancy tier. */
+   EXPECT_EQ(count_loop_alu(fast_loop, nir_op_imul), large ? 6u : 0u);
+   EXPECT_EQ(count_loop_alu(slow_loop, nir_op_imul), 6u);
+   ralloc_free(b.shader);
+}
+
+TEST(LicmCutset, PerLoopLicmHoistsFastLoopWhenFallbackExceedsTier)
+{
+   check_per_loop_licm(false);
+}
+
+TEST(LicmCutset, PerLoopLicmBoundsWholeFunctionRetries)
+{
+   check_per_loop_licm(true);
+}
+
+/* On low-pressure loops comfortably inside the max-occupancy tier
+ * (loop_base_demand <= 72 halves), small high-ROI pure integer chains inside
+ * conditional loop blocks (e.g. deferred_light shadow-map clamping + stride
+ * multiply) hoist to the loop preheader while staying inside occ_max. */
+TEST(LicmCutset, HoistsLowPressureConditionalZeroSfuIntegerChain)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "cond_low_int");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, lid, 0);
+   nir_def *y = nir_channel(&b, lid, 1);
+   nir_def *cond_src = nir_channel(&b, lid, 2);
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *stride = nir_load_preamble(&b, 1, 32, .base = 18);
+
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_def *idx = &i_phi->def;
+
+   nir_phi_instr *acc_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc_phi->instr, &acc_phi->def, 1, 32);
+   nir_phi_instr_add_src(acc_phi, pre, zero);
+   nir_def *acc = &acc_phi->def;
+
+   nir_push_if(&b, nir_uge_imm(&b, idx, 8));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_ine_imm(&b, nir_iadd(&b, cond_src, idx), 0));
+   nir_def *lim = nir_iadd_imm(&b, stride, -1);
+   nir_def *cy = nir_imin(&b, nir_imax(&b, y, zero), lim);
+   nir_def *row = nir_imul(&b, cy, stride);
+   nir_def *cx = nir_imin(&b, nir_imax(&b, x, zero), lim);
+   nir_def *tap = nir_iadd(&b, row, nir_imin(&b, nir_iadd(&b, x, idx), lim));
+   nir_def *then_acc = nir_iadd(&b, acc, nir_iadd(&b, tap, cx));
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *merged_acc = nir_if_phi(&b, then_acc, acc);
+
+   nir_def *i_next = nir_iadd_imm(&b, idx, 1);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_phi_instr_add_src(acc_phi, latch, merged_acc);
+   nir_instr_insert(nir_before_block(header), &i_phi->instr);
+   nir_instr_insert(nir_before_block(header), &acc_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, acc, ptr, .align_mul = 4);
+   nir_validate_shader(b.shader, "cond_low_int pre");
+
+   EXPECT_TRUE(agx_nir_opt_licm_for_encoding(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                             128, false));
+   nir_validate_shader(b.shader, "cond_low_int post");
+
+   nir_loop *post_loop = find_first_loop(b.shader);
+   ASSERT_NE(post_loop, nullptr);
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_imul), 0u);
+   EXPECT_EQ(count_loop_alu(post_loop, nir_op_imax), 0u);
+   ralloc_free(b.shader);
+}

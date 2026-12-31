@@ -675,9 +675,11 @@ test_multiround_uniforms(enum agx_chip chip)
    for (unsigned i = 0; i < first.relocation_count; ++i) {
       const struct agx_ioto_load_relocation *rel = &first.relocations[i];
       uint8_t low[8], high[8];
-      const uint8_t ln = 8, hn = 8;
+      const uint8_t ln = 8;
+      uint8_t hn = 0, hn2 = 0;
       agx_ioto_load_pack_ldimm_long(rel->dest_half, rel->address, low);
-      agx_ioto_load_pack_ldimm_long(rel->dest_half + 2, rel->address >> 32, high);
+      CHECK(agx_ioto_load_pack_ldimm(chip, rel->dest_half + 2,
+                                     rel->address >> 32, high, &hn));
       CHECK(ln == rel->low_length && hn == rel->high_length);
       CHECK(rel->offset + ln + hn <= first.program.length);
       CHECK(!memcmp(patched + rel->offset, low, ln));
@@ -685,7 +687,9 @@ test_multiround_uniforms(enum agx_chip chip)
       later_relocation |= rel->offset > first_copy;
       uint64_t address = rel->address + 0x100000;
       agx_ioto_load_pack_ldimm_long(rel->dest_half, address, low);
-      agx_ioto_load_pack_ldimm_long(rel->dest_half + 2, address >> 32, high);
+      CHECK(agx_ioto_load_pack_ldimm(chip, rel->dest_half + 2, address >> 32,
+                                     high, &hn2) &&
+            hn2 == hn);
       memcpy(patched + rel->offset, low, ln);
       memcpy(patched + rel->offset + ln, high, hn);
    }

@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "aurora/genxml/agx_pack.h"
+#include "aurora/lib/agx_bg_eot.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_cmd_buffer.h"
@@ -1641,6 +1642,604 @@ test_depth_stencil_clear_bgobj_sanitized(void)
    return 0;
 }
 
+/* hk_begin_rendering() sets render->tilebuffer.layered = true on AGX2 even for
+ * single-layer passes. Verify hk_end_rendering() still arms pending_dual_store
+ * on AGX2 with a non-layered compact tilebuffer. */
+static int
+test_agx2_end_rendering_arms_pending_dual_store(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.dev.chip = chips[ci];
+      list_inithead(&f.pool.free_cs);
+
+      _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+      f.cmd.uploader.main.map = main_buf;
+      f.cmd.uploader.main.base = UINT64_C(0x100000);
+      f.cmd.uploader.main.capacity = sizeof(main_buf);
+      f.cmd.uploader.usc.map = usc_buf;
+      f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+      f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+
+      struct hk_image img;
+      init_2d_image(&img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                    128, 128, 0x200000);
+      struct hk_image_view view = {
+         .vk = {
+            .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+            .image = &img.vk,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+         },
+         .planes = {
+            [0] = {.eot_pbe_valid = true},
+         },
+      };
+
+      const enum pipe_format pfmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+      render->color_att_count = 1;
+      render->active_color_mask = BITFIELD_BIT(0);
+      render->layer_count = 1;
+      render->cr.width = 128;
+      render->cr.height = 128;
+      render->cr.layers = 1;
+      render->cr.whole_attachments = true;
+      /* Match hk_begin_rendering(): non-AGX3 chips build tilebuffer.layered=true. */
+      render->tilebuffer = agx_build_tilebuffer_layout(&pfmt, 1, 1, true);
+      CHECK(render->tilebuffer.layered);
+      render->color_att[0] = (struct hk_attachment){
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .iview = &view,
+         .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .resolve_mode = VK_RESOLVE_MODE_NONE,
+      };
+      render->zls_first_cs = &f.cs;
+      f.cmd.current_cs.gfx = &f.cs;
+      f.cmd.used_gfx = true;
+      hk_sync_begin_rendering(&f.cmd, false);
+
+      const VkRenderingEndInfoEXT end = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_EXT,
+      };
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+
+      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f.cmd.state.pending_dual_store.cs == &f.cs);
+      CHECK(f.cmd.state.pending_dual_store.src_image == &img);
+      CHECK(!f.cmd.state.pending_dual_store.tib.layered);
+      CHECK(f.cmd.state.pending_dual_store.tib.nr_samples == 1);
+      fixture_fini(&f);
+   }
+   return 0;
+}
+
+/* hk_begin_rendering() sets render->tilebuffer.layered = true on AGX2 even for
+ * single-layer passes. Verify hk_end_rendering() still arms
+ * pending_msaa_resolve on AGX2 with a non-layered compact tilebuffer. */
+static int
+test_agx2_end_rendering_arms_pending_msaa_resolve(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.dev.chip = AGX_CHIP_G14G;
+   list_inithead(&f.pool.free_cs);
+
+   _Alignas(1024) uint8_t main_buf[0x1000], usc_buf[0x1000];
+   f.cmd.uploader.main.map = main_buf;
+   f.cmd.uploader.main.base = UINT64_C(0x100000);
+   f.cmd.uploader.main.capacity = sizeof(main_buf);
+   f.cmd.uploader.usc.map = usc_buf;
+   f.cmd.uploader.usc.base = f.dev.dev.shader_base + 0x1000;
+   f.cmd.uploader.usc.capacity = sizeof(usc_buf);
+
+   struct hk_image msaa_img;
+   init_2d_image(&msaa_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+                 128, 128, 0x200000);
+   struct hk_image_view msaa_view = {
+      .vk = {
+         .base.type = VK_OBJECT_TYPE_IMAGE_VIEW,
+         .image = &msaa_img.vk,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .base_mip_level = 0,
+         .level_count = 1,
+         .base_array_layer = 0,
+         .layer_count = 1,
+      },
+      .planes = {
+         [0] = {.eot_pbe_valid = true},
+      },
+   };
+
+   const enum pipe_format pfmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+   struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+   render->color_att_count = 1;
+   render->active_color_mask = BITFIELD_BIT(0);
+   render->layer_count = 1;
+   render->cr.width = 128;
+   render->cr.height = 128;
+   render->cr.layers = 1;
+   render->cr.whole_attachments = true;
+   /* Match hk_begin_rendering(): non-AGX3 chips build tilebuffer.layered=true. */
+   render->tilebuffer = agx_build_tilebuffer_layout(&pfmt, 1, 4, true);
+   CHECK(render->tilebuffer.layered);
+   render->color_att[0] = (struct hk_attachment){
+      .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+      .iview = &msaa_view,
+      .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      .resolve_mode = VK_RESOLVE_MODE_NONE,
+   };
+   render->zls_first_cs = &f.cs;
+   f.cmd.current_cs.gfx = &f.cs;
+   f.cmd.used_gfx = true;
+   hk_sync_begin_rendering(&f.cmd, false);
+
+   const VkRenderingEndInfoEXT end = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_EXT,
+   };
+   hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(&f.cmd), &end);
+
+   CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+   CHECK(f.cmd.state.pending_msaa_resolve.cs == &f.cs);
+   CHECK(f.cmd.state.pending_msaa_resolve.src_image == &msaa_img);
+   CHECK(!f.cmd.state.pending_msaa_resolve.tib.layered);
+   CHECK(f.cmd.state.pending_msaa_resolve.tib.nr_samples == 4);
+   fixture_fini(&f);
+   return 0;
+}
+
+static __attribute__((noinline)) int
+test_agx2_direct_color_resolve_mask(void)
+{
+   struct {
+      VkFormat format;
+      VkFormat dst_format;
+      VkImageViewType dst_view_type;
+      VkSampleCountFlagBits samples;
+      VkSampleCountFlagBits dst_samples;
+      VkAttachmentStoreOp store_op;
+      VkResolveModeFlagBits resolve_mode;
+      VkRenderingAttachmentFlagsKHR att_flags;
+      uint8_t expect_mask;
+   } cases[] = {
+      /* Supported 4x formats (including 4-byte sRGB, packed, snorm, fp16) */
+      {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT,
+       VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR, 1},
+      {VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_R5G6B5_UNORM_PACK16,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_R4G4B4A4_UNORM_PACK16,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_SNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_SFLOAT,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      /* Supported 2x MSAA and STORE_OP_NONE */
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_2_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_NONE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1},
+      /* Rejected: unverified format, 1/2-channel sRGB, raw 32-bit float, RGB9E5, integer */
+      {VK_FORMAT_B5G5R5A1_UNORM_PACK16, VK_FORMAT_B5G5R5A1_UNORM_PACK16,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8_SRGB, VK_FORMAT_R8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8G8_SRGB, VK_FORMAT_R8G8_SRGB,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_UINT,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      /* Rejected: STORE, non-average resolve modes, unknown flag, dst gates */
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_STORE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_MIN_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_MAX_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT,
+       BITFIELD_BIT(15), 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_1_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+       VK_IMAGE_VIEW_TYPE_2D, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT,
+       VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_RESOLVE_MODE_AVERAGE_BIT, 0, 0},
+   };
+
+   struct test_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+
+   static uint8_t fake_stream_mem[131072] __attribute__((aligned(1024)));
+   static uint8_t fake_vdm_mem[16384] __attribute__((aligned(1024)));
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      fixture_init(f);
+      f->dev.dev.chip = AGX_CHIP_G14G;
+      struct hk_cmd_bo fake_bo = {0};
+      list_inithead(&f->pool.free_cs);
+      list_inithead(&f->cmd.vdm_allocations);
+      list_inithead(&f->cmd.uploader.main.bos);
+      list_inithead(&f->cmd.uploader.usc.bos);
+      list_inithead(&f->cmd.uploader.root.bos);
+      list_inithead(&f->cmd.uploader.vdm.bos);
+      list_inithead(&f->cmd.uploader.streams.bos);
+      f->cmd.uploader.streams.current_bo = &fake_bo;
+      f->cmd.uploader.streams.map = fake_stream_mem;
+      f->cmd.uploader.streams.base = UINT64_C(0x1000000);
+      f->cmd.uploader.streams.offset = 0;
+      f->cmd.uploader.streams.capacity = sizeof(fake_stream_mem);
+      f->cmd.uploader.vdm.current_bo = &fake_bo;
+      f->cmd.uploader.vdm.map = fake_vdm_mem;
+      f->cmd.uploader.vdm.base = UINT64_C(0x2000000);
+      f->cmd.uploader.vdm.offset = 0;
+      f->cmd.uploader.vdm.capacity = sizeof(fake_vdm_mem);
+      f->cmd.uploader.main.current_bo = &fake_bo;
+      f->cmd.uploader.main.map = fake_vdm_mem;
+      f->cmd.uploader.main.base = UINT64_C(0x3000000);
+      f->cmd.uploader.main.offset = 0;
+      f->cmd.uploader.main.capacity = sizeof(fake_vdm_mem);
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+
+      struct hk_image msaa_img, dst_img;
+      init_2d_image(&msaa_img, cases[i].format, cases[i].samples, 64, 64,
+                    0x100000);
+      init_2d_image(&dst_img, cases[i].dst_format, cases[i].dst_samples, 64, 64,
+                    0x200000);
+
+      struct hk_image_view msaa_view = {0}, dst_view = {0};
+      msaa_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      msaa_view.vk.image = &msaa_img.vk;
+      msaa_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      msaa_view.vk.format = cases[i].format;
+      msaa_view.vk.extent = (VkExtent3D){64, 64, 1};
+      msaa_view.vk.level_count = 1;
+      msaa_view.vk.layer_count = 1;
+      msaa_view.planes[0].eot_pbe_valid = true;
+
+      dst_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      dst_view.vk.image = &dst_img.vk;
+      dst_view.vk.view_type = cases[i].dst_view_type;
+      dst_view.vk.format = cases[i].dst_format;
+      dst_view.vk.extent = (VkExtent3D){64, 64, 1};
+      dst_view.vk.level_count = 1;
+      dst_view.vk.layer_count = 1;
+      dst_view.planes[0].eot_pbe_valid = true;
+
+      VkRenderingAttachmentFlagsInfoKHR flags_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = cases[i].att_flags,
+      };
+      VkRenderingAttachmentInfo color_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .pNext = cases[i].att_flags ? &flags_info : NULL,
+         .imageView = hk_image_view_to_handle(&msaa_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .resolveMode = cases[i].resolve_mode,
+         .resolveImageView = hk_image_view_to_handle(&dst_view),
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = cases[i].store_op,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_att,
+      };
+
+      /* Seed synthetic tile programs for both mask outcomes so
+       * hk_CmdBeginRendering() runs without compiling shaders or touching a BO. */
+      const enum pipe_format pfmt = vk_format_to_pipe_format(cases[i].format);
+      struct hk_rendering_state *render = &f->cmd.state.gfx.render;
+      render->tilebuffer =
+         agx_build_tilebuffer_layout(&pfmt, 1, cases[i].samples, true);
+      render->cr.layers = 1;
+      render->cr.whole_attachments = true;
+      for (uint8_t m = 0; m <= 1; ++m) {
+         render->agx2_resolve_mask = m;
+         struct hk_g17p_bg_eot_cache_entry *cached =
+            hk_g17p_bg_eot_cache_get(&f->cmd, &info, false);
+         CHECK(cached);
+         cached->valid_variants = 0xf;
+      }
+      render->agx2_resolve_mask = 0;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f->cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f->cmd.state.gfx.render.agx2_resolve_mask == cases[i].expect_mask);
+      if (f->cmd.current_cs.gfx && f->cmd.current_cs.gfx != &f->cs) {
+         struct hk_cs *cs = f->cmd.current_cs.gfx;
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      fixture_fini(f);
+   }
+
+   free(f);
+   return 0;
+}
+
+/* Exercise hk_build_agx2_bg_eot() directly (leaving final EOT variant 2
+ * uncached) and inspect the uploaded PBE descriptor for bit 125 (byte 15 |=
+ * 0x20) across sRGB resolve, SKIP_TRANSFER_FUNCTION_BIT, non-sRGB resolve, and
+ * non-resolving sRGB store. */
+static __attribute__((noinline)) int
+test_agx2_direct_resolve_pbe_srgb_bit(void)
+{
+   struct {
+      VkFormat format;
+      VkAttachmentStoreOp store_op;
+      VkResolveModeFlagBits resolve_mode;
+      VkRenderingAttachmentFlagsKHR att_flags;
+      uint8_t expect_mask;
+      bool expect_srgb_bit;
+   } cases[] = {
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1, true},
+      {VK_FORMAT_B8G8R8A8_SRGB, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1, true},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       VK_RESOLVE_MODE_AVERAGE_BIT,
+       VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR, 1, false},
+      {VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+       VK_RESOLVE_MODE_AVERAGE_BIT, 0, 1, false},
+      {VK_FORMAT_R8G8B8A8_SRGB, VK_ATTACHMENT_STORE_OP_STORE,
+       VK_RESOLVE_MODE_NONE, 0, 0, false},
+   };
+
+   struct test_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+
+   static uint8_t fake_stream_mem[131072] __attribute__((aligned(1024)));
+   static uint8_t fake_vdm_mem[16384] __attribute__((aligned(1024)));
+   static uint8_t fake_main_mem[16384] __attribute__((aligned(1024)));
+   static uint8_t fake_usc_mem[16384] __attribute__((aligned(1024)));
+   static uint8_t fake_shader_mem[16384] __attribute__((aligned(1024)));
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      fixture_init(f);
+      f->dev.dev.chip = AGX_CHIP_G14G;
+      f->dev.dev.shader_base = UINT64_C(0x10000000);
+      agx_bg_eot_init(&f->dev.bg_eot, &f->dev.dev);
+      CHECK(f->dev.bg_eot.ht != NULL);
+
+      /* Seed the EOT shader pool with an aligned backing buffer so
+       * hk_build_agx2_bg_eot() compiles and uploads the real AGX2 EOT binary
+       * without stubbing dev.bg_eot.ht. */
+      memset(fake_shader_mem, 0, sizeof(fake_shader_mem));
+      struct agx_va fake_shader_va = {
+         .addr = f->dev.dev.shader_base + 0x2000,
+      };
+      struct agx_bo fake_shader_bo = {
+         .dev = &f->dev.dev,
+         .va = &fake_shader_va,
+         .size = sizeof(fake_shader_mem),
+         ._map = fake_shader_mem,
+         ._map_size = sizeof(fake_shader_mem),
+      };
+      f->dev.bg_eot.pool.transient_bo = &fake_shader_bo;
+      f->dev.bg_eot.pool.transient_offset = 0;
+
+      struct hk_cmd_bo fake_bo = {0};
+      list_inithead(&f->pool.free_cs);
+      list_inithead(&f->cmd.vdm_allocations);
+      list_inithead(&f->cmd.uploader.main.bos);
+      list_inithead(&f->cmd.uploader.usc.bos);
+      list_inithead(&f->cmd.uploader.root.bos);
+      list_inithead(&f->cmd.uploader.vdm.bos);
+      list_inithead(&f->cmd.uploader.streams.bos);
+      memset(fake_main_mem, 0, sizeof(fake_main_mem));
+      memset(fake_usc_mem, 0, sizeof(fake_usc_mem));
+      f->cmd.uploader.streams.current_bo = &fake_bo;
+      f->cmd.uploader.streams.map = fake_stream_mem;
+      f->cmd.uploader.streams.base = UINT64_C(0x1000000);
+      f->cmd.uploader.streams.offset = 0;
+      f->cmd.uploader.streams.capacity = sizeof(fake_stream_mem);
+      f->cmd.uploader.vdm.current_bo = &fake_bo;
+      f->cmd.uploader.vdm.map = fake_vdm_mem;
+      f->cmd.uploader.vdm.base = UINT64_C(0x2000000);
+      f->cmd.uploader.vdm.offset = 0;
+      f->cmd.uploader.vdm.capacity = sizeof(fake_vdm_mem);
+      f->cmd.uploader.main.current_bo = &fake_bo;
+      f->cmd.uploader.main.map = fake_main_mem;
+      f->cmd.uploader.main.base = UINT64_C(0x3000000);
+      f->cmd.uploader.main.offset = 0;
+      f->cmd.uploader.main.capacity = sizeof(fake_main_mem);
+      f->cmd.uploader.usc.current_bo = &fake_bo;
+      f->cmd.uploader.usc.map = fake_usc_mem;
+      f->cmd.uploader.usc.base = f->dev.dev.shader_base + 0x1000;
+      f->cmd.uploader.usc.offset = 0;
+      f->cmd.uploader.usc.capacity = sizeof(fake_usc_mem);
+      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+
+      struct hk_image msaa_img, dst_img;
+      init_2d_image(&msaa_img, cases[i].format, VK_SAMPLE_COUNT_4_BIT, 64, 64,
+                    0x100000);
+      init_2d_image(&dst_img, cases[i].format, VK_SAMPLE_COUNT_1_BIT, 64, 64,
+                    0x200000);
+
+      struct hk_image_view msaa_view = {0}, dst_view = {0};
+      msaa_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      msaa_view.vk.image = &msaa_img.vk;
+      msaa_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      msaa_view.vk.format = cases[i].format;
+      msaa_view.vk.extent = (VkExtent3D){64, 64, 1};
+      msaa_view.vk.level_count = 1;
+      msaa_view.vk.layer_count = 1;
+      msaa_view.planes[0].eot_pbe_valid = true;
+      ((uint8_t *)&msaa_view.planes[0].eot)[0] = 0xaa;
+
+      dst_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      dst_view.vk.image = &dst_img.vk;
+      dst_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      dst_view.vk.format = cases[i].format;
+      dst_view.vk.extent = (VkExtent3D){64, 64, 1};
+      dst_view.vk.level_count = 1;
+      dst_view.vk.layer_count = 1;
+      dst_view.planes[0].eot_pbe_valid = true;
+      ((uint8_t *)&dst_view.planes[0].eot)[0] = 0x55;
+
+      VkRenderingAttachmentFlagsInfoKHR flags_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
+         .flags = cases[i].att_flags,
+      };
+      VkRenderingAttachmentInfo color_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .pNext = cases[i].att_flags ? &flags_info : NULL,
+         .imageView = hk_image_view_to_handle(&msaa_view),
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .resolveMode = cases[i].resolve_mode,
+         .resolveImageView = cases[i].resolve_mode != VK_RESOLVE_MODE_NONE
+                                ? hk_image_view_to_handle(&dst_view)
+                                : VK_NULL_HANDLE,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = cases[i].store_op,
+      };
+      VkRenderingInfo info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color_att,
+      };
+
+      const enum pipe_format pfmt = vk_format_to_pipe_format(cases[i].format);
+      struct hk_rendering_state *render = &f->cmd.state.gfx.render;
+      render->tilebuffer =
+         agx_build_tilebuffer_layout(&pfmt, 1, VK_SAMPLE_COUNT_4_BIT, true);
+      render->cr.layers = 1;
+      render->cr.whole_attachments = true;
+      render->agx2_resolve_mask = cases[i].expect_mask;
+
+      /* Cache BG (0, 1) and partial EOT (3), leaving final EOT (2) uncached so
+       * hk_CmdBeginRendering() executes hk_build_agx2_bg_eot() for real. */
+      struct hk_g17p_bg_eot_cache_entry *cached =
+         hk_g17p_bg_eot_cache_get(&f->cmd, &info, false);
+      CHECK(cached);
+      cached->valid_variants = 0xb;
+      render->agx2_resolve_mask = 0;
+
+      hk_CmdBeginRendering(cb, &info);
+      CHECK(f->cmd.vk.record_result == VK_SUCCESS);
+      CHECK(f->cmd.state.gfx.render.agx2_resolve_mask == cases[i].expect_mask);
+      CHECK(f->dev.bg_eot.pool.transient_offset > 0);
+      CHECK(f->cmd.uploader.main.offset >= 24);
+      CHECK(fake_main_mem[0] == (cases[i].expect_mask ? 0x55 : 0xaa));
+      CHECK(((fake_main_mem[15] & 0x20) != 0) == cases[i].expect_srgb_bit);
+
+      /* Verify the real compiled AGX2 EOT binary contains a block_image_store
+       * (opcode 0xB1) with dim = AGX_DIM_2D (2) for direct resolve vs
+       * AGX_DIM_2D_MS (4) for multisample store, and F = AGX_FORMAT_SRGBA8 (10)
+       * on sRGB targets vs AGX_FORMAT_U8NORM (4) on UNORM8. */
+      bool found_block_store = false;
+      const size_t shader_len = f->dev.bg_eot.pool.transient_offset;
+      for (size_t off = 0; off + 10 <= shader_len; off += 2) {
+         if (fake_shader_mem[off] != 0xb1)
+            continue;
+         uint32_t w0 = 0, w1 = 0;
+         uint16_t w2 = 0;
+         memcpy(&w0, &fake_shader_mem[off], 4);
+         memcpy(&w1, &fake_shader_mem[off + 4], 4);
+         memcpy(&w2, &fake_shader_mem[off + 8], 2);
+         if (((w1 >> 11) & 0xf) != 9)
+            continue;
+         const unsigned dim = ((w1 >> 8) & 0x7) | (((w1 >> 23) & 1) << 3);
+         const unsigned fmt = ((w0 >> 8) & 1) | ((w2 & 0x7) << 1);
+         const unsigned expect_dim = cases[i].expect_mask ? 2u : 4u;
+         const unsigned expect_fmt =
+            util_format_is_srgb(pfmt) ? AGX_FORMAT_SRGBA8 : AGX_FORMAT_U8NORM;
+         CHECK(dim == expect_dim);
+         CHECK(fmt == expect_fmt);
+         found_block_store = true;
+         break;
+      }
+      CHECK(found_block_store);
+
+      if (f->cmd.current_cs.gfx && f->cmd.current_cs.gfx != &f->cs) {
+         struct hk_cs *cs = f->cmd.current_cs.gfx;
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      f->dev.bg_eot.pool.transient_bo = NULL;
+      agx_bg_eot_cleanup(&f->dev.bg_eot);
+      fixture_fini(f);
+   }
+
+   free(f);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1653,7 +2252,11 @@ main(void)
        test_stencil_only_zls_precise() ||
        test_split_continuation_direct_resolve_empty_tiles() ||
        test_barrier_last_opens_stream_to_resolve() ||
-       test_depth_stencil_clear_bgobj_sanitized())
+       test_depth_stencil_clear_bgobj_sanitized() ||
+       test_agx2_end_rendering_arms_pending_dual_store() ||
+       test_agx2_end_rendering_arms_pending_msaa_resolve() ||
+       test_agx2_direct_color_resolve_mask() ||
+       test_agx2_direct_resolve_pbe_srgb_bit())
       return 1;
 
    printf("hk_resolve_fold_resume: %u checks passed\n", checks);

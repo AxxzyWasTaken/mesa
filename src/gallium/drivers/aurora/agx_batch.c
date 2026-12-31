@@ -2498,18 +2498,20 @@ agx_submit_refused_untouched(const struct agx_device *dev, int error)
           (dev->params.features & DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED);
 }
 
-/* Bounded wait for this context's own in-flight batches when the kernel
- * refuses a submission untouched with ENOMEM or ENOSPC. Waiting on
- * already-submitted batches releases their firmware scratch and kernel
- * capacity, and retiring them moves their encoders, pools, and unreferenced
- * resources into the BO cache so agx_bo_cache_evict_all() can hand that memory
- * back before the retry. Never touches active or queued batches (including the
- * unsent submission being retried) and never recurses into submit. */
+/* Wait until `abs_timeout` for this context's own in-flight batches when the
+ * kernel refuses a submission. After an untouched ENOMEM or ENOSPC the wait is
+ * bounded and precedes a retry: waiting on already-submitted batches releases
+ * their firmware scratch and kernel capacity, and retiring them moves their
+ * encoders, pools, and unreferenced resources into the BO cache so
+ * agx_bo_cache_evict_all() can hand that memory back before the retry. Never
+ * touches active or queued batches (including the unsent submission being
+ * retried) and never recurses into submit. Returns whether all of that work
+ * has completed. */
 #define AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS (2ull * 1000 * 1000 * 1000)
 
-static void
-agx_drain_submitted_for_retry(struct agx_context *ctx,
-                              uint32_t accepted_syncobj)
+static bool
+agx_drain_submitted(struct agx_context *ctx, uint32_t accepted_syncobj,
+                    int64_t abs_timeout)
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
 
@@ -2546,14 +2548,14 @@ agx_drain_submitted_for_retry(struct agx_context *ctx,
    if (accepted_syncobj)
       syncobjs[wait_count++] = accepted_syncobj;
 
+   bool complete = true;
    if (wait_count) {
-      const int64_t abs_timeout =
-         os_time_get_absolute_timeout(AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS);
       const int wait_ret = agx_syncobj_wait_retry(
          dev->fd, syncobjs, wait_count, abs_timeout,
          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-      if (wait_ret == 0) {
+      complete = wait_ret == 0;
+      if (complete) {
          for (unsigned j = 0; j < batch_count; ++j) {
             if (agx_batch_is_submitted(batches[j]))
                agx_retire_batch_group(ctx, batches[j], true);
@@ -2567,6 +2569,24 @@ agx_drain_submitted_for_retry(struct agx_context *ctx,
 
    /* Release any cached geometry heap no longer pinned by a live batch. */
    agx_context_trim_heap_if_idle(ctx, 0, 0);
+   return complete;
+}
+
+/* E2BIG from SUBMIT: a command needs more than the hardware's fixed limits,
+ * such as a framebuffer whose tiles outgrow the tilemap. The kernel runs the
+ * commands before it in the same submission and nothing after, and the VM and
+ * queue stay healthy. Sending the same submission again cannot work, so its
+ * batches are dropped.
+ *
+ * A dropped batch may have replaced an earlier one as the writer of a resource
+ * (agx_batch_writes()), and a CPU access after the drop would not wait for that
+ * one. Let the earlier work complete first, or else give up on the context. */
+static bool
+agx_submit_refused_too_big(struct agx_context *ctx, int error,
+                           uint32_t accepted_syncobj)
+{
+   return error == E2BIG &&
+          agx_drain_submitted(ctx, accepted_syncobj, INT64_MAX);
 }
 
 /* Submit; on an untouched refusal, drain this context's own in-flight work,
@@ -2581,7 +2601,9 @@ agx_submit_ioctl(struct agx_context *ctx, struct drm_asahi_submit *submit,
    int ret = dev->ops.submit(dev, submit, virt);
    if (unlikely(ret) &&
        agx_submit_refused_untouched(dev, agx_drm_error(ret))) {
-      agx_drain_submitted_for_retry(ctx, accepted_syncobj);
+      agx_drain_submitted(
+         ctx, accepted_syncobj,
+         os_time_get_absolute_timeout(AGX_SUBMIT_REFUSAL_DRAIN_TIMEOUT_NS));
       if (unlikely(p_atomic_read(&ctx->any_faults))) {
          errno = EIO;
          return -EIO;
@@ -2753,6 +2775,10 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     * lost. */
    const bool untouched = agx_submit_refused_untouched(dev, error);
 
+   /* Lost work on a healthy VM, reported the same way */
+   const bool too_big =
+      agx_submit_refused_too_big(ctx, error, accepted_syncobj);
+
    /* An ioctl error does not cancel accepted commands. Wait for both the
     * failed ioctl's aggregate (if published) and any earlier split/chunked
     * compute submission (even when the subsequent ioctl was refused).
@@ -2760,7 +2786,8 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     */
    bool complete = refused || agx_wait_failed_submit(dev, error_syncobj, false);
    complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
-   if (complete && anchor_point && (refused || g17_refused || untouched))
+   if (complete && anchor_point &&
+       (refused || g17_refused || untouched || too_big))
       complete = agx_reset_sibling_anchor(dev, ctx);
 
    /* Never put resources in the BO cache on an inconclusive wait. Keep the
@@ -2776,11 +2803,11 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          drmSyncobjDestroy(dev->fd, accepted_syncobj);
       if (error_syncobj)
          drmSyncobjDestroy(dev->fd, error_syncobj);
-      /* A G17 refusal signals an error fence into every output, and
+      /* A G17 or E2BIG refusal signals an error fence into every output, and
        * ctx->syncobj may name this one. A later wait on it would fail as a
        * cancelled dependency, so replace it with a clean signalled fence:
        * the slot's earlier work has completed and this batch ran nothing. */
-      if ((g17 && (refused || g17_refused)) || untouched)
+      if ((g17 && (refused || g17_refused)) || untouched || too_big)
          drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
       agx_batch_cleanup(ctx, batch, false);
    } else {
@@ -2799,6 +2826,11 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     * without setting ctx->any_faults. */
    if (untouched && complete) {
       mesa_loge("aurora: the kernel refused batch %u twice (%s); its work is "
+                "dropped, reporting unknown context reset",
+                agx_batch_idx(batch), strerror(error));
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (too_big && complete) {
+      mesa_loge("aurora: batch %u exceeds the GPU's limits (%s); its work is "
                 "dropped, reporting unknown context reset",
                 agx_batch_idx(batch), strerror(error));
       agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
@@ -3240,8 +3272,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
     * whenever layers != 1 or samples != 1. Private attachments are
     * pre-decompressed in agx_set_framebuffer_state() and unsupported
     * compressed Z/S imports are rejected at import; fail closed here if an
-    * un-decompressable resource still reaches render submission (e.g. a
-    * single-layer depth import bound into a layered framebuffer). */
+    * un-decompressable resource still reaches render submission. */
    if (render && !batch->native_rejected &&
        agx_dev_g15_legacy_zls_compression_restricted(dev) &&
        (render->stencil.comp_base || render->stencil.comp_stride ||
@@ -4553,6 +4584,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
    const bool g17 = agx_m5_render_resources(dev);
    const bool g17_refused = g17 && error == EINVAL;
    const bool untouched = agx_submit_refused_untouched(dev, error);
+   const bool too_big = agx_submit_refused_too_big(ctx, error, 0);
    const bool complete =
       refused || agx_wait_failed_submit(dev, error_syncobj, false);
 
@@ -4563,7 +4595,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
       agx_batch_mark_submitted(batch);
 
       if (complete) {
-         if ((g17 && (refused || g17_refused)) || untouched)
+         if ((g17 && (refused || g17_refused)) || untouched || too_big)
             drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
          agx_batch_cleanup(ctx, batch, false);
       } else {
@@ -4586,6 +4618,11 @@ agx_retire_failed_pending(struct agx_context *ctx,
    if (untouched && complete) {
       mesa_loge("aurora: the kernel refused %u batches twice (%s); their work "
                 "is dropped, reporting unknown context reset",
+                count, strerror(error));
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   } else if (too_big && complete) {
+      mesa_loge("aurora: one of %u batches exceeds the GPU's limits (%s); their "
+                "work is dropped, reporting unknown context reset",
                 count, strerror(error));
       agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
    } else if (!refused && !(g17_refused && complete)) {

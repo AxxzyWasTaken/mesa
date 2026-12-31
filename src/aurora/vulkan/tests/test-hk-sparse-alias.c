@@ -40,9 +40,15 @@ static void
 check_pair(unsigned i, uint64_t addr, uint64_t offset, uint64_t size,
            unsigned handle, const struct hk_device *dev)
 {
-   assert(i + 1 < recorded_count);
+   assert((recorded_count & 1) == 0);
+   unsigned half = recorded_count / 2;
+   assert(i < half);
+   /* All RW ops precede all RO shadows so VAs stay strictly ascending across
+    * dual-VA sparse batches. */
+   for (unsigned k = 1; k < recorded_count; ++k)
+      assert(recorded[k - 1].addr + recorded[k - 1].range <= recorded[k].addr);
    const struct drm_asahi_gem_bind_op *rw = &recorded[i],
-                                      *ro = &recorded[i + 1];
+                                      *ro = &recorded[i + half];
    assert(rw->addr == addr && rw->offset == offset && rw->range == size);
    assert(rw->handle == handle);
    assert(rw->flags == (DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE));
@@ -89,7 +95,7 @@ buffer_aliases(struct hk_device *dev, struct hk_device_memory *memory)
    assert(hk_sparse_buffer_bind_memory(dev, &info) == VK_SUCCESS);
    assert(recorded_count == 4); /* Equal BO offsets must not be merged. */
    check_pair(0, vas[0].addr, pages[0].memoryOffset, AIL_PAGESIZE, 1, dev);
-   check_pair(2, vas[0].addr + AIL_PAGESIZE, pages[1].memoryOffset,
+   check_pair(1, vas[0].addr + AIL_PAGESIZE, pages[1].memoryOffset,
               AIL_PAGESIZE, 1, dev);
    assert(*bits[0] == 3 && *bits[1] == 0);
 
@@ -164,8 +170,9 @@ image_aliases(struct hk_device *dev, struct hk_device_memory *memory)
    assert(hk_sparse_image_bind_memory(dev, &info) == VK_SUCCESS);
    /* A standard tile contains four hardware pages. The two standard tiles
     * alias those same four backing pages at different resource VAs. */
+   assert((recorded_count & 1) == 0);
    unsigned seen[4] = {0};
-   for (unsigned i = 0; i < recorded_count; i += 2) {
+   for (unsigned i = 0; i < recorded_count / 2; ++i) {
       const struct drm_asahi_gem_bind_op *op = &recorded[i];
       check_pair(i, op->addr, op->offset, op->range, 1, dev);
       for (uint64_t j = 0; j < op->range; j += AIL_PAGESIZE) {
@@ -255,7 +262,7 @@ partial_image_miptail(struct hk_device *dev)
    assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
    assert(recorded_count == 4);
    check_pair(0, tail + 0x10000, 0x1ff0000, 0x8000, bo.uapi_handle, dev);
-   check_pair(2, tail + layout->layer_stride_B, 0x1ff8000, 0x8000,
+   check_pair(1, tail + layout->layer_stride_B, 0x1ff8000, 0x8000,
               bo.uapi_handle, dev);
 }
 
@@ -329,8 +336,8 @@ large_image_sparse_miptail_and_view(struct hk_device *dev)
    assert(hk_sparse_image_opaque_bind_memory(dev, &opaque) == VK_SUCCESS);
    assert(recorded_count == 6);
    check_pair(0, noncontig_va.addr, 0, gib4 / 2, 7, dev);
-   check_pair(2, noncontig_va.addr + gib4, gib4 / 2, gib4 / 2, 7, dev);
-   check_pair(4, noncontig_va.addr + 2 * gib4, gib4, gib4 / 2, 7, dev);
+   check_pair(1, noncontig_va.addr + gib4, gib4 / 2, gib4 / 2, 7, dev);
+   check_pair(2, noncontig_va.addr + 2 * gib4, gib4, gib4 / 2, 7, dev);
 
    /* Sparse image view descriptor at layer 2048 of a 2049-layer 4 GiB/layer
     * image: ail_page_to_sparse_index_el() * AIL_SPARSE_ELSIZE_B == 4 GiB must

@@ -560,6 +560,63 @@ match_check_alu(nir_alu_instr *alu, const struct preamble_map *pmap,
       return true;
    }
 
+   /* Remainder-comparison robust sub-32-bit bcsel checks:
+    *   cond = uge(usub_sat(S_k, X + x_c), imm); bcsel(cond, val, 0)
+    * (imm >= 1). Common for 16-bit buffer loads after agx_nir_share_bounds()
+    * (which skips bounds_agx for non-32-bit loads). X < usub_sat(S, total_k +
+    * x_c + imm - 1) implies S - total_k - (X + x_c) >= imm, so cond == true. */
+   if (alu->op == nir_op_uge && alu->def.bit_size == 1) {
+      unsigned num_bcsels = 0;
+      nir_foreach_use_including_if(use, &alu->def) {
+         if (is_zero_fallback_bcsel(use, NULL))
+            num_bcsels++;
+      }
+      if (num_bcsels == 0)
+         return false;
+
+      nir_scalar lhs =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar rhs =
+         nir_scalar_resolved(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (lhs.def->bit_size != 32 || rhs.def->bit_size != 32 ||
+          !nir_scalar_is_const(rhs))
+         return false;
+
+      uint32_t imm = (uint32_t)nir_scalar_as_uint(rhs);
+      if (imm == 0)
+         return false;
+
+      if (!nir_scalar_is_alu(lhs) ||
+          nir_scalar_alu_op(lhs) != nir_op_usub_sat)
+         return false;
+
+      nir_scalar sz_lhs =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(lhs, 0));
+      nir_scalar sz_rhs =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(lhs, 1));
+      nir_scalar x;
+      uint32_t x_c = 0;
+      decompose_offset(sz_rhs, true, &x, &x_c);
+      if (nir_scalar_is_const(x))
+         return false;
+
+      uint32_t total_k = 0, rep_k = 0;
+      if (!decompose_size(sz_lhs, pmap, &out->size_canon, &out->size_rep,
+                          &total_k, &rep_k, &out->usub_k))
+         return false;
+
+      uint64_t need_m1 = (uint64_t)total_k + x_c + (imm - 1u);
+      if (need_m1 >= UINT32_MAX)
+         return false;
+
+      out->kind = CHECK_ULT_BCSEL;
+      out->x = x;
+      out->rep_k = rep_k;
+      out->need_minus_1 = (uint32_t)need_m1;
+      out->usub_rem = nir_instr_as_alu(nir_def_instr(lhs.def));
+      return true;
+   }
+
    return false;
 }
 
@@ -1158,6 +1215,25 @@ is_coarse_guard_if(const nir_if *nif, const struct preamble_map *pmap,
 }
 
 static bool
+span_contains_loop_cf(const nir_cf_node *node)
+{
+   if (node->type == nir_cf_node_loop)
+      return true;
+   if (node->type == nir_cf_node_if) {
+      const nir_if *nif = nir_cf_node_as_if((nir_cf_node *)node);
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list) {
+         if (span_contains_loop_cf(c))
+            return true;
+      }
+      foreach_list_typed(nir_cf_node, c, node, &nif->else_list) {
+         if (span_contains_loop_cf(c))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 span_contains_non_implied_coarse_guard_cf(nir_cf_node *node, nir_scalar x,
                                           nir_scalar size_canon,
                                           uint32_t max_need_m1,
@@ -1368,11 +1444,15 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
       return false;
 
    /* Never wrap a second coarse bounds guard around an unrelated or stronger
-    * coarse guard. Implied inner guards on the exact same (x, size_canon) are
-    * permitted because apply_span_candidate() folds them to true on the fast
-    * path so nir_opt_dead_cf() eliminates the redundant inner branch. */
+    * coarse guard, and never clone an entire nested loop into both arms of a
+    * versioned guard (duplicating loop bodies inflates register pressure, CF
+    * drains, and code size; checks inside the loop are handled independently).
+    * Implied inner guards on the exact same (x, size_canon) are permitted
+    * because apply_span_candidate() folds them to true on the fast path so
+    * nir_opt_dead_cf() eliminates the redundant inner branch. */
    for (nir_cf_node *cur = first_node;; cur = nir_cf_node_next(cur)) {
-      if (span_contains_non_implied_coarse_guard_cf(
+      if (span_contains_loop_cf(cur) ||
+          span_contains_non_implied_coarse_guard_cf(
              cur, group->x, group->size_canon, max_need_m1, pmap, slow_ifs))
          return false;
       if (cur == last_node)
@@ -1740,9 +1820,15 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
       }
    }
 
-   /* Count exact instructions saved on the fast path. */
+   /* Count exact instructions saved on the fast path and distinct guarded
+    * buffer loads / values. Versioning a single vector load (even one with
+    * zero-page pointer/offset bcsels plus per-component bounds_agx) into an
+    * if/else diamond splits the basic block, adds phi/CF overhead, and breaks
+    * load overlap across neighboring accesses without amortizing the guard
+    * across multiple loads. */
    unsigned saved_ops = foldable_adds->entries;
    struct set *seen_usubs = _mesa_pointer_set_create(mem_ctx);
+   struct set *guarded_defs = _mesa_pointer_set_create(mem_ctx);
 
    for (unsigned i = 0; i < num_checks; i++) {
       struct dyn_check *chk = checks[i];
@@ -1753,11 +1839,45 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
             if (is_any_bcsel_cond_use(u, &bcsel) &&
                 instr_in_span(&bcsel->instr, out) &&
                 !in_else_of_matching_guard(&bcsel->instr.block->cf_node,
-                                           group->x, group->size_canon, pmap))
+                                           group->x, group->size_canon, pmap)) {
                saved_ops++;
+
+               bool fed_addr_load = false;
+               nir_foreach_use(bu, &bcsel->def) {
+                  nir_instr *bui = nir_src_use_instr(bu);
+                  if (!instr_in_span(bui, out))
+                     continue;
+                  if (is_addr_load_intrinsic(bui)) {
+                     _mesa_set_add(guarded_defs,
+                                   &nir_instr_as_intrinsic(bui)->def);
+                     fed_addr_load = true;
+                  } else if (bui->type == nir_instr_type_alu &&
+                             nir_instr_as_alu(bui)->op ==
+                                nir_op_pack_64_2x32_split) {
+                     nir_alu_instr *pack = nir_instr_as_alu(bui);
+                     nir_foreach_use(pu, &pack->def) {
+                        nir_instr *pui = nir_src_use_instr(pu);
+                        if (instr_in_span(pui, out) &&
+                            is_addr_load_intrinsic(pui)) {
+                           _mesa_set_add(guarded_defs,
+                                         &nir_instr_as_intrinsic(pui)->def);
+                           fed_addr_load = true;
+                        }
+                     }
+                  }
+               }
+               if (!fed_addr_load) {
+                  nir_scalar val = nir_scalar_resolved(
+                     bcsel->src[1].src.ssa, bcsel->src[1].swizzle[0]);
+                  _mesa_set_add(guarded_defs, val.def);
+               }
+            }
          }
       } else {
          saved_ops += 1u;
+         nir_scalar val = nir_scalar_resolved(chk->alu->src[0].src.ssa,
+                                              chk->alu->src[0].swizzle[0]);
+         _mesa_set_add(guarded_defs, val.def);
       }
 
       if (chk->usub_rem && instr_in_span(&chk->usub_rem->instr, out)) {
@@ -1773,6 +1893,9 @@ build_span_candidate(struct check_group *group, struct dyn_check **checks,
             saved_ops++;
       }
    }
+
+   if (guarded_defs->entries < 2u)
+      return false;
 
    const unsigned min_saved =
       cond_uniform ? (in_loop ? COARSE_DYN_UNIFORM_LOOP_MIN_SAV

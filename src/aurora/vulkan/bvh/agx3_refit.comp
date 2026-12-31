@@ -546,9 +546,13 @@ propagate(uint id)
       uvec3 exponent;
       bool ok = all_ok && fit_root(lo, hi, base, exponent);
       if (ok) {
+         if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+            agx3_as_widen_grid(base, hi, exponent);
          uint64_t node = args.output_bvh + uint64_t(job.root_slot) * 64ul;
          for (uint t = 0; t < 8u; ++t) {
             bool word_ok = true;
+            if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+               agx3_as_widen_child(base, exponent, child_lo[t], child_hi[t]);
             uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
                                       job.child_slot, args.slot_bias,
                                       base, exponent, child_lo[t], child_hi[t],
@@ -600,9 +604,14 @@ inner(uint id)
    bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
              fit_root(lo, hi, base, exponent);
    uint64_t word = 0ul;
-   if (ok)
+   if (ok) {
+      if (args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+         agx3_as_widen_grid(base, hi, exponent);
+         agx3_as_widen_child(base, exponent, my_lo, my_hi);
+      }
       word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot, args.slot_bias,
                        base, exponent, my_lo, my_hi, ok);
+   }
    uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
    bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
    if (!live)
@@ -969,6 +978,8 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
          vec3 base;
          uvec3 exponent;
          bool ok = all_ok && fit_root(lo, hi, base, exponent);
+         if (ok && TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+            agx3_as_widen_grid(base, hi, exponent);
          /* Store parent bounds before root_word() so lo/hi die before the
           * 8-child quantization loop. */
          store_aabb(uint64_t(INDEX(vk_aabb, bounds, job.position)),
@@ -985,6 +996,8 @@ propagate_top(uint tid, uint64_t retained, uint jobs, uint leaves,
                   c_hi = DEREF(INDEX(vk_aabb, bounds, job.first + t)).max;
                }
                bool word_ok = true;
+               if (TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+                  agx3_as_widen_child(base, exponent, c_lo, c_hi);
                uint64_t word = root_word(t, count, HK_AGX3_NODE_INNER, 0u,
                                          job.child_slot, slot_bias,
                                          base, exponent, c_lo, c_hi, word_ok);
@@ -1109,14 +1122,19 @@ main()
             /* The reductions skip the NaN bounds of a child that failed. */
             bool ok = live && count >= 1u && count <= 8u && !any(isnan(my_lo)) &&
                       fit_root(lo, hi, base, exponent);
+            if (ok && TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+               agx3_as_widen_grid(base, hi, exponent);
             /* Write parent bounds now so lo/hi die before root_word(); overwritten
              * with HK_AGX3_FAILED_BOUNDS below if any child fails. */
             if (lane == 0u && ok)
                store_aabb(uint64_t(INDEX(vk_aabb, bounds, job.position)), lo, hi);
             uint64_t word = 0ul;
-            if (ok)
+            if (ok) {
+               if (TOP_ARG(geometry_type) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+                  agx3_as_widen_child(base, exponent, my_lo, my_hi);
                word = root_word(lane, count, HK_AGX3_NODE_INNER, 0u, job.child_slot,
                                 slot_bias, base, exponent, my_lo, my_hi, ok);
+            }
             uint qbad = subgroupClusteredOr(ok ? 0u : 1u, 4u);
             bool bad = (qbad | subgroupShuffleXor(qbad, 4u)) != 0u;
             if (live) {

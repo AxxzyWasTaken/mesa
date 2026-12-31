@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_nir_agx3c_rt_packet.h"
+#include "aurora/libagx/agx3_as_margin.h"
 #include "nir_builtin_builder.h"
 
 #include <float.h>
@@ -13,7 +14,9 @@
 
 /* Relative size of the setup word's error bound: the bound is this fraction
  * of the largest distance, along any axis, from the ray origin to the root
- * box. Eight ulps of binary32 at that distance, then one more ulp outward. */
+ * box. Eight ulps of binary32 at that distance, then one more ulp outward.
+ * Bounds count up to AGX3_AS_NEAR from the world's origin; boxes that reach
+ * farther have the rest of the margin. */
 #define HK_M5_RT_BOUND_SCALE (1.0f / (1 << 20))
 
 static struct hk_m5_rt_flag_bits
@@ -462,6 +465,10 @@ hk_m5_rt_setup_with_kz(nir_builder *b, const struct hk_m5_rt_ray *ray, nir_def *
    /* An empty structure's NaN bounds give no distance. Use nir_fisnan()
     * (nir_fp_preserve_nan) so nir_opt_algebraic does not fold the check away. */
    d = nir_bcsel(b, nir_fisnan(b, d), nir_imm_float(b, 0.0), d);
+   nir_def *o = nir_fabs(b, ray->origin);
+   o = nir_fmax(b, nir_channel(b, o, 0),
+                nir_fmax(b, nir_channel(b, o, 1), nir_channel(b, o, 2)));
+   d = nir_fmin(b, d, nir_fadd_imm(b, o, AGX3_AS_NEAR));
    /* d is nonnegative and non-NaN, so bound = d * 2^-20 lies in [0, 0x7f800000]
     * (sign bit clear). Adding one ulp (+1) then rounding up bits 17..30
     * (+0x1ffff, >> 17, << 18) never saturates 14 bits (max 0x3fc1 <= 0x3fff)

@@ -338,6 +338,8 @@ hk_g17p_vdm_low_window_enabled(const struct agx_device *dev)
    return agx_chip_native_agx3(dev->chip);
 }
 
+#define HK_LAZY_TWIN_POOL_FREE_MAX 4u
+
 struct hk_cmd_pool {
    struct vk_command_pool vk;
 
@@ -351,9 +353,14 @@ struct hk_cmd_pool {
    /** Spans likewise, split by size bucket for O(1) reuse without locking. */
    struct list_head free_spans[HK_CMD_BO_TYPE_COUNT][HK_CMD_SPAN_BUCKET_COUNT];
    uint32_t num_free_spans[HK_CMD_BO_TYPE_COUNT][HK_CMD_SPAN_BUCKET_COUNT];
-   /** Recyclable Ioto arena spans (HK_CMD_SLAB_IOTO, HK_CMD_SPAN_SIZE). */
+   /** Recyclable Ioto arena spans (HK_CMD_SLAB_IOTO), bucketed by size for
+    * O(1) reuse (16 KiB small, 64 KiB stream, 128 KiB chunk). */
    struct list_head free_ioto_spans;
    uint32_t num_free_ioto_spans;
+   struct list_head free_ioto_stream_spans;
+   uint32_t num_free_ioto_stream_spans;
+   struct list_head free_ioto_chunk_spans;
+   uint32_t num_free_ioto_chunk_spans;
    /** Recyclable VDM spans (HK_CMD_SLAB_VDM, HK_G17P_VDM_UPLOAD_CHUNK_SIZE). */
    struct list_head free_vdm_spans;
    uint32_t num_free_vdm_spans;
@@ -363,6 +370,10 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
+   /** Recyclable 64-entry hk_lazy_twin_site chunks (~43 KiB each, capped per
+    * pool so idle command buffers retain 0 bytes of lazy_twin_sites). */
+   void *free_lazy_twin_chunks[HK_LAZY_TWIN_POOL_FREE_MAX];
+   uint32_t num_free_lazy_twin_chunks;
    /* Two CPU-only uniform schedules, one each for mesh and object/task.
     * Externally synchronized with command recording on this pool. */
    struct agx3_g17g_mesh_body_cache *mesh_bodies;
@@ -421,11 +432,15 @@ VkResult hk_cmd_pool_alloc_ioto_span_size(struct hk_cmd_pool *pool,
                                           struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_ioto_span(struct hk_cmd_pool *pool,
                                 struct hk_vdm_allocation *allocation);
+void hk_cmd_pool_free_ioto_span_list(struct hk_cmd_pool *pool,
+                                     struct list_head *spans);
 VkResult hk_cmd_pool_alloc_vdm_span(struct hk_cmd_pool *pool, uint64_t size,
                                     uint64_t alignment, struct agx_ptr *ptr,
                                     struct hk_vdm_allocation **allocation);
 void hk_cmd_pool_free_vdm_span(struct hk_cmd_pool *pool,
                                struct hk_vdm_allocation *allocation);
+void hk_cmd_pool_free_vdm_span_list(struct hk_cmd_pool *pool,
+                                    struct list_head *spans);
 void hk_cmd_gpu_begin(const struct hk_cmd_buffer *cmd,
                       struct hk_cmd_gpu_build *build);
 VkResult hk_cmd_gpu_alloc(struct hk_cmd_buffer *cmd,
@@ -438,6 +453,7 @@ void hk_cmd_gpu_abort(struct hk_cmd_buffer *cmd,
                       struct hk_cmd_gpu_build *build);
 void hk_device_free_span(struct hk_device *dev,
                          struct hk_vdm_allocation *allocation);
+void hk_device_free_span_list(struct hk_device *dev, struct list_head *spans);
 void hk_device_finish_vdm_slabs(struct hk_device *dev);
 void hk_device_init_cmd_bos(struct hk_device *dev);
 void hk_device_finish_cmd_bos(struct hk_device *dev);

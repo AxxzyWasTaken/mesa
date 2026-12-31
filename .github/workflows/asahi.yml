@@ -12,6 +12,8 @@ on:
       - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
+      - '.github/workflows/tla-ordering-fyi.yml'
+      - '.github/ci/tla-ordering-run.py'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/aurora/**'
@@ -27,6 +29,8 @@ on:
       - '.github/workflows/overlay-build.yml'
       - '.github/flatpak-gl/**'
       - '.github/workflows/flatpak-gl.yml'
+      - '.github/workflows/tla-ordering-fyi.yml'
+      - '.github/ci/tla-ordering-run.py'
       - '.github/workflows/pr-*.yml'
       - '.github/workflows/aurora-agent-policy.yml'
       - '.github/aurora/**'
@@ -129,6 +133,67 @@ jobs:
           name: agx-gcc-lto-${{ github.event.pull_request.head.sha }}
           path: build-gcc/meson-logs/
           retention-days: 5
+
+      - name: Check if pull request changes Borealis Vulkan
+        if: >-
+          matrix.compiler == 'clang' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref == 'aurora-wip'
+        id: tla_scope
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { base, head } = context.payload.pull_request;
+            const { data } = await github.rest.repos.compareCommitsWithBasehead({
+              ...context.repo, basehead: `${base.sha}...${head.sha}`,
+            });
+            const re = /^src\/aurora\/vulkan\//;
+            const paths = data.files.flatMap(f => [f.filename, f.previous_filename].filter(Boolean));
+            const changed = data.files.length >= 300 || paths.some(p => re.test(p));
+            core.info(`Borealis Vulkan changed: ${changed} (${data.files.length} changed file(s))`);
+            core.setOutput('changed', changed);
+
+      - name: Stage Borealis Vulkan driver for TLA+ ordering FYI
+        if: >-
+          matrix.compiler == 'clang' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref == 'aurora-wip' &&
+          steps.tla_scope.outputs.changed == 'true'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/tla-driver"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp -L build/src/aurora/vulkan/libvulkan_aurora.so "$out/libvulkan_aurora.so"
+          python3 - "$out/meta.json" <<'PYTHON'
+          import json, os, sys
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump({
+                  "pr_number": int(os.environ["PR_NUMBER"]),
+                  "head_sha": os.environ["PR_HEAD_SHA"],
+                  "base_sha": os.environ["PR_BASE_SHA"],
+              }, f, indent=2)
+              f.write("\n")
+          PYTHON
+
+      - name: Upload Borealis Vulkan driver for TLA+ ordering FYI
+        if: >-
+          matrix.compiler == 'clang' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.base.ref == 'aurora-wip' &&
+          steps.tla_scope.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: borealis-tla-driver
+          path: ${{ runner.temp }}/tla-driver
+          if-no-files-found: error
+          retention-days: 2
 
       - name: Package the tested ARM64 Mesa runtime
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/aurora-wip')

@@ -1355,6 +1355,12 @@ enum gl_access_qualifier
     * the access as a whole may treat them together.
     */
    ACCESS_COMPOSITE_PART = (1 << 30),
+
+   /** A Vulkan private access is outside shader availability/visibility
+    * operations. This says nothing about aliasing, speculation or ordering
+    * within the invocation.
+    */
+   ACCESS_VULKAN_PRIVATE = (1u << 31),
 };
 
 enum gl_tess_spacing

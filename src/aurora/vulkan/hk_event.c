@@ -1041,6 +1041,8 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    if (cs && (src_kinds & (HK_SYNC_COMPUTE | HK_SYNC_XFER))) {
       cs->app_dispatch_end = NULL;
       cs->overlap_precomp_end = NULL;
+      cs->rt_batch_end = NULL;
+      cs->rt_batch_count = 0;
       const bool opt_img_writes = hk_cs_has_opt_img_alias_writes(cmd, cs);
       const bool ro_shadow_buf_writes = cs->may_write_ro_shadow_buf;
       const bool flush_mem =
@@ -1265,6 +1267,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         cmd->current_cs.cs->rt_batch_end = NULL;
+         cmd->current_cs.cs->rt_batch_count = 0;
          if (cmd->current_cs.cs->stats.cmds > 0 &&
              agx_chip_indirect_geometry_flush(dev->dev.chip) &&
              agx_dev_native_indirect_groups(&dev->dev) &&

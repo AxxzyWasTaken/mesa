@@ -23,6 +23,8 @@
 #include "util/hash_table.h"
 #include "bvh/hk_build_interface.h"
 #include "bvh/vk_bvh_defines.h"
+#include "vk_meta.h"
+#include "vk_util.h"
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -71,34 +73,68 @@ spirv_local_size_x(const uint32_t *code, size_t size_B)
    return x;
 }
 
-/* A triangle leaf of `count` children fills the same slots in both leaf
- * layouts, each slot once: records then quantized blocks (records first,
- * G15) or blocks then records. */
+/* A triangle leaf of `count` children fills its slots once: `count` records
+ * with zero QTB blocks on G15 (`records_first`), or `blocks` QTBs then `count`
+ * records on G16/G17 (`blocks_first`). */
 static void
 check_leaf_slots(unsigned records_first)
 {
    for (unsigned count = 1; count <= 8; ++count) {
       const unsigned capacity = count < 4 ? count : 4;
-      const unsigned blocks = (count + capacity - 1) / capacity;
+      const unsigned blocks = records_first ? 0 : (count + capacity - 1) / capacity;
+      const unsigned total = records_first ? HK_AGX3_LEAF_SLOTS_RECORDS_FIRST(count)
+                                           : HK_AGX3_LEAF_SLOTS_BLOCKS_FIRST(count);
+      assert(total == count + blocks);
       unsigned used = 0;
       for (unsigned c = 0; c < count; ++c) {
          const unsigned slot =
             records_first ? HK_AGX3_LEAF_RECORD_SLOT_RECORDS_FIRST(blocks, c)
                           : HK_AGX3_LEAF_RECORD_SLOT_BLOCKS_FIRST(blocks, c);
-         assert(slot < count + blocks && !(used & (1u << slot)));
+         assert(slot < total && !(used & (1u << slot)));
          assert(slot == (records_first ? c : blocks + c));
          used |= 1u << slot;
       }
       for (unsigned b = 0; b < blocks; ++b) {
-         const unsigned slot =
-            records_first ? HK_AGX3_LEAF_QTB_SLOT_RECORDS_FIRST(count, b)
-                          : HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, b);
-         assert(slot < count + blocks && !(used & (1u << slot)));
-         assert(slot == (records_first ? count + b : b));
+         const unsigned slot = HK_AGX3_LEAF_QTB_SLOT_BLOCKS_FIRST(count, b);
+         assert(slot < total && !(used & (1u << slot)));
+         assert(slot == b);
          used |= 1u << slot;
       }
-      assert(used == (1u << (count + blocks)) - 1);
+      assert(used == (1u << total) - 1);
    }
+}
+
+/* G15 mixed inner+leaf nodes pack inner_count (1..7) and leaf_count (1..7)
+ * with inner_count + leaf_count <= 8 into the 6-bit hardware control field,
+ * placing inner children in slots 0..inner-1 and leaf records in slots
+ * inner..inner+leaf-1 (total = inner + leaf slots, zero QTBs). */
+static void
+check_gen1_mixed_node_layout(void)
+{
+   unsigned valid_pairs = 0;
+   for (unsigned inner = 1; inner <= 7; ++inner) {
+      for (unsigned leaves = 1; leaves + inner <= 8; ++leaves) {
+         const unsigned packed = HK_AGX3_MIXED_COUNTS(inner, leaves);
+         assert(HK_AGX3_MIXED_INNER_COUNT(packed) == inner);
+         assert(HK_AGX3_MIXED_LEAF_COUNT(packed) == leaves);
+         assert((packed & ~0x3fu) == 0u);
+         assert(packed != 0x00u && packed != 0x3fu);
+         const unsigned total = inner + leaves;
+         unsigned used = 0;
+         for (unsigned i = 0; i < inner; ++i) {
+            assert(i < total && !(used & (1u << i)));
+            used |= 1u << i;
+         }
+         for (unsigned l = 0; l < leaves; ++l) {
+            const unsigned slot = inner + l;
+            assert(slot < total && !(used & (1u << slot)));
+            used |= 1u << slot;
+         }
+         assert(used == (1u << total) - 1u);
+         ++valid_pairs;
+      }
+   }
+   assert(valid_pairs == 28);
 }
 
 static void
@@ -2279,6 +2315,56 @@ check_triangle_presplit_thin_axis_coverage(void)
    glsl_type_singleton_decref();
 }
 
+static const uint32_t gen1_range_batch_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_triangles_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_triangles.spv.h"
+};
+static const uint32_t gen1_range_batch_leaf_instances_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf_instances.spv.h"
+};
+
+static void
+check_gen1_range_batch_leaf_compile(void)
+{
+   const enum agx_chip chips[] = { AGX_CHIP_G15S, AGX_CHIP_G17P };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+   glsl_type_singleton_init_or_ref();
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const struct compiled gen = compile_spirv(
+         chips[c], "gen1_range_leaf_generic", gen1_range_batch_leaf_spv,
+         sizeof(gen1_range_batch_leaf_spv), spec);
+      const struct compiled tri = compile_spirv(
+         chips[c], "gen1_range_leaf_triangles",
+         gen1_range_batch_leaf_triangles_spv,
+         sizeof(gen1_range_batch_leaf_triangles_spv), spec);
+      const struct compiled inst = compile_spirv(
+         chips[c], "gen1_range_leaf_instances",
+         gen1_range_batch_leaf_instances_spv,
+         sizeof(gen1_range_batch_leaf_instances_spv), spec);
+      assert(gen.scratch_size == 0 && gen.spill_ops == 0);
+      assert(tri.scratch_size == 0 && tri.spill_ops == 0);
+      assert(inst.scratch_size == 0 && inst.spill_ops == 0);
+      assert(tri.threads >= gen.threads && inst.threads >= gen.threads);
+   }
+   vtn_free_specialization(spec);
+   glsl_type_singleton_decref();
+}
+
 static void
 check_gen1_direct_refit_compile(void)
 {
@@ -2297,8 +2383,239 @@ check_gen1_direct_refit_compile(void)
             compile_spirv(chips[c], prog->name, prog->code, prog->size_B, NULL);
          assert(compiled.scratch_size == 0 && compiled.spill_ops == 0);
       }
+      const struct compiled node_c =
+         compile_spirv(chips[c], leaf->node.name, leaf->node.code,
+                       leaf->node.size_B, NULL);
+      const struct compiled pairs_c =
+         compile_spirv(chips[c], leaf->node_pairs.name, leaf->node_pairs.code,
+                       leaf->node_pairs.size_B, NULL);
+      assert(node_c.scratch_size == 0 && node_c.spill_ops == 0);
+      assert(pairs_c.scratch_size == 0 && pairs_c.spill_ops == 0);
    }
    glsl_type_singleton_decref();
+}
+
+static const uint32_t *bvh_prewarm_captured_spv;
+static size_t bvh_prewarm_captured_spv_size;
+static struct vk_object_base bvh_prewarm_mock_objs[256];
+static unsigned bvh_prewarm_mock_obj_count;
+static mtx_t bvh_prewarm_gate_mtx;
+static cnd_t bvh_prewarm_gate_cnd;
+static bool bvh_prewarm_gate_blocked;
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+bvh_prewarm_mock_create_pipeline_layout(
+   VkDevice device, const VkPipelineLayoutCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator, VkPipelineLayout *pPipelineLayout)
+{
+   unsigned idx = p_atomic_fetch_add(&bvh_prewarm_mock_obj_count, 1);
+   assert(idx < ARRAY_SIZE(bvh_prewarm_mock_objs));
+   struct vk_object_base *obj = &bvh_prewarm_mock_objs[idx];
+   memset(obj, 0, sizeof(*obj));
+   obj->type = VK_OBJECT_TYPE_PIPELINE_LAYOUT;
+   *pPipelineLayout = (VkPipelineLayout)(uintptr_t)obj;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+bvh_prewarm_mock_destroy_pipeline_layout(VkDevice device,
+                                         VkPipelineLayout pipelineLayout,
+                                         const VkAllocationCallbacks *pAllocator)
+{
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+bvh_prewarm_mock_create_compute_pipelines(
+   VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+   const VkComputePipelineCreateInfo *pCreateInfos,
+   const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+{
+   assert(createInfoCount == 1);
+   const VkShaderModuleCreateInfo *mod =
+      vk_find_struct_const(pCreateInfos[0].stage.pNext,
+                           SHADER_MODULE_CREATE_INFO);
+   assert(mod != NULL);
+   mtx_lock(&bvh_prewarm_gate_mtx);
+   while (bvh_prewarm_gate_blocked)
+      cnd_wait(&bvh_prewarm_gate_cnd, &bvh_prewarm_gate_mtx);
+   bvh_prewarm_captured_spv = mod->pCode;
+   bvh_prewarm_captured_spv_size = mod->codeSize;
+   mtx_unlock(&bvh_prewarm_gate_mtx);
+   unsigned idx = p_atomic_fetch_add(&bvh_prewarm_mock_obj_count, 1);
+   assert(idx < ARRAY_SIZE(bvh_prewarm_mock_objs));
+   struct vk_object_base *obj = &bvh_prewarm_mock_objs[idx];
+   memset(obj, 0, sizeof(*obj));
+   obj->type = VK_OBJECT_TYPE_PIPELINE;
+   pPipelines[0] = (VkPipeline)(uintptr_t)obj;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+bvh_prewarm_mock_destroy_pipeline(VkDevice device, VkPipeline pipeline,
+                                  const VkAllocationCallbacks *pAllocator)
+{
+}
+
+static void *VKAPI_CALL
+bvh_prewarm_custom_alloc(void *pUserData, size_t size, size_t alignment,
+                         VkSystemAllocationScope scope)
+{
+   return NULL;
+}
+
+static void
+check_bvh_prewarm_override_and_specs(void)
+{
+   static const uint32_t fake_override_spv[4] = {
+      0x07230203u, 0x00010500u, 0xdeadbeefu, 0x12345678u,
+   };
+
+   assert(mtx_init(&bvh_prewarm_gate_mtx, mtx_plain) == thrd_success);
+   assert(cnd_init(&bvh_prewarm_gate_cnd) == thrd_success);
+   bvh_prewarm_gate_blocked = false;
+   bvh_prewarm_mock_obj_count = 0;
+
+   struct vk_acceleration_structure_build_ops ops = {
+      .leaf_morton_spirv_override = fake_override_spv,
+      .leaf_morton_spirv_override_size = sizeof(fake_override_spv),
+   };
+   struct vk_device dev = {
+      .base = { .type = VK_OBJECT_TYPE_DEVICE },
+      .alloc = *vk_default_allocator(),
+      .as_build_ops = &ops,
+   };
+   dev.dispatch_table.CreatePipelineLayout =
+      bvh_prewarm_mock_create_pipeline_layout;
+   dev.dispatch_table.DestroyPipelineLayout =
+      bvh_prewarm_mock_destroy_pipeline_layout;
+   dev.dispatch_table.CreateComputePipelines =
+      bvh_prewarm_mock_create_compute_pipelines;
+   dev.dispatch_table.DestroyPipeline = bvh_prewarm_mock_destroy_pipeline;
+
+   struct vk_meta_device meta;
+   assert(vk_meta_device_init(&dev, &meta) == VK_SUCCESS);
+
+   const struct vk_acceleration_structure_build_args args = {
+      .subgroup_size = 32,
+   };
+
+   /* 1. Pre-warming LEAF_MORTON with leaf_morton_spirv_override compiles the
+    * override SPIR-V rather than generic leaf_morton32_spv. */
+   bvh_prewarm_captured_spv = NULL;
+   bvh_prewarm_captured_spv_size = 0;
+   assert(vk_prewarm_bvh_build_pipeline(&dev, &meta,
+                                        VK_META_OBJECT_KEY_LEAF_MORTON,
+                                        &args, 0) == VK_SUCCESS);
+   assert(bvh_prewarm_captured_spv == fake_override_spv);
+   assert(bvh_prewarm_captured_spv_size == sizeof(fake_override_spv));
+
+   /* 2. Without an override, pre-warming LEAF_MORTON compiles the generic
+    * leaf_morton32_spv (using a distinct flag so the cache misses). */
+   ops.leaf_morton_spirv_override = NULL;
+   ops.leaf_morton_spirv_override_size = 0;
+   bvh_prewarm_captured_spv = NULL;
+   bvh_prewarm_captured_spv_size = 0;
+   assert(vk_prewarm_bvh_build_pipeline(&dev, &meta,
+                                        VK_META_OBJECT_KEY_LEAF_MORTON, &args,
+                                        VK_BUILD_FLAG_ALWAYS_ACTIVE) ==
+          VK_SUCCESS);
+   assert(bvh_prewarm_captured_spv != NULL);
+   assert(bvh_prewarm_captured_spv != fake_override_spv);
+   assert(bvh_prewarm_captured_spv_size > sizeof(fake_override_spv));
+
+   vk_meta_device_finish(&dev, &meta);
+
+   /* 3. Software-AS (!g17p_native_as) pre-warm spec for VK_META_OBJECT_KEY_LEAF
+    * must match hk_soft_build_leaves_batched()'s batched leaf SPIR-V and
+    * hk_leaf_range_batch_consts push-constant ABI (unaligned_dispatch=false). */
+   struct hk_device hk_dev = {0};
+   hk_dev.dev.chip = AGX_CHIP_G13G;
+   hk_dev.g17p_native_as = false;
+   struct hk_bvh_prewarm_spec specs[64];
+   const unsigned n =
+      hk_bvh_prewarm_collect_specs(&hk_dev, specs, ARRAY_SIZE(specs));
+   assert(n > 0);
+   bool found_soft_leaf = false;
+   for (unsigned i = 0; i < n; ++i) {
+      if (specs[i].common_type == VK_META_OBJECT_KEY_LEAF &&
+          (specs[i].kind == HK_BVH_PREWARM_COMMON ||
+           specs[i].kind == HK_BVH_PREWARM_COMMON_SPV)) {
+         assert(specs[i].kind == HK_BVH_PREWARM_COMMON_SPV);
+         assert(specs[i].spv != NULL && specs[i].spv_size > 0);
+         /* Matches sizeof(struct hk_leaf_range_batch_consts) == 24 ABI. */
+         assert(specs[i].push_constant_size == 24u);
+         assert(!specs[i].unaligned_dispatch);
+         found_soft_leaf = true;
+      }
+   }
+   assert(found_soft_leaf);
+
+   /* 4. Custom VkAllocationCallbacks must skip spawning background workers. */
+   hk_dev.vk.enabled_features.accelerationStructure = true;
+   hk_dev.vk.as_build_ops = &ops;
+   hk_dev.vk.alloc.pfnAllocation = bvh_prewarm_custom_alloc;
+   hk_bvh_prewarm_start(&hk_dev);
+   assert(!hk_dev.bvh_prewarm.queue_ok);
+   assert(hk_dev.bvh_prewarm.jobs == NULL);
+
+   /* 5. Fast start+finish before workers dequeue must never wrap write_idx
+    * onto read_idx (which would skip fence signalling in util_queue_destroy()
+    * and abort in util_queue_fence_destroy()). */
+   hk_dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   hk_dev.vk.alloc = *vk_default_allocator();
+   hk_dev.vk.dispatch_table.CreatePipelineLayout =
+      bvh_prewarm_mock_create_pipeline_layout;
+   hk_dev.vk.dispatch_table.DestroyPipelineLayout =
+      bvh_prewarm_mock_destroy_pipeline_layout;
+   hk_dev.vk.dispatch_table.CreateComputePipelines =
+      bvh_prewarm_mock_create_compute_pipelines;
+   hk_dev.vk.dispatch_table.DestroyPipeline = bvh_prewarm_mock_destroy_pipeline;
+   hk_dev.accel_struct_args = args;
+
+   for (unsigned iter = 0; iter < 32; ++iter) {
+      bvh_prewarm_mock_obj_count = 0;
+      assert(vk_meta_device_init(&hk_dev.vk, &hk_dev.meta) == VK_SUCCESS);
+      hk_bvh_prewarm_start(&hk_dev);
+      assert(hk_dev.bvh_prewarm.queue_ok);
+      assert(hk_dev.bvh_prewarm.job_count == n);
+      assert(hk_dev.bvh_prewarm.queue.max_jobs > hk_dev.bvh_prewarm.job_count);
+      hk_bvh_prewarm_finish(&hk_dev);
+      assert(!hk_dev.bvh_prewarm.queue_ok);
+      assert(hk_dev.bvh_prewarm.jobs == NULL);
+      vk_meta_device_finish(&hk_dev.vk, &hk_dev.meta);
+   }
+
+   /* 6. Deterministic drop while workers are blocked (or before they wake up):
+    * util_queue_drop_job() must cancel tail jobs in the ring without blocking
+    * on the stalled workers, and hk_bvh_prewarm_finish() must cleanly signal
+    * every remaining queued fence once unblocked. */
+   bvh_prewarm_mock_obj_count = 0;
+   assert(vk_meta_device_init(&hk_dev.vk, &hk_dev.meta) == VK_SUCCESS);
+   mtx_lock(&bvh_prewarm_gate_mtx);
+   bvh_prewarm_gate_blocked = true;
+   mtx_unlock(&bvh_prewarm_gate_mtx);
+
+   hk_bvh_prewarm_start(&hk_dev);
+   assert(hk_dev.bvh_prewarm.queue_ok);
+   assert(hk_dev.bvh_prewarm.queue.max_jobs > hk_dev.bvh_prewarm.job_count);
+
+   /* With <= 4 workers blocked on the first jobs (or not yet started), tail
+    * jobs are still queued in the ring and must cancel immediately. */
+   hk_bvh_prewarm_wait_name(&hk_dev, "hk-bvh-soft-copy");
+   hk_bvh_prewarm_wait_common(&hk_dev.vk, VK_META_OBJECT_KEY_LBVH_GENERATE_IR,
+                              0);
+
+   mtx_lock(&bvh_prewarm_gate_mtx);
+   bvh_prewarm_gate_blocked = false;
+   cnd_broadcast(&bvh_prewarm_gate_cnd);
+   mtx_unlock(&bvh_prewarm_gate_mtx);
+
+   hk_bvh_prewarm_finish(&hk_dev);
+   assert(!hk_dev.bvh_prewarm.queue_ok);
+   vk_meta_device_finish(&hk_dev.vk, &hk_dev.meta);
+
+   cnd_destroy(&bvh_prewarm_gate_cnd);
+   mtx_destroy(&bvh_prewarm_gate_mtx);
 }
 
 int
@@ -2516,9 +2833,16 @@ main(void)
    check_mixed_direct_refits();
 
    /* The layouts differ exactly where the formats do. */
-   struct hk_agx3_as_layout g, m;
+   struct hk_agx3_as_layout g, m, g_no_qtb;
    assert(hk_gen1_as_layout_init(64, &g) && hk_agx3_as_layout_init(64, &m));
+   assert(hk_gen1_as_layout_init_no_qtb(64, true, &g_no_qtb));
    assert(g.state == m.state && g.node_status == m.node_status);
+   assert(g_no_qtb.encode_bytes == g.encode_bytes &&
+          g_no_qtb.node_bound == g.node_bound &&
+          g_no_qtb.slot_bound == 64u * 3u + 1u &&
+          g_no_qtb.as_bytes < g.as_bytes);
+   struct hk_agx3_as_layout g1;
+   assert(hk_gen1_as_layout_init_no_qtb(1, true, &g1) && g1.slot_bound == 5u);
    assert(m.as_bytes == g.as_bytes + 16 + 1023);
 
    printf("hk_agx3_as_format: %u M5 and %u GEN1 chips, each with its own "
@@ -2527,6 +2851,7 @@ main(void)
     * every encoder that places leaf records has a records-first build. */
    check_leaf_slots(0);
    check_leaf_slots(1);
+   check_gen1_mixed_node_layout();
    check_m5_qtb_layout();
    check_m5_root_bounds_words();
    check_m5_quantization_scale();
@@ -2567,11 +2892,13 @@ main(void)
       }
    }
    check_gen1_direct_refit_compile();
+   check_gen1_range_batch_leaf_compile();
    check_m5_static_envelopes();
    check_m5_updateable_hploc_config();
    check_agx3b_updateable_hploc_config();
    check_triangle_presplit_config();
    check_triangle_presplit_thin_axis_coverage();
+   check_bvh_prewarm_override_and_specs();
 
    return 0;
 }

@@ -6,6 +6,7 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 extern "C" {
+#include "agx3_matrix_core.h"
 #include "agx_debug.h"
 }
 
@@ -5298,6 +5299,38 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
       EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &huge));
       huge.stats.carriers = base.stats.carriers + 3;
       EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &huge));
+
+      /* Large carrier-neutral overlap recovery (>= +32 overlaps and >= +512
+       * issue distance) permits up to 1/16 instruction/native slack and
+       * max(staging/4, ovl_gain/2) staging-copy slack, while still rejecting
+       * when extra carriers are added or gains fall below either threshold. */
+      auto burst = base;
+      burst.nr_gprs = 128;
+      burst.stats.instrs = 1600;
+      burst.stats.staging_copies = 64;
+      auto burst_cand = burst;
+      burst_cand.nonloop_sample_overlaps = burst.nonloop_sample_overlaps + 64;
+      burst_cand.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 1024;
+      burst_cand.stats.instrs = burst.stats.instrs + 64;
+      burst_cand.stats.staging_copies = burst.stats.staging_copies + 32;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&burst, &burst_cand));
+
+      auto burst_too_many_stg = burst_cand;
+      burst_too_many_stg.stats.staging_copies =
+         burst.stats.staging_copies + 33;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_too_many_stg));
+
+      auto burst_extra_car = burst_cand;
+      burst_extra_car.stats.carriers = burst.stats.carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&burst, &burst_extra_car));
+
+      auto burst_short_dist = burst_cand;
+      burst_short_dist.nonloop_sample_issue_dist =
+         burst.nonloop_sample_issue_dist + 511;
+      EXPECT_FALSE(
+         agx_m5_dense_sample_sched_better(&burst, &burst_short_dist));
    }
 }
 
@@ -6640,4 +6673,153 @@ TEST(M5CopySchedule, Agx3bFlatVertexChainedZeroGrowthRespectsGranule)
    ASSERT_FALSE(b->shader->ra_failed);
    EXPECT_LE(b->shader->max_reg, 47u);
    ralloc_free(s.mem);
+}
+
+/* M5 cooperative-matrix compute loops under m5_matmad_ra_cap must bound the
+ * ILP load-hoist window to 2 (one A/B operand pair), even when extra register
+ * headroom (e.g. uniform-promoted loop constants) would allow a 4-load window
+ * to fit under the RA cap. Bursting 4+ loads upfront pins all tile loads live
+ * simultaneously and starves matmad16 pair interleaving. */
+TEST(M5CopySchedule, MatmadLoopCapsLoadWindowToOperandPair)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d ? "AGX3D" : "AGX3C");
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
+      s.key.dev.emit_agx3d = emit_agx3d;
+      s.key.has_scratch = true;
+      s.key.optional_spills = true;
+      s.b->shader->nir->info.workgroup_size[0] = 128;
+      s.b->shader->nir->info.workgroup_size[1] = 1;
+      s.b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      agx_block *entry = agx_start_block(ctx);
+      agx_block *body = agx_test_block(ctx);
+      agx_block *latch = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, latch);
+      agx_block_add_successor(body, exit);
+      agx_block_add_successor(latch, body);
+
+      /* Carry two 64-bit bases (8 halves), 32 accumulators (64 halves), and
+       * 8 offsets (16 halves) = 88 halves into the loop so cs_ra_peak sits
+       * inside the 168-half m5_matmad_ra_cap with room for wider load windows
+       * unless explicitly bounded to w=2. */
+      b->cursor = agx_after_block(entry);
+      agx_index base_a = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index base_b = agx_preload(b, agx_register(4, AGX_SIZE_64));
+      std::vector<agx_index> offs;
+      for (unsigned i = 0; i < 8; ++i)
+         offs.push_back(agx_preload(b, agx_register(8 + i * 2, AGX_SIZE_32)));
+      std::vector<agx_index> accs;
+      for (unsigned i = 0; i < 32; ++i)
+         accs.push_back(agx_mov_imm(b, 32, 0));
+
+      b->cursor = agx_after_block(body);
+      auto load_tile = [&](agx_index base, agx_index off, agx_index lo_hi[2]) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+         agx_instr *sp = agx_split(b, 4, v);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned half = 0; half < 2; ++half) {
+            lo_hi[half] = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+            agx_instr *col = agx_collect_to(b, lo_hi[half], 2);
+            col->src[0] = sp->dest[half * 2];
+            col->src[1] = sp->dest[half * 2 + 1];
+         }
+      };
+      auto load_scale = [&](agx_index base, agx_index off, agx_index sc[2]) {
+         agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x3, 1, false);
+         agx_instr *sp = agx_split(b, 2, v);
+         sc[0] = sp->dest[0] = agx_temp(ctx, AGX_SIZE_32);
+         sc[1] = sp->dest[1] = agx_temp(ctx, AGX_SIZE_32);
+      };
+      const unsigned s8_type =
+         AGX3_MATRIX_INPUT_S8 | (AGX3_MATRIX_INPUT_S8 << 4);
+      auto emit_matmad_only = [&](const agx_index a[2], const agx_index bb[2],
+                                  agx_index out_ch[8]) {
+         agx_index m0 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+         agx_matmad16_agx3_to(b, m0, a[0], bb[0], agx_null(),
+                              s8_type | AGX3_MATRIX_ZERO_ACCUM);
+         agx_index m1 = agx_vec_temp(ctx, AGX_SIZE_32, 8);
+         agx_matmad16_agx3_to(b, m1, a[1], bb[1], m0, s8_type);
+         agx_instr *sp = agx_split(b, 8, m1);
+         for (unsigned c = 0; c < 8; ++c)
+            out_ch[c] = sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      };
+      auto emit_epilogue = [&](const agx_index mm[8], agx_index sb,
+                               agx_index sa, unsigned base_acc) {
+         for (unsigned c = 0; c < 8; ++c) {
+            agx_index scaled = agx_fmul(b, mm[c], sb);
+            accs[base_acc + c] = agx_ffma(b, sa, scaled, accs[base_acc + c]);
+         }
+      };
+
+      /* Mirror a 2x2 tiled Q8_0 INT8 NAX K-loop: 8 device_loads (4 tiles + 4
+       * scales loaded right before their epilogues) + 4 matmad16 pairs. */
+      agx_index a0[2], b0[2], a1[2], b1[2];
+      agx_index bs0[2], as0[2], as1[2], bs1[2];
+      agx_index mm0[8], mm1[8], mm2[8], mm3[8];
+      load_tile(base_a, offs[0], a0);
+      load_tile(base_b, offs[1], b0);
+      emit_matmad_only(a0, b0, mm0);
+      load_scale(base_b, offs[2], bs0);
+      load_scale(base_a, offs[3], as0);
+      emit_epilogue(mm0, bs0[0], as0[0], 0);
+
+      load_tile(base_a, offs[4], a1);
+      emit_matmad_only(a1, b0, mm1);
+      load_scale(base_a, offs[5], as1);
+      emit_epilogue(mm1, bs0[1], as1[0], 8);
+
+      load_tile(base_b, offs[6], b1);
+      emit_matmad_only(a0, b1, mm2);
+      load_scale(base_b, offs[7], bs1);
+      emit_epilogue(mm2, bs1[0], as0[1], 16);
+
+      emit_matmad_only(a1, b1, mm3);
+      emit_epilogue(mm3, bs1[1], as1[1], 24);
+
+      agx_index out = accs[0];
+      for (unsigned i = 1; i < accs.size(); ++i)
+         out = agx_fadd(b, out, accs[i]);
+      agx_unit_test(b, out);
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before m5 matmad window cap");
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after m5 matmad window cap");
+
+      unsigned loads_before_first_matmad = 0;
+      agx_foreach_instr_in_block(body, I) {
+         if (I->op == AGX_OPCODE_MATMAD16_AGX3)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_matmad++;
+      }
+
+      if (!emit_agx3d) {
+         EXPECT_TRUE(ctx->out->m5_matmad_ilp_capped);
+         EXPECT_GT(ctx->m5_hoist_ra_cap, 0u);
+         EXPECT_LE(loads_before_first_matmad, 2u);
+
+         agx_ra(ctx);
+         ASSERT_FALSE(ctx->ra_failed);
+         EXPECT_EQ(ctx->out->stats.spills, 0u);
+         EXPECT_LE(ctx->max_reg + 1u, 184u);
+      } else {
+         EXPECT_FALSE(ctx->out->m5_matmad_ilp_capped);
+      }
+      ralloc_free(s.mem);
+   }
 }

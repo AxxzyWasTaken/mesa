@@ -214,7 +214,8 @@ static bool
 hk_g17p_compressed_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
-   bool image_is_source, struct hk_g17p_compressed_copy_plan *plan)
+   bool image_is_source, bool allow_unaligned_buffer_offset,
+   struct hk_g17p_compressed_copy_plan *plan)
 {
    if (plan)
       memset(plan, 0, sizeof(*plan));
@@ -304,7 +305,7 @@ hk_g17p_compressed_copy_plan(
        (copy->buffer_image_height &&
         (copy->buffer_image_height < height ||
          copy->buffer_image_height % block_h)) ||
-       buffer_offset % block_B)
+       (!allow_unaligned_buffer_offset && (buffer_offset % block_B)))
       return false;
 
    const uint32_t row_px =
@@ -361,7 +362,17 @@ hk_g17p_compressed_buffer_to_image_copy_plan(
    struct hk_g17p_compressed_copy_plan *plan)
 {
    return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
-                                       false, plan);
+                                       false, false, plan);
+}
+
+bool
+hk_g17p_compressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan)
+{
+   return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
+                                       false, true, plan);
 }
 
 bool
@@ -371,7 +382,17 @@ hk_g17p_compressed_image_to_buffer_copy_plan(
    struct hk_g17p_compressed_copy_plan *plan)
 {
    return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
-                                       true, plan);
+                                       true, false, plan);
+}
+
+bool
+hk_g17p_compressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_compressed_copy_plan *plan)
+{
+   return hk_g17p_compressed_copy_plan(copy, buffer_offset, buffer_size,
+                                       true, true, plan);
 }
 
 static bool
@@ -397,10 +418,11 @@ hk_g17p_uncompressed_upload_format(VkFormat format)
            block_B == 16);
 }
 
-bool
-hk_g17p_uncompressed_buffer_to_image_copy_plan(
+static bool
+hk_g17p_uncompressed_copy_plan(
    const struct hk_g17p_buffer_to_image_copy *copy,
    VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   bool image_is_source, bool allow_unaligned_buffer_offset,
    struct hk_g17p_uncompressed_copy_plan *plan)
 {
    if (plan)
@@ -411,14 +433,22 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
         copy->image_type != VK_IMAGE_TYPE_2D &&
         copy->image_type != VK_IMAGE_TYPE_3D) ||
        copy->plane_count != 1 ||
-       copy->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
-       !hk_g17p_buffer_to_image_copy_supported(copy))
+       copy->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+      return false;
+
+   struct hk_g17p_buffer_to_image_copy validated = *copy;
+   if (image_is_source) {
+      if (!hk_g17p_transfer_src_layout_supported(copy->layout))
+         return false;
+      validated.layout = VK_IMAGE_LAYOUT_GENERAL;
+   }
+   if (!hk_g17p_buffer_to_image_copy_supported(&validated))
       return false;
 
    const uint32_t block_B = vk_format_get_blocksize(copy->format);
    if ((block_B != 1 && block_B != 2 && block_B != 4 && block_B != 8 &&
         block_B != 16) ||
-       buffer_offset % block_B)
+       (!allow_unaligned_buffer_offset && (buffer_offset % block_B)))
       return false;
 
    const uint32_t width = copy->copy_extent.width;
@@ -492,13 +522,46 @@ hk_g17p_uncompressed_buffer_to_image_copy_plan(
 }
 
 bool
+hk_g17p_uncompressed_buffer_to_image_copy_plan(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         false, false, plan);
+}
+
+bool
+hk_g17p_uncompressed_buffer_to_image_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         false, true, plan);
+}
+
+bool
+hk_g17p_uncompressed_image_to_buffer_copy_plan_unaligned_compat(
+   const struct hk_g17p_buffer_to_image_copy *copy,
+   VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+   struct hk_g17p_uncompressed_copy_plan *plan)
+{
+   return hk_g17p_uncompressed_copy_plan(copy, buffer_offset, buffer_size,
+                                         true, true, plan);
+}
+
+bool
 hk_g17p_buffer_to_image_copy_supported(
    const struct hk_g17p_buffer_to_image_copy *copy)
 {
    const bool one_dimensional =
       copy && copy->image_type == VK_IMAGE_TYPE_1D;
    const bool volume = copy && copy->image_type == VK_IMAGE_TYPE_3D;
-   if (!copy || !agx_chip_agx3_path(copy->chip) ||
+   const bool agx2_r11 = copy && agx_chip_is_agx2(copy->chip) &&
+                         copy->image_type == VK_IMAGE_TYPE_2D &&
+                         copy->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   if (!copy || (!agx_chip_agx3_path(copy->chip) && !agx2_r11) ||
        !hk_g17p_transfer_dst_layout_supported(copy->layout) ||
        (!one_dimensional && copy->image_type != VK_IMAGE_TYPE_2D && !volume) ||
        copy->samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -669,13 +732,12 @@ hk_g17p_image_copy_slice(enum agx_chip chip, VkImageType src_type,
                             (dst_1d_or_2d || dst_3d);
    const bool same_type = src_type == dst_type;
    const bool one_d_two_d =
-      ((src_type == VK_IMAGE_TYPE_1D && dst_type == VK_IMAGE_TYPE_2D) ||
-       (dst_type == VK_IMAGE_TYPE_1D && src_type == VK_IMAGE_TYPE_2D)) &&
-      src_layers == 1 && dst_layers == 1;
+      (src_type == VK_IMAGE_TYPE_1D && dst_type == VK_IMAGE_TYPE_2D) ||
+      (dst_type == VK_IMAGE_TYPE_1D && src_type == VK_IMAGE_TYPE_2D);
    const bool two_d_three_d = (src_1d_or_2d && dst_3d) ||
                               (dst_1d_or_2d && src_3d);
    const bool valid_pair = same_type || one_d_two_d || two_d_three_d;
-   if (!agx_chip_agx3_path(chip) ||
+   if ((!agx_chip_agx3_path(chip) && !agx_chip_is_agx2(chip)) ||
        !region || !out || !valid_types ||
        !valid_pair || src_layers == 0 ||
        src_layers != dst_layers || slice >= src_layers ||
@@ -1350,5 +1412,342 @@ hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
        last_end > UINT32_MAX)
       return false;
 
+   return true;
+}
+
+bool
+hk_g17p_block_tile_rects_overlap(const struct hk_g17p_block_tile_rect *a,
+                                 const struct hk_g17p_block_tile_rect *b)
+{
+   if (!a || !b || a->level != b->level || !a->layer_count || !b->layer_count ||
+       !a->width || !a->height || !b->width || !b->height)
+      return false;
+
+   const uint64_t a_layer_end = (uint64_t)a->base_layer + a->layer_count;
+   const uint64_t b_layer_end = (uint64_t)b->base_layer + b->layer_count;
+   if (a->base_layer >= b_layer_end || b->base_layer >= a_layer_end)
+      return false;
+
+   const uint64_t ax0 = a->x0 & ~UINT64_C(31);
+   const uint64_t ay0 = a->y0 & ~UINT64_C(31);
+   const uint64_t ax1 = ((uint64_t)a->x0 + a->width + 31u) & ~UINT64_C(31);
+   const uint64_t ay1 = ((uint64_t)a->y0 + a->height + 31u) & ~UINT64_C(31);
+
+   const uint64_t bx0 = b->x0 & ~UINT64_C(31);
+   const uint64_t by0 = b->y0 & ~UINT64_C(31);
+   const uint64_t bx1 = ((uint64_t)b->x0 + b->width + 31u) & ~UINT64_C(31);
+   const uint64_t by1 = ((uint64_t)b->y0 + b->height + 31u) & ~UINT64_C(31);
+
+   return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1;
+}
+
+bool
+hk_g17p_block_copy_dst_mode_supported(enum hk_g17p_comp_src_copy_mode mode,
+                                      uint32_t *tile_stride_B_out)
+{
+   uint32_t stride_B = 0;
+   switch (mode) {
+   case HK_G17P_COMP_SRC_COPY_R8:
+   case HK_G17P_COMP_SRC_COPY_R8G8:
+   case HK_G17P_COMP_SRC_COPY_R16:
+   case HK_G17P_COMP_SRC_COPY_R8G8B8A8:
+   case HK_G17P_COMP_SRC_COPY_R16G16:
+   case HK_G17P_COMP_SRC_COPY_R32:
+      stride_B = 4;
+      break;
+   case HK_G17P_COMP_SRC_COPY_R16G16B16A16:
+   case HK_G17P_COMP_SRC_COPY_R32G32:
+      stride_B = 8;
+      break;
+   case HK_G17P_COMP_SRC_COPY_R32G32B32A32:
+      stride_B = 16;
+      break;
+   default:
+      break;
+   }
+
+   if (tile_stride_B_out)
+      *tile_stride_B_out = stride_B;
+   return stride_B != 0;
+}
+
+bool
+hk_g17p_block_xfer_format_info(VkFormat format,
+                               struct hk_g17p_block_xfer_format_desc *out)
+{
+   struct hk_g17p_block_xfer_format_desc desc = {
+      .fmt = HK_G17P_BLOCK_XFER_NONE,
+      .pbe_view_format = VK_FORMAT_UNDEFINED,
+      .tile_stride_B = 0,
+      .is_int = false,
+      .is_sint = false,
+   };
+
+   switch (format) {
+   case VK_FORMAT_R8_UNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8_SNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_1;
+      desc.pbe_view_format = VK_FORMAT_R8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_UNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_SNORM:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_2;
+      desc.pbe_view_format = VK_FORMAT_R8G8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_U8NORM_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_SNORM:
+   case VK_FORMAT_B8G8R8A8_SNORM:
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_S8NORM_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_R8G8B8A8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_B8G8R8A8_UNORM;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_SRGBA8_4;
+      desc.pbe_view_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_RGB10A2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_RG11B10F;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16G16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F16_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      break;
+   case VK_FORMAT_R32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      break;
+   case VK_FORMAT_R32G32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      break;
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      desc.fmt = HK_G17P_BLOCK_XFER_F32_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 16;
+      break;
+   case VK_FORMAT_R8_UINT:
+   case VK_FORMAT_R8_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8_SINT;
+      break;
+   case VK_FORMAT_R8G8_UINT:
+   case VK_FORMAT_R8G8_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8G8_SINT;
+      break;
+   case VK_FORMAT_R8G8B8A8_UINT:
+   case VK_FORMAT_B8G8R8A8_UINT:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+   case VK_FORMAT_R8G8B8A8_SINT:
+   case VK_FORMAT_B8G8R8A8_SINT:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+      desc.fmt = HK_G17P_BLOCK_XFER_I8_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R8G8B8A8_SINT ||
+                     format == VK_FORMAT_B8G8R8A8_SINT ||
+                     format == VK_FORMAT_A8B8G8R8_SINT_PACK32;
+      break;
+   case VK_FORMAT_R16_UINT:
+   case VK_FORMAT_R16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16_SINT;
+      break;
+   case VK_FORMAT_R16G16_UINT:
+   case VK_FORMAT_R16G16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16G16_SINT;
+      break;
+   case VK_FORMAT_R16G16B16A16_UINT:
+   case VK_FORMAT_R16G16B16A16_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I16_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R16G16B16A16_SINT;
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_1;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 4;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32_SINT;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_2;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 8;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32G32_SINT;
+      break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+      desc.fmt = HK_G17P_BLOCK_XFER_I32_4;
+      desc.pbe_view_format = format;
+      desc.tile_stride_B = 16;
+      desc.is_int = true;
+      desc.is_sint = format == VK_FORMAT_R32G32B32A32_SINT;
+      break;
+   default:
+      break;
+   }
+
+   if (out)
+      *out = desc;
+   return desc.fmt != HK_G17P_BLOCK_XFER_NONE;
+}
+
+bool
+hk_g17p_block_blit_plan_region(const VkImageBlit2 *region, uint32_t src_mip_w,
+                               uint32_t src_mip_h, uint32_t dst_mip_w,
+                               uint32_t dst_mip_h,
+                               struct hk_g17p_block_blit_region_plan *plan)
+{
+   if (!region || !plan || !src_mip_w || !src_mip_h || !dst_mip_w || !dst_mip_h)
+      return false;
+
+   if (region->srcOffsets[0].z != 0 || region->srcOffsets[1].z != 1 ||
+       region->dstOffsets[0].z != 0 || region->dstOffsets[1].z != 1)
+      return false;
+
+   if (region->srcOffsets[0].x < 0 || region->srcOffsets[1].x < 0 ||
+       region->srcOffsets[0].y < 0 || region->srcOffsets[1].y < 0 ||
+       region->dstOffsets[0].x < 0 || region->dstOffsets[1].x < 0 ||
+       region->dstOffsets[0].y < 0 || region->dstOffsets[1].y < 0)
+      return false;
+
+   uint32_t sx0 = (uint32_t)region->srcOffsets[0].x;
+   uint32_t sx1 = (uint32_t)region->srcOffsets[1].x;
+   uint32_t sy0 = (uint32_t)region->srcOffsets[0].y;
+   uint32_t sy1 = (uint32_t)region->srcOffsets[1].y;
+   uint32_t dx0 = (uint32_t)region->dstOffsets[0].x;
+   uint32_t dx1 = (uint32_t)region->dstOffsets[1].x;
+   uint32_t dy0 = (uint32_t)region->dstOffsets[0].y;
+   uint32_t dy1 = (uint32_t)region->dstOffsets[1].y;
+
+   if (sx0 > src_mip_w || sx1 > src_mip_w || sy0 > src_mip_h ||
+       sy1 > src_mip_h || dx0 > dst_mip_w || dx1 > dst_mip_w ||
+       dy0 > dst_mip_h || dy1 > dst_mip_h || sx0 == sx1 || sy0 == sy1 ||
+       dx0 == dx1 || dy0 == dy1)
+      return false;
+
+   if (dx0 > dx1) {
+      uint32_t tmp = dx0;
+      dx0 = dx1;
+      dx1 = tmp;
+      tmp = sx0;
+      sx0 = sx1;
+      sx1 = tmp;
+   }
+   if (dy0 > dy1) {
+      uint32_t tmp = dy0;
+      dy0 = dy1;
+      dy1 = tmp;
+      tmp = sy0;
+      sy0 = sy1;
+      sy1 = tmp;
+   }
+
+   const uint32_t width = dx1 - dx0;
+   const uint32_t height = dy1 - dy0;
+   if (!hk_g17p_block_upload_region_aligned(dst_mip_w, dst_mip_h, (int32_t)dx0,
+                                            (int32_t)dy0, width, height))
+      return false;
+
+   const double x_src_size = (double)sx1 - (double)sx0;
+   const double x_dst_size = (double)width;
+   const double x_scale = x_src_size / ((double)src_mip_w * x_dst_size);
+   const double x_off = (double)sx0 / (double)src_mip_w - (double)dx0 * x_scale;
+
+   const double y_src_size = (double)sy1 - (double)sy0;
+   const double y_dst_size = (double)height;
+   const double y_scale = y_src_size / ((double)src_mip_h * y_dst_size);
+   const double y_off = (double)sy0 / (double)src_mip_h - (double)dy0 * y_scale;
+
+   *plan = (struct hk_g17p_block_blit_region_plan){
+      .dst_x0 = dx0,
+      .dst_y0 = dy0,
+      .width = width,
+      .height = height,
+      .x_off = (float)x_off,
+      .y_off = (float)y_off,
+      .x_scale = (float)x_scale,
+      .y_scale = (float)y_scale,
+      .exact_tile = (width & 31u) == 0 && (height & 31u) == 0,
+   };
    return true;
 }

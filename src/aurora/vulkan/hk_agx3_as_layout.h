@@ -19,8 +19,8 @@ struct hk_agx3_as_layout {
 };
 
 static inline bool
-hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
-                              struct hk_agx3_as_layout *out)
+hk_agx3_as_layout_init_format_ex(enum hk_agx3_as_format format, uint32_t leaves,
+                                 bool no_qtb, struct hk_agx3_as_layout *out)
 {
    if (!out)
       return false;
@@ -34,11 +34,14 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
       return true;
    }
    const uint64_t nodes = (uint64_t)leaves + (leaves > 1 ? leaves : 2) - 1;
-   /* A tree has jobs-1 child-root slots. Each leaf cluster contributes its
-    * triangles plus ceil(triangles/4) QTB headers. With at most leaves leaf
-    * jobs and leaves-1 inner jobs, end_slot <= 4*leaves+1 (including slots0..2).
-    */
-   const uint64_t slots = (uint64_t)leaves * 4 + 1;
+   /* A tree has jobs-1 child-root slots. With QTB headers (or 2-slot instance
+    * records), each leaf cluster contributes at most 2*count slots, giving
+    * end_slot <= 4*leaves+1 (including slots 0..2). G15 (records_first)
+    * non-instance leaves omit QTB headers and contribute only `count` slots,
+    * tightening end_slot <= max(3*leaves+1, 5). */
+   const uint64_t slots =
+      no_qtb ? ((uint64_t)leaves * 3 + 1 < 5 ? 5 : (uint64_t)leaves * 3 + 1)
+             : (uint64_t)leaves * 4 + 1;
    const uint64_t jobs = nodes * 16;
    const uint64_t envelope = jobs + nodes * 64;
    const uint64_t state = envelope + 48;
@@ -62,6 +65,13 @@ hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
    };
    return true;
 }
+static inline bool
+hk_agx3_as_layout_init_format(enum hk_agx3_as_format format, uint32_t leaves,
+                              struct hk_agx3_as_layout *out)
+{
+   return hk_agx3_as_layout_init_format_ex(format, leaves, false, out);
+}
+
 /* The nonempty envelope publishes readiness at native AS byte0xa0. Empty
  * metadata clears that word and publishes NaN bounds so parent builders
  * discard references to empty BLAS. This is not a hardware empty-node ABI.
@@ -74,9 +84,17 @@ hk_agx3_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 }
 
 static inline bool
+hk_gen1_as_layout_init_no_qtb(uint32_t leaves, bool no_qtb,
+                              struct hk_agx3_as_layout *out)
+{
+   return hk_agx3_as_layout_init_format_ex(HK_AGX3_AS_FORMAT_GEN1, leaves,
+                                           no_qtb, out);
+}
+
+static inline bool
 hk_gen1_as_layout_init(uint32_t leaves, struct hk_agx3_as_layout *out)
 {
-   return hk_agx3_as_layout_init_format(HK_AGX3_AS_FORMAT_GEN1, leaves, out);
+   return hk_gen1_as_layout_init_no_qtb(leaves, false, out);
 }
 
 /* The empty image's header and the zeroed driver metadata that follows it. */

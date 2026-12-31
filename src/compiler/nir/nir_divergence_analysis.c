@@ -43,6 +43,8 @@ struct divergence_state {
    nir_shader *shader;
    nir_function_impl *impl;
    nir_divergence_options options;
+   /* Components of local_invocation_id that are uniform. */
+   nir_component_mask_t uniform_local_id;
    nir_loop *loop;
    bool loop_all_invariant;
 
@@ -135,6 +137,28 @@ src_invariant(nir_src *src, void *loop)
    return nir_cf_node_as_loop(cf_node) == loop;
 }
 
+/* The def of load_local_invocation_id is divergent as a whole. An ALU source
+ * that reads only its uniform components is not.
+ */
+static bool
+alu_src_is_uniform_local_id(const nir_alu_instr *instr, unsigned src,
+                            const struct divergence_state *state)
+{
+   if (!state->uniform_local_id ||
+       !nir_src_is_intrinsic(instr->src[src].src) ||
+       nir_src_as_intrinsic(instr->src[src].src)->intrinsic !=
+          nir_intrinsic_load_local_invocation_id)
+      return false;
+
+   const unsigned num_components = nir_ssa_alu_instr_src_components(instr, src);
+   for (unsigned c = 0; c < num_components; c++) {
+      if (!(state->uniform_local_id &
+            BITFIELD_BIT(instr->src[src].swizzle[c])))
+         return false;
+   }
+   return true;
+}
+
 static bool
 visit_alu(nir_alu_instr *instr, struct divergence_state *state)
 {
@@ -142,10 +166,8 @@ visit_alu(nir_alu_instr *instr, struct divergence_state *state)
       return false;
 
    const unsigned num_src = nir_op_infos[instr->op].num_inputs;
-   const bool check_id_z =
-      (state->options & nir_divergence_uniform_local_invocation_id_z) != 0;
 
-   if (likely(!check_id_z && !state->consider_loop_invariance)) {
+   if (likely(!state->uniform_local_id && !state->consider_loop_invariance)) {
       for (unsigned i = 0; i < num_src; i++) {
          if (instr->src[i].src.ssa->divergent) {
             instr->def.divergent = true;
@@ -156,12 +178,7 @@ visit_alu(nir_alu_instr *instr, struct divergence_state *state)
    }
 
    for (unsigned i = 0; i < num_src; i++) {
-      if (check_id_z &&
-          nir_src_is_intrinsic(instr->src[i].src) &&
-          nir_src_as_intrinsic(instr->src[i].src)->intrinsic == nir_intrinsic_load_local_invocation_id &&
-          instr->src[i].swizzle[0] == 2 &&
-          nir_is_same_comp_swizzle(instr->src[i].swizzle,
-                                   nir_ssa_alu_instr_src_components(instr, i)))
+      if (alu_src_is_uniform_local_id(instr, i, state))
          continue;
 
       if (src_divergent(instr->src[i].src, state)) {
@@ -183,8 +200,12 @@ load_may_tear(struct divergence_state *state, nir_intrinsic_instr *instr)
 {
    uint32_t access = nir_intrinsic_access(instr);
    bool atomic_volatile = access & (ACCESS_ATOMIC | ACCESS_VOLATILE);
+   if (access & ACCESS_NON_WRITEABLE)
+      return false;
+   if ((state->options & nir_divergence_uniform_atomic_volatile_load_tears) &&
+       atomic_volatile)
+      return true;
    return (state->options & nir_divergence_uniform_load_tears) &&
-          !(access & ACCESS_NON_WRITEABLE) &&
           (!state->shader->info.assume_no_data_races || atomic_volatile);
 }
 
@@ -498,8 +519,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
       break;
 
    case nir_intrinsic_load_local_invocation_id_intel:
-      is_divergent = nir_intrinsic_component(instr) != 2 ||
-         !(state->options & nir_divergence_uniform_local_invocation_id_z);
+      is_divergent = !(state->uniform_local_id &
+                       BITFIELD_BIT(nir_intrinsic_component(instr)));
       break;
 
    case nir_intrinsic_decl_reg:
@@ -750,10 +771,14 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_shared_nv:
    case nir_intrinsic_load_shader_indirect_data_intel:
       is_divergent = src_divergent(instr->src[0], state) ||
-                     (options & nir_divergence_uniform_load_tears);
+                     (options & nir_divergence_uniform_load_tears) ||
+                     ((options & nir_divergence_uniform_atomic_volatile_load_tears) &&
+                      nir_intrinsic_has_access(instr) &&
+                      load_may_tear(state, instr));
       break;
 
    case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_bounded:
    case nir_intrinsic_load_global_intel:
    case nir_intrinsic_load_global_2x32:
    case nir_intrinsic_load_global_offset:
@@ -762,6 +787,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_predicated_agx:
    case nir_intrinsic_load_global_pan:
    case nir_intrinsic_load_etna:
+   case nir_intrinsic_load_task_payload:
    case nir_intrinsic_load_deref: {
       if (load_may_tear(state, instr)) {
          is_divergent = true;
@@ -898,7 +924,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_constant:
    case nir_intrinsic_load_sample_pos_from_id:
    case nir_intrinsic_load_kernel_input:
-   case nir_intrinsic_load_task_payload:
    case nir_intrinsic_load_buffer_amd:
    case nir_intrinsic_load_typed_buffer_amd:
    case nir_intrinsic_image_levels:
@@ -957,7 +982,6 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_heap_descriptor_deref:
    case nir_intrinsic_get_ubo_size:
    case nir_intrinsic_load_ssbo_address:
-   case nir_intrinsic_load_global_bounded:
    case nir_intrinsic_load_global_constant_bounded:
    case nir_intrinsic_load_global_constant_offset:
    case nir_intrinsic_load_reg:
@@ -1885,6 +1909,53 @@ visit_cf_list(struct exec_list *list, struct divergence_state *state)
    return has_changed;
 }
 
+/* Return the components of local_invocation_id that every invocation of a
+ * subgroup shares.
+ *
+ * With nir_divergence_linear_compute_subgroups, a subgroup holds the
+ * invocations of one aligned range of local_invocation_index. Y is constant in
+ * it if whole rows of X fill the subgroup, and Z is if whole XY slices do.
+ * Both still differ between the subgroups of a workgroup.
+ */
+nir_component_mask_t
+nir_uniform_local_invocation_id_components(const nir_shader *shader,
+                                           nir_divergence_options options)
+{
+   nir_component_mask_t mask = 0;
+   if (options & nir_divergence_uniform_local_invocation_id_y)
+      mask |= BITFIELD_BIT(1);
+   if (options & nir_divergence_uniform_local_invocation_id_z)
+      mask |= BITFIELD_BIT(2);
+
+   if (!(options & nir_divergence_linear_compute_subgroups) ||
+       (options & (nir_divergence_vertex | nir_divergence_across_subgroups |
+                   nir_divergence_multiple_workgroup_per_compute_subgroup)))
+      return mask;
+
+   /* Refuse everything that may order invocations differently or launch
+    * partial workgroups: quad derivative groups, tile memory layouts, OpenCL
+    * kernels (which have a pointer size) and the shaders of the driver itself.
+    */
+   const shader_info *info = &shader->info;
+   if (info->stage != MESA_SHADER_COMPUTE || info->internal ||
+       info->workgroup_size_variable ||
+       info->derivative_group == DERIVATIVE_GROUP_QUADS ||
+       info->cs.image_block_size_per_thread_agx || info->cs.ptr_size)
+      return mask;
+
+   const unsigned subgroup_size = info->max_subgroup_size;
+   const unsigned row = info->workgroup_size[0];
+   const unsigned slice = row * info->workgroup_size[1];
+   if (!subgroup_size || !slice)
+      return mask;
+
+   if (row % subgroup_size == 0)
+      mask |= BITFIELD_BIT(1);
+   if (slice % subgroup_size == 0)
+      mask |= BITFIELD_BIT(2);
+   return mask;
+}
+
 void
 nir_divergence_analysis_impl(nir_function_impl *impl, nir_divergence_options options)
 {
@@ -1895,6 +1966,8 @@ nir_divergence_analysis_impl(nir_function_impl *impl, nir_divergence_options opt
       .shader = impl->function->shader,
       .impl = impl,
       .options = options,
+      .uniform_local_id = nir_uniform_local_invocation_id_components(
+         impl->function->shader, options),
       .loop = NULL,
       .loop_all_invariant = false,
       .divergent_cf = false,

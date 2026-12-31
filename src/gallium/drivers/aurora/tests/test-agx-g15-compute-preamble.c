@@ -840,8 +840,8 @@ main(void)
    }
 
    /* Binding a 1-layer compressed Z32F attachment alongside a 2-layer colour
-    * attachment must pre-decompress depth on legacy G15 so layers=2 submits
-    * cleanly with depth.comp_base == 0. */
+    * attachment pre-decompresses depth on legacy G15. The render only has the
+    * layer that depth has. */
    struct pipe_resource z1_templ = {
       .target = PIPE_TEXTURE_2D,
       .format = PIPE_FORMAT_Z32_FLOAT,
@@ -898,7 +898,7 @@ main(void)
    pctx->bind_depth_stencil_alpha_state(pctx, depth_cso);
    pctx->delete_depth_stencil_alpha_state(pctx, z_write_cso);
    CHECK(test_submits_ok > mix_submits && test_submits_err == mix_errors);
-   CHECK(test_render_cmds > mix_renders && test_last_render_layers == 2);
+   CHECK(test_render_cmds > mix_renders && test_last_render_layers == 1);
    CHECK((test_last_render_depth_comp != 0) == expect_spill);
    struct pipe_framebuffer_state empty_fb = {0};
    pctx->set_framebuffer_state(pctx, &empty_fb);

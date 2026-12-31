@@ -115,11 +115,21 @@ shader_uvs_preconditions_ok(const nir_shader *shader,
                             const nir_function_impl *impl,
                             bool allow_before_tex)
 {
-   if (!shader || shader->info.stage != MESA_SHADER_VERTEX || !impl ||
-       exec_list_length(&impl->body) <= 1)
+   if (!shader || shader->info.stage != MESA_SHADER_VERTEX || !impl)
       return false;
 
-   const nir_block *last_blk = nir_impl_last_block((nir_function_impl *)impl);
+   /* Both callers require at least two dead phis in the final merge.
+    * Check the shape before walking every output and both arms.
+    */
+   nir_block *last_blk = nir_impl_last_block((nir_function_impl *)impl);
+   nir_cf_node *prev = nir_cf_node_prev(&last_blk->cf_node);
+   if (!prev || prev->type != nir_cf_node_if)
+      return false;
+
+   nir_phi_instr *phi = nir_first_phi_in_block(last_blk);
+   if (!phi || !nir_next_phi(phi))
+      return false;
+
    BITSET_DECLARE(seen_slots, AGX3_MAX_VERTEX_OUTPUTS) = {0};
    unsigned store_count = 0;
 
@@ -144,7 +154,7 @@ shader_uvs_preconditions_ok(const nir_shader *shader,
 
    /* Do not split across the trailing if if the exit block itself contains a
     * writeout hazard (or on AGX3B, a texture/side-effect op). */
-   nir_foreach_instr(instr, (nir_block *)last_blk) {
+   nir_foreach_instr(instr, last_blk) {
       if (instr_is_vary_hazard(instr, allow_before_tex))
          return false;
    }

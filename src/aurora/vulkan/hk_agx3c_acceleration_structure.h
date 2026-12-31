@@ -58,6 +58,12 @@ hk_m5_backend_cmd_build_agx3_from_ir(VkCommandBuffer command_buffer,
                         VkDeviceAddress envelope_status);
 VkResult
 hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev);
+unsigned hk_m5_bvh_prewarm_specs(struct hk_device *dev,
+                                 struct hk_bvh_prewarm_spec *out,
+                                 unsigned cap);
+VkResult hk_m5_bvh_prewarm_compile_spv(struct hk_device *dev, const char *name,
+                                       const uint32_t *spv, uint32_t spv_size,
+                                       unsigned push_constant_size);
 
 /* The generated grid and refit data are private to CDM. Keep dstStageMask
  * compute-only so hk_sync_dependency_kinds() does not pull graphics tiling

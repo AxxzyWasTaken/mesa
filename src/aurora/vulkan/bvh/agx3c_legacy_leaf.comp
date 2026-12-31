@@ -15,6 +15,7 @@
  */
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_scalar_block_layout : require
@@ -26,6 +27,7 @@
 
 #include "hk_build_interface.h"
 #include "agx3c_legacy_scale.h"
+#include "../../libagx/agx3_as_margin.h"
 #include "../../libagx/agx3c_as_metadata.h"
 
 TYPE(uvec3, 4);
@@ -262,6 +264,43 @@ invert_affine(mat3x4 otw)
    return wto;
 }
 
+/* On M5 (AGX3C), hardware traversal uses the six float32 BLAS bounds in an
+ * instance record only to compute a ray error margin, not as a clipping box
+ * test. It rounds the bounds and ray origin outward to bfloat16 and rounds the
+ * origin-to-bound distance up to 6 mantissa bits (max finite 0x1.fcp127); an
+ * overflow to +inf causes the hardware to skip the instance.
+ *
+ * Leave ordinary bounds bit-for-bit unchanged. Only when an axis extends past
+ * +-0x1.fcp127 or spans more than 0x1.fcp127 in outward bfloat16, pull the
+ * record endpoints inward into [max(bf16_up(H - M), -M), min(bf16_down(L + M), M)]
+ * for M = 0x1.fcp127 and [L, H] = [max(bf16_down(lo), -0x1.fep127),
+ * min(bf16_up(hi), +0x1.fep127)]. For H > 2^120 (resp. L < -2^120), H - M
+ * (resp. L + M) is exact in binary32 because H and M are multiples of 2^113
+ * and 2^121; for 0 < H <= 2^120, bf16_up(H - M) is always -0x1.fap127. */
+void
+clamp_m5_instance_axis(inout uint lo_bits, inout uint hi_bits)
+{
+   float lo = uintBitsToFloat(lo_bits);
+   float hi = uintBitsToFloat(hi_bits);
+   if (!finite(lo) || !finite(hi) || lo > hi)
+      return;
+   const float max_dist = uintBitsToFloat(0x7f7e0000u);  /* 0x1.fcp127 */
+   const float safe_span = uintBitsToFloat(0x7f7a0000u); /* 0x1.f4p127 */
+   if (lo >= -max_dist && hi <= max_dist && (hi - lo) <= safe_span)
+      return;
+   const float max_bf16 = uintBitsToFloat(0x7f7f0000u);  /* 0x1.fep127 */
+   const float max_step = uintBitsToFloat(0x7f7d0000u);  /* 0x1.fap127 */
+   const float p120 = uintBitsToFloat(0x7b800000u);      /* 2^120 */
+   float L = max(origin_down(lo), -max_bf16);
+   float H = min(-origin_down(-hi), max_bf16);
+   float min_allowed =
+      H <= 0.0 ? -max_dist : (H <= p120 ? -max_step : -origin_down(-(H - max_dist)));
+   float max_allowed =
+      L >= 0.0 ? max_dist : (L >= -p120 ? max_step : origin_down(L + max_dist));
+   lo_bits = floatBitsToUint(min(max(lo, min_allowed), max_allowed));
+   hi_bits = floatBitsToUint(max(min(hi, max_allowed), min_allowed));
+}
+
 /* An instance's native record, its transform and its pointer pair, each
  * written as whole 16-byte words: every one starts 16-byte aligned (the
  * image is 1 KiB aligned; the transform table starts at a slot boundary;
@@ -299,11 +338,6 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
          w[c * 3u + r] = floatBitsToUint(wto[r][c]);
          t[c * 3u + r] = floatBitsToUint(otw[r][c]);
       }
-   uint bounds[6];
-   for (uint i = 0; i < 6; ++i)
-      bounds[i] = blas != 0ul
-                     ? DEREF(REF(uint32_t)(blas + 80ul + uint64_t(i) * 4ul))
-                     : 0u;
    /* An ALLOW_UPDATE TLAS can retain an instance whose BLAS is empty (ready
     * word at +160 is zero, AS ID at +176 is zero). Make it unhittable with
     * mask 0 so hardware traversal never enters AS ID 0 until an update gives
@@ -317,8 +351,36 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
    store128(record + 16ul, uvec4(w[0], w[1], w[2], w[3]));
    store128(record + 32ul, uvec4(w[4], w[5], w[6], w[7]));
    store128(record + 48ul, uvec4(w[8], w[9], w[10], w[11]));
-   store128(record + 64ul, uvec4(bounds[0], bounds[1], bounds[2], bounds[3]));
-   store128(record + 80ul, uvec4(bounds[4], bounds[5], blas_words.x, blas_words.y));
+   uvec3 lo_bits = uvec3(0u), hi_bits = uvec3(0u);
+   if (blas != 0ul) {
+      lo_bits = uvec3(DEREF(REF(uint32_t)(blas + 80ul)),
+                      DEREF(REF(uint32_t)(blas + 84ul)),
+                      DEREF(REF(uint32_t)(blas + 88ul)));
+      hi_bits = uvec3(DEREF(REF(uint32_t)(blas + 92ul)),
+                      DEREF(REF(uint32_t)(blas + 96ul)),
+                      DEREF(REF(uint32_t)(blas + 100ul)));
+   }
+   if (blas_id != 0u &&
+       (args.flags & HK_M5_LEAF_FLAG_FULL_INSTANCE_BOUNDS) == 0u) {
+      vec3 lo = uintBitsToFloat(lo_bits);
+      vec3 hi = uintBitsToFloat(hi_bits);
+      const float max_dist = uintBitsToFloat(0x7f7e0000u);  /* 0x1.fcp127 */
+      const float safe_span = uintBitsToFloat(0x7f7a0000u); /* 0x1.f4p127 */
+      if (any(lessThan(lo, vec3(-max_dist))) ||
+          any(greaterThan(hi, vec3(max_dist))) ||
+          any(greaterThan(hi - lo, vec3(safe_span)))) {
+         /* Rotate through x, y, z so the slow path emits once and stays
+          * scalarized. */
+         [[dont_unroll]]
+         for (uint a = 0u; a < 3u; ++a) {
+            clamp_m5_instance_axis(lo_bits.x, hi_bits.x);
+            lo_bits = lo_bits.yzx;
+            hi_bits = hi_bits.yzx;
+         }
+      }
+   }
+   store128(record + 64ul, uvec4(lo_bits, hi_bits.x));
+   store128(record + 80ul, uvec4(hi_bits.yz, blas_words.x, blas_words.y));
    /* Native ray-tracing hardware reads user_instance_id from this independent
     * 32-bit field, at 100; Vulkan-only metadata lives outside the native
     * 128-byte instance record. */
@@ -366,7 +428,7 @@ main()
    args.status = task.status;
    args.counts = 0ul;
    args.leaf_bound = 0u;
-   args.flags = batch.flags;
+   args.flags = batch.flags | task.flags;
    uint jobs = DEREF(INDEX(uint32_t, batch.bases, lo + 1)) - first;
    uint id = w - first;
 #else
@@ -395,6 +457,7 @@ main()
    bool leaf = live && kind == HK_AGX3_NODE_LEAF;
    bool instances = live && kind == HK_AGX3_NODE_INSTANCES;
    bool aabbs = live && kind == HK_AGX3_NODE_AABBS;
+   const bool top_level = (args.flags & HK_M5_LEAF_FLAG_TOP_LEVEL) != 0u;
    /* This lane's child: its bounds, vertices and words. Lanes past the last
     * child keep empty bounds, which the reductions ignore. */
    bool mine = live && lane < count;
@@ -433,6 +496,8 @@ main()
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
+         if (top_level)
+            agx3_as_widen_box(my_lo, my_hi);
          if (aabbs) {
             REF(vk_ir_aabb_node) box = REF(vk_ir_aabb_node)(src);
             /* The native record keeps the geometry id in the low 30 bits and
@@ -562,9 +627,14 @@ main()
       (args.flags & HK_M5_LEAF_FLAG_G18_AABB) != 0u ? 0x80u : 0x81u;
    if (live && loaded_bad == 0u) {
       bool ok = fit_root(node_lo, node_hi, base, exponent);
-      if (ok)
+      if (ok) {
+         if (top_level) {
+            agx3_as_widen_grid(base, node_hi, exponent);
+            agx3_as_widen_child(base, exponent, my_lo, my_hi);
+         }
          my_root = root_word(lane, count, kind, type0, DEREF(job).child_slot,
                              aabb_kind, base, exponent, my_lo, my_hi, ok);
+      }
       if (!ok)
          my_bad |= HK_AGX3_LEAF_RANGE;
    }

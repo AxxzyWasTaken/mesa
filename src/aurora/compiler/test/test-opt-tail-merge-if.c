@@ -1848,6 +1848,63 @@ test_sink_phi_bcsel_nested_swapped(void)
 }
 
 static void
+test_sink_phi_bcsel_in_loop_one_arm_skipped(void)
+{
+   /* Inside a loop, sinking one-arm bcsels out of a guarded branch moves
+    * conditional selects onto every loop iteration (the pass-through arm's
+    * hot path) and breaks loop-phi coalescing. Two-arm bcsels still sink
+    * because both arms already evaluate selects. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "sink_phi_bcsel_in_loop_one_arm");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *alt0 = nir_iadd_imm(&b, gid, 10);
+   nir_def *alt1 = nir_iadd_imm(&b, gid, 20);
+   nir_def *alt2 = nir_iadd_imm(&b, gid, 30);
+
+   nir_variable *v0 = nir_local_variable_create(b.impl, glsl_uint_type(), "v0");
+   nir_variable *v1 = nir_local_variable_create(b.impl, glsl_uint_type(), "v1");
+   nir_variable *v2 = nir_local_variable_create(b.impl, glsl_uint_type(), "v2");
+   nir_variable *cnt = nir_local_variable_create(b.impl, glsl_uint_type(), "cnt");
+   nir_store_var(&b, v0, gid, 1);
+   nir_store_var(&b, v1, gid, 1);
+   nir_store_var(&b, v2, gid, 1);
+   nir_store_var(&b, cnt, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, cnt);
+      nir_push_if(&b, nir_ige_imm(&b, i, 8));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, i, 3), 0));
+      {
+         nir_def *c = nir_ieq_imm(&b, i, 4);
+         nir_store_var(&b, v0, nir_bcsel(&b, c, alt0, nir_load_var(&b, v0)), 1);
+         nir_store_var(&b, v1, nir_bcsel(&b, c, alt1, nir_load_var(&b, v1)), 1);
+         nir_store_var(&b, v2, nir_bcsel(&b, c, alt2, nir_load_var(&b, v2)), 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_store_var(&b, cnt, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *sum = nir_iadd(&b, nir_load_var(&b, v0),
+                           nir_iadd(&b, nir_load_var(&b, v1), nir_load_var(&b, v2)));
+   nir_store_global(&b, sum, base, .align_mul = 4, .write_mask = 1);
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "before loop one-arm sink_phi_bcsel");
+   CHECK(!agx_nir_opt_sink_phi_bcsel(b.shader));
+   nir_validate_shader(b.shader, "after loop one-arm sink_phi_bcsel");
+
+   ralloc_free(b.shader);
+}
+
+static void
 test_agx3b_post_preamble_fragment_loop_pair_merge(void)
 {
    /* Verify that AGX3B runs agx_nir_opt_tail_merge_loop_pair after preamble
@@ -3952,6 +4009,7 @@ main(int argc, char **argv)
    test_reject_as_uniform_divergent_if();
    test_hoist_if_common_alu_and_pressure_guard();
    test_sink_phi_bcsel_nested_swapped();
+   test_sink_phi_bcsel_in_loop_one_arm_skipped();
    test_agx3b_post_preamble_fragment_loop_pair_merge();
    test_tex_backend2_const_preservation(TM_B2_DIFF_CONST);
    test_tex_backend2_const_preservation(TM_B2_CONST_AND_RUNTIME);

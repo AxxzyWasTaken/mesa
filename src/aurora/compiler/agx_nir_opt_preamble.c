@@ -6296,7 +6296,11 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    const unsigned limit = exports_end < allocated ? exports_end : file_limit;
 
    struct preamble_slot slots[512];
-   unsigned n = 0;
+   /* Index by half, including interior reads of vector exports. The
+    * storage is bounded by the uniform file, independent of shader size.
+    */
+   int16_t owner[AGX_NUM_UNIFORMS];
+   memset(owner, -1, sizeof(owner));
    bool any_high_handle = false, any_high_flag = false;
 
    /* Every general export is one slot, sized and aligned like its value. */
@@ -6317,19 +6321,22 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
           * padding (agx3_pack_binary), so it keeps its pair to itself. */
          const unsigned slot_align = MAX2(align, 2);
          const unsigned slot_size = ALIGN_POT(size, 2);
-         if (base < reserved || base + size > exports_end)
+         if (base < reserved || base >= exports_end || size > exports_end - base)
             return false;
 
-         const int s = find_slot(slots, n, base);
+         const int s = owner[base];
          if (s >= 0) {
             /* The same slot written again (one value per branch). */
             if (slots[s].base != base || slots[s].size != size)
                return false;
             continue;
          }
-         if (find_slot(slots, n, base + size - 1) >= 0)
-            return false;
-         slots[n++] = (struct preamble_slot){
+         for (unsigned h = base; h < base + size; ++h) {
+            if (owner[h] >= 0)
+               return false;
+            owner[h] = base;
+         }
+         slots[base] = (struct preamble_slot){
             .base = base, .size = size, .align = slot_align,
             .pad_size = slot_size, .depth = UINT_MAX};
       }
@@ -6365,7 +6372,7 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
             }
             if (base < reserved || base >= exports_end)
                continue;
-            const int s = find_slot(slots, n, base);
+            const int s = owner[base];
             if (s < 0 || base + size > slots[s].base + slots[s].size)
                return false;
             if (depth != UINT_MAX) {
@@ -6388,17 +6395,17 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
    if (!any_high_handle && !any_high_flag)
       return false;
 
-   /* Sort slots by ascending original base so non-priority slots preserve
-    * nir_opt_preamble's descending benefit order (keeping the hottest 32-bit
-    * uniforms in the low <256 uniform file). */
-   for (unsigned i = 1; i < n; ++i) {
-      struct preamble_slot tmp = slots[i];
-      unsigned j = i;
-      while (j > 0 && slots[j - 1].base > tmp.base) {
-         slots[j] = slots[j - 1];
-         --j;
-      }
-      slots[j] = tmp;
+   /* Compact in ascending base order to preserve the original benefit
+    * order. Each destination index is at or below the source base.
+    */
+   unsigned n = 0;
+   for (unsigned base = reserved; base < exports_end; ++base) {
+      if (owner[base] != (int)base)
+         continue;
+      slots[n] = slots[base];
+      for (unsigned h = base; h < base + slots[n].size; ++h)
+         owner[h] = n;
+      n++;
    }
 
    /* Handles first (least conditional first), then flags (most used first),
@@ -6636,15 +6643,14 @@ agx_nir_place_preamble_handles_low(nir_shader *nir, unsigned reserved,
                const unsigned base = nir_intrinsic_base(intr);
                if (base < reserved || base >= exports_end)
                   continue;
-               const struct preamble_slot *s = &slots[find_slot(slots, n, base)];
+               const struct preamble_slot *s = &slots[owner[base]];
                nir_intrinsic_set_base(intr, s->new_base + (base - s->base));
             } else if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
                        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
                const unsigned base = nir_intrinsic_desc_set(intr);
                if (base < reserved || base >= exports_end)
                   continue;
-               nir_intrinsic_set_desc_set(intr,
-                  slots[find_slot(slots, n, base)].new_base);
+               nir_intrinsic_set_desc_set(intr, slots[owner[base]].new_base);
             }
          }
       }

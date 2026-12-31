@@ -222,6 +222,13 @@ check_chip(enum agx_chip chip, bool with_discard)
    CHECK(key.epilog.attachmentless_sidefx == expect_elided);
    if (!expect_elided) {
       CHECK(key.epilog.link.write_z == fs->info.fs.epilog_key.write_z);
+      /* On HAL300 (M5/M6), tri-merging across side effects without derivatives
+       * is still unlocked even though force-never stays inline in the main FS. */
+      if (agx_chip_hal300_path(chip)) {
+         CHECK(agx_chip_tri_merge_across_side_effects(chip));
+         CHECK(fs->b.info.disable_tri_merging);
+         CHECK(!fs->b.info.needs_quad_derivatives);
+      }
       hk_api_shader_destroy(&dev->vk, &fs_api->vk, &dev->vk.alloc);
       hk_api_shader_destroy(&dev->vk, &vs_api->vk, &dev->vk.alloc);
       hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);

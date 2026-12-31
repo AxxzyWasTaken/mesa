@@ -992,6 +992,28 @@ TEST_F(EarlyVertexOutputs, PhiSplitSubThresholdAndAGX2CompileCleanly)
    }
 }
 
+TEST_F(EarlyVertexOutputs, RejectTrailingIfWithoutTwoMergePhis)
+{
+   for (bool one_phi : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "too-few-output-phis");
+      nir_def *id = nir_load_vertex_id(&b);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_def *t = nir_iadd_imm(&b, id, 1);
+      nir_push_else(&b, nullptr);
+      nir_def *f = nir_iadd_imm(&b, id, 2);
+      nir_pop_if(&b, nullptr);
+      nir_def *value = one_phi ? nir_if_phi(&b, t, f) : id;
+      for (unsigned i = 0; i < 4; ++i)
+         nir_store_uvs_agx(&b, value, nir_imm_intN_t(&b, i, 16));
+
+      EXPECT_FALSE(agx_nir_has_phi_vertex_outputs(b.shader, true));
+      EXPECT_FALSE(agx_nir_opt_split_phi_vertex_outputs(b.shader, false));
+      nir_validate_shader(b.shader, "after declining vertex phi split");
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(EarlyVertexOutputs, NirSplitPhiVertexOutputsHazardsAndValidation)
 {
    /* 1. Positive: 2-deep empty-else splits cleanly and validates SSA. */

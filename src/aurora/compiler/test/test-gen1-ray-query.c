@@ -2,10 +2,15 @@
 #include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_gen1_ray_query.h"
+#include "agx_nir_ray_query.h"
 #include "agx_nir_rq_loops.h"
+#include "aurora/libagx/agx3_as_margin.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/spirv.h"
+#include "util/u_math.h"
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -4323,9 +4328,194 @@ multi_as_warp_init_hoist(void)
    printf("Gen1_MULTI_AS_WARP_INIT_HOIST_PASS\n");
 }
 
+/* The margin in the control word: 5 * 2^-24 of the largest distances to a bound
+ * along the major axis and along the others, rounded up to 14 bits. Bounds
+ * count up to AGX3_AS_NEAR from the world's origin. */
+static void
+ray_core_margin(void)
+{
+   static const struct {
+      float origin[3], direction[3], lo[3], hi[3];
+      float major, other; /* distances */
+   } rays[] = {
+      /* Close to the origin, the farthest bound counts. */
+      {{0, 0, 0}, {0, 0, 1}, {-1, -2, -3}, {1, 2, 4}, 4, 2},
+      {{10, 20, 30}, {1, 0, 0}, {0, 0, 0}, {1000, 500, 250}, 990, 480},
+      {{10, 20, 30}, {0, -1, 0}, {-32768, -32768, -32768}, {32768, 32768, 32768}, 32788, 32798},
+      {{1e6f, 0, 0}, {1, 0, 0}, {-32768, -1, -1}, {32768, 1, 1}, 1e6f + 32768, 1},
+      {{1e6f, 1e6f, 0}, {0, 0, 1}, {1e6f - 1000, 1e6f, 0}, {1e6f, 1e6f + 500, 1}, 1, 1000},
+      /* One bound far out counts as AGX3_AS_NEAR, on its own axis only. */
+      {{0, 0, 0}, {1, 0, 0}, {-1e8f, -1, -1}, {1e8f, 2, 1}, AGX3_AS_NEAR, 2},
+      {{0, -500, 0}, {0, 0, 1}, {-1e8f, -1, -8}, {1e8f, 2, 1}, 8, AGX3_AS_NEAR},
+      {{100, -500, 0}, {0, 1, 0}, {-1e8f, -1e8f, -1e8f}, {1e8f, 1e8f, 1e8f},
+       500 + AGX3_AS_NEAR, 100 + AGX3_AS_NEAR},
+      {{5, 0, 0}, {1, 0, 0}, {-FLT_MAX, -1, -1}, {FLT_MAX, 1, 1}, 5 + AGX3_AS_NEAR, 1},
+      {{5, 0, 0}, {1, 0, 0}, {-INFINITY, -1, -1}, {INFINITY, 1, 1}, 5 + AGX3_AS_NEAR, 1},
+      /* A far origin counts in full. */
+      {{-1e7f, 0, 0}, {0, 0, 1}, {-1e8f, -1, -1}, {1e8f, 1, 1}, 1, 1e7f + AGX3_AS_NEAR},
+   };
+   for (unsigned r = 0; r < ARRAY_SIZE(rays); ++r) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen1 ray margin");
+      const float *v[] = {rays[r].origin, rays[r].direction, rays[r].lo, rays[r].hi};
+      nir_def *in[4], *words[2];
+      for (unsigned i = 0; i < 4; ++i)
+         in[i] = nir_imm_vec3(&b, v[i][0], v[i][1], v[i][2]);
+      agx_nir_gen1_ray_core_words(&b, in[0], in[1], nir_imm_float(&b, 100), in[2],
+                                  in[3], nir_imm_int(&b, 0), nir_imm_false(&b), words);
+      nir_store_global(&b, nir_channel(&b, words[1], 3), nir_imm_int64(&b, 4096),
+                       .align_mul = 4);
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+      uint32_t control = 0;
+      bool found = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            control = nir_src_as_uint(intr->src[0]);
+            found = true;
+         }
+      }
+      CHECK(found);
+      /* The packet takes the next ulp of some distances. */
+      const uint32_t got = (control >> 2) & 0x3fff;
+      const float margin = (rays[r].major + rays[r].other) * 0x1.4p-22f;
+      const uint32_t low = (fui(margin * 0x1.ffffep-1f) + 131071) >> 17;
+      const uint32_t high = (fui(margin * 0x1.00001p0f) + 131071) >> 17;
+      if (got < low || got > high)
+         fprintf(stderr, "ray %u: margin 0x%x, expected 0x%x to 0x%x\n", r, got, low, high);
+      CHECK(got >= low && got <= high);
+      ralloc_free(b.shader);
+   }
+   printf("Gen1_RAY_CORE_MARGIN_PASS rays=%u\n", (unsigned)ARRAY_SIZE(rays));
+}
+
+static bool
+block_inside_loop(const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+   return false;
+}
+
+static void
+gen1_rq_refill_ctrl_retires_before_break(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
+      .launch_header = 0x210000,
+   };
+
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      const bool triangles_only = (pass == 1);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         triangles_only ? "Gen1 refill ctrl retire (tri)"
+                        : "Gen1 refill ctrl retire (all)");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      uint32_t rflags = triangles_only ? SpvRayFlagsSkipAABBsKHRMask : 0u;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, rflags),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 10));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+      nir_def *t = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_t,
+         .committed = true);
+      nir_store_global(&b, t, nir_imm_int64(&b, 0x10003080000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "refill ctrl retires before loop break");
+
+      unsigned refill_ctrl_loads = 0;
+      unsigned retired_in_block = 0;
+      nir_foreach_block(block, b.impl) {
+         if (!block_inside_loop(block))
+            continue;
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_scs_indexed_agx ||
+                (nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) ||
+                nir_intrinsic_base(intr) != 1792 ||
+                nir_intrinsic_component(intr) != 2)
+               continue;
+            refill_ctrl_loads++;
+            bool masked_in_block = false;
+            nir_foreach_use(src, &intr->def) {
+               nir_instr *use = nir_src_use_instr(src);
+               if (use->block != block || use->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(use);
+               if (alu->op != nir_op_iand)
+                  continue;
+               for (unsigned s = 0; s < 2; ++s) {
+                  if (nir_src_is_const(alu->src[s].src) &&
+                      nir_src_as_uint(alu->src[s].src) == 0x01e00001u)
+                     masked_in_block = true;
+               }
+            }
+            if (masked_in_block)
+               retired_in_block++;
+         }
+      }
+      CHECK(refill_ctrl_loads == 1);
+      CHECK(retired_in_block == 1);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G17P, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_RQ_REFILL_CTRL_RETIRES_BEFORE_BREAK_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
+ ray_core_margin();
  standard_ray_query(1, 0, false, false);
  standard_ray_query(2, 0, false, false);
  standard_ray_query(8, 0, false, false);
@@ -4363,6 +4553,7 @@ int main(void) {
  gen1_rq_terminate_overwrite_committed_scs();
  unpeel_dxc_rotated_proceed_loop();
  multi_as_warp_init_hoist();
+ gen1_rq_refill_ctrl_retires_before_break();
  glsl_type_singleton_decref();
  return 0;
 }

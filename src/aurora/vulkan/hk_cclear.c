@@ -307,11 +307,13 @@ hk_cclear_image_is_non_aliased(const struct hk_image *image)
 }
 
 void
-hk_cclear_note_clear_layer_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                              unsigned layer_idx, enum pipe_format format,
-                              const VkClearColorValue *value, bool exposed,
-                              bool layout_hidden, bool hidden_shader,
-                              uint64_t alias_gen, bool alias_gen_valid)
+hk_cclear_note_clear_layer_sync(struct hk_cmd_buffer *cmd,
+                                struct hk_image *image, unsigned layer_idx,
+                                enum pipe_format format,
+                                const VkClearColorValue *value, bool exposed,
+                                bool layout_hidden, uint8_t sync_reach,
+                                bool hidden_shader, uint64_t alias_gen,
+                                bool alias_gen_valid)
 {
    struct hk_cclear_state *c = &cmd->cclear;
    if (!cmd->zclear.enabled)
@@ -356,12 +358,17 @@ hk_cclear_note_clear_layer_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
          layer.hidden_shader = true;
          layer.alias_gen = alias_gen;
          layer.alias_gen_valid = true;
-         if (layout_hidden && hk_cclear_image_is_non_aliased(image))
+         if (layout_hidden && hk_cclear_image_is_non_aliased(image)) {
             layer.layout_hidden = true;
+         } else if (!layout_hidden && !exposed && sync_reach != 0 &&
+                    hk_cclear_image_is_non_aliased(image)) {
+            layer.sync_hidden = true;
+            layer.sync_reach = sync_reach;
+         }
       } else {
          layer.exposed = true;
       }
-   } else if (layout_hidden) {
+   } else if (layout_hidden || (!exposed && sync_reach != 0)) {
       struct hk_device *dev =
          cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
       if (dev) {
@@ -373,7 +380,12 @@ hk_cclear_note_clear_layer_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
          const uint64_t gen =
             __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
          if (hk_cclear_image_is_non_aliased(image)) {
-            layer.layout_hidden = true;
+            if (layout_hidden) {
+               layer.layout_hidden = true;
+            } else {
+               layer.sync_hidden = true;
+               layer.sync_reach = sync_reach;
+            }
             layer.alias_gen = gen;
             layer.alias_gen_valid = true;
          }
@@ -392,6 +404,18 @@ hk_cclear_note_clear_layer_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
    for (unsigned i = 0; i < ARRAY_SIZE(image->cclear_value); ++i)
       p_atomic_set(&image->cclear_value[i], layer.value.uint32[i]);
    p_atomic_set(&image->cclear_passes, HK_CCLEAR_PASSES);
+}
+
+void
+hk_cclear_note_clear_layer_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                              unsigned layer_idx, enum pipe_format format,
+                              const VkClearColorValue *value, bool exposed,
+                              bool layout_hidden, bool hidden_shader,
+                              uint64_t alias_gen, bool alias_gen_valid)
+{
+   hk_cclear_note_clear_layer_sync(cmd, image, layer_idx, format, value,
+                                   exposed, layout_hidden, 0, hidden_shader,
+                                   alias_gen, alias_gen_valid);
 }
 
 void
@@ -433,32 +457,166 @@ hk_cclear_record_expose_range(struct hk_cclear_state *c, uint64_t lo,
 {
    if (c->expose_all || lo >= hi)
       return;
+   struct hk_cclear_range *ranges =
+      c->expose_overflow ? c->expose_overflow : c->expose_inline;
    for (unsigned i = 0; i < c->expose_range_count; ++i) {
-      if (c->expose_ranges[i].lo <= lo && hi <= c->expose_ranges[i].hi)
+      if (ranges[i].lo <= lo && hi <= ranges[i].hi)
          return;
    }
    if (c->expose_range_count == HK_CCLEAR_EXPOSE_RANGES) {
       c->expose_all = true;
       return;
    }
-   c->expose_ranges[c->expose_range_count++] =
-      (struct hk_cclear_range){lo, hi};
+   if (c->expose_range_count == HK_CCLEAR_EXPOSE_INLINE &&
+       !c->expose_overflow) {
+      struct hk_cclear_range *buf =
+         malloc(HK_CCLEAR_EXPOSE_RANGES * sizeof(*buf));
+      if (!buf) {
+         c->expose_all = true;
+         return;
+      }
+      memcpy(buf, c->expose_inline, HK_CCLEAR_EXPOSE_INLINE * sizeof(*buf));
+      c->expose_overflow = buf;
+      ranges = buf;
+   }
+   ranges[c->expose_range_count++] = (struct hk_cclear_range){lo, hi};
 }
 
-/* Always append (never deduplicate against earlier indices) because VDMs
- * snapshot att_only_expose_count as a monotonic watermark. */
+/* Deduplicate only within [att_only_expose_watermark .. att_only_expose_count)
+ * so monotonic VDM/dead-clear watermarks earlier in the CB stay exact. A soft
+ * entry (cancels_uab_hidden == false) never shadows a later hard entry. */
+static void
+hk_cclear_record_att_only_expose_range_ex(struct hk_cclear_state *c,
+                                          uint64_t lo, uint64_t hi,
+                                          bool cancels_uab_hidden)
+{
+   if (lo >= hi)
+      return;
+   const uint8_t flag = cancels_uab_hidden ? HK_ATT_EXPOSE_UAB_HIDDEN : 0;
+   const unsigned start = MIN2(c->att_only_expose_watermark,
+                               c->att_only_expose_count);
+   for (unsigned i = start; i < c->att_only_expose_count; ++i) {
+      if (c->att_only_expose_ranges[i].lo <= lo &&
+          hi <= c->att_only_expose_ranges[i].hi &&
+          (!flag || (c->att_only_expose_flags[i] & HK_ATT_EXPOSE_UAB_HIDDEN)))
+         return;
+   }
+   if (c->att_only_expose_count == HK_CCLEAR_ATT_ONLY_EXPOSE_RANGES) {
+      c->att_only_expose_all_gen++;
+      return;
+   }
+   const uint8_t idx = c->att_only_expose_count++;
+   c->att_only_expose_ranges[idx] = (struct hk_cclear_range){lo, hi};
+   c->att_only_expose_flags[idx] = flag;
+}
+
 static void
 hk_cclear_record_att_only_expose_range(struct hk_cclear_state *c, uint64_t lo,
                                        uint64_t hi)
 {
-   if (lo >= hi)
+   hk_cclear_record_att_only_expose_range_ex(c, lo, hi, true);
+}
+
+static void
+hk_cclear_record_sync_event(struct hk_cclear_state *c, uint8_t src_stages,
+                            uint8_t dst_stages, uint8_t flags)
+{
+   if (!src_stages && !(flags & HK_CSYNC_EV_ALL_EXPOSED))
       return;
-   if (c->att_only_expose_count == HK_CCLEAR_EXPOSE_RANGES) {
-      c->att_only_expose_all_gen++;
+   if (c->sync_event_count > c->sync_event_watermark) {
+      struct hk_cclear_sync_event *prev =
+         &c->sync_events[c->sync_event_count - 1];
+      if (prev->src_stages == src_stages && prev->dst_stages == dst_stages &&
+          prev->flags == flags)
+         return;
+   }
+   if (c->sync_event_count == HK_CCLEAR_SYNC_EVENTS) {
+      c->sync_event_overflow_gen++;
       return;
    }
-   c->att_only_expose_ranges[c->att_only_expose_count++] =
-      (struct hk_cclear_range){lo, hi};
+   c->sync_events[c->sync_event_count++] = (struct hk_cclear_sync_event){
+      .src_stages = src_stages,
+      .dst_stages = dst_stages,
+      .flags = flags,
+   };
+}
+
+static void
+hk_cclear_propagate_exec_dep(struct hk_cmd_buffer *cmd, uint8_t src_stages,
+                             uint8_t dst_stages)
+{
+   if (!src_stages || !dst_stages)
+      return;
+   struct hk_cclear_state *c = &cmd->cclear;
+   struct hk_zclear_state *z = &cmd->zclear;
+   hk_csync_ensure_init(c);
+   const bool dst_reaches_shaders = (dst_stages & HK_CSYNC_SHADERS) != 0;
+   for (unsigned s = 0; s < 8; ++s) {
+      if (c->exec_map[s] & src_stages) {
+         c->exec_map[s] |= dst_stages;
+         if (dst_reaches_shaders)
+            c->shader_reach_mask |= (uint8_t)(1u << s);
+      }
+   }
+   if (c->layer_count) {
+      for (unsigned k = 0; k < c->layer_count; ++k) {
+         if (c->layers[k].sync_hidden && (c->layers[k].sync_reach & src_stages))
+            c->layers[k].sync_reach |= dst_stages;
+      }
+   }
+   if (z->layer_count) {
+      for (unsigned k = 0; k < z->layer_count; ++k) {
+         if (z->layers[k].sync_hidden && (z->layers[k].sync_reach & src_stages))
+            z->layers[k].sync_reach |= dst_stages;
+      }
+   }
+   if (unlikely(cmd->state.deferred_clear_count)) {
+      for (unsigned k = 0; k < cmd->state.deferred_clear_count; ++k) {
+         struct hk_deferred_clear *e = &cmd->state.deferred_clear[k];
+         if (e->sync_reach && (e->sync_reach & src_stages))
+            e->sync_reach |= dst_stages;
+      }
+   }
+}
+
+static uint8_t
+hk_csync_src_access_avail_flags(VkAccessFlags2 src_access)
+{
+   if (!src_access)
+      return 0;
+   const VkAccessFlags2 known_read_only =
+      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+      VK_ACCESS_2_INDEX_READ_BIT |
+      VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+      VK_ACCESS_2_UNIFORM_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_HOST_READ_BIT |
+      VK_ACCESS_2_MEMORY_READ_BIT;
+   const VkAccessFlags2 known_non_att_writes =
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_HOST_WRITE_BIT;
+   const VkAccessFlags2 known_all =
+      known_read_only | known_non_att_writes |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+   if (src_access & (~known_all | VK_ACCESS_2_MEMORY_WRITE_BIT))
+      return HK_CSYNC_EV_COLOR_AVAIL | HK_CSYNC_EV_DS_AVAIL;
+   uint8_t flags = 0;
+   if (src_access & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+      flags |= HK_CSYNC_EV_COLOR_AVAIL;
+   if (src_access & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+      flags |= HK_CSYNC_EV_DS_AVAIL;
+   return flags;
 }
 
 static void
@@ -466,10 +624,14 @@ hk_cclear_clear_all_hidden(struct hk_cmd_buffer *cmd)
 {
    struct hk_cclear_state *c = &cmd->cclear;
    struct hk_zclear_state *z = &cmd->zclear;
-   for (unsigned k = 0; k < c->layer_count; ++k)
+   for (unsigned k = 0; k < c->layer_count; ++k) {
       c->layers[k].layout_hidden = false;
-   for (unsigned k = 0; k < z->layer_count; ++k)
+      c->layers[k].sync_hidden = false;
+   }
+   for (unsigned k = 0; k < z->layer_count; ++k) {
       z->layers[k].layout_hidden = false;
+      z->layers[k].sync_hidden = false;
+   }
 }
 
 static void
@@ -481,14 +643,18 @@ hk_cclear_clear_hidden_range(struct hk_cmd_buffer *cmd, uint64_t lo,
    struct hk_cclear_state *c = &cmd->cclear;
    struct hk_zclear_state *z = &cmd->zclear;
    for (unsigned k = 0; k < c->layer_count; ++k) {
-      if (hk_cclear_overlaps(&c->layers[k], lo, hi))
+      if (hk_cclear_overlaps(&c->layers[k], lo, hi)) {
          c->layers[k].layout_hidden = false;
+         c->layers[k].sync_hidden = false;
+      }
    }
    for (unsigned k = 0; k < z->layer_count; ++k) {
       if ((z->layers[k].data.lo < hi && lo < z->layers[k].data.hi) ||
           (z->layers[k].meta.lo < z->layers[k].meta.hi &&
-           z->layers[k].meta.lo < hi && lo < z->layers[k].meta.hi))
+           z->layers[k].meta.lo < hi && lo < z->layers[k].meta.hi)) {
          z->layers[k].layout_hidden = false;
+         z->layers[k].sync_hidden = false;
+      }
    }
 }
 
@@ -611,16 +777,47 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
 {
    struct hk_cclear_state *c = &cmd->cclear;
    if (!info ||
-       (!info->bufferMemoryBarrierCount && !info->imageMemoryBarrierCount))
+       (!info->memoryBarrierCount && !info->bufferMemoryBarrierCount &&
+        !info->imageMemoryBarrierCount))
       return;
+
+   bool in_pass_shader_barrier = false;
+
+   /* 1. Global memory barriers: propagate execution dependencies and record
+    * exact availability/visibility transitions for GENERAL-layout tracking. */
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      const uint8_t src_s = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t dst_s = hk_csync_dst_stages(b->dstStageMask);
+      if (dst_s & HK_CSYNC_SHADERS)
+         in_pass_shader_barrier = true;
+      hk_cclear_propagate_exec_dep(cmd, src_s, dst_s);
+      uint8_t ev_flags = hk_csync_src_access_avail_flags(b->srcAccessMask);
+      if (b->dstAccessMask & ~HK_CCLEAR_LOCAL_ATT_ACCESS_MASK)
+         ev_flags |= HK_CSYNC_EV_MEM_NON_ATT;
+      hk_cclear_record_sync_event(c, src_s, dst_s, ev_flags);
+   }
+
+   /* Coalesce global execution dependencies from all scoped buffer/image
+    * barriers in this dependency call into at most one sync event (while
+    * keeping each barrier's memory dependency scoped to its resource). */
+   uint8_t scoped_src = 0, scoped_dst = 0, scoped_avail = 0;
+   bool nuke_all = false;
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      const uint8_t src_s = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t dst_s = hk_csync_dst_stages(b->dstStageMask);
+      hk_cclear_propagate_exec_dep(cmd, src_s, dst_s);
+      scoped_src |= src_s;
+      scoped_dst |= dst_s;
+      scoped_avail |= hk_csync_src_access_avail_flags(b->srcAccessMask);
+
+      if (nuke_all)
+         continue;
       if (b->buffer == VK_NULL_HANDLE) {
-         c->expose_all = true;
-         c->att_only_expose_all_gen++;
-         hk_cclear_clear_all_hidden(cmd);
-         return;
+         nuke_all = true;
+         continue;
       }
       VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
       /* Every real bound buffer went through hk_sync_note_buffer_va_bind()
@@ -636,10 +833,8 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          continue;
       if (buf->va != NULL || buf->raw_addr_wrapper ||
           !buf->vk.device_address || b->offset > buf->vk.size) {
-         c->expose_all = true;
-         c->att_only_expose_all_gen++;
-         hk_cclear_clear_all_hidden(cmd);
-         return;
+         nuke_all = true;
+         continue;
       }
       const uint64_t size =
          b->size == VK_WHOLE_SIZE ? (buf->vk.size - b->offset) : b->size;
@@ -648,10 +843,8 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
       if (size > buf->vk.size - b->offset ||
           buf->vk.device_address > UINT64_MAX - b->offset ||
           buf->vk.device_address + b->offset > UINT64_MAX - size) {
-         c->expose_all = true;
-         c->att_only_expose_all_gen++;
-         hk_cclear_clear_all_hidden(cmd);
-         return;
+         nuke_all = true;
+         continue;
       }
       const uint64_t blo = buf->vk.device_address + b->offset;
       const uint64_t bhi = blo + size;
@@ -662,11 +855,18 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      const uint8_t src_s = hk_csync_src_stages(b->srcStageMask);
+      const uint8_t dst_s = hk_csync_dst_stages(b->dstStageMask);
+      hk_cclear_propagate_exec_dep(cmd, src_s, dst_s);
+      scoped_src |= src_s;
+      scoped_dst |= dst_s;
+      scoped_avail |= hk_csync_src_access_avail_flags(b->srcAccessMask);
+
+      if (nuke_all)
+         continue;
       if (b->image == VK_NULL_HANDLE) {
-         c->expose_all = true;
-         c->att_only_expose_all_gen++;
-         hk_cclear_clear_all_hidden(cmd);
-         return;
+         nuke_all = true;
+         continue;
       }
       VK_FROM_HANDLE(hk_image, b_img, b->image);
       if (hk_cclear_image_skip_exposure(b_img))
@@ -674,10 +874,8 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
       uint64_t ilo = 0, ihi = 0;
       hk_image_va_range(b_img, &ilo, &ihi);
       if (ilo >= ihi) {
-         c->expose_all = true;
-         c->att_only_expose_all_gen++;
-         hk_cclear_clear_all_hidden(cmd);
-         return;
+         nuke_all = true;
+         continue;
       }
 
       const VkImageAspectFlags b_aspects = b->subresourceRange.aspectMask;
@@ -687,6 +885,18 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          vk_image_subresource_layer_count(&b_img->vk, &b->subresourceRange);
       const bool split_ds =
          b_img->plane_count == 2 && hk_split_depth_stencil(b_img->vk.format);
+      const bool general_in_place =
+         b->oldLayout == VK_IMAGE_LAYOUT_GENERAL &&
+         b->newLayout == VK_IMAGE_LAYOUT_GENERAL &&
+         b->srcQueueFamilyIndex == b->dstQueueFamilyIndex;
+      const bool new_hides_storage =
+         hk_cclear_image_layout_hides_storage(b_img, b_img->vk.usage,
+                                              b->newLayout);
+      const bool exposes_storage =
+         b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+         (!new_hides_storage &&
+          (!general_in_place || (dst_s & HK_CSYNC_SHADERS) != 0));
 
       for (unsigned p = 0; p < b_img->plane_count; ++p) {
          const struct hk_image_plane *plane = &b_img->planes[p];
@@ -702,51 +912,68 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
          const uint64_t plo = plane->addr;
          const uint64_t phi = plo + plane->layout.size_B;
          if (!plo || plo >= phi) {
-            c->expose_all = true;
-            c->att_only_expose_all_gen++;
-            hk_cclear_clear_all_hidden(cmd);
-            return;
+            nuke_all = true;
+            break;
          }
 
          const VkImageAspectFlags hit_aspects =
             b_aspects ? (b_aspects & plane_aspect) : plane_aspect;
-         const bool exposes_storage =
-            b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-            b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-            !hk_clear_layout_hides_storage(b->newLayout);
          const bool exposes_att_only =
             b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
             b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-            !hk_clear_layout_att_only(b->newLayout, hit_aspects);
+            (general_in_place
+                ? ((b->dstAccessMask & ~HK_CCLEAR_LOCAL_ATT_ACCESS_MASK) != 0 ||
+                   (b->srcAccessMask != 0 && b->dstAccessMask == 0))
+                : !hk_clear_layout_att_only(b->newLayout, hit_aspects));
 
-         struct hk_attachment_spans spans;
-         const bool whole_plane =
-            b->subresourceRange.baseMipLevel == 0 &&
-            b_mips >= b_img->vk.mip_levels &&
-            b->subresourceRange.baseArrayLayer == 0 &&
-            b_layers >= b_img->vk.array_layers;
-         if (!whole_plane && b_mips > 0 && b_layers > 0 &&
-             hk_attachment_plane_spans(&plane->layout, plo,
-                                       b->subresourceRange.baseMipLevel, b_mips,
-                                       b->subresourceRange.baseArrayLayer,
-                                       b_layers, true, &spans)) {
-            /* Narrowed spans ready. */
-         } else {
-            spans.count = 1;
-            spans.list[0] = (struct drm_asahi_attachment){
-               .pointer = plo,
-               .size = plane->layout.size_B,
-            };
-         }
-
-         if (exposes_storage) {
-            for (unsigned s = 0; s < spans.count; ++s) {
-               const uint64_t slo = spans.list[s].pointer;
-               const uint64_t shi = slo + spans.list[s].size;
-               hk_cclear_record_expose_range(c, slo, shi);
-               hk_cclear_clear_hidden_range(cmd, slo, shi);
+         if (exposes_storage || exposes_att_only) {
+            struct hk_attachment_spans spans;
+            const bool whole_plane =
+               b->subresourceRange.baseMipLevel == 0 &&
+               b_mips >= b_img->vk.mip_levels &&
+               b->subresourceRange.baseArrayLayer == 0 &&
+               b_layers >= b_img->vk.array_layers;
+            if (!whole_plane && b_mips > 0 && b_layers > 0 &&
+                hk_attachment_plane_spans(&plane->layout, plo,
+                                          b->subresourceRange.baseMipLevel,
+                                          b_mips,
+                                          b->subresourceRange.baseArrayLayer,
+                                          b_layers, true, &spans)) {
+               /* Narrowed spans ready. */
+            } else {
+               spans.count = 1;
+               spans.list[0] = (struct drm_asahi_attachment){
+                  .pointer = plo,
+                  .size = plane->layout.size_B,
+               };
             }
-         } else {
+
+            if (exposes_storage) {
+               for (unsigned s = 0; s < spans.count; ++s) {
+                  const uint64_t slo = spans.list[s].pointer;
+                  const uint64_t shi = slo + spans.list[s].size;
+                  hk_cclear_record_expose_range(c, slo, shi);
+                  hk_cclear_clear_hidden_range(cmd, slo, shi);
+               }
+            }
+            if (exposes_att_only) {
+               const bool cancels_uab_hidden =
+                  exposes_storage ||
+                  b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                  b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+                  !hk_clear_layout_att_or_shader_ro(b->newLayout, hit_aspects) ||
+                  (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 ||
+                  (b->dstAccessMask & (VK_ACCESS_2_HOST_READ_BIT |
+                                       VK_ACCESS_2_HOST_WRITE_BIT)) != 0;
+               for (unsigned s = 0; s < spans.count; ++s) {
+                  const uint64_t slo = spans.list[s].pointer;
+                  const uint64_t shi = slo + spans.list[s].size;
+                  hk_cclear_record_att_only_expose_range_ex(
+                     c, slo, shi, cancels_uab_hidden);
+               }
+            }
+         }
+         if (!exposes_storage && (c->layer_count || cmd->zclear.layer_count)) {
             /* Conservatively clear layout_hidden on any tracked layer that
              * partially aliases this plane outside [plo, phi). */
             struct hk_zclear_state *z = &cmd->zclear;
@@ -780,15 +1007,23 @@ hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
                   z->layers[k].layout_hidden = false;
             }
          }
-
-         if (exposes_att_only) {
-            for (unsigned s = 0; s < spans.count; ++s) {
-               const uint64_t slo = spans.list[s].pointer;
-               const uint64_t shi = slo + spans.list[s].size;
-               hk_cclear_record_att_only_expose_range(c, slo, shi);
-            }
-         }
       }
+   }
+
+   if (scoped_src)
+      hk_cclear_record_sync_event(c, scoped_src, scoped_dst, scoped_avail);
+   if (scoped_dst & HK_CSYNC_SHADERS)
+      in_pass_shader_barrier = true;
+   if (nuke_all) {
+      c->expose_all = true;
+      c->att_only_expose_all_gen++;
+      hk_cclear_clear_all_hidden(cmd);
+   }
+   if (cmd->sync.in_pass && cmd->current_cs.gfx &&
+       (in_pass_shader_barrier || nuke_all)) {
+      cmd->current_cs.gfx->cclear_hidden_blocked = true;
+      cmd->current_cs.gfx->zclear.depth.layer.sync_hidden = false;
+      cmd->current_cs.gfx->zclear.stencil.layer.sync_hidden = false;
    }
 }
 
@@ -832,6 +1067,7 @@ hk_dead_clear_plane_init_color(const struct hk_device *dev,
       return false;
 
    *out = (struct hk_dead_clear_plane){
+      .image = image,
       .kind = HK_DEAD_CLEAR_COLOR,
       .layer = cl.layer,
       .width = cl.width,
@@ -903,6 +1139,7 @@ hk_dead_clear_plane_init_zs(const struct hk_device *dev,
    }
 
    *out = (struct hk_dead_clear_plane){
+      .image = image,
       .kind = kind,
       .layer = zl.layer,
       .width = zl.width_px,
@@ -963,14 +1200,17 @@ hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
           info->renderArea.extent.height != layer.height)
          continue;
 
-      const bool att_layout_hides =
-         hk_clear_layout_hides_storage(att->imageLayout);
+      const bool att_layout_hides = hk_cclear_image_layout_hides_storage(
+         image, image->vk.usage, att->imageLayout);
+      const bool att_general = att->imageLayout == VK_IMAGE_LAYOUT_GENERAL;
       bool found_local = false;
       for (unsigned k = 0; k < c->layer_count; ++k) {
          if (hk_cclear_same(&c->layers[k], &layer)) {
             layer = c->layers[k];
             layer.local = true;
             layer.layout_hidden &= att_layout_hides;
+            layer.sync_hidden &=
+               att_general && (layer.sync_reach & HK_CSYNC_SHADERS) == 0;
             found_local = true;
             break;
          }
@@ -993,13 +1233,18 @@ hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
 
          for (unsigned v = 0; v < ARRAY_SIZE(image->cclear_value); ++v)
             layer.value.uint32[v] = p_atomic_read(&image->cclear_value[v]);
+         const bool not_exposed_by_range =
+            !c->expose_all &&
+            !hk_cclear_ranges_overlap(hk_cclear_expose_ranges_ro(c),
+                                      c->expose_range_count, layer.lo, layer.hi,
+                                      layer.meta_lo, layer.meta_hi);
          layer.local = false;
          layer.exposed = z->wrote_shader;
-         layer.layout_hidden =
-            att_layout_hides && !c->expose_all &&
-            !hk_cclear_ranges_overlap(c->expose_ranges, c->expose_range_count,
-                                      layer.lo, layer.hi, layer.meta_lo,
-                                      layer.meta_hi);
+         layer.layout_hidden = att_layout_hides && not_exposed_by_range;
+         layer.sync_hidden =
+            !att_layout_hides && att_general && not_exposed_by_range;
+         layer.sync_shader_hit = c->shader_hit_from;
+         layer.sync_reaches_shader = hk_csync_stages_reaching_shaders(c);
          /* If another thread changed it meanwhile, that is as good. */
          p_atomic_cmpxchg(&image->cclear_passes, passes, passes - 1);
       }
@@ -1051,6 +1296,8 @@ hk_cclear_reset(struct hk_cmd_buffer *cmd)
       vk_free(&cmd->vk.pool->alloc, dc);
       dc = next;
    }
+   free(cmd->cclear.expose_overflow);
+   cmd->cclear.expose_overflow = NULL;
    cmd->cclear.passes = NULL;
    cmd->cclear.dead_clears = NULL;
    cmd->cclear.layer_count = 0;
@@ -1059,6 +1306,13 @@ hk_cclear_reset(struct hk_cmd_buffer *cmd)
    cmd->cclear.expose_range_count = 0;
    cmd->cclear.att_only_expose_all_gen = 0;
    cmd->cclear.att_only_expose_count = 0;
+   cmd->cclear.att_only_expose_watermark = 0;
+   cmd->cclear.exec_map_inited = false;
+   cmd->cclear.shader_reach_mask = 0;
+   cmd->cclear.shader_hit_from = 0;
+   cmd->cclear.sync_event_overflow_gen = 0;
+   cmd->cclear.sync_event_count = 0;
+   cmd->cclear.sync_event_watermark = 0;
 }
 
 static bool
@@ -1113,7 +1367,7 @@ hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
             pass->miss = "reachable";
          } else {
             const bool hidden =
-               want->layout_hidden && !want->exposed &&
+               (want->layout_hidden || want->sync_hidden) && !want->exposed &&
                hk_cclear_alias_gen_matches(dev, want->alias_gen,
                                            want->alias_gen_valid);
             if (!filled++) {
@@ -1139,16 +1393,24 @@ hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
       } else {
          const bool gen_ok = hk_cclear_alias_gen_matches(dev, have->alias_gen,
                                                          have->alias_gen_valid);
-         const bool still_hidden =
+         const bool still_layout_hidden =
             have->layout_hidden && want->layout_hidden && gen_ok;
+         const bool still_sync_hidden =
+            have->sync_hidden && want->sync_hidden && gen_ok &&
+            (have->sync_reach & want->sync_reaches_shader) == 0;
+         const bool sync_shader_safe =
+            have->sync_hidden && want->sync_hidden && gen_ok &&
+            (have->sync_reach & want->sync_shader_hit) == 0;
          const bool have_exposed =
             have->exposed || (have->hidden_shader && !gen_ok);
          const bool exposed =
-            have_exposed || (want->exposed && !still_hidden);
+            have_exposed ||
+            (want->exposed && !still_layout_hidden && !sync_shader_safe);
          if (!hk_cclear_layer_recorded(want, exposed)) {
             pass->miss = "reachable";
          } else {
-            const bool hidden = still_hidden && !have_exposed;
+            const bool hidden =
+               (still_layout_hidden || still_sync_hidden) && !have_exposed;
             if (!filled++) {
                first = i;
                first_hidden = hidden;
@@ -1220,20 +1482,30 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
       /* Apply any storage exposure barriers in this command buffer before
        * accounting for shaders dispatched in this command buffer. */
       for (unsigned l = 0; l < live_count; ++l) {
-         if (live[l].layout_hidden &&
+         if ((live[l].layout_hidden || live[l].sync_hidden) &&
              (c->expose_all ||
-              hk_cclear_ranges_overlap(c->expose_ranges, c->expose_range_count,
-                                       live[l].lo, live[l].hi, live[l].meta_lo,
-                                       live[l].meta_hi)))
+              hk_cclear_ranges_overlap(hk_cclear_expose_ranges_ro(c),
+                                       c->expose_range_count, live[l].lo,
+                                       live[l].hi, live[l].meta_lo,
+                                       live[l].meta_hi))) {
             live[l].layout_hidden = false;
-         if (z->wrote_shader) {
-            if (live[l].layout_hidden &&
-                hk_cclear_alias_gen_matches(dev, live[l].alias_gen,
-                                            live[l].alias_gen_valid))
-               live[l].hidden_shader = true;
-            else
-               live[l].exposed = true;
+            live[l].sync_hidden = false;
          }
+         const bool gen_ok = hk_cclear_alias_gen_matches(
+            dev, live[l].alias_gen, live[l].alias_gen_valid);
+         if (z->wrote_shader) {
+            if (live[l].layout_hidden && gen_ok) {
+               live[l].hidden_shader = true;
+            } else if (live[l].sync_hidden && gen_ok &&
+                       (live[l].sync_reach & c->shader_hit_from) == 0) {
+               live[l].hidden_shader = true;
+            } else {
+               live[l].exposed = true;
+               live[l].sync_hidden = false;
+            }
+         }
+         if (live[l].sync_hidden)
+            live[l].sync_reach = hk_csync_apply(c, live[l].sync_reach);
       }
 
       if (!z->enabled || cmd->state.uses_events)
@@ -1252,10 +1524,12 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
          if (hk_cclear_hidden_shader_exposed(dev, &out)) {
             out.exposed = true;
             out.layout_hidden = false;
-         } else if (out.layout_hidden &&
+            out.sync_hidden = false;
+         } else if ((out.layout_hidden || out.sync_hidden) &&
                     !hk_cclear_alias_gen_matches(dev, out.alias_gen,
                                                  out.alias_gen_valid)) {
             out.layout_hidden = false;
+            out.sync_hidden = false;
          }
          live[live_count++] = out;
       }

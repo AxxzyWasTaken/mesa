@@ -345,7 +345,14 @@ hk_get_buffer_alignment(const struct hk_physical_device *pdev,
                       VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT))
       alignment = MAX2(alignment, HK_MIN_UBO_ALIGNMENT);
 
-   if (usage_flags & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)
+   if (usage_flags & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)
+      alignment = MAX2(alignment, HK_MIN_AS_STORAGE_ALIGNMENT);
+
+   if (usage_flags & VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR)
+      alignment = MAX2(alignment, HK_MIN_SBT_ALIGNMENT);
+
+   if (usage_flags & (VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR |
+                      VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR))
       alignment = MAX2(alignment, 64);
 
    if (create_flags & (VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
@@ -939,7 +946,8 @@ hk_GetDeviceBufferMemoryRequirements(
       hk_get_buffer_alignment(pdev, usage, pInfo->pCreateInfo->flags);
 
    uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
-   if (usage & VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR) {
+   if (usage & (VK_BUFFER_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR |
+                VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR)) {
       memory_types = 0;
       for (unsigned i = 0; i < pdev->mem_type_count; i++) {
          if (pdev->mem_types[i].propertyFlags &
@@ -1093,245 +1101,249 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
    return reject;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
-                     const VkBindBufferMemoryInfo *pBindInfos)
+static VkResult
+hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
 {
-   for (uint32_t i = 0; i < bindInfoCount; ++i) {
-      VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
-      VK_FROM_HANDLE(hk_buffer, buffer, pBindInfos[i].buffer);
+   VK_FROM_HANDLE(hk_device_memory, mem, info->memory);
+   VK_FROM_HANDLE(hk_buffer, buffer, info->buffer);
 
-      if (mem) {
-         VK_FROM_HANDLE(hk_device, dev, device);
-         /* Record exact direct page range before publishing has_buffer_binding
-          * so concurrent sparse binds see sparse_direct_ever_tracked first and
-          * never fall back to whole-BO direct aliasing. */
-         if (!buffer->va) {
-            hk_sparse_alias_bind_direct(dev, &buffer->sparse_direct_bind, mem,
-                                        pBindInfos[i].memoryOffset,
-                                        buffer->vk.size);
+   if (mem) {
+      /* Record exact direct page range before publishing has_buffer_binding
+       * so concurrent sparse binds see sparse_direct_ever_tracked first and
+       * never fall back to whole-BO direct aliasing. */
+      if (!buffer->va) {
+         hk_sparse_alias_bind_direct(dev, &buffer->sparse_direct_bind, mem,
+                                     info->memoryOffset, buffer->vk.size);
+      }
+      hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
+      hk_sync_note_buffer_va_bind(dev, buffer, mem, info->memoryOffset);
+      hk_device_memory_note_buffer_bind_range(
+         dev, mem, buffer, info->memoryOffset,
+         buffer->va ? 0 : buffer->vk.size);
+
+      const uint64_t offset = info->memoryOffset;
+      const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
+      if (unlikely(reject && dev->frame_anatomy)) {
+         uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)
+                                    : hk_device_memory_addr(mem) + offset;
+         hk_frame_anatomy_reject_buffer(dev, buffer, mem, addr, reject);
+      }
+
+      if (mem->alias_fd) {
+         buffer->alias_fd = true;
+         buffer->alias_fd_mem = mem;
+         const VkBufferUsageFlags2KHR promote_usage =
+            VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
+            VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+            VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+            VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
+         const VkBufferCreateFlags promote_flags =
+            VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+            VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |
+            VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+            VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+            VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+         if (buffer->va || (buffer->vk.usage & promote_usage) ||
+             (buffer->vk.create_flags & promote_flags))
+            hk_device_memory_promote_alias_fd(dev, mem);
+      }
+
+      if (dev->host_qcopy_enabled) {
+         const bool disallowed_qcopy =
+            buffer->va != NULL || buffer->vk.create_flags != 0 ||
+            !buffer->va_bind_tracked ||
+            (buffer->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0;
+         if (disallowed_qcopy &&
+             !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true)) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+               p_atomic_inc(&dev->qcopy_alias_gen);
+               if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
+                  hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
+            }
          }
-         hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
-         hk_sync_note_buffer_va_bind(dev, buffer, mem,
-                                     pBindInfos[i].memoryOffset);
-         hk_device_memory_note_buffer_bind_range(
-            dev, mem, buffer, pBindInfos[i].memoryOffset,
-            buffer->va ? 0 : buffer->vk.size);
-
-         const uint64_t offset = pBindInfos[i].memoryOffset;
-         const char *reject = hk_cover_note_buffer_bind(dev, buffer, mem, offset);
-         if (unlikely(reject && dev->frame_anatomy)) {
-            uint64_t addr = buffer->va ? hk_buffer_address_ro(buffer, 0)
-                                       : hk_device_memory_addr(mem) + offset;
-            hk_frame_anatomy_reject_buffer(dev, buffer, mem, addr, reject);
-         }
-
-         if (mem->alias_fd) {
-            buffer->alias_fd = true;
-            buffer->alias_fd_mem = mem;
-            const VkBufferUsageFlags2KHR promote_usage =
-               VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
-               VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-               VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
-               VK_BUFFER_USAGE_2_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT |
-               VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-               VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-               VK_BUFFER_USAGE_2_SHADER_BINDING_TABLE_BIT_KHR;
-            const VkBufferCreateFlags promote_flags =
-               VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
-               VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |
-               VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
-               VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
-               VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
-            if (buffer->va || (buffer->vk.usage & promote_usage) ||
-                (buffer->vk.create_flags & promote_flags))
-               hk_device_memory_promote_alias_fd(dev, mem);
-         }
-
-         if (dev->host_qcopy_enabled) {
-            const bool disallowed_qcopy =
-               buffer->va != NULL || buffer->vk.create_flags != 0 ||
-               !buffer->va_bind_tracked ||
-               (buffer->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0;
-            if (disallowed_qcopy &&
-                !p_atomic_xchg(&mem->has_qcopy_disallowed_usage, true)) {
+         if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+            const bool had_qcopy =
+               p_atomic_read(&mem->has_qcopy_dst_binding);
+            const bool newly_gpu_readable =
+               !p_atomic_xchg(&mem->has_gpu_readable_binding, true);
+            if (newly_gpu_readable) {
                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-               if (p_atomic_read(&mem->has_qcopy_dst_binding)) {
+               if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
                   p_atomic_inc(&dev->qcopy_alias_gen);
                   if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
                      hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
                }
             }
-            if (buffer->vk.usage & ~VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
-               const bool had_qcopy =
-                  p_atomic_read(&mem->has_qcopy_dst_binding);
-               const bool newly_gpu_readable =
-                  !p_atomic_xchg(&mem->has_gpu_readable_binding, true);
-               if (newly_gpu_readable) {
-                  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
-                     p_atomic_inc(&dev->qcopy_alias_gen);
-                     if (unlikely(p_atomic_read(&dev->host_qcopy_inflight) > 0))
-                        hk_device_wait_host_qcopy_dst_bo(dev, mem->bo);
-                  }
-               }
+         } else {
+            /* If mem already has a GPU-readable buffer or image binding,
+             * this TRANSFER_DST-only buffer is not pure-safe (though it
+             * remains eligible through the multi-usage path if mem is not
+             * demoted). Otherwise publish has_qcopy_dst_binding before
+             * re-checking (Dekker pair with the GPU-readable/image bind
+             * paths). */
+            if (p_atomic_read(&mem->has_gpu_readable_binding) ||
+                p_atomic_read(&mem->has_image_binding)) {
+               buffer->qcopy_dst_mem_safe = false;
             } else {
-               /* If mem already has a GPU-readable buffer or image binding,
-                * this TRANSFER_DST-only buffer is not pure-safe (though it
-                * remains eligible through the multi-usage path if mem is not
-                * demoted). Otherwise publish has_qcopy_dst_binding before
-                * re-checking (Dekker pair with the GPU-readable/image bind
-                * paths). */
-               if (p_atomic_read(&mem->has_gpu_readable_binding) ||
-                   p_atomic_read(&mem->has_image_binding)) {
-                  buffer->qcopy_dst_mem_safe = false;
-               } else {
-                  if (!p_atomic_read(&mem->has_qcopy_dst_binding)) {
-                     p_atomic_set(&mem->has_qcopy_dst_binding, true);
-                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                  }
-                  const bool aliased =
-                     p_atomic_read(&mem->has_gpu_readable_binding) ||
-                     p_atomic_read(&mem->has_image_binding);
-                  buffer->qcopy_dst_mem_safe = !aliased;
+               if (!p_atomic_read(&mem->has_qcopy_dst_binding)) {
+                  p_atomic_set(&mem->has_qcopy_dst_binding, true);
+                  __atomic_thread_fence(__ATOMIC_SEQ_CST);
                }
+               const bool aliased =
+                  p_atomic_read(&mem->has_gpu_readable_binding) ||
+                  p_atomic_read(&mem->has_image_binding);
+               buffer->qcopy_dst_mem_safe = !aliased;
             }
          }
       }
+   }
 
-      /* A shader can write the memory through the buffer, whatever its
-       * usage says (struct hk_memory_shader_reach). Only tracked on devices
-       * where zclear load elision is enabled. */
-      if (mem) {
-         VK_FROM_HANDLE(hk_device, dev, device);
-         if (hk_zclear_device_enabled(dev)) {
-            hk_device_memory_note_binding(
-               mem, pBindInfos[i].memoryOffset,
-               pBindInfos[i].memoryOffset + buffer->vk.size,
-               buffer->va != NULL);
-         }
+   /* A shader can write the memory through the buffer, whatever its
+    * usage says (struct hk_memory_shader_reach). Only tracked on devices
+    * where zclear load elision is enabled. */
+   if (mem) {
+      if (hk_zclear_device_enabled(dev)) {
+         hk_device_memory_note_binding(
+            mem, info->memoryOffset, info->memoryOffset + buffer->vk.size,
+            buffer->va != NULL);
       }
+   }
 
-      if (buffer->va) {
-         VK_FROM_HANDLE(hk_device, dev, device);
-         /* The VA allocation includes an overread guard, not backed by this
-          * buffer's memory. Mapping it too can exceed the BO when a captured
-          * BDA buffer occupies the last suballocation (Firefox/Zink). */
-         size_t size = align64(buffer->vk.size, 16384);
+   if (buffer->va) {
+      /* The VA allocation includes an overread guard, not backed by this
+       * buffer's memory. Mapping it too can exceed the BO when a captured
+       * BDA buffer occupies the last suballocation (Firefox/Zink). */
+      size_t size = align64(buffer->vk.size, 16384);
 
-         const uint32_t cache_flags =
-            agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+      const uint32_t cache_flags =
+         agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
 
-         /* Lower mapping: read-write */
-         int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
-                               size, pBindInfos[i].memoryOffset,
-                               DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
-                                  cache_flags);
-         if (ret)
-            return VK_ERROR_UNKNOWN;
+      /* Lower mapping: read-write */
+      int ret = agx_bo_bind(&dev->dev, mem->bo, buffer->vk.device_address,
+                            size, info->memoryOffset,
+                            DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                               cache_flags);
+      if (ret)
+         return VK_ERROR_UNKNOWN;
 
-         /* Upper mapping: read-only */
-         ret =
-            agx_bo_bind(&dev->dev, mem->bo,
-                        buffer->vk.device_address + dev->dev.sparse_ro_offset,
-                        size, pBindInfos[i].memoryOffset,
-                        DRM_ASAHI_BIND_READ | cache_flags);
-         if (ret)
-            return VK_ERROR_UNKNOWN;
-      } else {
-         VK_FROM_HANDLE(hk_device, dev, device);
-         assert(buffer->vk.device_address == 0);
-         buffer->bound_mem = mem;
-         buffer->bound_offset = pBindInfos[i].memoryOffset;
-         buffer->vk.device_address =
-            hk_device_memory_addr(mem) + pBindInfos[i].memoryOffset;
-         buffer->gpu_cached =
-            dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
-            agx_aurora_cache_mapping(mem->bo->flags);
-         if (!(mem->bo->flags &
-               (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
-            buffer->storage_backing_handle = mem->bo->handle;
-            buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
-            VK_FROM_HANDLE(hk_device, dev_bind, device);
-            if (dev_bind->host_qcopy_enabled) {
-               const struct hk_physical_device *pdev_bind =
-                  hk_device_physical(dev_bind);
-               const VkMemoryPropertyFlags prop_flags =
-                  mem->vk.memory_type_index < pdev_bind->mem_type_count
-                     ? pdev_bind->mem_types[mem->vk.memory_type_index]
-                          .propertyFlags
-                     : 0;
-               const VkMemoryPropertyFlags host_coherent =
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-               const bool capture_replay =
-                  (mem->vk.alloc_flags &
-                   VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) != 0;
-               if (!capture_replay && !(mem->bo->flags & AGX_BO_READONLY) &&
-                   (prop_flags & host_coherent) == host_coherent) {
-                  buffer->qcopy_dst_mem = mem;
-               }
+      /* Upper mapping: read-only */
+      ret =
+         agx_bo_bind(&dev->dev, mem->bo,
+                     buffer->vk.device_address + dev->dev.sparse_ro_offset,
+                     size, info->memoryOffset,
+                     DRM_ASAHI_BIND_READ | cache_flags);
+      if (ret)
+         return VK_ERROR_UNKNOWN;
+   } else {
+      assert(buffer->vk.device_address == 0);
+      buffer->bound_mem = mem;
+      buffer->bound_offset = info->memoryOffset;
+      buffer->vk.device_address =
+         hk_device_memory_addr(mem) + info->memoryOffset;
+      buffer->gpu_cached =
+         dev->dev.aurora_v2 != NULL && mem->bo != NULL &&
+         agx_aurora_cache_mapping(mem->bo->flags);
+      if (!(mem->bo->flags &
+            (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
+         buffer->storage_backing_handle = mem->bo->handle;
+         buffer->storage_backing_offset = info->memoryOffset;
+         if (dev->host_qcopy_enabled) {
+            const struct hk_physical_device *pdev_bind =
+               hk_device_physical(dev);
+            const VkMemoryPropertyFlags prop_flags =
+               mem->vk.memory_type_index < pdev_bind->mem_type_count
+                  ? pdev_bind->mem_types[mem->vk.memory_type_index]
+                       .propertyFlags
+                  : 0;
+            const VkMemoryPropertyFlags host_coherent =
+               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const bool capture_replay =
+               (mem->vk.alloc_flags &
+                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) != 0;
+            if (!capture_replay && !(mem->bo->flags & AGX_BO_READONLY) &&
+                (prop_flags & host_coherent) == host_coherent) {
+               buffer->qcopy_dst_mem = mem;
             }
+         }
 
-            if ((buffer->vk.usage & VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT_KHR) &&
-                (buffer->vk.size & 3) == 2 &&
-                pBindInfos[i].memoryOffset == 0 &&
-                mem->dedicated_buffer == hk_buffer_to_handle(buffer) &&
-                !(mem->bo->flags & AGX_BO_READONLY) &&
-                !(mem->vk.alloc_flags &
-                  (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
-                   VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) &&
-                mem->bo->size >= buffer->vk.size + 2) {
-               const struct hk_physical_device *pdev_bind =
-                  hk_device_physical(dev_bind);
-               const VkMemoryPropertyFlags prop_flags =
-                  mem->vk.memory_type_index < pdev_bind->mem_type_count
-                     ? pdev_bind->mem_types[mem->vk.memory_type_index]
-                          .propertyFlags
-                     : 0;
-               if (!(prop_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-                  if (mem->vk.alloc_flags &
-                      VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
-                     buffer->odd_u16_tail_zero = true;
-                  } else if (!(mem->bo->flags & AGX_BO_GPU_CACHED)) {
-                     uint8_t *map = hk_device_memory_copy_map(mem);
-                     if (map) {
-                        uint16_t zero = 0;
-                        memcpy(map + buffer->vk.size, &zero, sizeof(zero));
-                        if (agx_bo_sync_for_device(mem->bo, buffer->vk.size,
-                                                   sizeof(zero)) == 0)
-                           buffer->odd_u16_tail_zero = true;
-                     }
+         if ((buffer->vk.usage & VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT_KHR) &&
+             (buffer->vk.size & 3) == 2 &&
+             info->memoryOffset == 0 &&
+             mem->dedicated_buffer == hk_buffer_to_handle(buffer) &&
+             !(mem->bo->flags & AGX_BO_READONLY) &&
+             !(mem->vk.alloc_flags &
+               (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) &&
+             mem->bo->size >= buffer->vk.size + 2) {
+            const struct hk_physical_device *pdev_bind =
+               hk_device_physical(dev);
+            const VkMemoryPropertyFlags prop_flags =
+               mem->vk.memory_type_index < pdev_bind->mem_type_count
+                  ? pdev_bind->mem_types[mem->vk.memory_type_index]
+                       .propertyFlags
+                  : 0;
+            if (!(prop_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+               if (mem->vk.alloc_flags &
+                   VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) {
+                  buffer->odd_u16_tail_zero = true;
+               } else if (!(mem->bo->flags & AGX_BO_GPU_CACHED)) {
+                  uint8_t *map = hk_device_memory_copy_map(mem);
+                  if (map) {
+                     uint16_t zero = 0;
+                     memcpy(map + buffer->vk.size, &zero, sizeof(zero));
+                     if (agx_bo_sync_for_device(mem->bo, buffer->vk.size,
+                                                sizeof(zero)) == 0)
+                        buffer->odd_u16_tail_zero = true;
                   }
                }
             }
          }
       }
+   }
 
-      VK_FROM_HANDLE(hk_device, dev, device);
+   if (dev->g17p_native_as &&
+       (buffer->vk.usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
+       !hk_gen1_publish_buffer_as_addresses(dev, &buffer->vk)) {
+      hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
+      /* No address space below an acceleration structure in this buffer
+       * for its traversal base. */
+      return vk_errorf(
+         dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+         "no traversal base for an acceleration structure in this buffer");
+   }
+   if (dev->m5_native_as)
+      hk_m5_as_buffer_bound(dev, &buffer->vk);
+   hk_descriptor_buffer_add(dev, buffer);
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
+                     const VkBindBufferMemoryInfo *pBindInfos)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VkResult first_error_or_success = VK_SUCCESS;
+
+   /* VK_KHR_maintenance6: attempt every bind, also after one has failed. */
+   for (uint32_t i = 0; i < bindInfoCount; ++i) {
+      const VkResult result = hk_bind_buffer_memory(dev, &pBindInfos[i]);
+
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
-      if (dev->g17p_native_as &&
-          (buffer->vk.usage & VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR) &&
-          !hk_gen1_publish_buffer_as_addresses(dev, &buffer->vk)) {
-         hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
-         /* No address space below an acceleration structure in this buffer
-          * for its traversal base. */
-         const VkResult result = vk_errorf(
-            dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-            "no traversal base for an acceleration structure in this buffer");
-         if (status != NULL && status->pResult != NULL)
-            *status->pResult = result;
-         return result;
-      }
-      if (dev->m5_native_as)
-         hk_m5_as_buffer_bound(dev, &buffer->vk);
-      hk_descriptor_buffer_add(dev, buffer);
-
       if (status != NULL && status->pResult != NULL)
-         *status->pResult = VK_SUCCESS;
+         *status->pResult = result;
+
+      if (first_error_or_success == VK_SUCCESS)
+         first_error_or_success = result;
    }
-   return VK_SUCCESS;
+
+   return first_error_or_success;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

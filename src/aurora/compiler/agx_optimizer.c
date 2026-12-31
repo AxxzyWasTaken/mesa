@@ -1448,6 +1448,13 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
            I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY))
          continue;
 
+      /* AGX3 unary integer ops read register sources only and have no
+       * immediate encoding; keep any unfolded constant in its register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (I->op == AGX_OPCODE_POPCOUNT || I->op == AGX_OPCODE_BITREV ||
+           I->op == AGX_OPCODE_FFS))
+         continue;
+
       /* G17P's native subtraction takes two registers. Instruction selection
        * deliberately materializes an immediate minuend for `c - x`; folding
        * it back here would leave immediate-plus-negated-register, whose iadd
@@ -1464,6 +1471,15 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * `iadd d32, h16, #0` of a compare that folded to a constant. */
       if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
           I->op == AGX_OPCODE_IADD && I->nr_srcs == 2 &&
+          I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
+         continue;
+
+      /* No AGX3 encoding has an imad of two immediate factors either. A late
+       * pass can leave two constants by proving which arm a select takes:
+       * `(x < 16 ? 255 : z) * 32 + w` inside `if (x < 8)`. Keep the second
+       * one in its register. */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          I->op == AGX_OPCODE_IMAD && s < 2 &&
           I->src[1 - s].type == AGX_INDEX_IMMEDIATE)
          continue;
 
@@ -2347,11 +2363,40 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
          }
       }
 
+      /* On G18G (AGX3D), 32-bit BFEIL with zero base, width 0..31, and a
+       * non-immediate 32-bit register shift count encodes a zero-extended
+       * 16-bit value operand natively via agx3_alu_srl_reg() (width 0) or
+       * agx3_alu_bfeil_m5() (width 1..31, AGX3_MN_srl, f24 = 1). Keep
+       * immediate-shift BFEIL at 32-bit so agx_optimizer_inline_imm() still
+       * inlines the shift immediate instead of materializing mov_imm. */
+      const bool g18g_zext_bfeil =
+         ctx->key && agx_is_agx3d(&ctx->key->dev) &&
+         I->op == AGX_OPCODE_BFEIL && s == 1 &&
+         I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
+         agx_channels(I->dest[0]) == 1 &&
+         I->nr_srcs == 3 && I->imm <= 31 &&
+         I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value == 0 &&
+         !I->src[0].abs && !I->src[0].neg && !I->src[0].memory &&
+         I->src[2].type == AGX_INDEX_NORMAL &&
+         I->src[2].size == AGX_SIZE_32 && !I->src[2].memory &&
+         !I->src[2].abs && !I->src[2].neg &&
+         agx_channels(I->src[2]) == 1 &&
+         (!defs[I->src[2].value] ||
+          defs[I->src[2].value]->op != AGX_OPCODE_MOV_IMM) &&
+         def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
+         !src.abs && !src.neg && !src.memory && agx_channels(src) == 1 &&
+         (def->src[0].type == AGX_INDEX_NORMAL ||
+          def->src[0].type == AGX_INDEX_REGISTER) &&
+         !def->src[0].memory && !def->src[0].abs && !def->src[0].neg &&
+         agx_channels(def->src[0]) == 1;
+
       /* Unshifted, non-saturating register+register iadd/isub with a normal
        * partner also takes sign-extended (plain) halves on AGX3B, and
        * non-negated shift 0..4 register+register iadd takes them on G18G,
        * which agx_lower_agx3_widening_int() then leaves to
-       * agx3_iadd_encode(). */
+       * agx3_iadd_encode(). On G18G, 32-bit register-count SRL/BFEIL (zero
+       * base, width 0..31, and a 32-bit register shift) natively zero-extends
+       * a 16-bit value source (agx3_alu_srl_reg / agx3_alu_bfeil_m5, f24 = 1). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            agx_is_agx3d(&ctx->key->dev)) &&
@@ -2362,7 +2407,8 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
              (I->src[0].neg && I->src[1].neg))) ||
            I->op == AGX_OPCODE_IMAD ||
            I->op == AGX_OPCODE_ICMP || I->op == AGX_OPCODE_ICMPSEL ||
-           I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+           I->op == AGX_OPCODE_BFI ||
+           (I->op == AGX_OPCODE_BFEIL && !g18g_zext_bfeil) ||
            (I->op == AGX_OPCODE_EXTR && s < 2) ||
            I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BALLOT ||
            I->op == AGX_OPCODE_QUAD_BALLOT ||
@@ -3771,6 +3817,44 @@ agx_optimizer_factor_fadd_cmp(agx_context *ctx, agx_instr **defs,
       free(uses);
 }
 
+/* Fold a constant popcount into a mov_imm before immediate inlining.
+ * AGX3 has no immediate encoding for popcount, and folding eliminates both the
+ * constant load and the unary op. A 16-bit source counts its low 16 bits
+ * without sign extension (matching uint(popcount(ushort))). Returns the move
+ * that replaces I, or NULL. */
+static agx_instr *
+agx_optimizer_fold_constant_popcount(agx_context *ctx, agx_instr **defs,
+                                     agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_POPCOUNT || I->nr_dests != 1 || I->nr_srcs != 1 ||
+       I->saturate || I->shift || I->dest[0].type != AGX_INDEX_NORMAL ||
+       agx_channels(I->dest[0]) != 1 || I->dest[0].size == AGX_SIZE_64)
+      return NULL;
+
+   const agx_index src = I->src[0];
+   if (src.abs || src.neg || src.memory || src.size == AGX_SIZE_64)
+      return NULL;
+
+   const unsigned src_bits = agx_size_align_16(src.size) * 16;
+   uint64_t val = 0;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      val = src.value & BITFIELD64_MASK(src_bits);
+   } else if (src.type == AGX_INDEX_NORMAL && agx_channels(src) == 1) {
+      const agx_instr *def = defs[src.value];
+      if (!def || def->op != AGX_OPCODE_MOV_IMM)
+         return NULL;
+      val = def->imm & BITFIELD64_MASK(src_bits);
+   } else {
+      return NULL;
+   }
+
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *mov =
+      agx_mov_imm_to(&b, I->dest[0], util_bitcount((uint32_t)val));
+   agx_remove_instruction(I);
+   return mov;
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
@@ -3802,6 +3886,14 @@ agx_optimizer_forward(agx_context *ctx)
       if (folded_int) {
          defs[folded_int->dest[0].value] = folded_int;
          continue;
+      }
+
+      if (I->op == AGX_OPCODE_POPCOUNT) {
+         agx_instr *folded = agx_optimizer_fold_constant_popcount(ctx, defs, I);
+         if (folded) {
+            defs[folded->dest[0].value] = folded;
+            continue;
+         }
       }
 
       /* Propagate fmov down */

@@ -855,18 +855,35 @@ main(void)
 
       /* 7c. Verify CDM stream-full forces a fresh batch on HAL300 instead of
        * linking batch->cdm into another BO while recording offsets from
-       * batch->cdm.bo. */
+       * batch->cdm.bo. A kernel counts the statistics of a draw with a
+       * primitive restart. The CPU counts those of the others, which need no
+       * room in the stream and so stay in the batch. */
+      const struct pipe_draw_info ia_info = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .index_size = 2,
+         .index.resource = ib,
+         .primitive_restart = true,
+         .restart_index = 0xffffu,
+         .instance_count = 1,
+      };
       struct pipe_query *ia_q = pctx->create_query(
          pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
          PIPE_STAT_QUERY_IA_VERTICES);
       CHECK(ia_q);
       CHECK(pctx->begin_query(pctx, ia_q));
-      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+      pctx->draw_vbo(pctx, &ia_info, 0, NULL, &link_draws[0], 1);
       CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      const uint32_t ia_seq = ctx->batch->seqnum;
+      const uint8_t *ia_cdm = ctx->batch->cdm.current;
       ctx->batch->cdm.end = ctx->batch->cdm.current + 0x1000;
 
       pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
-      CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      CHECK(ctx->batch && ctx->batch->seqnum == ia_seq &&
+            ctx->batch->draws == 2 && ctx->batch->cdm.current == ia_cdm);
+
+      pctx->draw_vbo(pctx, &ia_info, 0, NULL, &link_draws[0], 1);
+      CHECK(ctx->batch && ctx->batch->seqnum != ia_seq &&
+            ctx->batch->draws == 1 && ctx->batch->cdm.bo);
       const uint8_t *cdm_base = agx_bo_map(ctx->batch->cdm.bo);
       CHECK(cdm_base && ctx->batch->cdm.current >= cdm_base &&
             ctx->batch->cdm.current <= cdm_base + ctx->batch->cdm.bo->size);

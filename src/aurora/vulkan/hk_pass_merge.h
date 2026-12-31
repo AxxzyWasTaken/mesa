@@ -837,6 +837,77 @@ hk_pass_merge_color_slot_addable(const struct hk_pass_merge_att_desc *next)
    return true;
 }
 
+/* Whether a colour attachment with LOAD_OP_NONE and STORE_OP_NONE can be
+ * treated as unbound (VK_NULL_HANDLE) when continuing a render pass, given
+ * that intra-pass local read of colour attachments is impossible in this pass.
+ *
+ * Per Vulkan (VK_KHR_load_store_op_none / Vulkan 1.4), LOAD_OP_NONE and
+ * STORE_OP_NONE leave memory untouched if the attachment is not written, and
+ * behave like DONT_CARE/DONT_CARE if written. When nothing can read back what
+ * draws write to this colour slot during or after the pass (no resolve, no
+ * feedback loop, no local read, no suspend/resume, no chained work), dropping
+ * every write and keeping memory untouched is always a valid Vulkan result.
+ *
+ * Depth and stencil attachments are never eligible: draws can clear or write
+ * depth/stencil and test against it within the same pass without any barrier
+ * or extension. */
+static inline bool
+hk_pass_merge_color_att_unaccessed(const VkRenderingAttachmentInfo *att)
+{
+   return att && att->imageView != VK_NULL_HANDLE &&
+          att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE &&
+          att->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
+          att->resolveMode == VK_RESOLVE_MODE_NONE &&
+          att->imageLayout !=
+             VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+          att->imageLayout != VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ &&
+          hk_pass_merge_att_pnext_is_noop(att->pNext);
+}
+
+struct hk_pass_merge_accessed {
+   VkRenderingInfo info;
+   VkRenderingAttachmentInfo color[HK_PASS_MERGE_MAX_COLOR];
+};
+
+/* Return `info` with unaccessed NONE/NONE colour attachments unbound
+ * (`VK_NULL_HANDLE`) when `allow_color_unbind` holds, or `info` itself if
+ * nothing changes. An application can leave a render target bound for draws
+ * that don't write it; DXVK gives such a target LOAD_OP_NONE/STORE_OP_NONE on
+ * tilers.
+ *
+ * Depth and stencil attachments are always preserved because intra-pass
+ * write-then-test on NONE/NONE depth/stencil is valid Vulkan. Colour unbinding
+ * must be disabled whenever intra-pass local read is possible, and for
+ * suspending or resuming instances. */
+static inline const VkRenderingInfo *
+hk_pass_merge_accessed_info(const VkRenderingInfo *info,
+                            bool allow_color_unbind,
+                            struct hk_pass_merge_accessed *out)
+{
+   if (!allow_color_unbind ||
+       info->colorAttachmentCount > HK_PASS_MERGE_MAX_COLOR ||
+       (info->flags & (VK_RENDERING_SUSPENDING_BIT |
+                       VK_RENDERING_RESUMING_BIT)))
+      return info;
+
+   uint32_t color = 0;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      if (hk_pass_merge_color_att_unaccessed(&info->pColorAttachments[i]))
+         color |= 1u << i;
+   }
+   if (!color)
+      return info;
+
+   out->info = *info;
+   for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+      out->color[i] = info->pColorAttachments[i];
+      if (color & (1u << i))
+         out->color[i].imageView = VK_NULL_HANDLE;
+   }
+   out->info.pColorAttachments = out->color;
+   return &out->info;
+}
+
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
  * `next` to bind any non-empty subset (including remapped attachment indices)
  * or a single-sample superset of `prev`'s tile-resident attachments on chips

@@ -814,6 +814,220 @@ check_subrect_clear_deferral(void)
    fixture_destroy(&f);
 }
 
+/* The uniforms of a background that clears a rectangle. */
+struct clear_rect_uniforms {
+   float color[4];
+   uint32_t rect[4];
+};
+
+static bool
+uploaded(const struct clear_fold_fixture *f, const struct clear_rect_uniforms *u)
+{
+   const uint8_t *map = f->cmd->uploader.main.map;
+   for (uint32_t o = 0; o + sizeof(*u) <= f->cmd->uploader.main.capacity;
+        o += 4) {
+      if (!memcmp(map + o, u, sizeof(*u)))
+         return true;
+   }
+   return false;
+}
+
+static const VkClearAttachment rect_clear = {
+   .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+   .colorAttachment = 0,
+   .clearValue = {.color = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}}},
+};
+
+/* A deferred clear of a part of the target, with a draw that FS2CS refuses
+ * behind it, goes into the background program. The target is still loaded. */
+static void
+check_clear_rect_fold(enum agx_chip chip, VkFormat format)
+{
+   const struct {
+      VkRect2D rect;
+      uint32_t clamped[4];
+   } cases[] = {
+      {{{0, 0}, {29, 56}}, {0, 0, 29, 56}},
+      {{{0, 0}, {8, 8}}, {0, 0, 8, 8}},
+      {{{4, 8}, {28, 40}}, {4, 8, 28, 40}},
+      {{{63, 63}, {1, 1}}, {63, 63, 1, 1}},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct clear_fold_fixture f;
+      fixture_init(&f, chip, 0, 1, format, VK_FORMAT_UNDEFINED, true);
+      struct hk_rendering_state *render = &f.cmd->state.gfx.render;
+      const VkClearRect rect = {.rect = cases[i].rect, .layerCount = 1};
+      struct hk_cclear_pass dummy_cclear = {0};
+      f.cs->cclear = &dummy_cclear;
+      f.cmd->m5_superset.tracking = true;
+      f.cmd->m5_superset.patchable = true;
+      render->cr.bg.partial.usc = f.cs->cr.bg.partial.usc = 0x2220000;
+      const uint64_t old_usc = f.cs->cr.bg.main.usc;
+
+      g_meta_clear_calls = 0;
+      hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &rect_clear, 1,
+                             &rect);
+      CHECK(f.cmd->state.fs2cs.pending_clear && !f.cs->bg_clear_rect);
+      hk_fs2cs_fold_pending_clear(f.cmd);
+      CHECK(!f.cmd->state.fs2cs.pending_clear && f.cs->bg_clear_rect);
+      CHECK(g_meta_clear_calls == 0);
+      CHECK(!vk_command_buffer_has_error(&f.cmd->vk));
+
+      const struct clear_rect_uniforms want = {
+         .color = {0.25f, 0.5f, 0.75f, 1.0f},
+         .rect = {cases[i].clamped[0], cases[i].clamped[1],
+                  cases[i].clamped[2], cases[i].clamped[3]},
+      };
+      CHECK(uploaded(&f, &want));
+
+      /* Only the first background changes. Those of a partial render and of a
+       * continuation reload what the tiles stored. */
+      CHECK(f.cs->cr.bg.main.usc && f.cs->cr.bg.main.usc != old_usc);
+      CHECK(render->cr.bg.main.usc == f.cs->cr.bg.main.usc);
+      CHECK(render->cr.bg.partial.usc == 0x2220000 &&
+            f.cs->cr.bg.partial.usc == 0x2220000);
+
+      /* The pixels around the rectangle are still those of the image. */
+      CHECK(render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+            !render->color_att[0].clear && render->tile_clears == 0 &&
+            render->unstored_clears == 0);
+
+      /* The state of a drawn clear, and all tiles are stored. */
+      CHECK(render->color_written == 1 && render->color_tib_touched &&
+            f.cs->user_color_written_mask == 1 && (f.cs->stale_atts & 1));
+      CHECK(f.cs->cr.process_empty_tiles && render->empty_tiles_other);
+      CHECK(!render->copy_1to1.valid && !f.cs->cclear &&
+            !f.cmd->state.gfx.direct_draw_fast.valid &&
+            !f.cmd->m5_superset.tracking && !f.cmd->m5_superset.patchable);
+
+      /* Nothing may drop or replace the background. */
+      CHECK(!f.cmd->render_pack.head && !f.cs->intra_pack_has_first);
+      f.cs->g17p_pass_ends = f.cs->area_origin_zero = true;
+      f.cs->cr.whole_attachments = true;
+      f.cs->cr.layers = 1;
+      f.cs->tib = render->tilebuffer;
+      CHECK(!hk_dead_clear_cs_eligible(f.cs));
+      f.cs->bg_clear_rect = false;
+      CHECK(hk_dead_clear_cs_eligible(f.cs));
+      f.cs->bg_clear_rect = true;
+      CHECK(!hk_fs2cs_try_defer_draw(f.cmd, false, 4, 1, 0, 0, 0));
+
+      /* A second clear before the draw is drawn. */
+      hk_CmdClearAttachments(hk_cmd_buffer_to_handle(f.cmd), 1, &rect_clear, 1,
+                             &rect);
+      CHECK(g_meta_clear_calls == 1 && !f.cmd->state.fs2cs.pending_clear);
+
+      /* The stream stays, although it has no draw. */
+      CHECK(!hk_optimize_empty_vdm(f.cmd));
+      CHECK(f.cs->scissor.size == AGX_SCISSOR_LENGTH);
+      util_dynarray_fini(&f.cs->scissor);
+      fixture_destroy(&f);
+   }
+}
+
+/* The rectangle is cut to the target. */
+static void
+check_clear_rect_clamp(void)
+{
+   struct clear_fold_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
+                VK_FORMAT_UNDEFINED, true);
+   const VkClearRect rect = {.rect = {{40, 50}, {UINT32_MAX, 100}},
+                             .layerCount = 1};
+   CHECK(hk_try_fold_clear_rect(f.cmd, &rect_clear, &rect));
+   const struct clear_rect_uniforms want = {
+      .color = {0.25f, 0.5f, 0.75f, 1.0f},
+      .rect = {40, 50, 24, 14},
+   };
+   CHECK(uploaded(&f, &want));
+   fixture_destroy(&f);
+}
+
+/* Everything else leaves the pass as it was, for a drawn clear. */
+static void
+check_clear_rect_refusals(void)
+{
+   for (unsigned tc = 0; tc < 37; ++tc) {
+      const enum agx_chip chip = tc == 0   ? AGX_CHIP_G17P
+                                 : tc == 1 ? AGX_CHIP_G15S
+                                           : AGX_CHIP_G17S;
+      const VkFormat format =
+         tc == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_SRGB;
+      struct clear_fold_fixture f;
+      fixture_init(&f, chip, 0, tc == 3 ? 2 : 1, format,
+                   VK_FORMAT_R8G8B8A8_UNORM, true);
+      struct hk_rendering_state *render = &f.cmd->state.gfx.render;
+      struct hk_attachment *a = &render->color_att[0];
+      struct hk_cs other = {.type = HK_CS_VDM};
+      VkClearAttachment att = rect_clear;
+      VkClearRect rect = {.rect = {{0, 0}, {29, 56}}, .layerCount = 1};
+
+      switch (tc) {
+      case 0: case 1: case 2: case 3: break;
+      case 4: render->cr.width = render->area.extent.width = 129; break;
+      case 5: render->cr.height = render->area.extent.height = 129; break;
+      case 6: render->area.extent.width = 63; break;
+      case 7: render->area.offset.x = 1; break;
+      case 8: render->cr.whole_attachments = false; break;
+      case 9: render->layer_count = render->cr.layers = 2; break;
+      case 10: render->view_mask = 1; break;
+      case 11: render->tilebuffer.nr_samples = 4; break;
+      case 12: render->tilebuffer.spilled[0] = true; break;
+      case 13: render->flags |= VK_RENDERING_SUSPENDING_BIT; break;
+      case 14: render->flags |= VK_RENDERING_RESUMING_BIT; break;
+      case 15: render->resumed_in_cb = true; break;
+      case 16: render->depth_att.iview = f.depth_view; break;
+      case 17: render->stencil_att.iview = f.depth_view; break;
+      case 18: a->load_op = VK_ATTACHMENT_LOAD_OP_CLEAR; break;
+      case 19: a->load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
+      case 20: a->store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE; break;
+      case 21: a->store_op = VK_ATTACHMENT_STORE_OP_NONE; break;
+      case 22: a->resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT; break;
+      case 23: render->color_written = 1; break;
+      case 24: render->color_read = 1; break;
+      case 25: f.cs->stats.cmds = 1; break;
+      case 26: f.cs->m5_continued_pass = true; break;
+      case 27: f.cs->g17p_pass_begins = false; break;
+      case 28: f.cmd->current_cs.pre_gfx = &other; break;
+      case 29: f.cmd->current_cs.post_gfx = &other; break;
+      case 30: f.cmd->state.oq_pending_render = &other; break;
+      case 31: f.cmd->state.conditional.active = true; break;
+      case 32: f.cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; break;
+      case 33: f.cmd->state.fs2cs.pending = true; break;
+      case 34: rect.baseArrayLayer = 1; break;
+      case 35: rect.rect.offset.x = 64; break;
+      case 36: att.colorAttachment = 1; break;
+      default: abort();
+      }
+
+      const struct hk_rendering_state render_before = *render;
+      const uint64_t usc = f.cs->cr.bg.main.usc;
+      if (hk_try_fold_clear_rect(f.cmd, &att, &rect)) {
+         fprintf(stderr, "clear rect tc=%u folded unexpectedly\n", tc);
+         abort();
+      }
+      CHECK(!memcmp(&render_before, render, sizeof(*render)));
+      CHECK(f.cs->cr.bg.main.usc == usc && !f.cs->bg_clear_rect &&
+            !f.cs->cr.process_empty_tiles && !f.cs->user_color_written_mask &&
+            f.cs->intra_pack_has_first && f.cmd->render_pack.head &&
+            !vk_command_buffer_has_error(&f.cmd->vk));
+      fixture_destroy(&f);
+   }
+
+   /* A clear that begins the pass is a load op, not one of the pass. */
+   struct clear_fold_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 0, 1, VK_FORMAT_R8G8B8A8_SRGB,
+                VK_FORMAT_UNDEFINED, true);
+   f.cmd->state.fs2cs.pending_clear = true;
+   f.cmd->state.fs2cs.pending_clear_from_begin_rendering = true;
+   f.cmd->state.fs2cs.pending_clear_att = rect_clear;
+   f.cmd->state.fs2cs.pending_clear_rect =
+      (VkClearRect){.rect = {{0, 0}, {8, 8}}, .layerCount = 1};
+   hk_fs2cs_fold_pending_clear(f.cmd);
+   CHECK(f.cmd->state.fs2cs.pending_clear && !f.cs->bg_clear_rect);
+   fixture_destroy(&f);
+}
+
 int
 main(void)
 {
@@ -828,6 +1042,11 @@ main(void)
    check_positive_secondary_contents();
    check_negative_fail_closed();
    check_subrect_clear_deferral();
+   check_clear_rect_fold(AGX_CHIP_G17S, VK_FORMAT_R8G8B8A8_SRGB);
+   check_clear_rect_fold(AGX_CHIP_G17S, VK_FORMAT_R8G8B8A8_UNORM);
+   check_clear_rect_fold(AGX_CHIP_G17C, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+   check_clear_rect_clamp();
+   check_clear_rect_refusals();
    glsl_type_singleton_decref();
    puts("hk_clear_attachments_fold: all positive and fail-closed checks passed");
    return 0;

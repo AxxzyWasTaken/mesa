@@ -77,6 +77,8 @@ struct test_fixture {
    struct hk_cmd_pool pool;
    struct hk_cmd_buffer cmd;
    uint8_t main_pool[0x4000];
+   struct hk_cs stages[HK_GS_STAGES];
+   uint8_t stage_mem[HK_GS_STAGES][0x4000];
 };
 
 static void
@@ -114,6 +116,17 @@ fixture_init(struct test_fixture *f, enum agx_chip chip)
    f->cmd.uploader.main.base = UINT64_C(0x10000000);
    f->cmd.uploader.main.capacity = sizeof(f->main_pool);
    f->cmd.uploader.main.offset = 0;
+
+   for (unsigned i = 0; i < HK_GS_STAGES; ++i) {
+      f->stages[i] = (struct hk_cs){
+         .cmd = &f->cmd,
+         .type = HK_CS_CDM,
+         .start = f->stage_mem[i],
+         .current = f->stage_mem[i],
+         .end = f->stage_mem[i] + sizeof(f->stage_mem[i]),
+      };
+      f->cmd.gs_batch.stages[i] = &f->stages[i];
+   }
 
    dispatch_count = 0;
    memset(&last_dispatch, 0, sizeof(last_dispatch));
@@ -159,10 +172,13 @@ test_chip(enum agx_chip chip)
    };
    f.cmd.current_cs.pre_gfx = &pre_gfx;
 
+   /* Copies that join the geometry shader batch leave ordering to it. */
+   const bool batch = hk_xfb_counters_batchable(chip);
    const enum agx_barrier expected_barrier =
-      agx_chip_cdm_pure_ssbo_weak(chip) ? (AGX_BARRIER_NONE | AGX_PREGFX)
-                                        : (AGX_BARRIER_ALL | AGX_PREGFX);
-   const bool expect_weak = !(expected_barrier & AGX_BARRIER_ALL);
+      batch ? (AGX_BARRIER_OVERLAP | AGX_PREGFX)
+      : agx_chip_cdm_pure_ssbo_weak(chip) ? (AGX_BARRIER_NONE | AGX_PREGFX)
+                                          : (AGX_BARRIER_ALL | AGX_PREGFX);
+   const bool expect_weak = !batch && !(expected_barrier & AGX_BARRIER_ALL);
 
    /* Session 0: begin without counter buffers, end with counter buffer 0. */
    hk_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
@@ -173,6 +189,9 @@ test_chip(enum agx_chip chip)
    CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(pre_gfx.pre_gfx_needs_end_flush == expect_weak);
    CHECK(last_dispatch.grid_x == 4);
+   /* The load is pending right away, for a barrier ahead of the first draw. */
+   CHECK(f.cmd.gs_batch.xfb == batch);
+   CHECK(f.cmd.gs_batch.draws == (batch ? 1 : 0));
    for (unsigned i = 0; i < 4; ++i) {
       CHECK(last_dispatch.params.dest[i] == offs0 + i * sizeof(uint32_t));
       CHECK(last_dispatch.params.src[i] == 0);
@@ -251,7 +270,8 @@ test_chip(enum agx_chip chip)
    f.cmd.state.touches_alias_fd = true;
    hk_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
    CHECK(dispatch_count == 7);
-   CHECK(last_dispatch.barrier == (AGX_BARRIER_ALL | AGX_PREGFX));
+   CHECK(last_dispatch.barrier ==
+         (batch ? expected_barrier : (AGX_BARRIER_ALL | AGX_PREGFX)));
    CHECK(!pre_gfx.pre_gfx_needs_end_flush);
    f.cmd.state.touches_alias_fd = false;
    f.dev.host_alias.dynamic = false;

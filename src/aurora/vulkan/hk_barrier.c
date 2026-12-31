@@ -1123,6 +1123,8 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       (flags & HK_COHERENT_XFER_ALLOW_XFER_STAGE_SRC) != 0;
    const bool allow_memory_read =
       (flags & HK_COHERENT_XFER_ALLOW_MEMORY_READ) != 0;
+   const bool allow_vis_only =
+      (flags & HK_COHERENT_XFER_ALLOW_VIS_ONLY) != 0;
    const VkPipelineStageFlags2 disallowed_stages =
       VK_PIPELINE_STAGE_2_HOST_BIT |
       VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
@@ -1163,6 +1165,11 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
       VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
    const VkPipelineStageFlags2 xfer_src_stages =
       xfer_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 vis_only_src_stages =
+      xfer_src_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
    const VkAccessFlags2 xfer_src_access =
       VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
@@ -1183,9 +1190,11 @@ barrier_entry_is_coherent_xfer(VkPipelineStageFlags2 src_stage,
        (dst_stage & ~xfer_stages))
       return false;
 
-   if ((src_stage & xfer_src_stages) &&
-       ((src_access & xfer_src_access) ||
-        (allow_xfer_stage_src && src_access != 0)))
+   if (((src_stage & xfer_src_stages) &&
+        ((src_access & xfer_src_access) ||
+         (allow_xfer_stage_src && src_access != 0))) ||
+       (allow_vis_only && src_access == 0 && dst_access != 0 &&
+        (src_stage & vis_only_src_stages)))
       *has_xfer_src = true;
    return true;
 }

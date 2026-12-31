@@ -2582,8 +2582,15 @@ gen1_emit_candidate_step(nir_builder *b, nir_def *id, nir_def *query,
                            (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0,
                            state->layout->payload_uniform);
    nir_if *refill_active_if = nir_push_if(b, nir_load_deref(b, active));
-   nir_store_deref(b, ctrl_deref,
-      nir_load_scs_indexed_agx(b, 1, 32, query, lane, .base = 1792, .component = 2), 1);
+   nir_def *new_ctrl = nir_load_scs_indexed_agx(b, 1, 32, query, lane,
+                                                .base = 1792, .component = 2);
+   nir_store_deref(b, ctrl_deref, new_ctrl, 1);
+   /* Retiring the SCS control load here (before the loop footer break_if)
+    * avoids a loop-carried scoreboard drain on every candidate iteration and
+    * exits immediately when refill finished with neither candidates nor
+    * pending traversal. */
+   nir_store_deref(b, active,
+      nir_ine_imm(b, nir_iand_imm(b, new_ctrl, 0x01e00001u), 0), 1);
    nir_store_deref(b, cursor, nir_imm_intN_t(b, 0, 16), 1);
    nir_pop_if(b, refill_active_if);
    nir_pop_if(b, done_if);

@@ -758,6 +758,11 @@ optimizations.extend([
    # This does not trivially work with ishr.
    (('ushr', ('ishl', a, '#b'), b), ('iand', a, ('ushr', -1, b))),
 
+   # A bitfield that starts where the shifted value does.
+   (('ubitfield_extract', ('ishl', 'a@32', '#b(uint)'), '#c(uint)', '#d(uint)'),
+    ('iand', a, ('ushr', 0xffffffff, ('isub', 32, d))),
+    when('b == c && c < 32 && d > 0 && d <= 32 - c')),
+
    (('iand', a, '#b(uint)'), a,
     when('''b & BITFIELD64_BIT(a->bit_size - 1) &&
             nir_def_num_lsb_zero_cached(state->numlsb, nir_get_scalar((nir_def *)a, a_var->src.swizzle[component])) >=

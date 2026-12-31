@@ -98,6 +98,56 @@ agx_nir_apply_api_mask_to_force_early(nir_shader *shader, enum agx_chip chip)
 }
 
 static bool
+apply_api_mask_to_deferred_helper(nir_builder *b, nir_intrinsic_instr *intr,
+                                  void *data)
+{
+   /* When native AGX3 defers a partial API sample mask from the prolog to the
+    * epilog (to avoid running depth/stencil tests twice on surviving samples),
+    * live hardware coverage in the main shader still includes samples masked
+    * out by pSampleMask. Intersect it with the API mask so helper checks (and
+    * helper-write guards) treat pixels whose covered samples are all masked
+    * out as helpers before any memory writes execute. */
+   if (intr->intrinsic == nir_intrinsic_load_helper_invocation) {
+      b->cursor = nir_instr_remove(&intr->instr);
+      nir_def *mask = nir_u2u16(b, nir_load_sample_mask(b));
+      nir_def *api = nir_u2u16(b, nir_load_api_sample_mask_agx(b));
+      nir_def *live = nir_iand(b, mask, api);
+      if (b->shader->info.fs.uses_sample_shading)
+         live = nir_iand(b, live, nir_load_active_samples_agx(b));
+      nir_def_rewrite_uses(&intr->def, nir_ieq_imm(b, live, 0));
+      return true;
+   }
+
+   /* agx_nir_lower_sample_intrinsics() lowers sample-shaded
+    * load_helper_invocation into (load_sample_mask & active) == 0 before
+    * sample-mask lowering runs; intersect the API mask into that coverage read
+    * as well. */
+   if (b->shader->info.fs.uses_sample_shading &&
+       intr->intrinsic == nir_intrinsic_load_sample_mask) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *old = &intr->def;
+      nir_def *api =
+         nir_u2uN(b, nir_load_api_sample_mask_agx(b), old->bit_size);
+      nir_def *masked = nir_iand(b, old, api);
+      nir_def_rewrite_uses_after(old, masked);
+      return true;
+   }
+
+   return false;
+}
+
+bool
+agx_nir_apply_api_mask_to_deferred_helper(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+   if (shader->info.fs.early_fragment_tests)
+      return false;
+
+   return nir_shader_intrinsics_pass(shader, apply_api_mask_to_deferred_helper,
+                                     nir_metadata_control_flow, NULL);
+}
+
+static bool
 lower_to_per_sample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct lower_per_sample_ctx *ctx = data;
@@ -1852,18 +1902,25 @@ struct move_zs_state {
    struct set *moved;
 };
 
-static bool
-move_zs_source(nir_src *src, void *data)
+static bool move_zs_source(nir_src *src, void *data);
+
+/* Move `instr` to the cursor, behind everything it is computed from. */
+static void
+move_with_sources(nir_instr *instr, struct move_zs_state *state)
 {
-   struct move_zs_state *state = data;
-   nir_instr *instr = nir_def_instr(src->ssa);
    if (_mesa_set_search(state->moved, instr))
-      return true;
+      return;
 
    nir_foreach_src(instr, move_zs_source, state);
    nir_instr_move(state->cursor, instr);
    state->cursor = nir_after_instr(instr);
    _mesa_set_add(state->moved, instr);
+}
+
+static bool
+move_zs_source(nir_src *src, void *data)
+{
+   move_with_sources(nir_def_instr(src->ssa), data);
    return true;
 }
 
@@ -1874,6 +1931,78 @@ static bool
 agx_block_runs_once(nir_function_impl *impl, nir_block *block)
 {
    return block->cf_node.parent == &impl->cf_node;
+}
+
+struct movable_read_state {
+   nir_function_impl *impl;
+   struct set *checked;
+};
+
+/* Whether an instruction and all it is computed from may run at the start of
+ * the shader. Tile loads may not be reordered. */
+static bool
+movable_read_source(nir_src *src, void *data)
+{
+   struct movable_read_state *state = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (_mesa_set_search(state->checked, instr))
+      return true;
+
+   if (!agx_block_runs_once(state->impl, instr->block))
+      return false;
+   if (instr->type == nir_instr_type_intrinsic) {
+      if (!nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr)))
+         return false;
+   } else if (instr->type != nir_instr_type_load_const &&
+              instr->type != nir_instr_type_undef &&
+              instr->type != nir_instr_type_alu &&
+              instr->type != nir_instr_type_tex) {
+      return false;
+   }
+   if (!nir_foreach_src(instr, movable_read_source, state))
+      return false;
+
+   _mesa_set_add(state->checked, instr);
+   return true;
+}
+
+/* Move all texture reads with their sources, in order. Return false, with
+ * nothing moved, if one of them cannot move. */
+static bool
+move_reads_first(nir_function_impl *impl, struct move_zs_state *move)
+{
+   /* A read may see what the shader itself writes to memory, and it must stay
+    * inside the application's interlock. */
+   const shader_info *info = &impl->function->shader->info;
+   const bool pinned =
+      info->writes_memory || info->fs.pixel_interlock_ordered ||
+      info->fs.pixel_interlock_unordered || info->fs.sample_interlock_ordered ||
+      info->fs.sample_interlock_unordered;
+
+   struct movable_read_state state = {
+      .impl = impl,
+      .checked = _mesa_pointer_set_create(NULL),
+   };
+   struct util_dynarray reads;
+   util_dynarray_init(&reads, NULL);
+   bool movable = true;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (!movable || instr->type != nir_instr_type_tex)
+            continue;
+
+         movable = !pinned && agx_block_runs_once(impl, block) &&
+                   nir_foreach_src(instr, movable_read_source, &state);
+         util_dynarray_append(&reads, instr);
+      }
+   }
+   if (movable) {
+      util_dynarray_foreach(&reads, nir_instr *, read)
+         move_with_sources(*read, move);
+   }
+   util_dynarray_fini(&reads);
+   _mesa_set_destroy(state.checked, NULL);
+   return movable;
 }
 
 /*
@@ -1890,9 +2019,13 @@ agx_block_runs_once(nir_function_impl *impl, nir_block *block)
  * Only the AGX3B packer implements the interleaved form. On M5, finish every
  * sample's depth word before the first colour access
  * (agx_nir_hoist_m5_zs_writes).
+ *
+ * With `reads_first`, the shader may read the attachment it writes: its reads
+ * go ahead of every depth operation that moves here. If they cannot, nothing
+ * moves, so that no depth write passes a read.
  */
 static bool
-hoist_zs_writes(nir_shader *shader, bool interleave_depth)
+hoist_zs_writes(nir_shader *shader, bool interleave_depth, bool reads_first)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    nir_intrinsic_instr *kills[8];
@@ -1986,6 +2119,10 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
       .cursor = nir_before_impl(impl),
       .moved = _mesa_pointer_set_create(NULL),
    };
+   if (reads_first && !move_reads_first(impl, &state)) {
+      _mesa_set_destroy(state.moved, NULL);
+      return nir_progress(progress, impl, nir_metadata_control_flow);
+   }
    nir_def *affected = NULL, *surviving = NULL;
    for (unsigned k = 0; k < kill_count; ++k) {
       nir_foreach_src(&kills[k]->instr, move_zs_source, &state);
@@ -2022,13 +2159,19 @@ hoist_zs_writes(nir_shader *shader, bool interleave_depth)
 bool
 agx_nir_hoist_g17p_zs_writes(nir_shader *shader)
 {
-   return hoist_zs_writes(shader, true);
+   return hoist_zs_writes(shader, true, false);
+}
+
+bool
+agx_nir_hoist_m5_zs_writes_after_reads(nir_shader *shader)
+{
+   return hoist_zs_writes(shader, false, true);
 }
 
 bool
 agx_nir_hoist_m5_zs_writes(nir_shader *shader)
 {
-   return hoist_zs_writes(shader, false);
+   return hoist_zs_writes(shader, false, false);
 }
 
 /*
