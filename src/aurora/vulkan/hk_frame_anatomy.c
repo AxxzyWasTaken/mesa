@@ -766,13 +766,13 @@ hk_fa_claim_copy(struct hk_frame_anatomy *fa, struct hk_frame_anatomy_rec *rec,
 static void
 hk_fa_claim_render(struct hk_frame_anatomy *fa,
                    struct hk_frame_anatomy_rec *rec,
-                   struct drm_asahi_cmd_render *c)
+                   struct drm_asahi_cmd_render *c, size_t size)
 {
    hk_fa_claim(fa, rec, 0, &c->ts_vtx.start);
    hk_fa_claim(fa, rec, 1, &c->ts_vtx.end);
    hk_fa_claim(fa, rec, 2, &c->ts_frag.start);
    hk_fa_claim(fa, rec, 3, &c->ts_frag.end);
-   if (fa->render_end_copies)
+   if (fa->render_end_copies && size >= sizeof(*c))
       hk_fa_claim_copy(fa, rec, 3, &c->ts_frag.end, c->ts_frag_end_copies);
 }
 
@@ -950,7 +950,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       return;
 
    if (fa->ts_mode == HK_FA_TS_ALL) {
-      hk_fa_claim_render(fa, rec, c);
+      hk_fa_claim_render(fa, rec, c, sizeof(*c));
    } else {
       hk_fa_note_query(rec, 0, &c->ts_vtx.start);
       hk_fa_note_query(rec, 1, &c->ts_vtx.end);
@@ -1507,12 +1507,16 @@ hk_fa_payload_cmd(const struct hk_frame_anatomy_rec *rec, void *payload,
    if (h->cmd_type != expect ||
        (size_t)rec->header_off + sizeof(*h) + h->size > payload_size)
       return NULL;
-   const size_t need = rec->kind == 'R' ? sizeof(struct drm_asahi_cmd_render)
-                                        : sizeof(struct drm_asahi_cmd_compute);
+   /* hk_drm_render_command_size() can omit the suffix after ts_frag.
+    * The four timestamps and the header barriers are still present.
+    */
+   const size_t render_min =
+      offsetof(struct drm_asahi_cmd_render, bg_eot_rsrc_spec_hi);
+   const size_t need =
+      rec->kind == 'R' ? render_min : sizeof(struct drm_asahi_cmd_compute);
    if (h->size < need)
       return NULL;
-   if (hdr)
-      *hdr = h;
+   *hdr = h;
    return h + 1;
 }
 
@@ -1536,11 +1540,12 @@ hk_frame_anatomy_prepare(struct hk_frame_anatomy_submit *s,
    for (unsigned e = 0; e < (n == 1 ? 1u : 2u); ++e) {
       struct hk_frame_anatomy_rec *rec =
          util_dynarray_element(&s->recs, struct hk_frame_anatomy_rec, edges[e]);
-      void *cmd = hk_fa_payload_cmd(rec, payload, payload_size, NULL);
+      struct drm_asahi_cmd_header *h;
+      void *cmd = hk_fa_payload_cmd(rec, payload, payload_size, &h);
       if (!cmd)
          continue;
       if (rec->kind == 'R')
-         hk_fa_claim_render(fa, rec, cmd);
+         hk_fa_claim_render(fa, rec, cmd, h->size);
       else
          hk_fa_claim_compute(fa, rec, cmd);
    }
