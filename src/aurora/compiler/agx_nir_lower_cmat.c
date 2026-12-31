@@ -15,6 +15,8 @@
 #include "util/stack_array.h"
 #include "util/u_dynarray.h"
 
+static bool fp8_packed(struct glsl_cmat_description desc);
+
 static const struct glsl_type *
 remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
 {
@@ -29,8 +31,11 @@ remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
       struct glsl_cmat_description matrix_desc =
          *glsl_get_cmat_description(orig);
 
-      new_type = glsl_vector_type(matrix_desc.element_type,
-                                  matrix_desc.rows * matrix_desc.cols / 32);
+      if (fp8_packed(matrix_desc))
+         new_type = glsl_vector_type(GLSL_TYPE_UINT16, 4);
+      else
+         new_type = glsl_vector_type(matrix_desc.element_type,
+                                     matrix_desc.rows * matrix_desc.cols / 32);
    } else if (glsl_type_is_array(orig)) {
       const struct glsl_type *elem_type = glsl_get_array_element(orig);
       const struct glsl_type *new_elem_type =
@@ -91,6 +96,8 @@ load_matrix(nir_builder *b, nir_src src)
    struct glsl_cmat_description desc = matrix_desc(src);
    assert((desc.rows == 8 || desc.rows == 16) &&
           desc.cols == desc.rows && desc.scope == SCOPE_SUBGROUP);
+   if (fp8_packed(desc))
+      return nir_build_load_deref(b, 4, 16, src.ssa, 0);
    return nir_build_load_deref(b, desc.rows * desc.cols / 32, glsl_base_type_bit_size(desc.element_type),
                                src.ssa, 0);
 }
@@ -121,11 +128,27 @@ k_relabel_candidate(struct glsl_cmat_description desc, unsigned sizes)
  * layout_16_m). Set only while that shader is lowered; every other pass sees
  * the usual layouts.
  */
+static bool
+fp8_pack_candidate(struct glsl_cmat_description desc)
+{
+   return (desc.use == GLSL_CMAT_USE_A || desc.use == GLSL_CMAT_USE_B) &&
+          desc.rows == 16 && desc.cols == 16 && desc.scope == SCOPE_SUBGROUP &&
+          (desc.element_type == GLSL_TYPE_FLOAT_E4M3FN ||
+           desc.element_type == GLSL_TYPE_FLOAT_E5M2);
+}
+
 static _Thread_local struct {
    unsigned sizes;
    struct set *bt_instrs;
    struct set *m_instrs;
+   bool fp8_packed;
 } cmatk;
+
+static bool
+fp8_packed(struct glsl_cmat_description desc)
+{
+   return cmatk.fp8_packed && fp8_pack_candidate(desc);
+}
 
 static bool
 k_relabelled(struct glsl_cmat_description desc)
@@ -818,6 +841,81 @@ k_relabel_legal(nir_shader *nir, unsigned sizes, unsigned *b_col_out)
       }
    }
    *b_col_out = b_col;
+   return any;
+}
+
+static bool
+type_has_fp8_pack_candidate(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   if (glsl_type_is_struct(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); ++i) {
+         if (type_has_fp8_pack_candidate(glsl_get_struct_field(type, i)))
+            return true;
+      }
+      return false;
+   }
+   return glsl_type_is_cmat(type) &&
+          fp8_pack_candidate(*glsl_get_cmat_description(type));
+}
+
+static bool
+src_has_fp8_pack_candidate(nir_src *src, void *data)
+{
+   bool *found = data;
+   if (nir_src_is_deref(*src) &&
+       type_has_fp8_pack_candidate(nir_src_as_deref(*src)->type)) {
+      *found = true;
+      return false;
+   }
+   return true;
+}
+
+/*
+ * Whether 16x16 FP8 A and B cooperative matrices may stay packed as u16vec4
+ * (four 16-bit halves, two FP8 elements per half) across loads, copies, and
+ * loop phis, unpacking directly to FP16 only at cmat_muladd. Keeping A/B
+ * packed halves live register pressure in double-buffered FP8 GEMM loops,
+ * avoids 32-bit pair alignment/liveness coupling, and eliminates load-time
+ * byte-unpack ALU when paired with agx_nir_lower_float8()'s packed-half
+ * conversion path.
+ */
+static bool
+fp8_pack_legal(nir_shader *nir, bool robust_ssbo)
+{
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref)
+               continue;
+            bool found = false;
+            nir_foreach_src(instr, src_has_fp8_pack_candidate, &found);
+            if (!found)
+               continue;
+            any = true;
+            if (instr->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_cmat_load: {
+               nir_deref_instr *mem_ptr = nir_src_as_deref(intr->src[1]);
+               if (robust_ssbo && nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo))
+                  return false;
+               break;
+            }
+            case nir_intrinsic_cmat_muladd:
+            case nir_intrinsic_cmat_construct:
+            case nir_intrinsic_cmat_copy:
+            case nir_intrinsic_cmat_length:
+            case nir_intrinsic_copy_deref:
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
    return any;
 }
 
@@ -1979,6 +2077,32 @@ pack_8x8_to_2x32(nir_builder *b, nir_def *v)
    return nir_vec2(b, w[0], w[1]);
 }
 
+static nir_def *
+pack_8x8_to_4x16(nir_builder *b, nir_def *v)
+{
+   assert(v->bit_size == 8 && v->num_components == 8);
+   nir_def *h[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *lo = nir_u2u16(b, nir_channel(b, v, 2 * i));
+      nir_def *hi = nir_u2u16(b, nir_channel(b, v, 2 * i + 1));
+      h[i] = nir_ior(b, lo, nir_ishl_imm(b, hi, 8));
+   }
+   return nir_vec(b, h, 4);
+}
+
+static nir_def *
+unpack_4x16_to_8x8(nir_builder *b, nir_def *v)
+{
+   assert(v->bit_size == 16 && v->num_components == 4);
+   nir_def *elems[8];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *h = nir_channel(b, v, i);
+      elems[2 * i + 0] = nir_u2u8(b, h);
+      elems[2 * i + 1] = nir_u2u8(b, nir_ushr_imm(b, h, 8));
+   }
+   return nir_vec(b, elems, 8);
+}
+
 /* A 16x16 product in layout_16_tiled: C(i, j) += A(i, k) B(k, j) over the
  * tiles, one 8x8 matmad each, summed over k in order.
  */
@@ -2020,10 +2144,18 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    b->cursor = nir_before_instr(instr);
    switch (intr->intrinsic) {
-   case nir_intrinsic_cmat_construct:
-      store_matrix(b, intr->src[0], nir_replicate(b, intr->src[1].ssa,
-         matrix_desc(intr->src[0]).rows * matrix_desc(intr->src[0]).cols / 32));
+   case nir_intrinsic_cmat_construct: {
+      struct glsl_cmat_description desc = matrix_desc(intr->src[0]);
+      if (fp8_packed(desc)) {
+         nir_def *u = nir_u2u16(b, intr->src[1].ssa);
+         nir_def *h = nir_ior(b, u, nir_ishl_imm(b, u, 8));
+         store_matrix(b, intr->src[0], nir_replicate(b, h, 4));
+      } else {
+         store_matrix(b, intr->src[0], nir_replicate(b, intr->src[1].ssa,
+            desc.rows * desc.cols / 32));
+      }
       break;
+   }
    case nir_intrinsic_cmat_load:
    case nir_intrinsic_cmat_store: {
       bool store = intr->intrinsic == nir_intrinsic_cmat_store;
@@ -2137,20 +2269,45 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                values[i + half * 2 + 1] = nir_channel(b, loaded, half + 2);
             }
          }
-         store_matrix(b, intr->src[0], nir_vec(b, values, count));
+         nir_def *vec = nir_vec(b, values, count);
+         store_matrix(b, intr->src[0],
+                      fp8_packed(desc) ? pack_8x8_to_4x16(b, vec) : vec);
          break;
       }
 
       const unsigned run_align = matrix_run_alignment(
          b->shader, intr, glsl_base_type_bit_size(desc.element_type) / 8, width);
-      /* Four INT8 elements are loaded as the word they are: that is how the
-       * GEMM takes its operands (pack_8x8_to_2x32), so where they are in order
-       * the unpacking folds away against the packing. FP8 ones are widened one
-       * by one instead.
+      if (!store && fp8_packed(desc) && !ssbo_robust && component_step == 1 &&
+          ((width == 4 && run_align == 4) || (width == 2 && run_align >= 2))) {
+         nir_def *halves[4];
+         if (width == 4) {
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_deref_instr *ptr = matrix_memory(b, intr, i * 4, false);
+               ptr = nir_build_deref_cast_with_alignment(
+                  b, &ptr->def, ptr->modes, glsl_uint_type(), 0, 4, 0);
+               nir_def *w = nir_load_deref_with_access(b, ptr, access);
+               halves[2 * i + 0] = nir_unpack_32_2x16_split_x(b, w);
+               halves[2 * i + 1] = nir_unpack_32_2x16_split_y(b, w);
+            }
+         } else {
+            for (unsigned i = 0; i < 4; ++i) {
+               nir_deref_instr *ptr = matrix_memory(b, intr, i * 2, false);
+               ptr = nir_build_deref_cast_with_alignment(
+                  b, &ptr->def, ptr->modes, glsl_uint16_t_type(), 0, run_align,
+                  0);
+               halves[i] = nir_load_deref_with_access(b, ptr, access);
+            }
+         }
+         store_matrix(b, intr->src[0], nir_vec(b, halves, 4));
+         break;
+      }
+      /* Four 8-bit elements are loaded as the 32-bit word they are: INT8 GEMM
+       * operands fold unpack against pack_8x8_to_2x32, and FP8 operands fuse
+       * unpack directly in agx_nir_lower_float8() without load-time byte
+       * splitting.
        */
       const bool word = !store && width == 4 && run_align == 4 &&
-                        (desc.element_type == GLSL_TYPE_INT8 ||
-                         desc.element_type == GLSL_TYPE_UINT8);
+                        glsl_base_type_bit_size(desc.element_type) == 8;
       for (unsigned i = 0; i < count; ++i) {
          if (i & component_mask)
             continue;
@@ -2175,8 +2332,11 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                values[i + j * component_step] = nir_channel(b, loaded, j);
          }
       }
-      if (!store)
-         store_matrix(b, intr->src[0], nir_vec(b, values, count));
+      if (!store) {
+         nir_def *vec = nir_vec(b, values, count);
+         store_matrix(b, intr->src[0],
+                      fp8_packed(desc) ? pack_8x8_to_4x16(b, vec) : vec);
+      }
       break;
    }
    case nir_intrinsic_cmat_length:
@@ -2220,12 +2380,16 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
        * FP8 operands to FP16 and execute on the native FP16 matrix hardware. */
       if (input == GLSL_TYPE_FLOAT_E4M3FN || input == GLSL_TYPE_FLOAT_E5M2) {
          b->fp_math_ctrl = nir_fp_exact;
+         if (fp8_packed(matrix_desc(intr->src[1])))
+            a = unpack_4x16_to_8x8(b, a);
          a = convert_matrix_value(b, a, input, GLSL_TYPE_FLOAT16, false);
          b->fp_math_ctrl = nir_fp_fast_math;
          input = GLSL_TYPE_FLOAT16;
       }
       if (input_b == GLSL_TYPE_FLOAT_E4M3FN || input_b == GLSL_TYPE_FLOAT_E5M2) {
          b->fp_math_ctrl = nir_fp_exact;
+         if (fp8_packed(matrix_desc(intr->src[2])))
+            bb = unpack_4x16_to_8x8(b, bb);
          bb = convert_matrix_value(b, bb, input_b, GLSL_TYPE_FLOAT16, false);
          b->fp_math_ctrl = nir_fp_fast_math;
          input_b = GLSL_TYPE_FLOAT16;
@@ -2399,6 +2563,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
    }
    if (gemm16)
       cmatk.m_instrs = collect_m_relabel_instrs(nir);
+   cmatk.fp8_packed = fp8_pack_legal(nir, robust_ssbo);
    struct hash_table *types = _mesa_pointer_hash_table_create(NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp)
       var->type = remap_matrix_type(types, var->type);
@@ -2414,6 +2579,7 @@ agx_nir_lower_cmat(nir_shader *nir, bool native_f16_accum8,
       nir_progress(true, impl, nir_metadata_control_flow);
    }
    cmatk.sizes = 0;
+   cmatk.fp8_packed = false;
    if (cmatk.bt_instrs) {
       _mesa_set_destroy(cmatk.bt_instrs, NULL);
       cmatk.bt_instrs = NULL;
