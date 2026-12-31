@@ -435,17 +435,30 @@ opt_uub_imul(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
    return false;
 }
 
-/* shr(iadd(src0, src1), #c) -> shr(src0, #c) if src1 is fully shifted away. */
+/* shr(iadd(src0, src1), #c) -> shr(src0, #c), and likewise for
+ * ubfe(iadd(src0, src1), #c, width), if src1 is fully shifted away.
+ * The low addend cannot carry into bit c when src0 has c low zero bits.
+ * Bitfield width is unchanged. */
 static bool
-opt_uub_shr(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+opt_uub_shr_or_ubfe(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 {
-   assert(alu->op == nir_op_ishr || alu->op == nir_op_ushr);
+   assert(alu->op == nir_op_ishr || alu->op == nir_op_ushr ||
+          alu->op == nir_op_ubfe);
 
    nir_scalar src, shift;
    unsigned const_src_idx;
 
-   if (!get_src_and_const(alu, &src, &shift, &const_src_idx) || const_src_idx != 1)
+   if (alu->op == nir_op_ubfe) {
+      nir_scalar srcs[3];
+      get_srcs(alu, srcs);
+      src = srcs[0];
+      shift = srcs[1];
+      if (!nir_scalar_is_const(shift))
+         return false;
+   } else if (!get_src_and_const(alu, &src, &shift, &const_src_idx) ||
+              const_src_idx != 1) {
       return false;
+   }
 
    if (!nir_scalar_is_alu(src))
       return false;
@@ -785,7 +798,8 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
       return alu->def.bit_size <= 32 && opt_uub_minmax(b, alu, state);
    case nir_op_ishr:
    case nir_op_ushr:
-      return alu->def.bit_size <= 32 && opt_uub_shr(b, alu, state);
+   case nir_op_ubfe:
+      return alu->def.bit_size <= 32 && opt_uub_shr_or_ubfe(b, alu, state);
    case nir_op_imul:
       if (alu->def.bit_size <= 32)
          return opt_uub_imul(b, alu, state);
