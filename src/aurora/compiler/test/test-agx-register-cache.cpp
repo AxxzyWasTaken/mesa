@@ -613,6 +613,53 @@ TEST(RegisterCache, Agx3bBoundsCacheWindowInLongBlock)
    EXPECT_TRUE(hot_def->dest[0].cache);
 }
 
+TEST(RegisterCache, Agx3cBoundsCacheWindowInLongBlock)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool bounded;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, false},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+      Shader s(c.enc);
+      agx_device_key_set_target(&s.key.dev, c.chip);
+      agx_builder *b = s.b;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* ALU positions 0..19:
+       *  0: cold_def (r0)  -> read at 17 (distance 17 > 16)
+       *  1: edge_def (r2)  -> read at 17 (distance 16 <= 16)
+       *  2: hot_read (r20) -> reads r4 (next read at 4, distance 2 <= 16) and
+       *                       r6 (next read at 19, distance 17 > 16)
+       */
+      agx_instr *cold_def = agx_iadd_to(b, reg(0), reg(10), reg(12), 0);
+      agx_instr *edge_def = agx_iadd_to(b, reg(2), reg(12), reg(14), 0);
+      agx_instr *hot_read = agx_iadd_to(b, reg(20), reg(4), reg(6), 0);
+      agx_iadd_to(b, reg(8), reg(20), reg(10), 0);
+      agx_iadd_to(b, reg(22), reg(4), reg(8), 0);
+      for (unsigned i = 0; i < 12; ++i)
+         agx_iadd_to(b, reg(16), reg(16), reg(22), 0);
+      agx_iadd_to(b, reg(18), reg(0), reg(2), 0);
+      agx_iadd_to(b, reg(24), reg(18), reg(16), 0);
+      agx_iadd_to(b, reg(26), reg(6), reg(24), 0);
+      agx_unit_test(b, reg(26));
+
+      agx_opt_register_cache(b->shader);
+
+      EXPECT_EQ(cold_def->dest[0].cache, !c.bounded);
+      EXPECT_TRUE(edge_def->dest[0].cache);
+      EXPECT_TRUE(hot_read->src[0].cache);
+      EXPECT_EQ(hot_read->src[1].cache, !c.bounded);
+   }
+}
+
 TEST(RegisterCache, Agx2RemovesRedundantPhysicalCopiesAllStages)
 {
    struct {
