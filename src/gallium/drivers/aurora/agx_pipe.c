@@ -4277,7 +4277,8 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
 {
    struct agx_context *ctx = agx_context(pipe);
 
-   if (p_atomic_read(&ctx->any_faults))
+   if (p_atomic_read(&ctx->any_faults) ||
+       agx_device_vm_failed(agx_device(pipe->screen)))
       return PIPE_GUILTY_CONTEXT_RESET;
 
    return (enum pipe_reset_status)p_atomic_read(&ctx->reset_status);

@@ -387,6 +387,10 @@ agx_drm_vm_status(struct agx_device *dev, int32_t *error)
    if (dev->aurora_v2)
       return agx_aurora_v2_vm_failed(dev, error);
 
+   /* virtio: dev->fd is the virtgpu fd, asahi ioctls don't go there. */
+   if (dev->is_virtio)
+      return false;
+
    if (!(dev->params.features & DRM_ASAHI_FEATURE_VM_STATUS))
       return false;
 

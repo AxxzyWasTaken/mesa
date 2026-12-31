@@ -1008,6 +1008,16 @@ agx_check_batch_fence(struct agx_context *ctx, struct agx_batch *batch)
    struct agx_device *dev = agx_device(ctx->base.screen);
    int fd = -1;
 
+   /* drm/aurora returns from a submission before the GPU executes it without
+    * advertising DRM_ASAHI_FEATURE_ASYNC_SUBMIT, and records VM failures on
+    * the mapped status page before signalling the fence. Check it here (one
+    * atomic load, no ioctl) so retiring a cancelled batch marks the context
+    * faulted even before the next submit. */
+   if (dev->aurora_v2 && agx_device_vm_failed(dev)) {
+      agx_batch_mark_context_fault(ctx);
+      return;
+   }
+
    if (!ctx->async_submit)
       return;
    if (drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &fd) || fd < 0)
