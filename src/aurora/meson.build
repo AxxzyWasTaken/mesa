@@ -897,6 +897,7 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     ['g16g', 'inline', ['ASAHI_SHIM_VALIDATE_G17P_STREAM=1',
                         'ASAHI_SHIM_G17P_EXPECT_VALID_STREAM=1']],
     ['g17p', 'calls', []],
+    ['g18g', 'inline', ['ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1']],
   ]
     test(
       'hk-' + chip[0] + '-rt-multi-raygen',
