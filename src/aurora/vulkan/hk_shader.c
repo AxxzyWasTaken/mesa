@@ -425,10 +425,11 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
 static bool
 hk_nir_pre_invariant(nir_shader *nir)
 {
-   bool progress = false;
-
-   NIR_PASS(progress, nir, agx_nir_opt_matrix_chain);
-   NIR_PASS(progress, nir, agx_nir_contract_invariant);
+   /* vk_spirv_to_nir() runs this with NIR_PASS. Do not nest that macro: each
+    * use marks the metadata again, and a pass that changes nothing leaves the
+    * mark behind for the outer check, even if the pass before it did. */
+   bool progress = agx_nir_opt_matrix_chain(nir);
+   progress |= agx_nir_contract_invariant(nir);
 
    return progress;
 }

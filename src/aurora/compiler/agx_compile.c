@@ -17304,6 +17304,8 @@ agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
     * values they carry that no path reads. */
    bool unobserved = false;
    NIR_PASS(unobserved, nir, agx_nir_opt_unobserved_phis);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(unobserved, nir, agx_nir_opt_sink_derivative_webs);
    if (unobserved) {
       NIR_PASS(_, nir, nir_opt_remove_phis);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -30277,6 +30279,9 @@ agx_preprocess_nir_internal(nir_shader *nir, bool g17p, bool native_fragment_dep
    }
 
    if (!post_lower) {
+      /* Before read_first_invocation is lowered to a ballot and a broadcast */
+      NIR_PASS(_, nir, agx_nir_opt_first_lane_webs);
+
       if (g18g)
          NIR_PASS(_, nir, agx_nir_lower_g18_subgroups);
       NIR_PASS(_, nir, agx_nir_lower_subgroups_for_target, g17p, m5, g18g);
