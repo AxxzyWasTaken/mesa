@@ -895,8 +895,8 @@ can_pipeline_loads(nir_loop *loop)
 /*
  * Returns true if we should unroll the loop, otherwise false.
  */
-static bool
-check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
+bool
+nir_loop_meets_unroll_restrictions(nir_shader *shader, nir_loop *loop)
 {
    if (loop->control == nir_loop_control_unroll)
       return true;
@@ -1134,7 +1134,7 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
          bool one_lt = list_is_singular(&loop->info->loop_terminator_list);
          if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
              loop->info->guessed_trip_count &&
-             check_unrolling_restrictions(impl->function->shader, loop)) {
+             nir_loop_meets_unroll_restrictions(impl->function->shader, loop)) {
             partial_unroll(impl, loop, loop->info->guessed_trip_count);
             progress = true;
          }
@@ -1166,7 +1166,7 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
          goto exit;
 
       if (!unroll_outer && !runs_once &&
-          !check_unrolling_restrictions(impl->function->shader, loop))
+          !nir_loop_meets_unroll_restrictions(impl->function->shader, loop))
          goto exit;
 
       if (loop->info->exact_trip_count_known) {

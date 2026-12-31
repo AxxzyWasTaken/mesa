@@ -123,6 +123,16 @@ count_unrollable_body(nir_loop *loop, nir_if *terminator, bool *has_load_out)
             case nir_intrinsic_load_agx:
                has_load = true;
                break;
+            case nir_intrinsic_load_deref: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref &&
+                   nir_deref_mode_may_be(deref, nir_var_mem_ssbo |
+                                                   nir_var_mem_ubo |
+                                                   nir_var_mem_global |
+                                                   nir_var_mem_shared))
+                  has_load = true;
+               break;
+            }
             default:
                break;
             }
@@ -140,6 +150,7 @@ count_unrollable_body(nir_loop *loop, nir_if *terminator, bool *has_load_out)
          }
          if (instr->type != nir_instr_type_phi &&
              instr->type != nir_instr_type_load_const &&
+             instr->type != nir_instr_type_deref &&
              !(instr->type == nir_instr_type_intrinsic &&
                nir_instr_as_intrinsic(instr)->intrinsic ==
                   nir_intrinsic_load_preamble))
@@ -332,14 +343,17 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
             return false;
       }
 
-      /* For top-tested loops, keep only loops whose live-outs are header phis
-       * so in-place unrolling preserves dominance of every outside use. */
+      /* The original header still dominates the exit after unrolling.
+       * Its phis carry the final values, and constants shared with code
+       * after the loop (e.g. the trip limit) are identical in every copy.
+       */
       nir_foreach_block_in_cf_node(block, &loop->cf_node) {
          nir_foreach_instr(instr, block) {
             nir_def *def = nir_instr_def(instr);
             if (!def)
                continue;
-            if (instr->type == nir_instr_type_phi && block == header)
+            if (block == header && (instr->type == nir_instr_type_phi ||
+                                    instr->type == nir_instr_type_load_const))
                continue;
             nir_foreach_use_including_if(src, def) {
                if (!block_in_loop(src_use_block(src), loop))
@@ -1181,6 +1195,232 @@ agx_nir_opt_const_loop_unroll(nir_shader *shader, unsigned max_factor,
       }
 
       if (n) {
+         any = true;
+         nir_progress(true, impl, nir_metadata_none);
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return any;
+}
+
+static unsigned
+estimate_scalar_body_ops(const nir_loop *loop, bool *has_blocker_out)
+{
+   unsigned ops = 0;
+   bool blocker = false;
+   nir_foreach_block_in_cf_node(block, &((nir_loop *)loop)->cf_node) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+            ops += nir_instr_as_alu(instr)->def.num_components;
+            break;
+         case nir_instr_type_phi:
+            ops += nir_instr_as_phi(instr)->def.num_components;
+            break;
+         case nir_instr_type_tex:
+            ops += 4;
+            break;
+         case nir_instr_type_intrinsic: {
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_is_ray_query(intr->intrinsic) ||
+                intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx ||
+                intr->intrinsic == nir_intrinsic_intersect_ray_agx ||
+                intr->intrinsic == nir_intrinsic_enter_query_agx ||
+                intr->intrinsic == nir_intrinsic_barrier ||
+                intr->intrinsic == nir_intrinsic_load_shared ||
+                intr->intrinsic == nir_intrinsic_store_shared)
+               blocker = true;
+            else if (intr->intrinsic == nir_intrinsic_load_deref ||
+                     intr->intrinsic == nir_intrinsic_store_deref) {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref && nir_deref_mode_may_be(deref, nir_var_mem_shared))
+                  blocker = true;
+            }
+            ops += 1;
+            break;
+         }
+         case nir_instr_type_load_const:
+         case nir_instr_type_undef:
+         case nir_instr_type_jump:
+         case nir_instr_type_deref:
+            break;
+         default:
+            ops += 1;
+            break;
+         }
+      }
+   }
+   *has_blocker_out = blocker;
+   return ops;
+}
+
+static bool
+canonicalize_wrapped_top_exit_if(nir_loop *loop)
+{
+   nir_block *header = nir_loop_first_block(loop);
+   nir_cf_node *first = nir_cf_node_next(&header->cf_node);
+   if (!first || first->type != nir_cf_node_if)
+      return false;
+
+   nir_if *nif = nir_cf_node_as_if(first);
+   struct exec_list *body_list = NULL;
+   if (branch_is_lone_break(&nif->else_list) && !branch_is_empty(&nif->then_list))
+      body_list = &nif->then_list;
+   else if (branch_is_lone_break(&nif->then_list) && !branch_is_empty(&nif->else_list))
+      body_list = &nif->else_list;
+   else
+      return false;
+
+   /* If the non-break arm falls through to the post-if block and that block
+    * has no phis, move the arm after the if so the exit matches the standard
+    * top-tested `if (exit) { break; } body` form. */
+   nir_cf_node *last_in_body =
+      exec_node_data(nir_cf_node, exec_list_get_tail(body_list), node);
+   if (last_in_body->type == nir_cf_node_block &&
+       nir_block_ends_in_jump(nir_cf_node_as_block(last_in_body)))
+      return false;
+
+   nir_cf_node *after = nir_cf_node_next(&nif->cf_node);
+   if (!after || after->type != nir_cf_node_block)
+      return false;
+   if (!exec_list_is_empty(&nir_cf_node_as_block(after)->instr_list) &&
+       nir_block_first_instr(nir_cf_node_as_block(after))->type ==
+          nir_instr_type_phi)
+      return false;
+
+   nir_cf_list extracted;
+   nir_cf_extract(&extracted, nir_before_cf_list(body_list),
+                  nir_after_cf_list(body_list));
+   nir_cf_reinsert(&extracted, nir_after_cf_node(&nif->cf_node));
+   return true;
+}
+
+static bool
+find_icache_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
+                             unsigned max_factor, unsigned min_trips,
+                             unsigned min_unrolled_ops,
+                             struct const_counted_loop *cl_out,
+                             unsigned *factor_out, bool *cf_modified_out)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (find_icache_unroll_candidate(impl, &nif->then_list, max_factor,
+                                          min_trips, min_unrolled_ops, cl_out,
+                                          factor_out, cf_modified_out) ||
+             find_icache_unroll_candidate(impl, &nif->else_list, max_factor,
+                                          min_trips, min_unrolled_ops, cl_out,
+                                          factor_out, cf_modified_out))
+            return true;
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (find_icache_unroll_candidate(impl, &loop->body, max_factor,
+                                          min_trips, min_unrolled_ops, cl_out,
+                                          factor_out, cf_modified_out))
+            return true;
+
+         if (!nir_loop_has_back_edge(loop) ||
+             nir_loop_has_continue_construct(loop) ||
+             loop->partially_unrolled ||
+             loop->control != nir_loop_control_none)
+            break;
+
+         bool has_blocker = false;
+         const unsigned body_ops = estimate_scalar_body_ops(loop, &has_blocker);
+         if (has_blocker || body_ops < 20)
+            break;
+
+         /* Check loop-analysis trip count before touching CFG so short loops
+          * and runtime-bound loops are left completely unmodified. */
+         if (!loop->info || !loop->info->exact_trip_count_known ||
+             loop->info->force_unroll ||
+             loop->info->max_trip_count < min_trips ||
+             (uint64_t)loop->info->max_trip_count * body_ops <=
+                min_unrolled_ops)
+            break;
+
+         /* Only intercept loops NIR would consider fully unrolling. Larger
+          * loops belong to the later pass, which can choose a wider factor
+          * and report it for the spill retry. */
+         if (!nir_loop_meets_unroll_restrictions(impl->function->shader, loop))
+            break;
+
+         struct const_counted_loop cl;
+         bool ok = analyze_const_counted_loop(loop, &cl);
+         if (!ok && canonicalize_wrapped_top_exit_if(loop)) {
+            *cf_modified_out = true;
+            nir_progress(true, impl, nir_metadata_none);
+            ok = analyze_const_counted_loop(loop, &cl);
+         }
+         if (!ok || cl.trips < min_trips ||
+             (uint64_t)cl.trips * body_ops <= min_unrolled_ops)
+            break;
+
+         unsigned f = choose_exact_factor(&cl, max_factor);
+         if (f && f < cl.trips && (uint64_t)body_ops * f <= 512) {
+            nir_metadata_require(impl, nir_metadata_block_index |
+                                          nir_metadata_dominance);
+            if (!nir_block_is_unreachable(nir_loop_predecessor_block(loop))) {
+               *cl_out = cl;
+               *factor_out = f;
+               return true;
+            }
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
+/* Pre-unroll exact-divisor partial unrolling for large load-bearing compute
+ * loops whose full unroll would overflow the 8 KiB L1 instruction cache.
+ * Partially unrolling in place (e.g. 4x) preserves memory-level parallelism
+ * while marking the remaining loop dont_unroll so full unrolling cannot blow
+ * the instruction cache footprint. */
+bool
+agx_nir_opt_const_loop_unroll_icache(nir_shader *shader, unsigned max_factor,
+                                     unsigned min_trips,
+                                     unsigned min_unrolled_ops)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE || shader->info.internal ||
+       shader->info.ray_queries || shader->info.cs.has_cooperative_matrix ||
+       max_factor < 4)
+      return false;
+
+   bool any = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      unsigned n = 0;
+      bool cf_modified = false;
+      while (n < 32) {
+         nir_metadata_require(
+            impl, nir_metadata_loop_analysis,
+            shader->options->force_indirect_unrolling,
+            (int)shader->options->force_indirect_unrolling_sampler);
+         struct const_counted_loop cl;
+         unsigned f = 0;
+         if (!find_icache_unroll_candidate(impl, &impl->body, max_factor,
+                                           min_trips, min_unrolled_ops, &cl,
+                                           &f, &cf_modified))
+            break;
+
+         unroll_const_loop_in_place(&cl, f);
+         cl.loop->control = nir_loop_control_dont_unroll;
+         nir_progress(true, impl, nir_metadata_none);
+         nir_lower_reg_intrinsics_to_ssa_impl(impl);
+         nir_index_ssa_defs(impl);
+         n++;
+      }
+
+      if (n || cf_modified) {
          any = true;
          nir_progress(true, impl, nir_metadata_none);
       } else {

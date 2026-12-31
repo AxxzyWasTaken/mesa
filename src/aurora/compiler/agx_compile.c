@@ -14268,10 +14268,18 @@ agx_limit_heavy_branch_unroll_cf(struct exec_list *list)
  * whose scalarized unrolled footprint exceeds
  * AGX_HEAVY_BRANCH_UNROLL_MAX_OPS as dont_unroll while
  * leaving memory/texture/GEMM and branchless loops untouched. */
+/* Full unrolling of a load-bearing compute loop above ~768 scalar NIR ops
+ * produces >8 KiB of AGX3B code and overflows the 8 KiB L1 instruction cache.
+ * Partially unroll exact-divisor loops (e.g. 4x) before full unrolling runs. */
+#define AGX_COMPUTE_ICACHE_UNROLL_MAX_OPS 768
+
 bool
 agx_nir_limit_heavy_branch_unroll(nir_shader *nir)
 {
    bool any = false;
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      any |= agx_nir_opt_const_loop_unroll_icache(
+         nir, 4, 9, AGX_COMPUTE_ICACHE_UNROLL_MAX_OPS);
    nir_foreach_function_impl(impl, nir) {
       if (!agx_cf_list_has_loop(&impl->body)) {
          nir_no_progress(impl);

@@ -7335,6 +7335,8 @@ bool nir_opt_licm(nir_shader *shader,
 bool nir_opt_loop(nir_shader *shader);
 bool nir_opt_loop_rotate(nir_shader *shader, bool uniform_only);
 
+/* Requires current loop analysis. Checks the unroll policy, not loop shape. */
+bool nir_loop_meets_unroll_restrictions(nir_shader *shader, nir_loop *loop);
 bool nir_opt_loop_unroll(nir_shader *shader);
 
 typedef enum {

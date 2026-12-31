@@ -276,6 +276,10 @@ bool agx_nir_opt_monotonic_bit_insert(struct nir_shader *shader);
 bool agx_nir_opt_iv_divmod(struct nir_shader *shader);
 bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
                                    unsigned max_factor, unsigned *widest);
+bool agx_nir_opt_const_loop_unroll_icache(struct nir_shader *shader,
+                                          unsigned max_factor,
+                                          unsigned min_trips,
+                                          unsigned min_unrolled_ops);
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_g18_ftz_early(struct nir_shader *s);

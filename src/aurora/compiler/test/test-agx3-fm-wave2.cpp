@@ -1030,6 +1030,163 @@ TEST(FmWave2ConstLoopUnroll, NonCandidateLoopsSkipDominance)
    }
 }
 
+TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
+{
+   nir_shader_compiler_options options = agx_nir_options;
+   options.max_unroll_iterations = 64;
+
+   /* For the same 16-trip wrapped loop, six loads fit the NIR unroll
+    * budget and eight do not. Compare against NIR on the original loop. */
+   auto check_wrapped = [&](unsigned loads, bool reuse_bound) {
+      SCOPED_TRACE(loads);
+      SCOPED_TRACE(reuse_bound);
+      nir_builder b = make_compute_shader("icache-partial-unroll-16x");
+      b.shader->options = &options;
+      b.shader->info.internal = false;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "it");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, gid, 1);
+
+      nir_def *buf = make_buffer_addr(&b, 4, nir_imm_int(&b, 0));
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *bound = nir_imm_int(&b, 16);
+      {
+         nir_def *it = nir_load_var(&b, iv);
+         nir_push_if(&b, nir_ult(&b, it, bound));
+         {
+            nir_def *h = nir_load_var(&b, acc);
+            nir_def *base =
+               nir_iadd(&b, nir_imul_imm(&b, gid, 17u), nir_imul_imm(&b, it, 257u));
+            for (unsigned k = 0; k < loads; ++k) {
+               nir_def *idx = nir_iand_imm(&b, nir_iadd_imm(&b, base, k * 4099u), 0x3fffff);
+               nir_def *addr = nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
+               nir_def *ld =
+                  load_global_ex(&b, 1, 32, addr, 4, (gl_access_qualifier)0);
+               nir_def *mixed = nir_iadd(&b, nir_ishl_imm(&b, ld, (k * 4) & 31),
+                                         nir_ushr_imm(&b, ld, 3));
+               h = nir_ixor(&b, h, mixed);
+               h = nir_imul_imm(&b, h, 16777619u);
+            }
+            nir_store_var(&b, acc, h, 1);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, it, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      /* CSE can share the loop bound with a shift after the loop. */
+      nir_def *result = nir_load_var(&b, acc);
+      if (reuse_bound)
+         result = nir_ishl(&b, result, bound);
+      store_global_ex(&b, result,
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+      nir_shader *reference = nir_shader_clone(NULL, b.shader);
+      NIR_PASS(_, reference, nir_opt_loop_unroll);
+      const bool full_unroll = !agx_nir_has_loop(reference);
+      ralloc_free(reference);
+      EXPECT_EQ(full_unroll, loads == 6);
+
+      EXPECT_EQ(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768),
+                full_unroll);
+      nir_validate_shader(b.shader, "icache-partial-unroll-16x");
+      EXPECT_EQ(loop->partially_unrolled, full_unroll);
+      EXPECT_EQ(loop->control, full_unroll ? nir_loop_control_dont_unroll
+                                           : nir_loop_control_none);
+
+      /* Subsequent full unroll must preserve the partially-unrolled loop. */
+      NIR_PASS(_, b.shader, nir_opt_loop_unroll);
+      EXPECT_TRUE(agx_nir_has_loop(b.shader));
+      ralloc_free(b.shader);
+   };
+   for (unsigned loads : {6u, 8u}) {
+      check_wrapped(loads, false);
+      check_wrapped(loads, true);
+   }
+
+   /* Case 2: negative controls — short 8-trip loop, explicit dont_unroll
+    * loop, internal shader, shared-memory tiled loop, and loops over
+    * the full-unroll cost or trip limit must be left untouched. */
+   const unsigned trip_counts[] = {8, 16, 16, 16, 64, 40};
+   for (unsigned mode = 0; mode < ARRAY_SIZE(trip_counts); ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = make_compute_shader("icache-partial-unroll-skip");
+      if (mode == 4)
+         b.shader->options = &options;
+      b.shader->info.internal = (mode == 2);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "it");
+      nir_variable *acc =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, gid, 1);
+
+      const bool over_budget = mode >= 4;
+      const unsigned trips = trip_counts[mode];
+      nir_def *buf = make_buffer_addr(&b, 4, nir_imm_int(&b, 0));
+      nir_loop *loop = nir_push_loop(&b);
+      if (mode == 1)
+         loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *it = nir_load_var(&b, iv);
+         nir_break_if(&b, nir_uge(&b, it, nir_imm_int(&b, trips)));
+         nir_def *h = nir_load_var(&b, acc);
+         for (unsigned k = 0; k < (over_budget ? 4u : 8u); ++k) {
+            nir_def *idx = nir_iadd_imm(&b, it, k * 17u);
+            nir_def *ld =
+               mode == 3
+                  ? nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, idx, 2),
+                                    .align_mul = 4)
+                  : load_global_ex(
+                       &b, 1, 32,
+                       nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2))),
+                       4, (gl_access_qualifier)0);
+            nir_def *mixed = nir_iadd(&b, nir_ishl_imm(&b, ld, (k * 4) & 31),
+                                      nir_ushr_imm(&b, ld, 3));
+            h = nir_ixor(&b, h, mixed);
+            h = nir_imul_imm(&b, h, 16777619u);
+         }
+         nir_store_var(&b, acc, h, 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, it, 1), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      store_global_ex(&b, nir_load_var(&b, acc),
+                      make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+      EXPECT_FALSE(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768));
+      EXPECT_FALSE(loop->partially_unrolled);
+      nir_validate_shader(b.shader, "icache-partial-unroll-skip");
+
+      if (over_budget) {
+         /* The later pass can unroll these loops by eight and record the
+          * factor for the compiler's spill retry. */
+         unsigned widest = 0;
+         EXPECT_TRUE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+         EXPECT_EQ(widest, 8u);
+         nir_validate_shader(b.shader, "icache-partial-unroll-fallback");
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 /* Five additive terms in a byte-load address (as in a 2D neighborhood loop
  * with border + row*width + col + k) must parse in agx_nir_linear and merge
  * into one 4-byte vector load. */
