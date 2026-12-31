@@ -28,6 +28,19 @@ emit_u8_pair(agx_builder *b, agx_index half_in, agx_index lanes[2])
    sp->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_32);
 }
 
+static void
+emit_u8_pair_f16(agx_builder *b, agx_index half_in, agx_index lanes[2])
+{
+   agx_index pair = agx_temp(b->shader, AGX_SIZE_16);
+   pair.channels_m1 = 1;
+   agx_instr *nf = agx_normflt_agx3_to(b, pair, half_in, AGX_FORMAT_U8NORM);
+   nf->mask = 0;
+
+   agx_instr *sp = agx_split(b, 2, pair);
+   sp->dest[0] = lanes[0] = agx_temp(b->shader, AGX_SIZE_16);
+   sp->dest[1] = lanes[1] = agx_temp(b->shader, AGX_SIZE_16);
+}
+
 static bool
 is_imm_float(agx_context *ctx, agx_index idx, float expected)
 {
@@ -96,6 +109,20 @@ eval_float(agx_context *ctx, std::map<unsigned, double> vals, agx_index result)
    }
 
    return src(result);
+}
+
+static unsigned
+count_hmul_const(agx_context *ctx, float expected)
+{
+   unsigned count = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_HMUL && I->nr_srcs == 2 &&
+          (is_imm_float(ctx, I->src[0], expected) ||
+           is_imm_float(ctx, I->src[1], expected))) {
+         count++;
+      }
+   }
+   return count;
 }
 
 TEST(NormfltDotScale, FactorExp1DotProductPreservesModifiers)
@@ -330,7 +357,7 @@ TEST(NormfltDotScale, MixedInternalAndExternalLeafUseKeptAlive)
 TEST(NormfltDotScale, SafetyGatesAndNegativeCases)
 {
    enum gate_case {
-      GATE_NON_G18G_M5,
+      GATE_NON_AGX3C_M4,
       GATE_PREAMBLE,
       GATE_NO_REASSOC_LEAF,
       GATE_NO_CONTRACTION_INNER,
@@ -347,7 +374,7 @@ TEST(NormfltDotScale, SafetyGatesAndNegativeCases)
    };
 
    for (gate_case tc :
-        {GATE_NON_G18G_M5, GATE_PREAMBLE, GATE_NO_REASSOC_LEAF,
+        {GATE_NON_AGX3C_M4, GATE_PREAMBLE, GATE_NO_REASSOC_LEAF,
          GATE_NO_CONTRACTION_INNER, GATE_SATURATE_INNER, GATE_TOO_FEW_LEAVES,
          GATE_DYNAMIC_BIAS, GATE_MISMATCHED_BIAS, GATE_MULTIUSE_AFFINE_LEAF,
          GATE_AFFINE_DOMINANCE, GATE_AFFINE_BIAS_OUT_OF_RANGE,
@@ -358,7 +385,7 @@ TEST(NormfltDotScale, SafetyGatesAndNegativeCases)
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
       agx_device_key_set_target(
-         &key.dev, tc == GATE_NON_G18G_M5 ? AGX_CHIP_G17G : AGX_CHIP_G18G);
+         &key.dev, tc == GATE_NON_AGX3C_M4 ? AGX_CHIP_G17P : AGX_CHIP_G18G);
       b->shader->key = &key;
       b->shader->is_preamble = (tc == GATE_PREAMBLE);
       b->shader->out = rzalloc(mem, struct agx_shader_info);
@@ -925,6 +952,306 @@ TEST(NormfltDotScale, AffineEndToEndG18GCompileAndPack)
    uint32_t fast_size = compile_q6k_dot(false);
    uint32_t exact_size = compile_q6k_dot(true);
    EXPECT_LT(fast_size, exact_size);
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, G17GF16NormfltLinearDotWidensAndFactors)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index x[4], lanes[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+   agx_index acc = agx_preload(b, agx_register(12, AGX_SIZE_32));
+
+   emit_u8_pair_f16(b, h0, &lanes[0]);
+   emit_u8_pair_f16(b, h1, &lanes[2]);
+
+   agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+   agx_index w[4];
+   for (unsigned i = 0; i < 4; ++i)
+      w[i] = agx_hmul(b, lanes[i], k255h);
+
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmul_to(b, p0, agx_neg(w[0]), x[0]);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p1, agx_abs(w[1]), x[1], p0);
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p2, w[2], x[2], p1);
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, sum, w[3], x[3], p2);
+   agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *exit_fma = agx_ffma_to(b, res, sum, d_f16, acc);
+   agx_unit_test(b, res);
+
+   agx_validate(b->shader, "before g17g f16 linear");
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after g17g f16 linear");
+
+   EXPECT_EQ(count_hmul_const(b->shader, 255.0f), 0u);
+   agx_instr *dK_mul = nullptr;
+   EXPECT_EQ(count_fmul_const(b->shader, 255.0f, &dK_mul), 1u);
+   ASSERT_NE(dK_mul, nullptr);
+   EXPECT_EQ(dK_mul->dest[0].size, AGX_SIZE_32);
+   EXPECT_EQ(dK_mul->src[0].value, d_f16.value);
+   EXPECT_EQ(exit_fma->src[1].value, dK_mul->dest[0].value);
+
+   unsigned wide_normflts = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+         EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+         wide_normflts++;
+      }
+   }
+   EXPECT_EQ(wide_normflts, 2u);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, G17GF16NormfltMixedLeafConvertsSurvivingSibling)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index x[4], lanes[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = agx_preload(b, agx_register(2 + 2 * i, AGX_SIZE_32));
+   agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+   emit_u8_pair_f16(b, h0, &lanes[0]);
+   emit_u8_pair_f16(b, h1, &lanes[2]);
+
+   agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+   agx_index w[4];
+   for (unsigned i = 0; i < 4; ++i)
+      w[i] = agx_hmul(b, lanes[i], k255h);
+
+   /* w[0] survives for an external use while its sibling w[1] is removed. */
+   agx_unit_test(b, w[0]);
+
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmul_to(b, p0, w[0], x[0]);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p1, w[1], x[1], p0);
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p2, w[2], x[2], p1);
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, sum, w[3], x[3], p2);
+   agx_unit_test(b, agx_fadd(b, sum, acc));
+
+   agx_validate(b->shader, "before g17g mixed f16 leaf");
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after g17g mixed f16 leaf");
+
+   /* w[0] was widened to narrowing fmul.f16; w[1..3] removed; 1 exit rescale. */
+   EXPECT_EQ(count_hmul_const(b->shader, 255.0f), 0u);
+   EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 2u);
+
+   bool saw_narrow_w0 = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_FMUL && I->dest[0].value == w[0].value) {
+         EXPECT_EQ(I->dest[0].size, AGX_SIZE_16);
+         EXPECT_EQ(I->src[0].size, AGX_SIZE_32);
+         saw_narrow_w0 = true;
+      }
+   }
+   EXPECT_TRUE(saw_narrow_w0);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, G17GF16NormfltSkipsPairWithNonMul255Sibling)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index x[3], lanes[4];
+   for (unsigned i = 0; i < 3; ++i)
+      x[i] = agx_preload(b, agx_register(2 + 2 * i, AGX_SIZE_32));
+   agx_index acc = agx_preload(b, agx_register(8, AGX_SIZE_32));
+
+   emit_u8_pair_f16(b, h0, &lanes[0]);
+   emit_u8_pair_f16(b, h1, &lanes[2]);
+
+   /* lanes[1] is consumed directly rather than by hmul(*255.0h), so h0's
+    * normflt.f16 pair must not be widened; only h1's 2 leaves remain (2 < 3). */
+   agx_unit_test(b, lanes[1]);
+
+   agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+   agx_index w0 = agx_hmul(b, lanes[0], k255h);
+   agx_index w2 = agx_hmul(b, lanes[2], k255h);
+   agx_index w3 = agx_hmul(b, lanes[3], k255h);
+
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmul_to(b, p0, w0, x[0]);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p1, w2, x[1], p0);
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, sum, w3, x[2], p1);
+   agx_unit_test(b, agx_fadd(b, sum, acc));
+
+   agx_validate(b->shader, "before g17g non-mul255 sibling");
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after g17g non-mul255 sibling");
+
+   EXPECT_EQ(count_hmul_const(b->shader, 255.0f), 3u);
+   EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 0u);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, G17GF16NormfltAffineQ6KWidensAndFactors)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index x[4], lanes[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = agx_preload(b, agx_register(4 + 2 * i, AGX_SIZE_32));
+   agx_index acc = agx_preload(b, agx_register(12, AGX_SIZE_32));
+
+   emit_u8_pair_f16(b, h0, &lanes[0]);
+   emit_u8_pair_f16(b, h1, &lanes[2]);
+
+   agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+   agx_index kbias = agx_mov_imm(b, 16, _mesa_float_to_half(-32.0f));
+   agx_index leaf[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index m = agx_hmul(b, lanes[i], k255h);
+      leaf[i] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_hadd_to(b, leaf[i], m, kbias);
+   }
+
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fmul_to(b, p0, leaf[0], x[0]);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p1, leaf[1], x[1], p0);
+   agx_index p2 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, p2, leaf[2], x[2], p1);
+   agx_index sum = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, sum, leaf[3], x[3], p2);
+   agx_index res = agx_temp(b->shader, AGX_SIZE_32);
+   agx_ffma_to(b, res, sum, d_f16, acc);
+   agx_unit_test(b, res);
+
+   agx_validate(b->shader, "before g17g affine q6k");
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after g17g affine q6k");
+
+   unsigned hadds = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_HADD)
+         hadds++;
+      if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
+         EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+      }
+   }
+   EXPECT_EQ(hadds, 0u);
+   EXPECT_EQ(count_hmul_const(b->shader, 255.0f), 0u);
+   EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 1u);
+   EXPECT_EQ(count_fmul_const(b->shader, -32.0f / 255.0f), 1u);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, EndToEndG17GCompileAndPack)
+{
+   void *mem = ralloc_context(NULL);
+   auto compile_dot = [&](bool exact_math, bool affine) -> uint32_t {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "normflt_dot_scale_g17g_e2e");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr_w = nir_u2u64(&b, nir_ishl_imm(&b, gid, 4));
+      nir_def *addr_x =
+         nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 5)), 4096);
+
+      nir_def *w_row0 = nir_load_global(&b, 2, 32, addr_w, .align_mul = 8);
+      nir_def *w_row1 = nir_load_global(&b, 2, 32, nir_iadd_imm(&b, addr_w, 8),
+                                        .align_mul = 8);
+      nir_def *x0 = nir_load_global(&b, 4, 32, addr_x, .align_mul = 16);
+      nir_def *x1 = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, addr_x, 16),
+                                    .align_mul = 16);
+      nir_def *acc0 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr_x, 32),
+                                      .align_mul = 4);
+      nir_def *acc1 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr_x, 36),
+                                      .align_mul = 4);
+
+      auto build_row = [&](nir_def *words) -> nir_def * {
+         nir_def *dot = nullptr;
+         for (unsigned w = 0; w < 2; ++w) {
+            nir_def *word = nir_channel(&b, words, w);
+            nir_def *xv = w == 0 ? x0 : x1;
+            for (unsigned lane = 0; lane < 4; ++lane) {
+               nir_def *byte =
+                  lane == 0 ? nir_iand_imm(&b, word, 0xff)
+                  : lane == 3 ? nir_ushr_imm(&b, word, 24)
+                              : nir_ubitfield_extract_imm(&b, word, lane * 8, 8);
+               nir_def *wf = nir_u2f32(&b, byte);
+               b.fp_math_ctrl = exact_math ? nir_fp_exact : nir_fp_fast_math;
+               if (affine)
+                  wf = nir_fadd_imm(&b, wf, -32.0);
+               nir_def *xf = nir_channel(&b, xv, lane);
+               dot = dot ? nir_ffma(&b, wf, xf, dot) : nir_fmul(&b, wf, xf);
+               b.fp_math_ctrl = nir_fp_fast_math;
+            }
+         }
+         return dot;
+      };
+
+      nir_def *out0 = nir_fadd(&b, build_row(w_row0), acc0);
+      nir_def *out1 = nir_fadd(&b, build_row(w_row1), acc1);
+      nir_store_global(&b, out0, nir_iadd_imm(&b, addr_x, 64), .align_mul = 4);
+      nir_store_global(&b, out1, nir_iadd_imm(&b, addr_x, 68), .align_mul = 4);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17G);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 104u);
+
+      uint32_t main_size = part.info.main_size;
+      free(part.binary);
+      ralloc_free(b.shader);
+      return main_size;
+   };
+
+   EXPECT_LT(compile_dot(false, false), compile_dot(true, false));
+   EXPECT_LT(compile_dot(false, true), compile_dot(true, true));
    ralloc_free(mem);
 }
 

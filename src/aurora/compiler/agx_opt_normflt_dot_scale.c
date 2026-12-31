@@ -10,17 +10,18 @@
 #include "util/u_math.h"
 
 /*
- * Linear and affine dot-product scale factoring for G18G (AGX3D) U8NORM
+ * Linear and affine dot-product scale factoring for AGX3C (M5 and G18G) U8NORM
  * byte-pair dequantization (`agx_opt_agx3_normflt_dot_scale`):
  *
  * After `agx_opt_agx3_normflt_byte_pairs()` lowers paired byte unpacks to
  * `normflt_agx3(U8NORM)` (producing lanes in `[0, 1] = byte / 255.0f`) followed
- * by per-lane `fmul(lane, 255.0)` (and, for signed/biased quant formats such as
- * Q6_K, per-lane `hadd(lane * 255.0h, -32.0h)` or `fadd(lane * 255.0f, bias)`),
+ * by per-lane `fmul(lane, 255.0)` or, on M5 (`!emit_agx3d`), `normflt.f16` +
+ * `hmul(lane, 255.0h)` (and, for signed/biased quant formats such as Q6_K,
+ * per-lane `hadd(lane * 255.0h, -32.0h)` or `fadd(lane * 255.0f, bias)`),
  * quantized dot-product kernels feed dozens of these leaves into `fmul`/`ffma`
  * accumulation trees before multiplying by a single block-level scale.
  *
- * 1. Linear leaves (`lane * 255.0f`): track homogeneous powers of 255 (`255^1`
+ * 1. Linear leaves (`lane * 255.0`): track homogeneous powers of 255 (`255^1`
  *    and `255^2 = 65025.0f`) within each basic block.
  * 2. Affine dot chains (`sum_i x_i * (lane_i * 255.0 + bias)` with constant
  *    non-zero `bias`, `|bias| <= 255.0`): rewrite to
@@ -35,7 +36,10 @@
  * rescales required (net >= 2 instructions saved), rewrite its leaves and
  * affine chains and re-apply `255^exp` once at each exit — folding the rescale
  * directly into an f16 scale partner `d` in F32 when overflow-safe
- * (`max_f16 * 65025.0f = 4.26e9 << FLT_MAX`).
+ * (`max_f16 * 65025.0f = 4.26e9 << FLT_MAX`). Any winning M5 `normflt.f16`
+ * pair is widened to `normflt.f32` so `lane * 255.0f` remains exact for all
+ * 256 byte values, converting any surviving sibling `hmul` to narrowing
+ * `fmul.f16`.
  */
 
 #define MAX_AFFINE_CHAIN_LEN 16u
@@ -84,25 +88,57 @@ is_const_255(agx_index idx, const bool *is_mov_imm, const uint64_t *mov_imm_val,
 }
 
 static bool
-is_normflt_u8_lane_mul255(const agx_instr *I, bool allow_f16_dest,
-                          const bool *is_normflt_lane, const bool *is_mov_imm,
-                          const uint64_t *mov_imm_val, unsigned nalloc,
-                          agx_index *out_lane)
+is_hmul_u8_lane_255(const agx_instr *I, unsigned lane_val,
+                    const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                    unsigned nalloc)
 {
-   if (!I || I->op != AGX_OPCODE_FMUL || I->saturate || I->no_contraction ||
+   if (!I || I->op != AGX_OPCODE_HMUL || I->saturate || I->no_contraction ||
        I->no_reassoc || I->round_toward_zero || I->nr_dests != 1 ||
        I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
-       (I->dest[0].size != AGX_SIZE_32 &&
-        !(allow_f16_dest && I->dest[0].size == AGX_SIZE_16)) ||
-       agx_channels(I->dest[0]) != 1)
+       I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1 ||
+       I->dest[0].value >= nalloc)
       return false;
 
    for (unsigned s = 0; s < 2; ++s) {
       const agx_index u = I->src[s];
       const agx_index k = I->src[1 - s];
-      if (u.type == AGX_INDEX_NORMAL && u.size == AGX_SIZE_32 &&
+      if (u.type == AGX_INDEX_NORMAL && u.size == AGX_SIZE_16 &&
+          agx_channels(u) == 1 && !u.abs && !u.neg && u.value == lane_val &&
+          is_const_255(k, is_mov_imm, mov_imm_val, nalloc))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+is_normflt_u8_lane_mul255(const agx_instr *I, bool allow_f16_dest,
+                          const bool *is_normflt_lane,
+                          const bool *is_normflt_f16_lane,
+                          const bool *is_mov_imm, const uint64_t *mov_imm_val,
+                          unsigned nalloc, agx_index *out_lane)
+{
+   if (!I || I->saturate || I->no_contraction || I->no_reassoc ||
+       I->round_toward_zero || I->nr_dests != 1 || I->nr_srcs != 2 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || agx_channels(I->dest[0]) != 1)
+      return false;
+
+   const bool is_fmul = I->op == AGX_OPCODE_FMUL &&
+                        (I->dest[0].size == AGX_SIZE_32 ||
+                         (allow_f16_dest && I->dest[0].size == AGX_SIZE_16));
+   const bool is_hmul = allow_f16_dest && I->op == AGX_OPCODE_HMUL &&
+                        I->dest[0].size == AGX_SIZE_16;
+   if (!is_fmul && !is_hmul)
+      return false;
+
+   const enum agx_size want_lane_size = is_hmul ? AGX_SIZE_16 : AGX_SIZE_32;
+   for (unsigned s = 0; s < 2; ++s) {
+      const agx_index u = I->src[s];
+      const agx_index k = I->src[1 - s];
+      if (u.type == AGX_INDEX_NORMAL && u.size == want_lane_size &&
           agx_channels(u) == 1 && !u.abs && !u.neg && u.value < nalloc &&
           is_normflt_lane[u.value] &&
+          is_normflt_f16_lane[u.value] == is_hmul &&
           is_const_255(k, is_mov_imm, mov_imm_val, nalloc)) {
          if (out_lane)
             *out_lane = u;
@@ -211,13 +247,15 @@ uf_union(unsigned *parent, unsigned a, unsigned b)
 static bool
 factor_normflt_dot_scale(agx_context *ctx)
 {
+   const bool allow_f16_normflt = !ctx->key->dev.emit_agx3d;
    bool has_normflt = false;
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          if (I->op == AGX_OPCODE_NORMFLT_AGX3 &&
              I->format == AGX_FORMAT_U8NORM && I->nr_dests == 1 &&
              I->dest[0].type == AGX_INDEX_NORMAL &&
-             I->dest[0].size == AGX_SIZE_32) {
+             (I->dest[0].size == AGX_SIZE_32 ||
+              (allow_f16_normflt && I->dest[0].size == AGX_SIZE_16))) {
             has_normflt = true;
             break;
          }
@@ -234,9 +272,13 @@ factor_normflt_dot_scale(agx_context *ctx)
    agx_block **def_block = rzalloc_array(memctx, agx_block *, nalloc);
    uint32_t *def_pos = rzalloc_array(memctx, uint32_t, nalloc);
    uint32_t *uses = rzalloc_array(memctx, uint32_t, nalloc);
+   agx_instr **sole_use = rzalloc_array(memctx, agx_instr *, nalloc);
    bool *is_mov_imm = rzalloc_array(memctx, bool, nalloc);
    uint64_t *mov_imm_val = rzalloc_array(memctx, uint64_t, nalloc);
    bool *is_normflt_lane = rzalloc_array(memctx, bool, nalloc);
+   bool *is_normflt_f16_lane = rzalloc_array(memctx, bool, nalloc);
+   unsigned *lane_nf_val = rzalloc_array(memctx, unsigned, nalloc);
+   agx_instr **nf_split_instr = rzalloc_array(memctx, agx_instr *, nalloc);
 
    agx_foreach_block(ctx, block) {
       uint32_t pos = 0;
@@ -257,8 +299,14 @@ factor_normflt_dot_scale(agx_context *ctx)
             mov_imm_val[I->dest[0].value] = I->imm;
          }
          agx_foreach_ssa_src(I, s) {
-            if (I->src[s].value < nalloc)
-               uses[I->src[s].value]++;
+            if (I->src[s].value < nalloc) {
+               const unsigned v = I->src[s].value;
+               if (uses[v] == 0)
+                  sole_use[v] = I;
+               else
+                  sole_use[v] = NULL;
+               uses[v]++;
+            }
          }
       }
    }
@@ -271,15 +319,56 @@ factor_normflt_dot_scale(agx_context *ctx)
             continue;
          agx_instr *nf = def_instr[I->src[0].value];
          if (!nf || nf->op != AGX_OPCODE_NORMFLT_AGX3 ||
-             nf->format != AGX_FORMAT_U8NORM || nf->nr_dests != 1 ||
-             nf->dest[0].size != AGX_SIZE_32)
+             nf->format != AGX_FORMAT_U8NORM || nf->nr_dests != 1)
             continue;
-         agx_foreach_dest(I, d) {
-            if (I->dest[d].type == AGX_INDEX_NORMAL &&
-                I->dest[d].size == AGX_SIZE_32 &&
-                agx_channels(I->dest[d]) == 1 && I->dest[d].value < nalloc) {
-               is_normflt_lane[I->dest[d].value] = true;
-               any_lane = true;
+         if (nf->dest[0].size == AGX_SIZE_32) {
+            agx_foreach_dest(I, d) {
+               if (I->dest[d].type == AGX_INDEX_NORMAL &&
+                   I->dest[d].size == AGX_SIZE_32 &&
+                   agx_channels(I->dest[d]) == 1 && I->dest[d].value < nalloc) {
+                  is_normflt_lane[I->dest[d].value] = true;
+                  any_lane = true;
+               }
+            }
+         } else if (allow_f16_normflt && nf->dest[0].size == AGX_SIZE_16 &&
+                    uses[I->src[0].value] == 1) {
+            bool pair_ok = true;
+            bool has_live_lane = false;
+            agx_foreach_dest(I, d) {
+               if (I->dest[d].type == AGX_INDEX_NULL)
+                  continue;
+               if (I->dest[d].type != AGX_INDEX_NORMAL ||
+                   I->dest[d].size != AGX_SIZE_16 ||
+                   agx_channels(I->dest[d]) != 1 ||
+                   I->dest[d].value >= nalloc) {
+                  pair_ok = false;
+                  break;
+               }
+               const unsigned lv = I->dest[d].value;
+               if (uses[lv] == 0)
+                  continue;
+               if (uses[lv] != 1 ||
+                   !is_hmul_u8_lane_255(sole_use[lv], lv, is_mov_imm,
+                                        mov_imm_val, nalloc)) {
+                  pair_ok = false;
+                  break;
+               }
+               has_live_lane = true;
+            }
+            if (!pair_ok || !has_live_lane)
+               continue;
+
+            const unsigned nf_val = nf->dest[0].value;
+            nf_split_instr[nf_val] = I;
+            agx_foreach_dest(I, d) {
+               if (I->dest[d].type == AGX_INDEX_NORMAL &&
+                   I->dest[d].value < nalloc) {
+                  const unsigned lv = I->dest[d].value;
+                  is_normflt_lane[lv] = true;
+                  is_normflt_f16_lane[lv] = true;
+                  lane_nf_val[lv] = nf_val;
+                  any_lane = true;
+               }
             }
          }
       }
@@ -313,7 +402,8 @@ factor_normflt_dot_scale(agx_context *ctx)
 
          const unsigned dst = I->dest[0].value;
          agx_index lane;
-         if (is_normflt_u8_lane_mul255(I, true, is_normflt_lane, is_mov_imm,
+         if (is_normflt_u8_lane_mul255(I, true, is_normflt_lane,
+                                       is_normflt_f16_lane, is_mov_imm,
                                        mov_imm_val, nalloc, &lane)) {
             is_mul255[dst] = true;
             mul255_lane[dst] = lane;
@@ -473,8 +563,7 @@ factor_normflt_dot_scale(agx_context *ctx)
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
-             I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
-             I->dest[0].value >= nalloc)
+             agx_channels(I->dest[0]) != 1 || I->dest[0].value >= nalloc)
             continue;
 
          if (I->saturate || I->no_contraction || I->no_reassoc ||
@@ -482,6 +571,20 @@ factor_normflt_dot_scale(agx_context *ctx)
             continue;
 
          const unsigned dst = I->dest[0].value;
+         if (is_mul255[dst] && !mul255_used_by_affine[dst] &&
+             (I->dest[0].size == AGX_SIZE_32 ||
+              (allow_f16_normflt && I->op == AGX_OPCODE_HMUL &&
+               I->dest[0].size == AGX_SIZE_16))) {
+            scale_exp[dst] = 1;
+            is_leaf[dst] = true;
+            leaf_lane[dst] = mul255_lane[dst];
+            any_candidate = true;
+            continue;
+         }
+
+         if (I->dest[0].size != AGX_SIZE_32)
+            continue;
+
          if (is_affine_root[dst]) {
             scale_exp[dst] = 1;
             any_candidate = true;
@@ -493,14 +596,6 @@ factor_normflt_dot_scale(agx_context *ctx)
           * external uses and see the rescaled values. */
          if (is_affine_inner[dst])
             continue;
-
-         if (is_mul255[dst] && !mul255_used_by_affine[dst]) {
-            scale_exp[dst] = 1;
-            is_leaf[dst] = true;
-            leaf_lane[dst] = mul255_lane[dst];
-            any_candidate = true;
-            continue;
-         }
 
          if (I->op == AGX_OPCODE_FMUL && I->nr_srcs == 2) {
             uint8_t e0 = 0, e1 = 0;
@@ -627,12 +722,16 @@ factor_normflt_dot_scale(agx_context *ctx)
    }
 
    /* Pass 3: rewrite winning components. */
+   bool *widen_nf =
+      allow_f16_normflt ? rzalloc_array(memctx, bool, nalloc) : NULL;
+   bool any_widen_nf = false;
+   bool *dead_affine_instr = NULL;
 
    /* 3.0. Rewrite winning affine dot-product chains in opening-`fmul` order per
     * block so shared `(x_0..x_{N-1}, bias)` bias terms dominate later rows. */
    if (any_affine_leaf) {
       unsigned *first_to_root = rzalloc_array(memctx, unsigned, nalloc);
-      bool *dead_affine_instr = rzalloc_array(memctx, bool, nalloc);
+      dead_affine_instr = rzalloc_array(memctx, bool, nalloc);
       bool any_win_affine = false;
 
       for (unsigned r = 0; r < nalloc; ++r) {
@@ -740,17 +839,29 @@ factor_normflt_dot_scale(agx_context *ctx)
                }
 
                /* Replace opening `fmul(x0, leaf0)` with `ffma(x0, lane0, bias_ssa)`. */
+               agx_index lane0 = chain_lane[nodes[0]];
+               if (allow_f16_normflt && is_normflt_f16_lane[lane0.value]) {
+                  lane0.size = AGX_SIZE_32;
+                  widen_nf[lane_nf_val[lane0.value]] = true;
+                  any_widen_nf = true;
+               }
                agx_instr *new_first =
-                  agx_ffma_to(&b, I->dest[0], chain_x[nodes[0]],
-                              chain_lane[nodes[0]], bias_ssa);
+                  agx_ffma_to(&b, I->dest[0], chain_x[nodes[0]], lane0,
+                              bias_ssa);
                def_instr[nodes[0]] = new_first;
                agx_remove_instruction(I);
 
                /* Rewrite remaining `ffma(x_i, leaf_i, acc)` -> `ffma(x_i, lane_i, acc)`. */
                for (unsigned i = 1; i < n; ++i) {
                   agx_instr *step_I = def_instr[nodes[i]];
+                  agx_index lane = chain_lane[nodes[i]];
+                  if (allow_f16_normflt && is_normflt_f16_lane[lane.value]) {
+                     lane.size = AGX_SIZE_32;
+                     widen_nf[lane_nf_val[lane.value]] = true;
+                     any_widen_nf = true;
+                  }
                   step_I->src[0] = chain_x[nodes[i]];
-                  step_I->src[1] = chain_lane[nodes[i]];
+                  step_I->src[1] = lane;
                }
 
                /* Mark all N affine leaves and their `* 255` defs for removal. */
@@ -850,6 +961,11 @@ factor_normflt_dot_scale(agx_context *ctx)
             if (I_in_win && def_block[v] == block) {
                if (is_leaf[v]) {
                   agx_index rep = leaf_lane[v];
+                  if (allow_f16_normflt && is_normflt_f16_lane[rep.value]) {
+                     rep.size = AGX_SIZE_32;
+                     widen_nf[lane_nf_val[rep.value]] = true;
+                     any_widen_nf = true;
+                  }
                   rep.abs = I->src[s].abs;
                   rep.neg = I->src[s].neg;
                   I->src[s] = rep;
@@ -871,10 +987,48 @@ factor_normflt_dot_scale(agx_context *ctx)
    }
 
    /* 3c. Remove now-dead leaves in winning components. */
+   bool *removed_leaf =
+      any_widen_nf ? rzalloc_array(memctx, bool, nalloc) : NULL;
    for (unsigned v = 0; v < nalloc; ++v) {
       if (is_leaf[v] && ext_uses[v] == 0 && comp_win[uf_find(parent, v)] &&
           def_instr[v]) {
+         if (removed_leaf)
+            removed_leaf[v] = true;
          agx_remove_instruction(def_instr[v]);
+      }
+   }
+
+   /* 3d. Widen any winning M5 normflt.f16 pair to normflt.f32 so factored
+    * `lane * 255.0f` keeps exact byte values; convert any surviving sibling
+    * `hmul(lane, 255.0h)` to narrowing `fmul.f16`. */
+   if (any_widen_nf) {
+      for (unsigned nv = 0; nv < nalloc; ++nv) {
+         if (!widen_nf[nv])
+            continue;
+         agx_instr *nf = def_instr[nv];
+         agx_instr *sp = nf_split_instr[nv];
+         assert(nf && sp);
+         nf->dest[0].size = AGX_SIZE_32;
+         sp->src[0].size = AGX_SIZE_32;
+         agx_foreach_dest(sp, d) {
+            if (sp->dest[d].type != AGX_INDEX_NORMAL)
+               continue;
+            const unsigned lv = sp->dest[d].value;
+            sp->dest[d].size = AGX_SIZE_32;
+            if (uses[lv] != 1)
+               continue;
+            agx_instr *hm = sole_use[lv];
+            const unsigned hmv = hm->dest[0].value;
+            if ((dead_affine_instr && dead_affine_instr[hmv]) ||
+                removed_leaf[hmv])
+               continue;
+            hm->op = AGX_OPCODE_FMUL;
+            agx_foreach_src(hm, hs) {
+               if (hm->src[hs].type == AGX_INDEX_NORMAL &&
+                   hm->src[hs].value == lv)
+                  hm->src[hs].size = AGX_SIZE_32;
+            }
+         }
       }
    }
 
@@ -885,7 +1039,8 @@ factor_normflt_dot_scale(agx_context *ctx)
 void
 agx_opt_agx3_normflt_dot_scale(agx_context *ctx)
 {
-   if (ctx->is_preamble || !ctx->key->dev.emit_agx3d)
+   if (ctx->is_preamble ||
+       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
       return;
 
    factor_normflt_dot_scale(ctx);
