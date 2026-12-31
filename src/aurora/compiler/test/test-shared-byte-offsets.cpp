@@ -5197,3 +5197,54 @@ TEST(SharedByteOffsets, BitfieldSlicesUbfeAndShiftedMask)
    EXPECT_EQ(nir_def_as_alu(st1->src[0].ssa)->op, nir_op_ior);
    ralloc_free(b.shader);
 }
+
+TEST(SharedByteOffsets, SmallSharedZeroHiBoundedAndIxorFoldToBase)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "small-shared-zero-hi-ixor");
+   b.shader->info.shared_size = 2048;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *bit = nir_ubitfield_extract_imm(&b, gid, 5, 1);
+   nir_def *inv = nir_ixor(&b, bit, nir_imm_int(&b, 1));
+
+   /* Same-block cluster of bounded e_hi == 0 accesses must fold their full
+    * constant offsets into base (512 / 520 / 528) instead of creating a
+    * per-block non-zero anchor (128 + bit). */
+   nir_def *idx128 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 128));
+   nir_def *idx130 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 130));
+   nir_def *idx132 = nir_u2u16(&b, nir_iadd_imm(&b, bit, 132));
+   nir_def *idx_inv = nir_u2u16(&b, nir_iadd_imm(&b, inv, 128));
+
+   nir_intrinsic_instr *l128 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx128, .align_mul = 4));
+   nir_intrinsic_instr *l130 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx130, .align_mul = 4));
+   nir_intrinsic_instr *l132 = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx132, .align_mul = 4));
+   nir_intrinsic_instr *linv = nir_def_as_intrinsic(
+      nir_load_shared(&b, 1, 32, idx_inv, .align_mul = 4));
+
+   EXPECT_TRUE(agx_nir_opt_shared_byte_offsets_limit(b.shader, 32767u));
+   nir_validate_shader(b.shader, "small-shared-zero-hi-ixor");
+
+   EXPECT_EQ(nir_intrinsic_base(l128), 512u);
+   EXPECT_EQ(nir_intrinsic_base(l130), 520u);
+   EXPECT_EQ(nir_intrinsic_base(l132), 528u);
+   EXPECT_EQ(nir_intrinsic_base(linv), 512u);
+
+   /* Every rewritten offset is u2u16(bit) or u2u16(inv) with no iadd. */
+   nir_intrinsic_instr *loads[4] = {l128, l130, l132, linv};
+   nir_def *expected_src[4] = {bit, bit, bit, inv};
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_scalar s = nir_scalar_resolved(nir_get_io_offset_src(loads[i])->ssa, 0);
+      ASSERT_TRUE(nir_scalar_is_alu(s));
+      EXPECT_EQ(nir_scalar_alu_op(s), nir_op_u2u16);
+      nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+      EXPECT_EQ(inner.def, expected_src[i]);
+   }
+   ralloc_free(b.shader);
+}
