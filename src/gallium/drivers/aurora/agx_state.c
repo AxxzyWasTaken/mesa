@@ -24578,6 +24578,15 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
 
+   /* The stages that M5 runs on the CPU (agx_swtnl.c) need the arguments there,
+    * too. The draw of a tessellated patch, whose arguments the GPU writes, does
+    * not go that way. */
+   if (indirect && !ctx->in_tess && agx_swtnl_applies(ctx)) {
+      perf_debug_ctx(ctx, "indirect draw with stages on the CPU");
+      util_draw_indirect(pctx, info, drawid_offset, indirect);
+      return;
+   }
+
    /* TODO: stop cheating.
     *
     * libagx supports this, just needs test coverage and gallium side wiring.

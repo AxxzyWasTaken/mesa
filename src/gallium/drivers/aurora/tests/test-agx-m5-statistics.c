@@ -301,18 +301,50 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    nested = true;
 }
 
+/* If set, query_draw() passes the arguments of its draw in this buffer. */
+static struct pipe_resource *indirect_args;
+
+static void
+set_indirect(struct pipe_context *pctx, bool indirect)
+{
+   pipe_resource_reference(&indirect_args, NULL);
+   if (indirect) {
+      indirect_args =
+         pipe_buffer_create(pctx->screen, PIPE_BIND_COMMAND_ARGS_BUFFER,
+                            PIPE_USAGE_DEFAULT, 5 * sizeof(uint32_t));
+      CHECK(indirect_args);
+   }
+}
+
 /* The result of a query that is active for one draw */
 static uint64_t
 query_draw(struct pipe_context *pctx, unsigned type, unsigned index,
            const struct pipe_draw_info *info, unsigned count)
 {
    const struct pipe_draw_start_count_bias draw = {.count = count};
+   const struct pipe_draw_indirect_info indirect = {
+      .buffer = indirect_args,
+      .draw_count = 1,
+   };
+   if (indirect_args) {
+      const uint32_t args[5] = {count, info->instance_count};
+      pipe_buffer_write(pctx, indirect_args, 0, sizeof(args), args);
+   }
    struct pipe_query *query = pctx->create_query(pctx, type, index);
    CHECK(query && pctx->begin_query(pctx, query));
 
    hw_draws = lost_draws = kernels = counted_draws = tess_counted_draws = 0;
    active_query = (struct agx_query *)query;
-   pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   if (indirect_args) {
+      /* Only the buffer has the counts, as for an API draw. */
+      const struct pipe_draw_start_count_bias none = {0};
+      struct pipe_draw_info unknown = *info;
+      unknown.instance_count = 0;
+      unknown.max_index = ~0u;
+      pctx->draw_vbo(pctx, &unknown, 0, &indirect, &none, 1);
+   } else {
+      pctx->draw_vbo(pctx, info, 0, NULL, &draw, 1);
+   }
    active_query = NULL;
    CHECK(pctx->end_query(pctx, query));
 
@@ -341,9 +373,9 @@ static const char *const statistics[] = {
 };
 
 static void
-test_cpu_stages(struct pipe_context *pctx, const char *name,
-                const struct pipe_draw_info *info, unsigned count,
-                const uint64_t *expected)
+test_cpu_draw(struct pipe_context *pctx, const char *name,
+              const struct pipe_draw_info *info, unsigned count,
+              const uint64_t *expected)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(statistics); ++i) {
       if (!statistics[i])
@@ -363,6 +395,21 @@ test_cpu_stages(struct pipe_context *pctx, const char *name,
    expect(name, "generated primitives",
           query_draw(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0, info, count),
           expected[PIPE_STAT_QUERY_C_INVOCATIONS]);
+}
+
+static void
+test_cpu_stages(struct pipe_context *pctx, const char *name,
+                const struct pipe_draw_info *info, unsigned count,
+                const uint64_t *expected)
+{
+   test_cpu_draw(pctx, name, info, count, expected);
+
+   /* The same draw with its arguments in a buffer, which the CPU has to read */
+   char indirect[64];
+   snprintf(indirect, sizeof(indirect), "%s, indirect", name);
+   set_indirect(pctx, true);
+   test_cpu_draw(pctx, indirect, info, count, expected);
+   set_indirect(pctx, false);
 }
 
 /* A geometry shader that has no output but transform feedback, in stream 1 */
@@ -812,6 +859,14 @@ main(void)
       [PIPE_STAT_QUERY_C_PRIMITIVES] = 4,
    };
    test_cpu_stages(pctx, "adjacency", &adjacency, 12, expected_adjacency);
+
+   /* And it adds one to count the primitives of an indirect draw. */
+   set_indirect(pctx, true);
+   expect("vertex shader, indirect", "generated primitives",
+          query_draw(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0, &triangles, 6),
+          4);
+   expect("vertex shader, indirect", "number of lost draws", lost_draws, 0);
+   set_indirect(pctx, false);
 
    if (cpu_tess) {
       /* Each instance has two patches, and two vertices are left over. One
