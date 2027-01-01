@@ -8388,9 +8388,14 @@ static std::vector<m5_xy_sample_fields>
 decode_tex_ops(enum agx_isa_encoding enc, const uint8_t *code, size_t size,
                bool samples_only = false)
 {
-   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
-   const auto *table = m5 ? &agx3c_table : &agx3b_table;
-   const auto length = m5 ? agx3c_instr_length : agx3b_instr_length;
+   const bool m5 =
+      enc == AGX_ISA_ENCODING_AGX3C || enc == AGX_ISA_ENCODING_AGX3D;
+   const auto *table = enc == AGX_ISA_ENCODING_AGX3D ? &agx3d_table
+                       : m5                          ? &agx3c_table
+                                                     : &agx3b_table;
+   const auto length = enc == AGX_ISA_ENCODING_AGX3D ? agx3d_instr_length
+                       : m5                          ? agx3c_instr_length
+                                                     : agx3b_instr_length;
    std::vector<m5_xy_sample_fields> samples;
    unsigned layer_packs = 0;
    for (size_t at = 0; at < size;) {
@@ -9383,47 +9388,6 @@ TEST_F(AGX3PackBinary, M5InterleavedArrayBanks)
    }
 }
 
-TEST_F(AGX3PackBinary, M5ArrayStorageImageZeroLod)
-{
-   for (bool dynamic : {false, true}) {
-      SCOPED_TRACE(dynamic);
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "array image read");
-      for (unsigned i = 0; i < 3; ++i)
-         b.shader->info.workgroup_size[i] = 1;
-      nir_def *gid = nir_load_global_invocation_id(&b, 32);
-      nir_def *zero = nir_imm_int(&b, 0);
-      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
-                               nir_channel(&b, gid, 1), nir_channel(&b, gid, 2),
-                               zero);
-      nir_def *lod = dynamic ? agx_test_load_preamble(&b, 1, 16, 0)
-                             : nir_imm_intN_t(&b, 0, 16);
-      nir_def *value = nir_image_load(&b, 4, 32, nir_imm_intN_t(&b, 3, 16),
-                                      coord, zero, lod);
-      auto *load = nir_def_as_intrinsic(value);
-      nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_2D);
-      nir_intrinsic_set_image_array(load, true);
-      nir_intrinsic_set_format(load, PIPE_FORMAT_R32_UINT);
-      nir_intrinsic_set_dest_type(load, nir_type_uint32);
-      nir_export_agx(&b, nir_channel(&b, value, 0), .base = 0);
-      agx_preprocess_nir(b.shader);
-      key.dev.chip = AGX_CHIP_G17C;
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.no_preamble = true;
-      key.reserved_preamble = 16;
-      agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
-      const auto ops = decode_m5_tex_ops(static_cast<const uint8_t *>(part.binary),
-                                         part.info.main_size);
-      ASSERT_EQ(ops.size(), 1u);
-      EXPECT_EQ(ops[0].layer_mode, 2u);
-      EXPECT_EQ(ops[0].layer_packs, 1u);
-      EXPECT_EQ(ops[0].lod_mode == 4, dynamic);
-      free(part.binary);
-      ralloc_free(b.shader);
-   }
-}
-
 /* Every encoding whose packer can keep a 2D-array fetch's staged X, Y and
  * layer for the next fetch at the same position. Ordinary Vulkan 2D textures
  * reach these encodings as arrays with layer 0. */
@@ -9436,6 +9400,216 @@ static const struct {
    {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
    {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C},
 };
+
+TEST_F(AGX3PackBinary, M5ArrayStorageImageZeroLod)
+{
+   enum lod_case { LOD_ZERO, LOD_NONZERO, LOD_DYNAMIC };
+   const struct {
+      enum glsl_sampler_dim dim;
+      bool is_array;
+   } shapes[] = {
+      {GLSL_SAMPLER_DIM_2D, true},
+      {GLSL_SAMPLER_DIM_CUBE, false},
+      {GLSL_SAMPLER_DIM_CUBE, true},
+   };
+
+   for (auto target : array_fetch_targets) {
+      for (auto shape : shapes) {
+         for (auto lc : {LOD_ZERO, LOD_NONZERO, LOD_DYNAMIC}) {
+            SCOPED_TRACE(target.chip);
+            SCOPED_TRACE(shape.dim);
+            SCOPED_TRACE(shape.is_array);
+            SCOPED_TRACE(lc);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "array image read");
+            for (unsigned i = 0; i < 3; ++i)
+               b.shader->info.workgroup_size[i] = 1;
+            nir_def *gid = nir_load_global_invocation_id(&b, 32);
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                      nir_channel(&b, gid, 1),
+                                      nir_channel(&b, gid, 2), zero);
+            nir_def *lod = lc == LOD_DYNAMIC
+                              ? agx_test_load_preamble(&b, 1, 16, 0)
+                              : nir_imm_intN_t(&b, lc == LOD_NONZERO ? 1 : 0, 16);
+            nir_def *value = nir_image_load(&b, 4, 32, nir_imm_intN_t(&b, 3, 16),
+                                            coord, zero, lod);
+            auto *load = nir_def_as_intrinsic(value);
+            nir_intrinsic_set_image_dim(load, shape.dim);
+            nir_intrinsic_set_image_array(load, shape.is_array);
+            nir_intrinsic_set_format(load, PIPE_FORMAT_R32_UINT);
+            nir_intrinsic_set_dest_type(load, nir_type_uint32);
+            nir_export_agx(&b, nir_channel(&b, value, 0), .base = 0);
+            agx_preprocess_nir(b.shader);
+            key.dev.chip = target.chip;
+            key.dev.encoding = target.enc;
+            key.no_preamble = true;
+            key.reserved_preamble = 16;
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            const auto ops = decode_tex_ops(
+               target.enc, static_cast<const uint8_t *>(part.binary),
+               part.info.main_size);
+            ASSERT_EQ(ops.size(), 1u);
+            EXPECT_EQ(ops[0].layer_mode, 2u);
+            EXPECT_EQ(ops[0].layer_packs, 1u);
+            EXPECT_EQ(ops[0].lod_mode, lc == LOD_ZERO ? 2u : 4u);
+            if (lc == LOD_ZERO) {
+               EXPECT_EQ(ops[0].lod_x64, 0u);
+            } else if (target.enc == AGX_ISA_ENCODING_AGX3B) {
+               EXPECT_EQ(ops[0].slot, 1u);
+            }
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* Verify AGX3D (G18G) retains register-level encoding for 2D_ARRAY imageLoad. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "g18g array image read");
+      for (unsigned i = 0; i < 3; ++i)
+         b.shader->info.workgroup_size[i] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                nir_channel(&b, gid, 1),
+                                nir_channel(&b, gid, 2), zero);
+      nir_def *value = nir_image_load(&b, 4, 32, nir_imm_intN_t(&b, 3, 16),
+                                      coord, zero, nir_imm_intN_t(&b, 0, 16));
+      auto *load = nir_def_as_intrinsic(value);
+      nir_intrinsic_set_image_dim(load, GLSL_SAMPLER_DIM_2D);
+      nir_intrinsic_set_image_array(load, true);
+      nir_intrinsic_set_format(load, PIPE_FORMAT_R32_UINT);
+      nir_intrinsic_set_dest_type(load, nir_type_uint32);
+      nir_export_agx(&b, nir_channel(&b, value, 0), .base = 0);
+      agx_preprocess_nir(b.shader);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      const auto ops = decode_tex_ops(
+         AGX_ISA_ENCODING_AGX3D, static_cast<const uint8_t *>(part.binary),
+         part.info.main_size);
+      ASSERT_EQ(ops.size(), 1u);
+      EXPECT_EQ(ops[0].lod_mode, 4u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Cover the 64-bit heap-indexed storage image path through instruction
+ * selection, verifying constant-zero LOD unlocks rotating slots and coordinate
+ * banks on AGX3B while runtime and nonzero levels retain register LOD. */
+TEST_F(AGX3PackBinary, ComputeHeapArrayImageLevel)
+{
+   enum lod_case { LOD_ZERO, LOD_NONZERO, LOD_DYNAMIC };
+
+   for (auto target : array_fetch_targets) {
+      for (bool varying_layer : {false, true}) {
+         for (auto lc : {LOD_ZERO, LOD_NONZERO, LOD_DYNAMIC}) {
+            SCOPED_TRACE(target.chip);
+            SCOPED_TRACE(varying_layer);
+            SCOPED_TRACE(lc);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "heap array image read");
+            for (unsigned i = 0; i < 3; ++i)
+               b.shader->info.workgroup_size[i] = 1;
+            nir_def *gid = nir_load_global_invocation_id(&b, 32);
+            nir_def *zero = nir_imm_int(&b, 0);
+            nir_def *layer = varying_layer ? nir_channel(&b, gid, 2) : zero;
+            nir_def *coord = nir_vec4(&b, nir_channel(&b, gid, 0),
+                                      nir_channel(&b, gid, 1), layer, zero);
+            nir_def *lod = lc == LOD_DYNAMIC
+                              ? agx_test_load_preamble(&b, 1, 32, 0)
+                              : nir_imm_int(&b, lc == LOD_NONZERO ? 1 : 0);
+            nir_def *handle = agx_test_bindless_image_agx(
+               &b, agx_test_load_preamble(&b, 1, 64, 16), 12);
+            nir_def *value = agx_test_bindless_image_load(
+               &b, 4, 32, handle, coord, zero, lod, GLSL_SAMPLER_DIM_2D,
+               PIPE_FORMAT_R16G16B16A16_FLOAT,
+               (gl_access_qualifier)(ACCESS_RESTRICT | ACCESS_NON_WRITEABLE |
+                                     ACCESS_CAN_REORDER),
+               nir_type_float32);
+            nir_intrinsic_set_image_array(nir_def_as_intrinsic(value), true);
+            nir_export_agx(&b, nir_channel(&b, value, 0), .base = 0);
+            agx_preprocess_nir(b.shader);
+            key.dev.chip = target.chip;
+            key.dev.encoding = target.enc;
+            key.no_preamble = true;
+            key.reserved_preamble = 32;
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            const auto ops = decode_tex_ops(
+               target.enc, static_cast<const uint8_t *>(part.binary),
+               part.info.main_size);
+            free(part.binary);
+            ralloc_free(b.shader);
+            ASSERT_EQ(ops.size(), 1u);
+            EXPECT_EQ(ops[0].layer_mode, 2u);
+            EXPECT_EQ(ops[0].lod_mode, lc == LOD_ZERO ? 2u : 4u);
+            if (lc == LOD_ZERO) {
+               EXPECT_EQ(ops[0].lod_x64, 0u);
+               if (varying_layer) {
+                  EXPECT_EQ(ops[0].layer_packs, 1u);
+               }
+            } else if (target.enc == AGX_ISA_ENCODING_AGX3B) {
+               EXPECT_EQ(ops[0].slot, 1u);
+            }
+         }
+      }
+   }
+
+   /* Verify 4 independent 2D-array imageLoads rotate slots and banks on AGX3B. */
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b 4x array image read");
+      for (unsigned i = 0; i < 3; ++i)
+         b.shader->info.workgroup_size[i] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *handle = agx_test_bindless_image_agx(
+         &b, agx_test_load_preamble(&b, 1, 64, 16), 12);
+      nir_def *sum = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *x = nir_iadd_imm(&b, nir_channel(&b, gid, 0), i);
+         nir_def *coord = nir_vec4(&b, x, nir_channel(&b, gid, 1), zero, zero);
+         nir_def *val = agx_test_bindless_image_load(
+            &b, 4, 32, handle, coord, zero, zero, GLSL_SAMPLER_DIM_2D,
+            PIPE_FORMAT_R16G16B16A16_FLOAT,
+            (gl_access_qualifier)(ACCESS_RESTRICT | ACCESS_NON_WRITEABLE |
+                                  ACCESS_CAN_REORDER),
+            nir_type_float32);
+         nir_intrinsic_set_image_array(nir_def_as_intrinsic(val), true);
+         sum = nir_fadd(&b, sum, nir_channel(&b, val, 0));
+      }
+      nir_export_agx(&b, sum, .base = 0);
+      agx_preprocess_nir(b.shader);
+      key.dev.chip = chip;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      key.no_preamble = true;
+      key.reserved_preamble = 32;
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      const auto ops = decode_tex_ops(
+         AGX_ISA_ENCODING_AGX3B, static_cast<const uint8_t *>(part.binary),
+         part.info.main_size);
+      free(part.binary);
+      ralloc_free(b.shader);
+      ASSERT_EQ(ops.size(), 4u);
+      for (unsigned i = 0; i < 4; ++i) {
+         EXPECT_EQ(ops[i].lod_mode, 2u);
+         EXPECT_EQ(ops[i].lod_x64, 0u);
+         for (unsigned j = i + 1; j < 4; ++j) {
+            EXPECT_NE(ops[i].slot, ops[j].slot);
+            EXPECT_NE(ops[i].coord, ops[j].coord);
+         }
+      }
+   }
+}
 
 TEST_F(AGX3PackBinary, ArrayFetchSharesLayerAcrossDescriptorsAndLevels)
 {

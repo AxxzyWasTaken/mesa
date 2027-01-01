@@ -4094,7 +4094,6 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
               !sparse &&
               (!is_array ||
                (dim == GLSL_SAMPLER_DIM_2D &&
-                b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                 !agx_is_agx3d(&b->shader->key->dev))) &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
