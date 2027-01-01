@@ -59,28 +59,42 @@ vk_create_sorted_bindings(struct vk_device *device,
    assert(!flags_info || !flags_info->bindingCount ||
           flags_info->bindingCount == count);
 
+   /* Applications commonly provide bindings in binding-number order.  In
+    * that case, their indices are already sorted, so avoid allocating and
+    * sorting an identity index array.
+    */
+   bool ordered = true;
+   for (uint32_t i = 1; i < count; i++) {
+      if (create_info->pBindings[i - 1].binding >=
+          create_info->pBindings[i].binding) {
+         ordered = false;
+         break;
+      }
+   }
+
    VK_MULTIALLOC(ma);
    VK_MULTIALLOC_DECL(&ma, struct vk_sorted_bindings, sorted, 1);
    VK_MULTIALLOC_DECL(&ma, VkDescriptorSetLayoutBinding, bindings, count);
    VK_MULTIALLOC_DECL(&ma, VkDescriptorBindingFlags, flags, count);
    VK_MULTIALLOC_DECL(&ma, VkMutableDescriptorTypeListEXT, mutable_type_lists,
                       count);
-   VK_MULTIALLOC_DECL(&ma, uint32_t, indices, count);
+   VK_MULTIALLOC_DECL(&ma, uint32_t, indices, ordered ? 0 : count);
 
    *sorted_out = NULL;
    if (!vk_multialloc_zalloc2(&ma, &device->alloc, alloc,
                               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   for (uint32_t i = 0; i < count; i++)
-      indices[i] = i;
+   if (!ordered) {
+      for (uint32_t i = 0; i < count; i++)
+         indices[i] = i;
 
-   if (count > 1)
       util_qsort_r(indices, count, sizeof(*indices), binding_index_compare,
                    (void *)create_info->pBindings);
+   }
 
    for (uint32_t i = 0; i < count; i++) {
-      const uint32_t pbindings_idx = indices[i];
+      const uint32_t pbindings_idx = ordered ? i : indices[i];
 
       bindings[i] = create_info->pBindings[pbindings_idx];
 
