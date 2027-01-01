@@ -1197,6 +1197,7 @@ if with_tests
          'test/test-factor-offset-minmax.cpp',
          'test/test-run-length-threshold.cpp',
          'test/test-factor-blends.cpp',
+         'test/test-factor-sums.cpp',
          'test/test-nonneg-idiv.cpp',
          'test/test-narrow-barriers.cpp',
          'test/test-popcount-idiom.cpp',
