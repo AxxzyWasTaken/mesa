@@ -290,6 +290,27 @@ zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs
    ralloc_free(bs);
 }
 
+/* called only on screen destruction */
+void
+zink_batch_destroy_all(struct zink_screen *screen)
+{
+   struct zink_batch_state *lists[] = {screen->free_batch_states, screen->active_batch_states};
+
+   /* Dropping a batch state's buffers checks the usage of other buffers, which
+    * can belong to any batch state: reset all of them before freeing one.
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
+      for (struct zink_batch_state *bs = lists[i]; bs; bs = bs->next)
+         reset_batch_state_internal(screen, bs);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
+      for (struct zink_batch_state *bs = lists[i], *next; bs; bs = next) {
+         next = bs->next;
+         zink_batch_state_destroy(screen, bs);
+      }
+   }
+}
+
 static void
 zink_label_cmd_buffer(struct zink_context *ctx, VkDevice device, VkCommandBuffer cmd_buffer, const char *name)
 {
