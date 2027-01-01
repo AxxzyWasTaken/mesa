@@ -181,8 +181,76 @@ agx3b_triangle_compact_skip(unsigned j)
 }
 
 static void
-emit_ops(struct stream *s, bool compact, size_t *positions, unsigned first,
-         unsigned end)
+clr32(struct stream *s, unsigned dest, const char *name)
+{
+   const struct agx3_field_kv fields[] = {{2, dest}, {9, 2}, {10, 2}};
+   uint8_t bytes[16], n;
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_clr, 0, fields,
+                               ARRAY_SIZE(fields), NULL, 0, bytes, &n));
+   append(s, bytes, n, name, -1);
+}
+
+static void
+clr16(struct stream *s, unsigned dest, const char *name)
+{
+   const struct agx3_field_kv fields[] = {{2, dest}, {9, 2}, {10, 1}};
+   uint8_t bytes[16], n;
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_clr, 0, fields,
+                               ARRAY_SIZE(fields), NULL, 0, bytes, &n));
+   append(s, bytes, n, name, -1);
+}
+
+static void
+ballot_eq1_u16(struct stream *s, unsigned dest, unsigned src, const char *name)
+{
+   const struct agx3_field_kv fields[] = {
+      {2, dest}, {9, 2}, {10, 2}, {16, src}, {23, 2}, {24, 1},
+      {27, 1}, {30, 1}, {38, 1}, {39, 1},
+   };
+   uint8_t bytes[16], n;
+   RT_ENSURE(agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, AGX3_MN_simdiballot, 0,
+                               fields, ARRAY_SIZE(fields), NULL, 0, bytes, &n));
+   append(s, bytes, n, name, -1);
+}
+
+static void
+emit_qcheck_guard(struct stream *s, size_t *skip_bn)
+{
+   uint8_t bytes[16], n;
+   const uint16_t src[2] = {98, 4};
+   const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_DISCARD,
+                                        AGX3_ALU_HINT_NONE};
+   RT_ENSURE(agx3_alu_bit_reg(AGX_ISA_ENCODING_AGX3B, AGX3_ALU_BAND, 98, src,
+                              hints, 0, bytes, &n));
+   append(s, bytes, n, "clique-enqueued-mask", -1);
+   RT_ENSURE(agx3_cf_icmp_imm_wait(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_UGT, 0,
+                                   98, 0, 0, bytes, &n));
+   append(s, bytes, n, "clique-enqueued-any", -1);
+   RT_ENSURE(agx3_cf_cndst(AGX_ISA_ENCODING_AGX3B, 0, false, 1, bytes, &n));
+   append(s, bytes, n, "clique-enqueued-push", -1);
+   *skip_bn = s->size;
+   RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+   append(s, bytes, n, "clique-enqueued-skip", -1);
+}
+
+static void
+emit_cndend1(struct stream *s, const char *name)
+{
+   uint8_t bytes[AGX3_CF_MAX_LENGTH], n;
+   RT_ENSURE(agx3_cf_cndend(AGX_ISA_ENCODING_AGX3B, 1, bytes, &n));
+   append(s, bytes, n, name, -1);
+}
+
+struct guard_fixups {
+   size_t opaque_skip_target;
+   size_t nonopaque_join_b;
+   size_t qcheck_skip_bn;
+   size_t hitword_skip_bn;
+};
+
+static void
+emit_ops(struct stream *s, bool compact, size_t *positions,
+         struct guard_fixups *fx, unsigned first, unsigned end)
 {
    for (unsigned j = first; j < end; j++) {
       const struct agx3_rt_gen1_native_op *op = &agx3_rt_gen1_triangle_ops[j];
@@ -201,8 +269,14 @@ emit_ops(struct stream *s, bool compact, size_t *positions, unsigned first,
          append(s, bytes, n, "compact-drain-scoreboard", op->offset);
          continue;
       }
+      if (!compact && j == 443u) {
+         emit_qcheck_guard(s, &fx->qcheck_skip_bn);
+         positions[j] = s->size;
+      }
       if (op->target != UINT32_MAX)
          RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+      else if (!compact && j == 425u)
+         RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
       else if (compact &&
                (op->name == AGX3_MN_ldscs || op->name == AGX3_MN_stscs)) {
          struct agx3_field_kv fields[48];
@@ -250,6 +324,33 @@ emit_ops(struct stream *s, bool compact, size_t *positions, unsigned first,
       default:
          break;
       }
+      if (!compact) {
+         if (j == 156u) {
+            clr16(s, 96, "candidate-enqueue-init");
+         } else if (j == 415u) {
+            imm16(s, 96, 1, "candidate-enqueue-mark");
+         } else if (j == 428u) {
+            /* Non-opaque arm ran: all 32 lanes just reconverged at op 428.
+             * Ballot which lanes executed op 415, then branch over the
+             * opaque-only landing pad to op 429. */
+            ballot_eq1_u16(s, 98, 96, "candidate-enqueue-ballot");
+            fx->nonopaque_join_b = s->size;
+            RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, false, bytes, &n));
+            append(s, bytes, n, "nonopaque-join", -1);
+            /* Pure-opaque warp landing pad for op 260 (bn): pop op 259 and
+             * zero r98 without issuing a warp-wide simdiballot. */
+            fx->opaque_skip_target = s->size;
+            emit_cndend1(s, "opaque-cndend");
+            clr32(s, 98, "opaque-no-enqueue");
+         } else if (j == 449u) {
+            emit_cndend1(s, "candidate-queue-nonempty-pop");
+         }
+      }
+      if (j == 454u) {
+         fx->hitword_skip_bn = s->size;
+         RT_ENSURE(agx3_cf_branch(AGX_ISA_ENCODING_AGX3B, true, bytes, &n));
+         append(s, bytes, n, "hitword-skip-bn", -1);
+      }
    }
 }
 
@@ -271,17 +372,23 @@ body(struct stream *s, bool compact)
    /* The two cndst/bn pairs guard the exact edge tests. Leave cndst and
     * cndend in place and branch on ANY active lane to the test after end.
     * When no lane needs an exact test the warp falls through both pairs. */
+   struct guard_fixups fx = {
+      .opaque_skip_target = SIZE_MAX,
+      .nonopaque_join_b = SIZE_MAX,
+      .qcheck_skip_bn = SIZE_MAX,
+      .hitword_skip_bn = SIZE_MAX,
+   };
    unsigned first = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(exact); ++i) {
       const unsigned j = exact[i], resume = ops[j].target;
       RT_ENSURE(first <= j && ops[j].name == AGX3_MN_bn && resume > j + 1 &&
                 resume < TRI_COUNT && ops[resume].name == AGX3_MN_cndend);
-      emit_ops(s, compact, positions, first, j);
+      emit_ops(s, compact, positions, &fx, first, j);
       positions[j] = s->size;
       branch_any(s);
       first = resume;
    }
-   emit_ops(s, compact, positions, first, TRI_COUNT);
+   emit_ops(s, compact, positions, &fx, first, TRI_COUNT);
 
    /* Each exact test is straight-line ALU. The lanes that took b are
     * still active at its end, so b always returns to the matching cndend.
@@ -289,7 +396,7 @@ body(struct stream *s, bool compact)
    for (unsigned i = 0; i < ARRAY_SIZE(exact); ++i) {
       const unsigned j = exact[i], resume = ops[j].target;
       const size_t entry = s->size;
-      emit_ops(s, compact, positions, j + 1, resume);
+      emit_ops(s, compact, positions, &fx, j + 1, resume);
       const size_t back = s->size;
       branch_any(s);
       RT_ENSURE(s->ok);
@@ -308,10 +415,30 @@ body(struct stream *s, bool compact)
       const unsigned target = ops[j].target;
       RT_ENSURE(target < TRI_COUNT &&
                 (!compact || !agx3b_triangle_compact_skip(target)));
+      const size_t target_pos = (!compact && j == 260u) ? fx.opaque_skip_target
+                                                        : positions[target];
       RT_ENSURE(agx3_cf_patch_branch(
          AGX_ISA_ENCODING_AGX3B, true, s->bytes + positions[j],
-         (int64_t)positions[target] - (int64_t)positions[j]));
+         (int64_t)target_pos - (int64_t)positions[j]));
    }
+   if (!compact) {
+      RT_ENSURE(fx.opaque_skip_target != SIZE_MAX &&
+                fx.nonopaque_join_b != SIZE_MAX &&
+                fx.qcheck_skip_bn != SIZE_MAX);
+      RT_ENSURE(agx3_cf_patch_branch(
+         AGX_ISA_ENCODING_AGX3B, false, s->bytes + positions[425u],
+         (int64_t)positions[297u] - (int64_t)positions[425u]));
+      RT_ENSURE(agx3_cf_patch_branch(
+         AGX_ISA_ENCODING_AGX3B, false, s->bytes + fx.nonopaque_join_b,
+         (int64_t)positions[429u] - (int64_t)fx.nonopaque_join_b));
+      RT_ENSURE(agx3_cf_patch_branch(
+         AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.qcheck_skip_bn,
+         (int64_t)positions[450u] - (int64_t)fx.qcheck_skip_bn));
+   }
+   RT_ENSURE(fx.hitword_skip_bn != SIZE_MAX);
+   RT_ENSURE(agx3_cf_patch_branch(
+      AGX_ISA_ENCODING_AGX3B, true, s->bytes + fx.hitword_skip_bn,
+      (int64_t)positions[459u] - (int64_t)fx.hitword_skip_bn));
 }
 #undef RT_ENSURE
 static bool

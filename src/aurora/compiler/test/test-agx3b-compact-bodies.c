@@ -257,14 +257,21 @@ check_compact_body(const struct compact_spec *spec,
    }
 
    unsigned hi = fi.count;
+   static bool force_omit[INSTR_MAX];
+   memset(force_omit, 0, fi.count * sizeof(force_omit[0]));
+   unsigned omitted_ops = 0, placed_omitted_ops = 0, unplaced_omitted_ops = 0;
+   for (unsigned j = 0; j < count; ++j)
+      omitted_ops += omitted(spec, j);
+
    if (ops == agx3_rt_gen1_triangle_ops) {
       /* Removing ops 65..100 and 120..155 puts the second guard at 83.
        * Both b instructions must reach the starts of the two straight-line
-       * tests after end, and each must return to its own cndend. Check the
-       * full layout here. The byte comparison below relocates all four
-       * branches independently for the compact layout. */
+       * tests after end, and each must return to its own cndend. The full
+       * triangle body also injects 11 candidate-queue fast-path guard ops
+       * (omitted in compact) plus 1 hitword skip branch after op 454 (kept
+       * in both full and compact). */
       const unsigned a = 64, b = 119 - (101 - 65);
-      hi = count - (101 - 65) - (156 - 120);
+      hi = count - (101 - 65) - (156 - 120) + 12;
       if (hi >= fi.count || bn[a] || bn[b] || target[a] != (int)hi ||
           target[b] <= (int)hi + 1 || target[b] >= (int)fi.count - 1)
          return fail(name, "bad exact edge entry");
@@ -287,66 +294,134 @@ check_compact_body(const struct compact_spec *spec,
          if (j != end)
             return fail(name, "missing exact edge op %u", j);
       }
-   }
 
-   /* Place the table's ops from both ends of the main path. The triangle's
-    * outlined edge tests and the AABB's injected rules stay unplaced. */
-   unsigned lo_op = 0, lo = 0;
-   while (lo_op < count && lo < hi &&
-          op_matches(code, &fi, target, lo, &ops[lo_op])) {
-      op_of[lo] = (int)lo_op;
-      if (target[lo] >= (int)hi && !bn[lo] && ops[lo_op].name == AGX3_MN_bn)
-         lo_op = ops[lo_op].target;
-      else
-         lo_op++;
-      lo++;
-   }
-   unsigned hi_op = count;
-   while (hi_op > lo_op && hi > lo &&
-          op_matches(code, &fi, target, hi - 1, &ops[hi_op - 1])) {
-      hi--;
-      hi_op--;
-      op_of[hi] = (int)hi_op;
-   }
+      /* Walk the main path [0, hi) in order, placing every non-outlined op
+       * and verifying the exact positions and branch targets of the injected
+       * candidate-queue guard and hitword skip branch. */
+      static int k_of_op[1024];
+      for (unsigned j = 0; j < count; ++j)
+         k_of_op[j] = -1;
+      unsigned k = 0;
+      for (unsigned j = 0; j < count; ++j) {
+         if ((j >= 65 && j < 101) || (j >= 120 && j < 156))
+            continue;
+         if (j == 443) {
+            /* 4-op candidate-queue guard before op 443 (full only). */
+            if (k + 4 > hi || !bn[k + 3])
+               return fail(name, "bad candidate-queue guard before op 443");
+            for (unsigned g = 0; g < 4; ++g)
+               force_omit[k + g] = true;
+            k += 4;
+         }
+         if (k >= hi)
+            return fail(name, "ran out of full instructions at op %u", j);
+         /* op 425 is a backward b whose displacement shifts for op 415+1. */
+         bool match = (j == 425) ? (!bn[k] && target[k] >= 0)
+                                 : op_matches(code, &fi, target, k, &ops[j]);
+         if (!match)
+            return fail(name, "full instruction %u did not match op %u", k, j);
+         op_of[k] = (int)j;
+         k_of_op[j] = (int)k;
+         k++;
+         if (j == 156 || j == 415 || j == 449) {
+            if (k >= hi)
+               return fail(name, "missing full-only guard op after op %u", j);
+            force_omit[k++] = true;
+         } else if (j == 428) {
+            /* 4-op ballot + join b + opaque cndend + clr32 (full only). */
+            if (k + 4 > hi || bn[k + 1] || target[k + 1] < 0)
+               return fail(name, "bad non-opaque/opaque join pad after op 428");
+            for (unsigned g = 0; g < 4; ++g)
+               force_omit[k + g] = true;
+            k += 4;
+         } else if (j == 454) {
+            /* hitword skip bn -> op 459 (kept in both full and compact). */
+            if (k >= hi || !bn[k] || target[k] < 0)
+               return fail(name, "missing hitword skip bn after op 454");
+            k++;
+         }
+      }
+      if (k != hi)
+         return fail(name, "triangle main path ended at %u, expected %u", k, hi);
 
-   /* The unplaced instructions [lo, hi) lie among ops [lo_op, hi_op) and may
-    * belong to the placed op on either side, so all of those ops must be
-    * kept, or all omitted. */
-   bool unplaced_kept = true;
-   unsigned unplaced_omitted_ops = 0;
-   if (lo < hi || lo_op < hi_op) {
-      if (lo == hi)
-         return fail(name, "ops %u..%u are not in the full body", lo_op,
-                     hi_op - 1);
-      const unsigned first = lo_op ? lo_op - 1 : 0;
-      const unsigned last = hi_op < count ? hi_op : count - 1;
-      unsigned kept = 0, dropped = 0;
-      for (unsigned j = first; j <= last; ++j) {
-         if (omitted(spec, j))
-            dropped++;
+      /* Verify injected branch targets and re-aim op 260 to op 428 for
+       * compact body comparison (full body aims op 260 at the opaque pad). */
+      const int k260 = k_of_op[260], k297 = k_of_op[297], k425 = k_of_op[425];
+      const int k428 = k_of_op[428], k429 = k_of_op[429], k443 = k_of_op[443];
+      const int k450 = k_of_op[450], k454 = k_of_op[454], k459 = k_of_op[459];
+      if (target[k260] != k428 + 3)
+         return fail(name, "op 260 should land on opaque cndend pad");
+      if (target[k428 + 2] != k429)
+         return fail(name, "non-opaque join b should land on op 429");
+      if (target[k425] != k297)
+         return fail(name, "op 425 loop branch should land on op 297");
+      if (target[k443 - 1] != k450)
+         return fail(name, "candidate-queue guard bn should land on op 450");
+      if (target[k454 + 1] != k459)
+         return fail(name, "hitword skip bn should land on op 459");
+      target[k260] = k428;
+
+      for (unsigned i = 0; i < fi.count; ++i) {
+         keep[i] = force_omit[i] ? false
+                                 : (op_of[i] < 0 ? true : !omitted(spec, op_of[i]));
+         placed_omitted_ops += op_of[i] >= 0 && !keep[i];
+      }
+   } else {
+      /* Place the table's ops from both ends of the main path. The AABB's
+       * injected rules stay unplaced. */
+      unsigned lo_op = 0, lo = 0;
+      while (lo_op < count && lo < hi &&
+             op_matches(code, &fi, target, lo, &ops[lo_op])) {
+         op_of[lo] = (int)lo_op;
+         if (target[lo] >= (int)hi && !bn[lo] && ops[lo_op].name == AGX3_MN_bn)
+            lo_op = ops[lo_op].target;
          else
-            kept++;
+            lo_op++;
+         lo++;
       }
-      if (kept && dropped)
-         return fail(name,
-                     "ops %u..%u are partly omitted, but full instructions "
-                     "%u..%u between them could not be placed",
-                     first, last, lo, hi - 1);
-      unplaced_kept = kept != 0;
-      for (unsigned j = lo_op; j < hi_op; ++j) {
-         if (unplaced_kept && rebase_index(spec, &ops[j]) >= 0)
-            return fail(name, "op %u moves an SCS offset but could not be placed",
-                        j);
-         unplaced_omitted_ops += !unplaced_kept;
+      unsigned hi_op = count;
+      while (hi_op > lo_op && hi > lo &&
+             op_matches(code, &fi, target, hi - 1, &ops[hi_op - 1])) {
+         hi--;
+         hi_op--;
+         op_of[hi] = (int)hi_op;
       }
-   }
 
-   unsigned omitted_ops = 0, placed_omitted_ops = 0;
-   for (unsigned j = 0; j < count; ++j)
-      omitted_ops += omitted(spec, j);
-   for (unsigned k = 0; k < fi.count; ++k) {
-      keep[k] = op_of[k] < 0 ? unplaced_kept : !omitted(spec, op_of[k]);
-      placed_omitted_ops += op_of[k] >= 0 && !keep[k];
+      /* The unplaced instructions [lo, hi) lie among ops [lo_op, hi_op) and may
+       * belong to the placed op on either side, so all of those ops must be
+       * kept, or all omitted. */
+      bool unplaced_kept = true;
+      if (lo < hi || lo_op < hi_op) {
+         if (lo == hi)
+            return fail(name, "ops %u..%u are not in the full body", lo_op,
+                        hi_op - 1);
+         const unsigned first = lo_op ? lo_op - 1 : 0;
+         const unsigned last = hi_op < count ? hi_op : count - 1;
+         unsigned kept = 0, dropped = 0;
+         for (unsigned j = first; j <= last; ++j) {
+            if (omitted(spec, j))
+               dropped++;
+            else
+               kept++;
+         }
+         if (kept && dropped)
+            return fail(name,
+                        "ops %u..%u are partly omitted, but full instructions "
+                        "%u..%u between them could not be placed",
+                        first, last, lo, hi - 1);
+         unplaced_kept = kept != 0;
+         for (unsigned j = lo_op; j < hi_op; ++j) {
+            if (unplaced_kept && rebase_index(spec, &ops[j]) >= 0)
+               return fail(name, "op %u moves an SCS offset but could not be placed",
+                           j);
+            unplaced_omitted_ops += !unplaced_kept;
+         }
+      }
+
+      for (unsigned k = 0; k < fi.count; ++k) {
+         keep[k] = op_of[k] < 0 ? unplaced_kept : !omitted(spec, op_of[k]);
+         placed_omitted_ops += op_of[k] >= 0 && !keep[k];
+      }
    }
    if (placed_omitted_ops + unplaced_omitted_ops != omitted_ops)
       return fail(name, "%u of the %u omitted ops were found in the full body",
