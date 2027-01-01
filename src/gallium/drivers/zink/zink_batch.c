@@ -295,19 +295,26 @@ void
 zink_batch_destroy_all(struct zink_screen *screen)
 {
    struct zink_batch_state *lists[] = {screen->free_batch_states, screen->active_batch_states};
+   struct zink_batch_state *reset = NULL;
+
+   screen->free_batch_states = screen->last_free_batch_state = NULL;
+   screen->active_batch_states = screen->last_active_batch_state = NULL;
 
    /* Dropping a batch state's buffers checks the usage of other buffers, which
     * can belong to any batch state: reset all of them before freeing one.
+    * The reset clears bs->next, so collect them in a new list.
     */
-   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
-      for (struct zink_batch_state *bs = lists[i]; bs; bs = bs->next)
-         reset_batch_state_internal(screen, bs);
-   }
    for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
       for (struct zink_batch_state *bs = lists[i], *next; bs; bs = next) {
          next = bs->next;
-         zink_batch_state_destroy(screen, bs);
+         reset_batch_state_internal(screen, bs);
+         bs->next = reset;
+         reset = bs;
       }
+   }
+   for (struct zink_batch_state *bs = reset, *next; bs; bs = next) {
+      next = bs->next;
+      zink_batch_state_destroy(screen, bs);
    }
 }
 
