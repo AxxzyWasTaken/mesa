@@ -35,7 +35,7 @@ class ValidateDeathTest : public testing::Test {
       std::_Exit(0);
    }
 
-   agx_instr *build_loop(unsigned bits)
+   agx_instr *build_loop(unsigned bits, unsigned phi_srcs = 2)
    {
       agx_block *header = agx_test_block(ctx);
       agx_block *latch = agx_test_block(ctx);
@@ -47,9 +47,12 @@ class ValidateDeathTest : public testing::Test {
       agx_index init = agx_mov_imm(b, bits, 1);
       agx_index next = agx_temp(ctx, init.size);
       b->cursor = agx_after_block(header);
-      agx_instr *phi = agx_phi_to(b, agx_temp(ctx, init.size), 2);
+      agx_instr *phi = agx_phi_to(b, agx_temp(ctx, init.size), phi_srcs);
       phi->src[0] = init;
-      phi->src[1] = next;
+      if (phi_srcs > 1)
+         phi->src[1] = next;
+      for (unsigned s = 2; s < phi_srcs; ++s)
+         phi->src[s] = init;
 
       b->cursor = agx_after_block(latch);
       agx_instr *add = agx_iadd_to(b, next, phi->dest[0], agx_immediate(1), 0);
@@ -70,6 +73,20 @@ TEST_F(ValidateDeathTest, HalfLoopBackedge)
    /* AGX_SIZE_16 is zero, but the backedge still has a definition. */
    build_loop(16);
    EXPECT_EXIT(validate(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(ValidateDeathTest, MissingPhiSource)
+{
+   build_loop(32, 1);
+   EXPECT_EXIT(validate(), ::testing::ExitedWithCode(1),
+               "Invalid block form after test");
+}
+
+TEST_F(ValidateDeathTest, ExtraPhiSource)
+{
+   build_loop(32, 3);
+   EXPECT_EXIT(validate(), ::testing::ExitedWithCode(1),
+               "Invalid block form after test");
 }
 
 TEST_F(ValidateDeathTest, WrongBackedgeSize)
