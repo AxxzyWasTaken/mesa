@@ -168,6 +168,7 @@ struct context {
    size_t used;
    uint32_t lanes;
    bool can_encode, can_sort, can_build;
+   bool morton_only;
 };
 
 static uint64_t
@@ -261,7 +262,7 @@ select_device(struct context *ctx, uint32_t *family)
       };
       vkGetPhysicalDeviceProperties2(devices[i], &props);
       vkGetPhysicalDeviceFeatures2(devices[i], &features);
-      if (props.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU ||
+      if ((!ctx->morton_only && props.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) ||
           props.properties.apiVersion < VK_API_VERSION_1_2 ||
           !(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
           (subgroup.supportedOperations & required) != required ||
@@ -445,6 +446,9 @@ init(struct context *ctx)
       .pPushConstantRanges = &pc,
    };
    VK_OK(vkCreatePipelineLayout(ctx->device, &linfo, NULL, &ctx->layout));
+   if (ctx->morton_only)
+      return true;
+
    ctx->plan[PLAN] = make_pipeline(ctx, plan_spv, sizeof(plan_spv));
    ctx->plan[PLAN_BATCHED] =
       make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
@@ -2894,20 +2898,79 @@ run_morton_sort(struct context *ctx, VkPipeline pipeline, uint32_t keys_per_thre
          .bvh = ir, .header = header, .ids_even = buffers[0], .ids_odd = buffers[1],
          .leaf_count = count, .pass = pass,
       };
+      const bool last = pass + 1 == passes;
       const VkMemoryBarrier barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = last ? VK_ACCESS_HOST_READ_BIT
+                               : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
       };
       vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                          0, sizeof(push), &push);
       vkCmdDispatch(ctx->cmd, groups, 1, 1);
       vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                           last ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                            1, &barrier, 0, NULL, 0, NULL);
    }
    submit(ctx);
    return passes & 1;
+}
+
+/* Run just the last merge of a 19-workgroup packed sort. Compare
+ * against a scalar merge, including equal invalid keys on both sides
+ * of an output boundary and a 13-key final workgroup. */
+static void
+check_packed_merge(struct context *ctx)
+{
+   enum { GROUP = SORT_WORKGROUP * 4, LEFT = 16 * GROUP, COUNT = 18 * GROUP + 13 };
+   const struct sort_format *packed = NULL;
+   for (unsigned f = 0; f < ARRAY_SIZE(formats); ++f) {
+      if (formats[f].flags == VK_BUILD_FLAG_PACKED_64BIT_KEYS)
+         packed = &formats[f];
+   }
+   assert(packed);
+   VkPipeline pipeline = make_sort_pipeline(ctx, packed, VK_BUILD_FLAG_UNIFORM_MORTON, 4);
+   ctx->used = 0;
+   struct morton_sort_args push = {.leaf_count = COUNT, .pass = 5};
+   uint64_t *src = alloc_arena(ctx, COUNT * sizeof(*src), 64, &push.ids_odd);
+   uint64_t *dst = alloc_arena(ctx, (COUNT + 1) * sizeof(*dst), 64, &push.ids_even);
+
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      for (unsigned i = 0; i < COUNT; ++i) {
+         const bool right = i >= LEFT;
+         const unsigned j = right ? i - LEFT : i;
+         /* A first, B first, interleaved, and two inactive suffixes. */
+         const uint64_t cell = mode == 0 ? i
+                               : mode == 1 ? (right ? j : COUNT + i)
+                                           : 2 * j + right;
+         src[i] = mode == 3 && j >= (right ? GROUP : LEFT - GROUP)
+                     ? UINT64_MAX : (cell << 32) | i;
+      }
+      memset(dst, 0xab, (COUNT + 1) * sizeof(*dst));
+      begin(ctx, pipeline);
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                         0, sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, DIV_ROUND_UP(COUNT, GROUP), 1, 1);
+      const VkMemoryBarrier barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+      };
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier,
+                           0, NULL, 0, NULL);
+      submit(ctx);
+
+      unsigned a = 0, b = LEFT;
+      for (unsigned i = 0; i < COUNT; ++i) {
+         const bool take_a = b == COUNT || (a < LEFT && src[a] < src[b]);
+         const uint64_t expected = take_a ? src[a++] : src[b++];
+         assert(dst[i] == expected);
+      }
+      assert(dst[COUNT] == UINT64_C(0xabababababababab));
+   }
+   vkDestroyPipeline(ctx->device, pipeline, NULL);
+   printf("Packed Morton merge: 19 workgroups match scalar merge\n");
 }
 
 /* The Morton sort of every key format, with two and with four keys per thread.
@@ -2920,7 +2983,7 @@ check_morton_sort(struct context *ctx)
     * an odd and an even number of passes for each. */
    static const uint32_t sizes[] = {
       1, 3, 4, 5, 31, 33, 257, 1023, 1024, 1025, 2047, 2048, 2049, 4096, 4097,
-      6001, 8192, 16385, VK_PACKED64_MAX_LEAVES, 70000,
+      6001, 8192, 16385, 36877, VK_PACKED64_MAX_LEAVES, 70000,
    };
    enum { MAX = 70000 };
    /* Threadgroup memory of an Apple GPU. */
@@ -4786,13 +4849,26 @@ check_far_nodes(struct context *ctx)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
-   struct context ctx = {0};
+   /* The common Morton shader can also run on a native Vulkan device. */
+   const bool morton_only = argc == 2 && !strcmp(argv[1], "--morton-only");
+   if (argc != 1 && !morton_only)
+      return 1;
+   struct context ctx = {.morton_only = morton_only};
    if (!init(&ctx)) {
-      printf("Skipping AGX3C build test: no Vulkan CPU device with the "
+      printf("Skipping AGX3C build test: no matching Vulkan device with the "
              "required features\n");
       return 77;
+   }
+
+   if (morton_only) {
+      if (ctx.can_sort) {
+         check_packed_merge(&ctx);
+         check_morton_sort(&ctx);
+      }
+      fini(&ctx);
+      return ctx.can_sort ? 0 : 77;
    }
 
    const VkGeometryTypeKHR types[] = {TRIANGLES, AABBS, INSTANCES};
@@ -4893,6 +4969,7 @@ main(void)
              "clustered and shuffle operations\n");
    }
    if (ctx.can_sort) {
+      check_packed_merge(&ctx);
       check_morton_sort(&ctx);
       check_long_leaves(&ctx);
    } else {
