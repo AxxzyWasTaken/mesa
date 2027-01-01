@@ -513,7 +513,9 @@ static agx_index
 emit_balanced_fadd_tree(agx_context *ctx, agx_builder *b,
                         const agx_index *vals, unsigned count)
 {
-   assert(count >= 2 && count <= MAX_AFFINE_CHAIN_LEN);
+   assert(count >= 1 && count <= MAX_AFFINE_CHAIN_LEN);
+   if (count == 1)
+      return vals[0];
    agx_index cur[MAX_AFFINE_CHAIN_LEN];
    memcpy(cur, vals, count * sizeof(agx_index));
 
@@ -604,6 +606,18 @@ factor_normflt_dot_scale(agx_context *ctx)
              I->dest[0].value < nalloc && I->op == AGX_OPCODE_MOV_IMM) {
             is_mov_imm[I->dest[0].value] = true;
             mov_imm_val[I->dest[0].value] = I->imm;
+         } else if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs == 1 &&
+                    I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].abs &&
+                    !I->src[0].neg && I->src[0].value < nalloc &&
+                    is_mov_imm[I->src[0].value]) {
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned v = I->dest[d].value;
+               if (v < nalloc && I->dest[d].size == AGX_SIZE_16 && d < 4) {
+                  is_mov_imm[v] = true;
+                  mov_imm_val[v] =
+                     (mov_imm_val[I->src[0].value] >> (16u * d)) & 0xffffu;
+               }
+            }
          }
          agx_foreach_ssa_src(I, s) {
             if (I->src[s].value < nalloc) {
@@ -829,10 +843,11 @@ factor_normflt_dot_scale(agx_context *ctx)
          }
       }
 
-      /* Mark valid terminal affine chain roots whose partners all dominate
-       * the chain's opening `fmul`. */
+      /* Mark valid terminal affine chain roots (including single-term
+       * `fmul(scale, normflt * 255 + bias)` as in Q3_K) whose partners all
+       * dominate the chain's opening `fmul`. */
       for (unsigned r = 0; r < nalloc; ++r) {
-         if (chain_len[r] < 2 || chain_has_next[r])
+         if (chain_len[r] < 1 || chain_has_next[r])
             continue;
          const unsigned first = chain_first[r];
          const agx_block *blk = def_block[r];
