@@ -3610,6 +3610,706 @@ out:
    return progress;
 }
 
+static bool
+instr_hazards_xblk_device_load(const agx_instr *I)
+{
+   if (I->op == AGX_OPCODE_UNIFORM_STORE)
+      return true;
+
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].type == AGX_INDEX_UNIFORM)
+         return true;
+   }
+
+   switch (I->op) {
+   case AGX_OPCODE_PHI:
+   case AGX_OPCODE_SPLIT:
+   case AGX_OPCODE_COLLECT:
+   case AGX_OPCODE_BEGIN_CF:
+   case AGX_OPCODE_POP_EXEC:
+   case AGX_OPCODE_JMP_EXEC_ANY:
+   case AGX_OPCODE_JMP_EXEC_NONE:
+   case AGX_OPCODE_IF_ICMP:
+   case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_ELSE_ICMP:
+   case AGX_OPCODE_ELSE_FCMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_WHILE_FCMP:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+   case AGX_OPCODE_BREAK:
+   case AGX_OPCODE_UNIT_TEST:
+      return false;
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_BLOCK_IMAGE_STORE:
+   case AGX_OPCODE_MEMORY_BARRIER:
+   case AGX_OPCODE_THREADGROUP_BARRIER:
+   case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
+   case AGX_OPCODE_SCOPED_BARRIER_AGX3:
+   case AGX_OPCODE_ST_TILE:
+   case AGX_OPCODE_ZS_EMIT:
+   case AGX_OPCODE_ZS_EMIT_AGX3:
+   case AGX_OPCODE_SAMPLE_MASK:
+   case AGX_OPCODE_SAMPLE_MASK_AGX3:
+   case AGX_OPCODE_STOP:
+   case AGX_OPCODE_TRAP:
+      return true;
+   default:
+      break;
+   }
+
+   enum agx_schedule_class sc = agx_opcodes_info[I->op].schedule_class;
+   if (sc == AGX_SCHEDULE_CLASS_BARRIER || sc == AGX_SCHEDULE_CLASS_INVALID)
+      return true;
+   if (sc == AGX_SCHEDULE_CLASS_STORE &&
+       I->op != AGX_OPCODE_LOCAL_STORE &&
+       I->op != AGX_OPCODE_STACK_STORE &&
+       I->op != AGX_OPCODE_ST_VARY &&
+       I->op != AGX_OPCODE_ST_VARY_MUL_AGX3 &&
+       I->op != AGX_OPCODE_ST_VARY_FMA_AGX3)
+      return true;
+   if (sc == AGX_SCHEDULE_CLASS_ATOMIC && I->op != AGX_OPCODE_LOCAL_ATOMIC)
+      return true;
+
+   return false;
+}
+
+static bool
+block_dominates(const unsigned *idom, unsigned dom, unsigned node)
+{
+   unsigned cur = node;
+   while (cur != dom) {
+      unsigned next = idom[cur];
+      if (next == UINT32_MAX || next == cur)
+         return false;
+      cur = next;
+   }
+   return true;
+}
+
+static bool
+blocks_same_loops(const struct licm_loop *loops, unsigned nr_loops,
+                  unsigned b1, unsigned b2)
+{
+   for (unsigned l = 0; l < nr_loops; ++l) {
+      const bool in1 = b1 >= loops[l].header && b1 <= loops[l].latch;
+      const bool in2 = b2 >= loops[l].header && b2 <= loops[l].latch;
+      if (in1 != in2)
+         return false;
+   }
+   return true;
+}
+
+struct xblk_dev_load_cand {
+   agx_instr *load;
+   agx_instr *split;
+   agx_block *def_block;
+   agx_block *remote_blks[4];
+   agx_instr *first_use[4];
+   uint8_t remote_chan_mask[4];
+   unsigned nr_remote;
+   unsigned removed_halves;
+   bool used_in_def;
+};
+
+/*
+ * On G18G (AGX3D) compute shaders whose unscheduled SSA register demand
+ * exceeds the full 256-half register file with scheduling margin (>272),
+ * CSE across guarded row/tail branches (e.g. `if (num_rows > 1)`) can hold
+ * an entire bank of read-only wide device loads live across the CFG edge
+ * (128-256 halves), causing spilling or forcing pressure-first fallback
+ * schedules that serialize loads in the hot main loop.
+ *
+ * Re-materialize such reorderable, non-coherent device loads (and their
+ * defining SPLIT) at their first use in each strictly dominated same-loop
+ * successor block when no device store or barrier lies on any intervening
+ * path and the bank achieves a substantial net reduction in live-out halves.
+ */
+static bool
+agx_opt_remat_xblk_device_loads(agx_context *ctx, unsigned nr_blocks,
+                                bool uniforms_written)
+{
+   if (!ctx->key || !agx_is_agx3d(&ctx->key->dev) || ctx->is_preamble ||
+       ctx->key->is_helper || ctx->key->fast_compile ||
+       ctx->occupancy_remat_cap != 0 ||
+       ctx->stage != MESA_SHADER_COMPUTE || nr_blocks < 2 || !ctx->alloc)
+      return false;
+
+   unsigned nr_reorder_loads = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD && I->memory_can_reorder &&
+          !I->coherent && I->nr_dests == 1 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory)
+         nr_reorder_loads++;
+   }
+   if (nr_reorder_loads < 4)
+      return false;
+
+   agx_compute_liveness(ctx);
+
+   unsigned *block_demand = calloc(nr_blocks, sizeof(*block_demand));
+   agx_block **blocks = calloc(nr_blocks, sizeof(*blocks));
+   struct licm_loop *loops = calloc(nr_blocks, sizeof(*loops));
+   unsigned *rpo_order = malloc(nr_blocks * sizeof(*rpo_order));
+   unsigned *rpo_pos = malloc(nr_blocks * sizeof(*rpo_pos));
+   unsigned *idom = malloc(nr_blocks * sizeof(*idom));
+   unsigned *dfs_stack = malloc(nr_blocks * sizeof(*dfs_stack));
+   uint8_t *dfs_state = calloc(nr_blocks, sizeof(*dfs_state));
+   bool *block_has_hazard = calloc(nr_blocks, sizeof(*block_has_hazard));
+   bool *bfs_vis = calloc(nr_blocks, sizeof(*bfs_vis));
+   unsigned *bfs_queue = malloc(nr_blocks * sizeof(*bfs_queue));
+   bool progress = false;
+
+   if (!block_demand || !blocks || !loops || !rpo_order || !rpo_pos || !idom ||
+       !dfs_stack || !dfs_state || !block_has_hazard || !bfs_vis || !bfs_queue)
+      goto out_basic;
+
+   /* Only rematerialize cross-block device loads when unscheduled SSA demand
+    * exceeds the full 256-half G18G register file with scheduling margin (>272),
+    * where cross-block load banks otherwise force spilling or pressure-first
+    * fallback schedules that serialize the hot main loop. */
+   const unsigned max_demand =
+      agx_calc_register_demand_per_block(ctx, false, block_demand, nr_blocks);
+   if (max_demand <= 272)
+      goto out_basic;
+
+   unsigned nr_loops = 0;
+   agx_foreach_block(ctx, block) {
+      blocks[block->index] = block;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_hazards_xblk_device_load(I)) {
+            block_has_hazard[block->index] = true;
+            break;
+         }
+      }
+      agx_foreach_successor(block, succ) {
+         if (!succ->loop_header || succ->index > block->index)
+            continue;
+         unsigned i;
+         for (i = 0; i < nr_loops && loops[i].header != succ->index; ++i)
+            ;
+         if (i == nr_loops)
+            loops[nr_loops++] = (struct licm_loop){succ->index, block->index};
+         loops[i].latch = MAX2(loops[i].latch, block->index);
+      }
+   }
+
+   for (unsigned i = 0; i < nr_blocks; ++i) {
+      rpo_pos[i] = UINT32_MAX;
+      idom[i] = UINT32_MAX;
+   }
+
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   unsigned entry_idx = entry->index;
+   unsigned sp = 0, post_nr = 0;
+   dfs_stack[sp++] = entry_idx;
+   dfs_state[entry_idx] = 1;
+   while (sp > 0) {
+      unsigned u = dfs_stack[sp - 1];
+      if (dfs_state[u] == 1) {
+         dfs_state[u] = 2;
+         agx_block *B = blocks[u];
+         for (int si = 1; si >= 0; --si) {
+            if (B->successors[si]) {
+               unsigned v = B->successors[si]->index;
+               if (!dfs_state[v]) {
+                  dfs_state[v] = 1;
+                  dfs_stack[sp++] = v;
+               }
+            }
+         }
+      } else {
+         sp--;
+         rpo_order[post_nr++] = u;
+      }
+   }
+   for (unsigned i = 0; i < post_nr / 2; ++i) {
+      unsigned tmp = rpo_order[i];
+      rpo_order[i] = rpo_order[post_nr - 1 - i];
+      rpo_order[post_nr - 1 - i] = tmp;
+   }
+   for (unsigned i = 0; i < post_nr; ++i)
+      rpo_pos[rpo_order[i]] = i;
+
+   if (post_nr <= 1)
+      goto out_basic;
+
+   idom[entry_idx] = entry_idx;
+   bool dom_changed = true;
+   while (dom_changed) {
+      dom_changed = false;
+      for (unsigned i = 1; i < post_nr; ++i) {
+         unsigned b = rpo_order[i];
+         unsigned new_idom = UINT32_MAX;
+         agx_foreach_predecessor(blocks[b], p) {
+            unsigned pidx = (*p)->index;
+            if (idom[pidx] == UINT32_MAX)
+               continue;
+            if (new_idom == UINT32_MAX)
+               new_idom = pidx;
+            else
+               new_idom = dom_intersect(idom, rpo_pos, pidx, new_idom);
+         }
+         if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+            idom[b] = new_idom;
+            dom_changed = true;
+         }
+      }
+   }
+
+   const unsigned orig_alloc = ctx->alloc;
+   agx_instr **ssa_def = calloc(orig_alloc, sizeof(*ssa_def));
+   agx_block **ssa_def_blk = calloc(orig_alloc, sizeof(*ssa_def_blk));
+   uint8_t *ssa_halves = calloc(orig_alloc, sizeof(*ssa_halves));
+   agx_instr **vec_split = calloc(orig_alloc, sizeof(*vec_split));
+   uint32_t *vec_use_cnt = calloc(orig_alloc, sizeof(*vec_use_cnt));
+   int32_t *ssa_to_cand = malloc(orig_alloc * sizeof(*ssa_to_cand));
+   int8_t *ssa_to_chan = malloc(orig_alloc * sizeof(*ssa_to_chan));
+   bool *ssa_bad_use = calloc(orig_alloc, sizeof(*ssa_bad_use));
+   struct xblk_dev_load_cand *cands =
+      calloc(nr_reorder_loads, sizeof(*cands));
+   unsigned nr_cands = 0;
+
+   if (!ssa_def || !ssa_def_blk || !ssa_halves || !vec_split || !vec_use_cnt ||
+       !ssa_to_cand || !ssa_to_chan || !ssa_bad_use || !cands)
+      goto out_ssa;
+
+   for (unsigned v = 0; v < orig_alloc; ++v) {
+      ssa_to_cand[v] = -1;
+      ssa_to_chan[v] = -1;
+   }
+
+   agx_foreach_block(ctx, block) {
+      bool past_cf = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            past_cf = true;
+
+         agx_foreach_ssa_dest(I, d) {
+            unsigned v = I->dest[d].value;
+            if (v < orig_alloc) {
+               ssa_def[v] = I;
+               ssa_def_blk[v] = block;
+               ssa_halves[v] = agx_index_size_16(I->dest[d]);
+            }
+         }
+
+         if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL && I->src[0].value < orig_alloc) {
+            unsigned sv = I->src[0].value;
+            if (ssa_def[sv] && ssa_def[sv]->op == AGX_OPCODE_DEVICE_LOAD &&
+                ssa_def_blk[sv] == block && !vec_split[sv])
+               vec_split[sv] = I;
+         }
+
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v < orig_alloc) {
+               vec_use_cnt[v]++;
+               if (I->op == AGX_OPCODE_PHI || past_cf)
+                  ssa_bad_use[v] = true;
+            }
+         }
+      }
+   }
+
+   /* Register candidate device loads (scalar/vector or split-fed). */
+   agx_foreach_block(ctx, block) {
+      if (rpo_pos[block->index] == UINT32_MAX)
+         continue;
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_DEVICE_LOAD || !I->memory_can_reorder ||
+             I->coherent || I->nr_dests != 1 || I->nr_srcs != 2 ||
+             I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].memory)
+            continue;
+
+         bool srcs_ok = true;
+         agx_foreach_src(I, s) {
+            const agx_index src = I->src[s];
+            if (agx_is_null(src) || src.type == AGX_INDEX_IMMEDIATE)
+               continue;
+            if (src.type == AGX_INDEX_UNIFORM) {
+               if (uniforms_written) {
+                  srcs_ok = false;
+                  break;
+               }
+               continue;
+            }
+            if (src.type == AGX_INDEX_NORMAL && !src.memory &&
+                src.value < orig_alloc)
+               continue;
+            srcs_ok = false;
+            break;
+         }
+         if (!srcs_ok)
+            continue;
+
+         unsigned lv = I->dest[0].value;
+         if (lv >= orig_alloc)
+            continue;
+
+         agx_instr *sp_ins = vec_split[lv];
+         if (sp_ins) {
+            if (vec_use_cnt[lv] != 1 || sp_ins->nr_dests == 0 ||
+                sp_ins->nr_dests > 8)
+               continue;
+            unsigned ci = nr_cands++;
+            cands[ci] = (struct xblk_dev_load_cand){
+               .load = I,
+               .split = sp_ins,
+               .def_block = block,
+            };
+            bool any_bad = false;
+            agx_foreach_dest(sp_ins, d) {
+               if (agx_is_null(sp_ins->dest[d]))
+                  continue;
+               if (sp_ins->dest[d].type != AGX_INDEX_NORMAL ||
+                   sp_ins->dest[d].memory ||
+                   agx_channels(sp_ins->dest[d]) != 1 ||
+                   sp_ins->dest[d].value >= orig_alloc ||
+                   ssa_bad_use[sp_ins->dest[d].value]) {
+                  any_bad = true;
+                  break;
+               }
+               ssa_to_cand[sp_ins->dest[d].value] = (int32_t)ci;
+               ssa_to_chan[sp_ins->dest[d].value] = (int8_t)d;
+            }
+            if (any_bad) {
+               agx_foreach_dest(sp_ins, d) {
+                  if (!agx_is_null(sp_ins->dest[d]) &&
+                      sp_ins->dest[d].type == AGX_INDEX_NORMAL &&
+                      sp_ins->dest[d].value < orig_alloc &&
+                      ssa_to_cand[sp_ins->dest[d].value] == (int32_t)ci)
+                     ssa_to_cand[sp_ins->dest[d].value] = -1;
+               }
+               nr_cands--;
+            }
+         } else {
+            if (ssa_bad_use[lv])
+               continue;
+            unsigned ci = nr_cands++;
+            cands[ci] = (struct xblk_dev_load_cand){
+               .load = I,
+               .split = NULL,
+               .def_block = block,
+            };
+            ssa_to_cand[lv] = (int32_t)ci;
+            ssa_to_chan[lv] = 0;
+         }
+      }
+   }
+
+   if (!nr_cands)
+      goto out_ssa;
+
+   bool *cand_ok = malloc(nr_cands * sizeof(*cand_ok));
+   if (!cand_ok)
+      goto out_ssa;
+   for (unsigned ci = 0; ci < nr_cands; ++ci)
+      cand_ok[ci] = true;
+
+   /* Collect remote consumer blocks and first-use sites for each candidate. */
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         agx_foreach_ssa_src(I, s) {
+            unsigned v = I->src[s].value;
+            if (v >= orig_alloc)
+               continue;
+            int32_t ci = ssa_to_cand[v];
+            if (ci < 0 || !cand_ok[ci])
+               continue;
+            struct xblk_dev_load_cand *c = &cands[ci];
+            if (block == c->def_block) {
+               c->used_in_def = true;
+               continue;
+            }
+            if (rpo_pos[block->index] == UINT32_MAX ||
+                !block_dominates(idom, c->def_block->index, block->index) ||
+                !blocks_same_loops(loops, nr_loops, c->def_block->index,
+                                   block->index)) {
+               cand_ok[ci] = false;
+               continue;
+            }
+            unsigned ri = 0;
+            for (; ri < c->nr_remote && c->remote_blks[ri] != block; ++ri)
+               ;
+            if (ri == c->nr_remote) {
+               if (c->nr_remote >= ARRAY_SIZE(c->remote_blks)) {
+                  cand_ok[ci] = false;
+                  continue;
+               }
+               c->remote_blks[c->nr_remote] = block;
+               c->first_use[c->nr_remote] = I;
+               c->remote_chan_mask[c->nr_remote] = 0;
+               c->nr_remote++;
+            }
+            c->remote_chan_mask[ri] |= (uint8_t)(1u << ssa_to_chan[v]);
+         }
+      }
+   }
+
+   /* Validate pressure, path hazards, and removed live-out halves per candidate. */
+   for (unsigned ci = 0; ci < nr_cands; ++ci) {
+      struct xblk_dev_load_cand *c = &cands[ci];
+      if (!cand_ok[ci] || c->nr_remote == 0) {
+         cand_ok[ci] = false;
+         continue;
+      }
+
+      /* Reject indirect loads whose address source is itself a cloned load
+       * candidate so rewriting cannot depend on candidate iteration order. */
+      bool chained_cand = false;
+      agx_foreach_ssa_src(c->load, s) {
+         unsigned sv = c->load->src[s].value;
+         if (sv < orig_alloc && ssa_to_cand[sv] >= 0) {
+            chained_cand = true;
+            break;
+         }
+      }
+      if (chained_cand) {
+         cand_ok[ci] = false;
+         continue;
+      }
+
+      bool touches_high = block_demand[c->def_block->index] > 232;
+      for (unsigned ri = 0; !touches_high && ri < c->nr_remote; ++ri) {
+         if (block_demand[c->remote_blks[ri]->index] > 232)
+            touches_high = true;
+      }
+      if (!touches_high) {
+         cand_ok[ci] = false;
+         continue;
+      }
+
+      /* Check hazards after load in def_block. */
+      bool hazard = false;
+      list_for_each_entry_from(agx_instr, J, c->load,
+                               &c->def_block->instructions, link) {
+         if (J == c->load)
+            continue;
+         if (instr_hazards_xblk_device_load(J)) {
+            hazard = true;
+            break;
+         }
+      }
+      if (hazard) {
+         cand_ok[ci] = false;
+         continue;
+      }
+
+      /* Check hazards in intervening blocks and before first_use in each remote. */
+      for (unsigned ri = 0; ri < c->nr_remote && !hazard; ++ri) {
+         agx_block *ub = c->remote_blks[ri];
+         agx_foreach_instr_in_block(ub, J) {
+            if (J == c->first_use[ri])
+               break;
+            if (instr_hazards_xblk_device_load(J)) {
+               hazard = true;
+               break;
+            }
+         }
+         if (hazard)
+            break;
+
+         memset(bfs_vis, 0, nr_blocks * sizeof(*bfs_vis));
+         unsigned qh = 0, qt = 0;
+         bfs_vis[ub->index] = true;
+         bfs_vis[c->def_block->index] = true;
+         agx_foreach_predecessor(ub, p) {
+            unsigned pidx = (*p)->index;
+            if (!bfs_vis[pidx]) {
+               bfs_vis[pidx] = true;
+               bfs_queue[qt++] = pidx;
+            }
+         }
+         while (qh < qt) {
+            unsigned cur = bfs_queue[qh++];
+            if (block_has_hazard[cur]) {
+               hazard = true;
+               break;
+            }
+            agx_foreach_predecessor(blocks[cur], p) {
+               unsigned pidx = (*p)->index;
+               if (!bfs_vis[pidx]) {
+                  bfs_vis[pidx] = true;
+                  bfs_queue[qt++] = pidx;
+               }
+            }
+         }
+      }
+      if (hazard) {
+         cand_ok[ci] = false;
+         continue;
+      }
+
+      unsigned removed = 0;
+      if (c->split) {
+         agx_foreach_dest(c->split, d) {
+            if (!agx_is_null(c->split->dest[d]) &&
+                u_sparse_bitset_test(&c->def_block->live_out,
+                                     c->split->dest[d].value))
+               removed += ssa_halves[c->split->dest[d].value];
+         }
+      } else if (u_sparse_bitset_test(&c->def_block->live_out,
+                                      c->load->dest[0].value)) {
+         removed += ssa_halves[c->load->dest[0].value];
+      }
+      if (!removed) {
+         cand_ok[ci] = false;
+         continue;
+      }
+      c->removed_halves = removed;
+   }
+
+   /* Per defining block, require a substantial bank and net live-out win. */
+   BITSET_WORD *added_addr = BITSET_CALLOC(orig_alloc);
+   bool *blk_selected = calloc(nr_blocks, sizeof(*blk_selected));
+   if (!added_addr || !blk_selected) {
+      free(added_addr);
+      free(blk_selected);
+      free(cand_ok);
+      goto out_ssa;
+   }
+
+   unsigned *blk_removed = calloc(nr_blocks, sizeof(*blk_removed));
+   if (blk_removed) {
+      for (unsigned ci = 0; ci < nr_cands; ++ci) {
+         if (cand_ok[ci])
+            blk_removed[cands[ci].def_block->index] += cands[ci].removed_halves;
+      }
+
+      for (unsigned bi = 0; bi < nr_blocks; ++bi) {
+         if (blk_removed[bi] < 48)
+            continue;
+         memset(added_addr, 0, BITSET_BYTES(orig_alloc));
+         unsigned added_halves = 0;
+         for (unsigned ci = 0; ci < nr_cands; ++ci) {
+            if (!cand_ok[ci] || cands[ci].def_block->index != bi)
+               continue;
+            agx_instr *L = cands[ci].load;
+            agx_foreach_ssa_src(L, s) {
+               unsigned sv = L->src[s].value;
+               if (sv < orig_alloc &&
+                   !u_sparse_bitset_test(&blocks[bi]->live_out, sv) &&
+                   !BITSET_TEST(added_addr, sv)) {
+                  BITSET_SET(added_addr, sv);
+                  added_halves += ssa_halves[sv];
+               }
+            }
+         }
+         if (blk_removed[bi] > added_halves + 24)
+            blk_selected[bi] = true;
+      }
+      free(blk_removed);
+   }
+
+   /* Clone selected cross-block loads into each remote block at first use. */
+   for (unsigned ci = 0; ci < nr_cands; ++ci) {
+      struct xblk_dev_load_cand *c = &cands[ci];
+      if (!cand_ok[ci] || !blk_selected[c->def_block->index])
+         continue;
+
+      agx_instr *L = c->load;
+      agx_foreach_src(L, s)
+         L->src[s].kill = false;
+
+      for (unsigned ri = 0; ri < c->nr_remote; ++ri) {
+         agx_block *ub = c->remote_blks[ri];
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(c->first_use[ri]));
+
+         agx_index dst = agx_vec_temp(ctx, L->dest[0].size,
+                                      agx_channels(L->dest[0]));
+         agx_index s0 = L->src[0];
+         agx_index s1 = L->src[1];
+         s0.kill = false;
+         s0.cache = false;
+         s0.discard = false;
+         s1.kill = false;
+         s1.cache = false;
+         s1.discard = false;
+
+         agx_instr *Lc = agx_device_load_to(&b, dst, s0, s1, L->format,
+                                            L->mask, L->shift, L->coherent);
+         Lc->memory_index_is_bytes = L->memory_index_is_bytes;
+         Lc->memory_byte_offset = L->memory_byte_offset;
+         Lc->memory_is_packed = L->memory_is_packed;
+         Lc->memory_can_reorder = L->memory_can_reorder;
+         Lc->memory_can_speculate = L->memory_can_speculate;
+         Lc->scoreboard = L->scoreboard;
+
+         if (c->split) {
+            agx_instr *Sc = agx_split(&b, c->split->nr_dests, dst);
+            agx_index repl[8];
+            for (unsigned d = 0; d < c->split->nr_dests; ++d) {
+               if (c->remote_chan_mask[ri] & (1u << d)) {
+                  Sc->dest[d] = agx_temp(ctx, c->split->dest[d].size);
+                  repl[d] = Sc->dest[d];
+               } else {
+                  Sc->dest[d] = agx_null();
+                  repl[d] = agx_null();
+               }
+            }
+            agx_foreach_instr_in_block(ub, U) {
+               agx_foreach_ssa_src(U, s) {
+                  unsigned v = U->src[s].value;
+                  if (v < orig_alloc && ssa_to_cand[v] == (int32_t)ci) {
+                     int8_t ch = ssa_to_chan[v];
+                     if (ch >= 0 && !agx_is_null(repl[ch]))
+                        U->src[s] = agx_replace_index(U->src[s], repl[ch]);
+                  }
+               }
+            }
+         } else {
+            unsigned lv = L->dest[0].value;
+            agx_foreach_instr_in_block(ub, U) {
+               agx_foreach_ssa_src(U, s) {
+                  if (U->src[s].value == lv)
+                     U->src[s] = agx_replace_index(U->src[s], dst);
+               }
+            }
+         }
+      }
+
+      if (!c->used_in_def) {
+         if (c->split)
+            agx_remove_instruction(c->split);
+         agx_remove_instruction(L);
+      }
+      progress = true;
+   }
+
+   free(added_addr);
+   free(blk_selected);
+   free(cand_ok);
+
+out_ssa:
+   free(cands);
+   free(ssa_bad_use);
+   free(ssa_to_chan);
+   free(ssa_to_cand);
+   free(vec_use_cnt);
+   free(vec_split);
+   free(ssa_halves);
+   free(ssa_def_blk);
+   free(ssa_def);
+
+out_basic:
+   free(bfs_queue);
+   free(bfs_vis);
+   free(block_has_hazard);
+   free(dfs_state);
+   free(dfs_stack);
+   free(idom);
+   free(rpo_pos);
+   free(rpo_order);
+   free(loops);
+   free(blocks);
+   free(block_demand);
+   return progress;
+}
+
 bool
 agx_opt_sink_immediates(agx_context *ctx)
 {
@@ -3662,8 +4362,10 @@ agx_opt_sink_immediates(agx_context *ctx)
          }
       }
    }
-   if (nr_blocks <= 1 || (!has_mov_imm && !has_sr_def))
+   if (nr_blocks <= 1)
       return false;
+   if (!has_mov_imm && !has_sr_def)
+      return agx_opt_remat_xblk_device_loads(ctx, nr_blocks, uniforms_written);
 
    agx_block *stack_blocks[32];
    struct licm_loop stack_loops[32];
@@ -4221,6 +4923,8 @@ agx_opt_sink_immediates(agx_context *ctx)
    progress |= agx_opt_sink_loop_dead_dags(ctx, blocks, nr_blocks, loops,
                                            nr_loops, loop_depth,
                                            uniforms_written);
+   progress |=
+      agx_opt_remat_xblk_device_loads(ctx, nr_blocks, uniforms_written);
 
 out_sink:
    if (ssa_size16 != stack_ssa_size16)
