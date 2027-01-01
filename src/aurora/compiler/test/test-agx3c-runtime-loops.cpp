@@ -2826,6 +2826,12 @@ eval_single_block_store_u32(nir_shader *s, uint32_t lid_x, uint32_t lid_y,
             case nir_op_ishl:
                v[c] = s0() << (s1() & 31u);
                break;
+            case nir_op_imadshl_agx:
+               v[c] = s0() * s1() +
+                      (get_src(alu->src[2].src, alu->src[2].swizzle[c])
+                       << (get_src(alu->src[3].src, alu->src[3].swizzle[c]) &
+                           31u));
+               break;
             default:
                v[c] = 0u;
                break;
@@ -3053,6 +3059,169 @@ TEST(UniformStride, ShiftDistributionChainedGroups)
       }
       EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected)
          << "via_rfi " << via_rfi;
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(RuntimeLoops, UniformStrideNoPreambleStepChain)
+{
+   auto count_alu = [](nir_shader *s, nir_op op) {
+      unsigned n = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == op)
+                  n++;
+            }
+         }
+      }
+      return n;
+   };
+
+   /* 1. Convergent workgroup_id row index with ascending c = 0..3 and a second
+    *    unrolled chunk at +4: untouched when has_preamble == true, rewritten
+    *    into a +stride step chain when has_preamble == false (killing all 3
+    *    shifted imuls and chaining the +4 chunk too). */
+   for (bool has_preamble : {true, false}) {
+      nir_builder b = compute_shader("uniform-stride-no-preamble-chain");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_def *y = nir_channel(&b, lid, 0);
+      nir_def *x = nir_channel(&b, wg, 1);
+      nir_def *s =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *addrs[4];
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *xc = c == 0 ? x : nir_iadd_imm(&b, x, c);
+         addrs[c] = nir_iadd(&b, nir_imul(&b, xc, s), y);
+      }
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned c = 0; c < 4; ++c)
+         sum = nir_iadd(&b, sum, addrs[c]);
+      for (unsigned c = 0; c < 4; ++c)
+         sum = nir_iadd(&b, sum, nir_iadd_imm(&b, addrs[c], 4));
+
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      EXPECT_EQ(agx_nir_opt_uniform_stride_ex(b.shader, has_preamble),
+                !has_preamble)
+         << "has_preamble=" << has_preamble;
+      nir_validate_shader(b.shader, "no-preamble step chain");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "no-preamble step chain dce");
+      EXPECT_EQ(count_alu(b.shader, nir_op_imul), has_preamble ? 4u : 1u)
+         << "has_preamble=" << has_preamble;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Constant-scaled addresses (addr_k + 0..3) * 4 for c = 1..4 lift into
+    *    shifted space with imadshl_agx(prev, 1, stride, 2) so addr_1 dies
+    *    immediately after its shift and shifted imuls vanish. */
+   {
+      nir_builder b = compute_shader("uniform-stride-no-preamble-scaled");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *y = nir_channel(&b, lid, 0);
+      nir_def *x = nir_channel(&b, lid, 1);
+      nir_def *s =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned c = 1; c <= 4; ++c) {
+         nir_def *addr = nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, c), s), y);
+         nir_def *t0 = nir_imul_imm(&b, addr, 4);
+         nir_def *t1 = nir_imul_imm(&b, nir_iadd_imm(&b, addr, 1), 4);
+         nir_def *t2 = nir_imul_imm(&b, nir_iadd_imm(&b, addr, 2), 4);
+         nir_def *t3 = nir_imul_imm(&b, nir_iadd_imm(&b, addr, 3), 4);
+         sum = nir_iadd(&b, sum, nir_iadd(&b, nir_iadd(&b, t0, t1),
+                                          nir_iadd(&b, t2, t3)));
+      }
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      uint32_t expected = eval_single_block_store_u32(b.shader, 13, 5, 7, 11);
+      EXPECT_TRUE(agx_nir_opt_uniform_stride_ex(b.shader, false));
+      nir_validate_shader(b.shader, "no-preamble scaled chain");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "no-preamble scaled chain dce");
+      EXPECT_EQ(count_alu(b.shader, nir_op_imul), 1u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_imadshl_agx), 3u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ishl), 1u);
+      EXPECT_EQ(eval_single_block_store_u32(b.shader, 13, 5, 7, 11), expected);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Sibling if/else branches sharing (x, s, y) extract separate chains
+    *    without violating dominance. */
+   {
+      nir_builder b = compute_shader("uniform-stride-no-preamble-siblings");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_def *y = nir_channel(&b, lid, 0);
+      nir_def *x = nir_channel(&b, wg, 1);
+      nir_def *s =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+      nir_def *cond = nir_ine_imm(&b, y, 0);
+
+      nir_def *a_res = NULL;
+      nir_def *b_res = NULL;
+      nir_push_if(&b, cond);
+      {
+         nir_def *acc = nir_imm_int(&b, 0);
+         for (unsigned c = 1; c <= 3; ++c)
+            acc = nir_iadd(&b, acc,
+                           nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, c), s),
+                                    y));
+         a_res = acc;
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_def *acc = nir_imm_int(&b, 0);
+         for (unsigned c = 1; c <= 3; ++c)
+            acc = nir_iadd(&b, acc,
+                           nir_iadd(&b, nir_imul(&b, nir_iadd_imm(&b, x, c), s),
+                                    y));
+         b_res = acc;
+      }
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, a_res, b_res);
+      nir_store_global(&b, res, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_uniform_stride_ex(b.shader, false));
+      nir_validate_shader(b.shader, "no-preamble sibling chains");
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "no-preamble sibling chains dce");
+      EXPECT_EQ(count_alu(b.shader, nir_op_imul), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative: extra external use of a shifted imul prevents rewriting so
+    *    we do not leave the imul alive alongside the step chain. */
+   {
+      nir_builder b = compute_shader("uniform-stride-no-preamble-live-mul");
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_def *y = nir_channel(&b, lid, 0);
+      nir_def *x = nir_channel(&b, wg, 1);
+      nir_def *s =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 32);
+
+      nir_def *m0 = nir_imul(&b, x, s);
+      nir_def *m1 = nir_imul(&b, nir_iadd_imm(&b, x, 1), s);
+      nir_def *m2 = nir_imul(&b, nir_iadd_imm(&b, x, 2), s);
+      nir_def *a0 = nir_iadd(&b, m0, y);
+      nir_def *a1 = nir_iadd(&b, m1, y);
+      nir_def *a2 = nir_iadd(&b, m2, y);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, a0, a1), nir_iadd(&b, a2, m1));
+      nir_store_global(&b, sum, buffer_address(&b, nir_imm_int(&b, 0)),
+                       .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_uniform_stride_ex(b.shader, false));
+      nir_validate_shader(b.shader, "no-preamble live mul");
       ralloc_free(b.shader);
    }
 }
