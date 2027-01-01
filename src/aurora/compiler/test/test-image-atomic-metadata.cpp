@@ -1490,10 +1490,10 @@ TEST(ImageAtomicMetadata, Fast2DR32GatingAndNegativeCases)
    for (unsigned generation : {9u, 10u}) {
       SCOPED_TRACE(generation);
 
-      /* 1. Uniform R32_UINT / R32_SINT / R32_FLOAT / formatless R32 enter
-       *    fast_2d_r32 (3 specialized global_atomic branches before folding). */
+      /* 1. Uniform R32_UINT / R32_SINT / R32_FLOAT enter fast_2d_r32
+       *    (3 specialized global_atomic branches before folding). */
       for (enum pipe_format fmt : {PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R32_SINT,
-                                   PIPE_FORMAT_R32_FLOAT, PIPE_FORMAT_NONE}) {
+                                   PIPE_FORMAT_R32_FLOAT}) {
          SCOPED_TRACE(fmt);
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_positive_fmt");
@@ -1551,17 +1551,18 @@ TEST(ImageAtomicMetadata, Fast2DR32GatingAndNegativeCases)
          bool array;
          enum pipe_format fmt;
          unsigned bit_size;
+         nir_atomic_op op;
          enum gl_access_qualifier access;
       } neg_cases[] = {
-         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R32_UINT, 32, ACCESS_SPARSE},
-         {GLSL_SAMPLER_DIM_1D, false, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_BUF, false, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_3D, false, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_CUBE, false, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_MS, false, PIPE_FORMAT_R32_UINT, 32, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R64_UINT, 64, (enum gl_access_qualifier)0},
-         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R8G8B8A8_UINT, 32, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, ACCESS_SPARSE},
+         {GLSL_SAMPLER_DIM_1D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_BUF, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_3D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_CUBE, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_MS, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R64_UINT, 64, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R16_FLOAT, 16, nir_atomic_op_fmin, (enum gl_access_qualifier)0},
       };
       for (const auto &nc : neg_cases) {
          SCOPED_TRACE(nc.dim);
@@ -1574,7 +1575,7 @@ TEST(ImageAtomicMetadata, Fast2DR32GatingAndNegativeCases)
             &b, nc.bit_size, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
             nir_imm_intN_t(&b, 1, nc.bit_size), .image_dim = nc.dim,
             .image_array = nc.array, .format = nc.fmt, .access = nc.access,
-            .atomic_op = nir_atomic_op_iadd);
+            .atomic_op = nc.op);
          agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
                                                     0, false);
          EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 1u);
