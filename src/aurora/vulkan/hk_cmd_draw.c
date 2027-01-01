@@ -31762,7 +31762,16 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    const uint8_t viewport_count = MAX2(dyn->vp.viewport_count, 1);
    const bool dyn_gen_match = prepared->dynamic_generation == dyn->generation;
-   if (!cs->g17p_bind_tail.valid || !gfx->g17p_bind_tail_memo.valid ||
+   const bool cs_tail_valid = cs->g17p_bind_tail.valid;
+   if ((!cs_tail_valid &&
+        (!prepared->valid || !prepared->fs_record_in_tail_valid ||
+         !gfx->g17p_bind_tail_memo.viewport_valid ||
+         !cs->g17p_bind_tail.state_compact ||
+         (prepared->lazy_twin_cs && prepared->lazy_twin_cs != cs) ||
+         (prepared->superset_cs && prepared->superset_cs != cs) ||
+         (cmd->m5_superset.tracking && cmd->m5_superset.cs == cs &&
+          prepared->superset_cs != cs))) ||
+       !gfx->g17p_bind_tail_memo.valid ||
        cs->g17p_bind_tail.state_compact !=
           gfx->g17p_bind_tail_memo.state_compact ||
        cs->scissor.size != cs->g17p_bind_tail.scissor_size ||
@@ -31789,6 +31798,13 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       check_vp_root = false;
       emit_vp_payload = false;
    }
+
+   /* After a VDM chunk rollover (cs->g17p_bind_tail.valid == false), we must
+    * publish a complete bind tail before any incremental viewport PPP update.
+    * Defer real viewport/scissor/depth-bias changes to the slow path so the
+    * bind tail is rebuilt with the new viewport payload. */
+   if (unlikely(!cs_tail_valid && check_vp_rect))
+      return false;
 
    uint32_t new_cull_word = cs->g17p_bind_tail.cull_word;
    bool cull_changed = false;
@@ -31891,7 +31907,8 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool republishes_base_param =
       sw_vs->b.info.uses_base_param || linked_vs->b.uses_base_param;
    const bool uses_draw_id = sw_vs->b.info.uses_draw_id;
-   if (!gfx->dirty && !republishes_base_param && !uses_draw_id &&
+   if (cs_tail_valid && !gfx->dirty && !republishes_base_param &&
+       !uses_draw_id &&
        (hk_root_launch_current(desc, fs_ignores_dirty) ||
         blend_launch_current || blend_noop_dirty || blend_needs_fs)) {
       uint64_t new_fs_program = cs->g17p_bind_tail.fs_program;
@@ -32141,7 +32158,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
           hk_g17p_prepared_bind_tail_matches_impl(cmd, prepared, !root_bypass));
 #endif
    const enum hk_g17p_bind_tail_match tail_match =
-      (is_native_agx3 && tail_known_match &&
+      (is_native_agx3 && cs_tail_valid && tail_known_match &&
        prepared->fragment_program == cs->g17p_bind_tail.fs_program &&
        prepared->cull_word == cs->g17p_bind_tail.cull_word &&
        prepared->stencil_ref == cs->g17p_bind_tail.stencil_ref &&
@@ -41960,7 +41977,7 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 static __attribute__((hot)) void
 hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
                   struct agx_draw draw_, struct hk_robust_index_batch *batch,
-                  bool pre_predicated)
+                  bool pre_predicated, bool force_arm)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
@@ -42524,26 +42541,34 @@ hk_draw_impl_body(struct hk_cmd_buffer *cmd, uint16_t draw_id,
           cmd->state.gfx.linked[MESA_SHADER_VERTEX] !=
              cmd->state.gfx.direct_draw_fast.unsupported_linked_vs &&
           hk_agx3_direct_draw_fast_should_arm(
-             &cmd->state.gfx.direct_draw_fast))
+             &cmd->state.gfx.direct_draw_fast, force_arm))
          hk_agx3_arm_direct_draw_fast(cmd, cs, draw, needs_idx_robust, geom,
                                       tess, adj);
    }
 }
 
 static __attribute__((hot)) void
-hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-             struct hk_robust_index_batch *batch, bool pre_predicated)
+hk_draw_impl_ex(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+                struct agx_draw draw_, struct hk_robust_index_batch *batch,
+                bool pre_predicated, bool force_arm)
 {
    const bool prev_pre_gfx_ro = cmd->state.pre_gfx_reads_ro_shadow;
    if (draw_.indexed && cmd->state.gfx.index.reads_ro_shadow)
       cmd->state.pre_gfx_reads_ro_shadow = true;
-   hk_draw_impl_body(cmd, draw_id, draw_, batch, pre_predicated);
+   hk_draw_impl_body(cmd, draw_id, draw_, batch, pre_predicated, force_arm);
    cmd->state.pre_gfx_reads_ro_shadow = prev_pre_gfx_ro;
 }
 
 static __attribute__((hot)) void
-hk_draw_ex(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw,
-           bool pre_predicated)
+hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+             struct hk_robust_index_batch *batch, bool pre_predicated)
+{
+   hk_draw_impl_ex(cmd, draw_id, draw_, batch, pre_predicated, false);
+}
+
+static __attribute__((hot)) void
+hk_draw_ex_arm(struct hk_cmd_buffer *cmd, uint16_t draw_id,
+               struct agx_draw draw, bool pre_predicated, bool force_arm)
 {
    hk_fs2cs_flush_pending(cmd);
    hk_fs2cs_end_deferred_cdm(cmd);
@@ -42552,8 +42577,15 @@ hk_draw_ex(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const bool outer = gfx->single_instance;
    gfx->single_instance = !agx_is_indirect(draw.b) && draw.b.count[1] == 1;
-   hk_draw_impl(cmd, draw_id, draw, NULL, pre_predicated);
+   hk_draw_impl_ex(cmd, draw_id, draw, NULL, pre_predicated, force_arm);
    gfx->single_instance = outer;
+}
+
+static __attribute__((hot)) void
+hk_draw_ex(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw,
+           bool pre_predicated)
+{
+   hk_draw_ex_arm(cmd, draw_id, draw, pre_predicated, false);
 }
 
 static __attribute__((hot)) void
@@ -45376,6 +45408,37 @@ hk_primary_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
               firstInstance);
 }
 
+/* Arming costs roughly what one fast draw saves (hk_cmd_buffer.h), so only
+ * exempt a multi-draw from arm backoff when at least two non-empty elements
+ * remain after the element that arms (>= 3 non-empty elements total). */
+#define HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING 2u
+
+static inline bool
+hk_multi_draw_has_enough_more(const uint8_t *info, uint32_t remaining,
+                              uint32_t stride)
+{
+   uint32_t found = 0;
+   for (uint32_t k = 0; k < remaining; ++k, info += stride) {
+      if (((const VkMultiDrawInfoEXT *)info)->vertexCount != 0 &&
+          ++found >= HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING)
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+hk_multi_draw_indexed_has_enough_more(const uint8_t *info, uint32_t remaining,
+                                      uint32_t stride)
+{
+   uint32_t found = 0;
+   for (uint32_t k = 0; k < remaining; ++k, info += stride) {
+      if (((const VkMultiDrawIndexedInfoEXT *)info)->indexCount != 0 &&
+          ++found >= HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING)
+         return true;
+   }
+   return false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                    const VkMultiDrawInfoEXT *pVertexInfo,
@@ -45391,6 +45454,11 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                           pVertexInfo->firstVertex, 0, firstInstance))
       return;
 
+   const struct hk_agx3_direct_draw_fast *fast =
+      &cmd->state.gfx.direct_draw_fast;
+   bool allow_force_arm =
+      drawCount > HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING;
+
    for (uint32_t i = 0; i < drawCount;) {
       uint32_t done = 1;
 
@@ -45402,16 +45470,27 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                     hk_agx3_try_fast_direct_draw(
                        cmd, pVertexInfo->vertexCount, instanceCount,
                        pVertexInfo->firstVertex, firstInstance))) {
+            allow_force_arm = true;
             done += hk_agx3_fast_multi_draw_rest(
                cmd, (const uint8_t *)pVertexInfo + stride, drawCount - i - 1,
                stride, instanceCount);
          } else {
+            bool force_arm = false;
+            const uint32_t remaining = drawCount - i - 1u;
+            if (allow_force_arm &&
+                remaining >= HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING) {
+               allow_force_arm = false;
+               if (unlikely(hk_agx3_direct_draw_fast_in_backoff(fast))) {
+                  force_arm = hk_multi_draw_has_enough_more(
+                     (const uint8_t *)pVertexInfo + stride, remaining, stride);
+               }
+            }
             const struct agx_draw draw = {
                .b = agx_3d(pVertexInfo->vertexCount, instanceCount, 1),
                .start = pVertexInfo->firstVertex,
                .start_instance = firstInstance,
             };
-            hk_draw(cmd, i, draw);
+            hk_draw_ex_arm(cmd, i, draw, false, force_arm);
          }
       }
 
@@ -45421,10 +45500,10 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
 }
 
 static void
-hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
-                uint32_t indexCount, uint32_t instanceCount,
-                uint32_t firstIndex, int32_t vertexOffset,
-                uint32_t firstInstance)
+hk_draw_indexed_ex(VkCommandBuffer commandBuffer, uint16_t draw_id,
+                   uint32_t indexCount, uint32_t instanceCount,
+                   uint32_t firstIndex, int32_t vertexOffset,
+                   uint32_t firstInstance, bool force_arm)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct agx_draw draw;
@@ -45443,7 +45522,17 @@ hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
                           firstInstance, buf.addr, buf.range, 0, 0);
    }
 
-   hk_draw(cmd, draw_id, draw);
+   hk_draw_ex_arm(cmd, draw_id, draw, false, force_arm);
+}
+
+static void
+hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
+                uint32_t indexCount, uint32_t instanceCount,
+                uint32_t firstIndex, int32_t vertexOffset,
+                uint32_t firstInstance)
+{
+   hk_draw_indexed_ex(commandBuffer, draw_id, indexCount, instanceCount,
+                      firstIndex, vertexOffset, firstInstance, false);
 }
 
 void
@@ -46204,6 +46293,8 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
 
    const struct hk_agx3_direct_draw_fast *fast =
       &cmd->state.gfx.direct_draw_fast;
+   bool allow_force_arm =
+      drawCount > HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING;
    uint32_t i = 0;
    const uint32_t elem0_count = pIndexInfo->indexCount;
    if (likely(elem0_count != 0 && !HK_TEST_INDIRECTS && fast->valid &&
@@ -46247,8 +46338,19 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
             (const VkMultiDrawIndexedInfoEXT *)((const uint8_t *)pIndexInfo +
                                                 (size_t)done * stride);
       } else {
-         hk_draw_indexed(commandBuffer, 0, elem0_count, instanceCount,
-                         pIndexInfo->firstIndex, elem0_voff, firstInstance);
+         bool force_arm = false;
+         const uint32_t remaining = drawCount - 1u;
+         if (allow_force_arm &&
+             remaining >= HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING) {
+            allow_force_arm = false;
+            if (unlikely(hk_agx3_direct_draw_fast_in_backoff(fast))) {
+               force_arm = hk_multi_draw_indexed_has_enough_more(
+                  (const uint8_t *)pIndexInfo + stride, remaining, stride);
+            }
+         }
+         hk_draw_indexed_ex(commandBuffer, 0, elem0_count, instanceCount,
+                            pIndexInfo->firstIndex, elem0_voff, firstInstance,
+                            force_arm);
          if (drawCount == 1)
             return;
          i = 1;
@@ -46271,13 +46373,24 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
              hk_agx3_try_fast_direct_draw_indexed(
                 cmd, pIndexInfo->indexCount, instanceCount,
                 pIndexInfo->firstIndex, vertex_offset, firstInstance)) {
+            allow_force_arm = true;
             done += hk_agx3_fast_multi_draw_indexed_rest(
                cmd, (const uint8_t *)pIndexInfo + stride, drawCount - i - 1,
                stride, instanceCount, pVertexOffset);
          } else {
-            hk_draw_indexed(commandBuffer, i, pIndexInfo->indexCount,
-                            instanceCount, pIndexInfo->firstIndex,
-                            vertex_offset, firstInstance);
+            bool force_arm = false;
+            const uint32_t remaining = drawCount - i - 1u;
+            if (allow_force_arm &&
+                remaining >= HK_AGX3_MULTI_DRAW_FORCE_ARM_MIN_REMAINING) {
+               allow_force_arm = false;
+               if (unlikely(hk_agx3_direct_draw_fast_in_backoff(fast))) {
+                  force_arm = hk_multi_draw_indexed_has_enough_more(
+                     (const uint8_t *)pIndexInfo + stride, remaining, stride);
+               }
+            }
+            hk_draw_indexed_ex(commandBuffer, i, pIndexInfo->indexCount,
+                               instanceCount, pIndexInfo->firstIndex,
+                               vertex_offset, firstInstance, force_arm);
          }
       }
 
