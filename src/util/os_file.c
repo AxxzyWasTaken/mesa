@@ -98,12 +98,6 @@ typedef ptrdiff_t ssize_t;
 static ssize_t
 readN(int fd, char *buf, size_t len)
 {
-   /* err was initially set to -ENODATA but in some BSD systems
-    * ENODATA is not defined and ENOATTR is used instead.
-    * As err is not returned by any function it can be initialized
-    * to -EFAULT that exists everywhere.
-    */
-   int err = -EFAULT;
    size_t total = 0;
    do {
       ssize_t ret = read(fd, buf + total, len - total);
@@ -114,15 +108,15 @@ readN(int fd, char *buf, size_t len)
       if (ret == -EINTR || ret == -EAGAIN)
          continue;
 
-      if (ret <= 0) {
-         err = ret;
+      if (ret < 0)
+         return ret;
+      if (ret == 0)
          break;
-      }
 
       total += ret;
    } while (total != len);
 
-   return total ? (ssize_t)total : err;
+   return (ssize_t)total;
 }
 
 #ifndef O_BINARY
@@ -156,7 +150,7 @@ os_read_file(const char *filename, size_t *size)
    char *buf = malloc(len);
    if (!buf) {
       close(fd);
-      errno = -ENOMEM;
+      errno = ENOMEM;
       return NULL;
    }
 
@@ -167,7 +161,7 @@ os_read_file(const char *filename, size_t *size)
       if (!newbuf) {
          free(buf);
          close(fd);
-         errno = -ENOMEM;
+         errno = ENOMEM;
          return NULL;
       }
 
@@ -179,6 +173,12 @@ os_read_file(const char *filename, size_t *size)
 
    close(fd);
 
+   if (actually_read < 0) {
+      free(buf);
+      errno = -actually_read;
+      return NULL;
+   }
+
    if (actually_read > 0)
       offset += actually_read;
 
@@ -187,7 +187,7 @@ os_read_file(const char *filename, size_t *size)
    char *newbuf = realloc(buf, len);
    if (!newbuf) {
       free(buf);
-      errno = -ENOMEM;
+      errno = ENOMEM;
       return NULL;
    }
    buf = newbuf;
