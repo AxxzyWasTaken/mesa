@@ -46,7 +46,7 @@
 #define SIZE 64
 
 static void *
-create_vs_ssbo_xfb(struct pipe_context *pipe)
+create_vs_ssbo_xfb(struct pipe_context *pipe, unsigned num_ssbos)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl xfb + ssbo VS");
@@ -87,13 +87,15 @@ create_vs_ssbo_xfb(struct pipe_context *pipe)
    nir_store_var(&b, out_pos, pos, 0xf);
    nir_store_var(&b, out_col, col, 0xf);
 
-   b.shader->info.num_ssbos = 1;
+   b.shader->info.num_ssbos = num_ssbos;
    nir_def *vid = nir_load_vertex_id(&b);
    nir_def *base = nir_imul_imm(&b, vid, 32);
-   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), base,
-                  .write_mask = 0xf, .align_mul = 16);
-   nir_store_ssbo(&b, col, nir_imm_int(&b, 0), nir_iadd_imm(&b, base, 16),
-                  .write_mask = 0xf, .align_mul = 16);
+   for (unsigned i = 0; i < num_ssbos; ++i) {
+      nir_store_ssbo(&b, pos, nir_imm_int(&b, i), base,
+                     .write_mask = 0xf, .align_mul = 16);
+      nir_store_ssbo(&b, col, nir_imm_int(&b, i), nir_iadd_imm(&b, base, 16),
+                     .write_mask = 0xf, .align_mul = 16);
+   }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    nir_shader_gather_xfb_info(b.shader);
@@ -966,7 +968,7 @@ check_swtnl_dangling_draw_state(struct pipe_context *pipe, void *orig_vs)
    CHECK(ctx->swtnl_draw->pt.nr_vertex_buffers == 0);
 
    /* Also verify agx_swtnl_delete_shader() unbinds a still-bound shader. */
-   void *tmp_vs = create_vs_ssbo_xfb(pipe);
+   void *tmp_vs = create_vs_ssbo_xfb(pipe, 1);
    pipe->bind_vs_state(pipe, tmp_vs);
    agx_swtnl_draw(ctx, &info, &range);
    struct agx_uncompiled_shader *tmp_so = tmp_vs;
@@ -1086,6 +1088,74 @@ check_swtnl_so_bounds_and_offset(struct pipe_context *pipe,
    pipe_so_target_reference(&so1, NULL);
    pipe_resource_reference(&buf0, NULL);
    pipe->flush(pipe, NULL, 0);
+}
+
+/* The stages write two parts of one buffer that the GPU reads, and the first
+ * part has no contents yet. Mapping the second one must not move the buffer
+ * away from the first. */
+static void
+check_swtnl_two_writes(struct pipe_context *pipe, struct pipe_screen *screen,
+                       const void *expected, void *orig_vs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   struct agx_stage *st = &ctx->stage[MESA_SHADER_VERTEX];
+   const struct pipe_shader_buffer saved[2] = {st->ssbo[0], st->ssbo[1]};
+   const uint32_t saved_mask = st->ssbo_mask;
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   struct pipe_draw_start_count_bias range = {.count = 3};
+   const uint8_t zeros[96] = {0};
+   void *vs = create_vs_ssbo_xfb(pipe, 2);
+   pipe->bind_vs_state(pipe, vs);
+
+   for (unsigned xfb = 0; xfb < 2; ++xfb) {
+      struct pipe_resource *buf = pipe_buffer_create(
+         screen, PIPE_BIND_SHADER_BUFFER | PIPE_BIND_STREAM_OUTPUT,
+         PIPE_USAGE_DEFAULT, 256);
+      CHECK(buf);
+      pipe_buffer_write(pipe, buf, 128, sizeof(zeros), zeros);
+
+      struct pipe_stream_output_target *so = NULL;
+      uint32_t offset = 0;
+      if (xfb) {
+         so = pipe->create_stream_output_target(pipe, buf, 128, 96);
+         CHECK(so);
+         pipe->set_stream_output_targets(pipe, 1, &so, &offset,
+                                         MESA_PRIM_TRIANGLES);
+      }
+      for (unsigned i = 0; i < 2; ++i) {
+         st->ssbo[i] = (struct pipe_shader_buffer){
+            .buffer = buf,
+            .buffer_offset = i * 128,
+            .buffer_size = 96,
+         };
+      }
+      st->ssbo_mask = xfb ? 0x1u : 0x3u;
+
+      struct agx_batch *batch = agx_get_batch(ctx);
+      CHECK(batch);
+      agx_batch_reads(batch, agx_resource(buf));
+      CHECK(agx_any_batch_uses_resource(ctx, agx_resource(buf)));
+      agx_swtnl_draw(ctx, &info, &range);
+
+      uint8_t data[256];
+      pipe_buffer_read(pipe, buf, 0, sizeof(data), data);
+      CHECK(!memcmp(data, expected, 96));
+      CHECK(!memcmp(data + 128, expected, 96));
+
+      pipe->set_stream_output_targets(pipe, 0, NULL, NULL, MESA_PRIM_TRIANGLES);
+      pipe_so_target_reference(&so, NULL);
+      pipe->flush(pipe, NULL, 0);
+      pipe_resource_reference(&buf, NULL);
+   }
+
+   st->ssbo[0] = saved[0];
+   st->ssbo[1] = saved[1];
+   st->ssbo_mask = saved_mask;
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->delete_vs_state(pipe, vs);
 }
 
 /* Negative control 4: invalid index_size (not 1/2/4) must fail closed instead
@@ -2170,7 +2240,7 @@ main(int argc, char **argv)
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
    CHECK(pipe);
 
-   void *vs = create_vs_ssbo_xfb(pipe);
+   void *vs = create_vs_ssbo_xfb(pipe, 1);
    void *fs = create_fs_flat(pipe);
    pipe->bind_vs_state(pipe, vs);
    pipe->bind_fs_state(pipe, fs);
@@ -2307,6 +2377,8 @@ main(int argc, char **argv)
          check_swtnl_tgsi_compressed(screen);
       else if (!strcmp(argv[1], "--check-swtnl-clip-distances"))
          check_swtnl_clip_distances(pipe, vs, fs);
+      else if (!strcmp(argv[1], "--check-swtnl-two-writes"))
+         check_swtnl_two_writes(pipe, screen, in_data, vs);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2642,6 +2714,9 @@ main(int argc, char **argv)
 
    /* Case 26: The last CPU stage's clip distances reach the GPU's clipper. */
    check_swtnl_clip_distances(pipe, vs, fs);
+
+   /* Case 27: Two writable mappings of one buffer that the GPU reads. */
+   check_swtnl_two_writes(pipe, screen, in_data, vs);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};

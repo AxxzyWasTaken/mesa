@@ -2564,6 +2564,22 @@ map_buffer(struct agx_context *ctx, struct pipe_resource *prsc, unsigned usage,
                                 transfer);
 }
 
+/* Usage of a mapping that the CPU stages write. Only the first one of a buffer
+ * may move it to new memory (agx_shadow()). A later one waits for the GPU, or
+ * the one before it would be left with the old memory. */
+static unsigned
+swtnl_write_usage(const struct pipe_resource **written, unsigned *nr_written,
+                  const struct pipe_resource *res)
+{
+   const unsigned usage = PIPE_MAP_READ | PIPE_MAP_WRITE;
+   for (unsigned i = 0; i < *nr_written; ++i) {
+      if (written[i] == res)
+         return usage | TC_TRANSFER_MAP_NO_INVALIDATE;
+   }
+   written[(*nr_written)++] = res;
+   return usage;
+}
+
 static enum mesa_prim
 agx_swtnl_output_prim(struct agx_context *ctx, enum mesa_prim mode)
 {
@@ -2607,6 +2623,9 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    unsigned cb_masks[MESA_SHADER_FRAGMENT] = {0};
    struct pipe_transfer *vb_transfers[PIPE_MAX_ATTRIBS] = {0};
    struct pipe_transfer *so_transfers[PIPE_MAX_SO_BUFFERS] = {0};
+   const struct pipe_resource
+      *written[ARRAY_SIZE(ssbo_ranges) + ARRAY_SIZE(so_transfers)];
+   unsigned nr_written = 0;
    struct pipe_transfer *ib_transfer = NULL;
    struct draw_so_target targets[PIPE_MAX_SO_BUFFERS];
    struct draw_so_target *target_ptrs[PIPE_MAX_SO_BUFFERS] = {0};
@@ -2743,56 +2762,6 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   static const struct pipe_vertex_element empty_elem = {0};
-   unsigned nr_velems =
-      MIN2(ctx->attributes->num_attribs,
-           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
-   draw_set_vertex_elements(draw, nr_velems,
-                            nr_velems ? ctx->attributes->pipe : &empty_elem);
-   const unsigned nr_vbs =
-      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
-   draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
-   for (unsigned i = 0; i < nr_vbs; ++i) {
-      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
-      const void *ptr = NULL;
-      size_t size = 0;
-
-      if (vb->is_user_buffer) {
-         ptr = vb->buffer.user;
-         size = ptr ? ~(size_t)0 : 0;
-      } else if (vb->buffer.resource) {
-         ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
-                          &vb_transfers[i]);
-         size = ptr ? vb->buffer.resource->width0 : 0;
-         mapped &= ptr != NULL;
-      }
-      draw_set_mapped_vertex_buffer(draw, i, ptr, size);
-   }
-
-   const void *indices = NULL;
-   if (info->index_size) {
-      unsigned available = 0;
-      if (info->index_size != 1 && info->index_size != 2 &&
-          info->index_size != 4) {
-         mapped = false;
-      } else if (info->has_user_indices) {
-         indices = info->index.user;
-         available = indices ? ~0u : 0;
-         mapped &= indices != NULL;
-      } else if (info->index.resource) {
-         indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
-                              &ib_transfer);
-         available = indices ? info->index.resource->width0 : 0;
-         mapped &= indices != NULL;
-      } else {
-         mapped = false;
-      }
-      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
-                       available);
-   } else {
-      draw_set_indexes(draw, NULL, 0, 0);
-   }
-
    if (!draw->llvm) {
       for (unsigned t = 0; t < 2; ++t) {
          memset(r->tgsi_buffers[t].ptrs, 0, sizeof(r->tgsi_buffers[t].ptrs));
@@ -2805,16 +2774,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
+   /* First map what the stages write: this can move a buffer to new memory
+    * (agx_shadow()), and a mapping from before that would point to memory
+    * that is freed with the last batch that uses it. */
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
       struct agx_stage *stage = &ctx->stage[s];
       if (!stage->shader)
          continue;
-
-      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
-      u_foreach_bit(i, cb_masks[s]) {
-         mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
-                                                &transfers[s][i]);
-      }
 
       /* Collect bound storage buffer ranges across all CPU stages first so
        * overlapping bindings to the same pipe_resource share one cacheable
@@ -2871,8 +2837,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
       const unsigned len = sr->end - sr->start;
       sr->mapped = (uint8_t *)pipe_buffer_map_range(
-         &ctx->base, sr->res, sr->start, len, PIPE_MAP_READ | PIPE_MAP_WRITE,
-         &sr->transfer);
+         &ctx->base, sr->res, sr->start, len,
+         swtnl_write_usage(written, &nr_written, sr->res), &sr->transfer);
       if (!sr->mapped) {
          mapped = false;
          continue;
@@ -2922,6 +2888,102 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
+   const unsigned num_targets =
+      MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
+   for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
+      struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
+      if (!tgt)
+         continue;
+
+      struct agx_streamout_target *atgt = agx_so_target(tgt);
+      if (!tgt->buffer || !atgt->offset) {
+         mapped = false;
+         continue;
+      }
+
+      uint32_t offset_B = 0;
+      pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
+
+      struct pipe_stream_output_target clamped_tgt = *tgt;
+      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
+         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
+
+      targets[i] = (struct draw_so_target){
+         .target = clamped_tgt,
+         .mapping = (void *)map_buffer(
+            ctx, tgt->buffer,
+            swtnl_write_usage(written, &nr_written, tgt->buffer),
+            &so_transfers[i]),
+         .internal_offset = offset_B,
+      };
+      mapped &= targets[i].mapping != NULL;
+      target_ptrs[i] = &targets[i];
+   }
+   draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
+                              target_ptrs);
+
+   static const struct pipe_vertex_element empty_elem = {0};
+   unsigned nr_velems =
+      MIN2(ctx->attributes->num_attribs,
+           (unsigned)ARRAY_SIZE(ctx->attributes->pipe));
+   draw_set_vertex_elements(draw, nr_velems,
+                            nr_velems ? ctx->attributes->pipe : &empty_elem);
+   const unsigned nr_vbs =
+      MIN2(util_last_bit(ctx->vb_mask), (unsigned)ARRAY_SIZE(vb_transfers));
+   draw_set_vertex_buffers(draw, nr_vbs, ctx->vertex_buffers);
+   for (unsigned i = 0; i < nr_vbs; ++i) {
+      const struct pipe_vertex_buffer *vb = &ctx->vertex_buffers[i];
+      const void *ptr = NULL;
+      size_t size = 0;
+
+      if (vb->is_user_buffer) {
+         ptr = vb->buffer.user;
+         size = ptr ? ~(size_t)0 : 0;
+      } else if (vb->buffer.resource) {
+         ptr = map_buffer(ctx, vb->buffer.resource, PIPE_MAP_READ,
+                          &vb_transfers[i]);
+         size = ptr ? vb->buffer.resource->width0 : 0;
+         mapped &= ptr != NULL;
+      }
+      draw_set_mapped_vertex_buffer(draw, i, ptr, size);
+   }
+
+   const void *indices = NULL;
+   if (info->index_size) {
+      unsigned available = 0;
+      if (info->index_size != 1 && info->index_size != 2 &&
+          info->index_size != 4) {
+         mapped = false;
+      } else if (info->has_user_indices) {
+         indices = info->index.user;
+         available = indices ? ~0u : 0;
+         mapped &= indices != NULL;
+      } else if (info->index.resource) {
+         indices = map_buffer(ctx, info->index.resource, PIPE_MAP_READ,
+                              &ib_transfer);
+         available = indices ? info->index.resource->width0 : 0;
+         mapped &= indices != NULL;
+      } else {
+         mapped = false;
+      }
+      draw_set_indexes(draw, indices, indices ? info->index_size : 0,
+                       available);
+   } else {
+      draw_set_indexes(draw, NULL, 0, 0);
+   }
+
+   for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
+      struct agx_stage *stage = &ctx->stage[s];
+      if (!stage->shader)
+         continue;
+
+      cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
+      u_foreach_bit(i, cb_masks[s]) {
+         mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
+                                                &transfers[s][i]);
+      }
+   }
+
    unsigned mapped_views[MESA_SHADER_FRAGMENT] = {0};
    for (unsigned st = 0; st < MESA_SHADER_FRAGMENT; ++st) {
       struct agx_stage *stage = &ctx->stage[st];
@@ -2963,38 +3025,6 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       }
    }
 
-   const unsigned num_targets =
-      MIN2(ctx->streamout.num_targets, PIPE_MAX_SO_BUFFERS);
-   for (unsigned i = 0; i < num_targets && last->has_xfb_info; ++i) {
-      struct pipe_stream_output_target *tgt = ctx->streamout.targets[i];
-      if (!tgt)
-         continue;
-
-      struct agx_streamout_target *atgt = agx_so_target(tgt);
-      if (!tgt->buffer || !atgt->offset) {
-         mapped = false;
-         continue;
-      }
-
-      uint32_t offset_B = 0;
-      pipe_buffer_read(&ctx->base, atgt->offset, 0, 4, &offset_B);
-
-      struct pipe_stream_output_target clamped_tgt = *tgt;
-      clamped_tgt.buffer_size = agx_buffer_range_in_resource(
-         tgt->buffer, tgt->buffer_offset, tgt->buffer_size);
-
-      targets[i] = (struct draw_so_target){
-         .target = clamped_tgt,
-         .mapping = (void *)map_buffer(ctx, tgt->buffer,
-                                       PIPE_MAP_READ | PIPE_MAP_WRITE,
-                                       &so_transfers[i]),
-         .internal_offset = offset_B,
-      };
-      mapped &= targets[i].mapping != NULL;
-      target_ptrs[i] = &targets[i];
-   }
-   draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
-                              target_ptrs);
    draw_collect_primitives_generated(draw, true);
    draw_collect_pipeline_statistics(draw, ctx->active_queries);
 
