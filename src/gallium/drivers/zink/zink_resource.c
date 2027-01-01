@@ -3376,6 +3376,9 @@ create_transfer(struct zink_context *ctx, struct pipe_resource *pres, unsigned u
 static void
 destroy_transfer(struct zink_context *ctx, struct zink_transfer *trans)
 {
+   pipe_resource_reference(&trans->staging_res, NULL);
+   pipe_resource_reference(&trans->base.b.resource, NULL);
+
    if (trans->base.b.usage & PIPE_MAP_THREAD_SAFE) {
       free(trans);
    } else {
@@ -3498,6 +3501,8 @@ zink_buffer_map(struct pipe_context *pctx,
                      u_upload_clone_clientptr(upload_ctx,
                                               upload_ctx->stream_uploader,
                                               &clientptr_heap->b.b);
+                  if (!upload_ctx->clientptr_uploader)
+                     goto fail;
                }
 
                u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader, box->width,
@@ -3512,6 +3517,8 @@ zink_buffer_map(struct pipe_context *pctx,
             }
             trans->offset = offset;
          }
+         if (!trans->staging_res)
+            goto fail;
          res = zink_resource(trans->staging_res);
          usage |= PIPE_MAP_UNSYNCHRONIZED;
          ptr = ((uint8_t *)ptr);
@@ -4182,10 +4189,6 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       unmap_resource(screen, res);
       u_rwlock_rdunlock(&clientptr_heap->short_lived_lock);
    }
-
-   if (trans->staging_res)
-      pipe_resource_reference(&trans->staging_res, NULL);
-   pipe_resource_reference(&trans->base.b.resource, NULL);
 
    destroy_transfer(ctx, trans);
 }
