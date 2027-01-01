@@ -52,6 +52,8 @@ agx_validate_block_instr(agx_block *block, agx_instr *I,
       agx_validate_assert(*state == AGX_BLOCK_STATE_CF_ELSE ||
                           *state == AGX_BLOCK_STATE_PHI);
 
+      agx_validate_assert(I->nr_srcs == agx_num_predecessors(block));
+
       *state = AGX_BLOCK_STATE_PHI;
       break;
 
