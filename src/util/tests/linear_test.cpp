@@ -143,3 +143,37 @@ TEST(LinearAlloc, ResetContext)
 
    ralloc_free(ctx);
 }
+
+#ifndef NDEBUG
+TEST(Ralloc, ResizeAccounting)
+{
+   void *ctx = ralloc_context(NULL);
+   ASSERT_NE(ctx, nullptr);
+   void *buf = ralloc_size(ctx, 64);
+   ASSERT_NE(buf, nullptr);
+   void *sibling = ralloc_size(ctx, 48);
+   void *child = ralloc_size(buf, 32);
+   ASSERT_NE(sibling, nullptr);
+   ASSERT_NE(child, nullptr);
+
+   const size_t total = ralloc_total_size(ctx);
+   const size_t initial = ralloc_total_size(buf);
+   const size_t sibling_size = ralloc_total_size(sibling);
+
+   buf = reralloc_size(ctx, buf, 256);
+   ASSERT_NE(buf, nullptr);
+   EXPECT_EQ(ralloc_total_size(ctx), total + 192);
+   EXPECT_EQ(ralloc_total_size(buf), initial + 192);
+   EXPECT_EQ(ralloc_parent(child), buf);
+   EXPECT_EQ(ralloc_total_size(sibling), sibling_size);
+
+   buf = reralloc_size(ctx, buf, 32);
+   ASSERT_NE(buf, nullptr);
+   EXPECT_EQ(ralloc_total_size(ctx), total - 32);
+   EXPECT_EQ(ralloc_total_size(buf), initial - 32);
+   EXPECT_EQ(ralloc_parent(child), buf);
+   EXPECT_EQ(ralloc_total_size(sibling), sibling_size);
+
+   ralloc_free(ctx);
+}
+#endif

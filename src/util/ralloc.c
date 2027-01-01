@@ -170,6 +170,10 @@ resize(void *ptr, size_t size)
    if (info == NULL)
       return NULL;
 
+#ifndef NDEBUG
+   info->size = size;
+#endif
+
    /* Update parent and sibling's links to the reallocated node. */
    if (info != old && info->parent != NULL) {
       if (info->parent->child == old)
