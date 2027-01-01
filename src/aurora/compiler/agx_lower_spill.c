@@ -410,6 +410,347 @@ agx3_widen_scalar_i16_stack_runs(agx_context *ctx)
    }
 }
 
+static bool
+agx3_reg_overlaps(agx_index a, agx_index b)
+{
+   if (a.memory || b.memory || a.type != AGX_INDEX_REGISTER ||
+       b.type != AGX_INDEX_REGISTER)
+      return false;
+
+   return a.value < b.value + agx_index_size_16(b) &&
+          b.value < a.value + agx_index_size_16(a);
+}
+
+static bool
+agx3_reg_overlaps_half(agx_index a, unsigned half)
+{
+   if (a.memory || a.type != AGX_INDEX_REGISTER)
+      return false;
+
+   return half >= a.value && half < a.value + agx_index_size_16(a);
+}
+
+static bool
+agx3_instr_reads_half(const agx_instr *I, unsigned half)
+{
+   agx_foreach_src(I, s) {
+      if (agx3_reg_overlaps_half(I->src[s], half))
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx3_instr_writes_half(const agx_instr *I, unsigned half)
+{
+   agx_foreach_dest(I, d) {
+      if (agx3_reg_overlaps_half(I->dest[d], half))
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx3_static_stack_byte_range(const agx_instr *I, uint32_t *start_B,
+                             uint32_t *end_B)
+{
+   const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+   if (!is_store && I->op != AGX_OPCODE_STACK_LOAD)
+      return false;
+
+   if (I->nr_dests != (is_store ? 0 : 1) ||
+       I->nr_srcs != (is_store ? 2 : 1) || I->memory_is_packed || !I->mask ||
+       (I->mask & ~0xfu))
+      return false;
+
+   unsigned elem_B;
+   if (I->format == AGX_FORMAT_I16)
+      elem_B = 2;
+   else if (I->format == AGX_FORMAT_I32)
+      elem_B = 4;
+   else
+      return false;
+
+   const agx_index off = I->src[is_store ? 1 : 0];
+   if (off.type != AGX_INDEX_IMMEDIATE || off.memory || off.neg)
+      return false;
+
+   const unsigned span_chans = util_last_bit(I->mask);
+   const uint32_t start = off.value;
+   const uint32_t bytes = span_chans * elem_B;
+   if (bytes == 0 || start > UINT32_MAX - bytes)
+      return false;
+
+   *start_B = start;
+   *end_B = start + bytes;
+   return true;
+}
+
+static bool
+agx3_stack_pair_intervening_ok(const agx_instr *J)
+{
+   if (J->agx3_tex_coord_stage || J->agx3_tex_coord_component ||
+       J->agx3_tex_coord_start || J->agx3_tex_coords_staged ||
+       J->agx3_inline_stage || agx_texture_resource(J))
+      return false;
+
+   switch (J->op) {
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE: {
+      uint32_t s = 0, e = 0;
+      if (!agx3_static_stack_byte_range(J, &s, &e))
+         return false;
+      if (J->op == AGX_OPCODE_STACK_LOAD &&
+          (J->dest[0].type != AGX_INDEX_REGISTER || J->dest[0].memory ||
+           J->dest[0].value == 0))
+         return false;
+      break;
+   }
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+      if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+          J->dest[0].memory || J->dest[0].value == 0)
+         return false;
+      break;
+   default: {
+      const struct agx_opcode_info info = agx_opcodes_info[J->op];
+      if (!info.can_eliminate || !info.can_reorder ||
+          info.schedule_class != AGX_SCHEDULE_CLASS_NONE)
+         return false;
+      if (J->nr_dests == 0)
+         return false;
+      agx_foreach_dest(J, d) {
+         if (agx_is_null(J->dest[d]))
+            continue;
+         if (J->dest[d].type != AGX_INDEX_REGISTER || J->dest[d].memory ||
+             J->dest[d].value == 0)
+            return false;
+      }
+      break;
+   }
+   }
+
+   agx_foreach_src(J, s) {
+      if (J->src[s].memory)
+         return false;
+      if (J->src[s].type != AGX_INDEX_REGISTER &&
+          J->src[s].type != AGX_INDEX_UNIFORM &&
+          J->src[s].type != AGX_INDEX_IMMEDIATE &&
+          J->src[s].type != AGX_INDEX_NULL)
+         return false;
+   }
+
+   return true;
+}
+
+static void
+agx3_apply_w32_pair(agx_instr *keep, agx_instr *drop, unsigned lo_reg,
+                    unsigned lo_off, bool is_store, bool kill_ok)
+{
+   keep->format = AGX_FORMAT_I32;
+   if (is_store) {
+      keep->src[0].value = lo_reg;
+      keep->src[0].size = AGX_SIZE_32;
+      keep->src[0].kill =
+         kill_ok && keep->src[0].kill && drop->src[0].kill;
+      keep->src[0].discard =
+         kill_ok && keep->src[0].discard && drop->src[0].discard;
+      keep->src[0].cache = keep->src[0].cache && drop->src[0].cache;
+      keep->src[1] = agx_immediate(lo_off);
+   } else {
+      keep->dest[0].value = lo_reg;
+      keep->dest[0].size = AGX_SIZE_32;
+      keep->dest[0].cache = keep->dest[0].cache && drop->dest[0].cache;
+      keep->dest[0].discard = false;
+      keep->dest[0].kill = false;
+      keep->src[0] = agx_immediate(lo_off);
+   }
+   agx_remove_instruction(drop);
+}
+
+/*
+ * Pair aligned scalar 16-bit static TPS loads or stores separated by a small
+ * window of independent instructions into a single 32-bit W32 access.
+ *
+ * For loads, try hoisting the second load to the first, sinking the first to
+ * the second, or hoisting a single disjoint intervening stack_store of the
+ * second load's half before the first load so both halves merge cleanly.
+ * For stores, try sinking the first store to the second or hoisting the second
+ * store to the first.
+ */
+static void
+agx3_widen_scalar_i16_stack_window(agx_context *ctx)
+{
+   const unsigned max_window = 16;
+
+   agx_foreach_block(ctx, block) {
+      for (struct list_head *pos = block->instructions.next;
+           pos != &block->instructions;) {
+         agx_instr *first = list_entry(pos, agx_instr, link);
+         struct list_head *next_pos = pos->next;
+         struct agx_stack_run_item a;
+         bool is_store = false;
+         if (!agx3_static_scalar_stack_info(first, &is_store, &a) ||
+             a.format != AGX_FORMAT_I16 || a.reg == 0) {
+            pos = next_pos;
+            continue;
+         }
+
+         const unsigned want_reg = a.reg ^ 1u;
+         const unsigned lo_reg = a.reg & ~1u;
+         const unsigned want_off = (a.reg & 1u) ? (a.off - 2u) : (a.off + 2u);
+         const unsigned lo_off = (a.reg & 1u) ? want_off : a.off;
+         if (lo_reg == 0 || lo_reg > 254u || (lo_off & 3u) != 0 ||
+             lo_off > 0xfffcu || ((a.reg & 1u) && a.off < 2u)) {
+            pos = next_pos;
+            continue;
+         }
+
+         bool can_hoist_second = true;
+         bool can_sink_first = true;
+         bool hoist_store_kill_ok = true;
+         agx_instr *hoist_blocker_store = NULL;
+         bool hoist_blocker_valid = true;
+
+         struct list_head *cur = first->link.next;
+         for (unsigned dist = 0;
+              dist < max_window && cur != &block->instructions;
+              ++dist, cur = cur->next) {
+            agx_instr *J = list_entry(cur, agx_instr, link);
+
+            struct agx_stack_run_item b;
+            bool b_is_store = false;
+            if (agx3_static_scalar_stack_info(J, &b_is_store, &b) &&
+                b_is_store == is_store && b.format == AGX_FORMAT_I16 &&
+                b.reg == want_reg && b.off == want_off &&
+                b.scoreboard == a.scoreboard) {
+               if (!is_store) {
+                  if (can_hoist_second) {
+                     agx3_apply_w32_pair(first, J, lo_reg, lo_off, false, true);
+                     next_pos = first->link.next;
+                     break;
+                  }
+                  if (can_sink_first) {
+                     agx3_apply_w32_pair(J, first, lo_reg, lo_off, false, true);
+                     break;
+                  }
+                  if (hoist_blocker_valid && hoist_blocker_store) {
+                     uint32_t s_start = 0, s_end = 0;
+                     bool can_move_store = agx3_static_stack_byte_range(
+                        hoist_blocker_store, &s_start, &s_end);
+                     if (can_move_store &&
+                         (lo_off < s_end && s_start < lo_off + 4u))
+                        can_move_store = false;
+                     for (struct list_head *p = &first->link;
+                          can_move_store && p != &hoist_blocker_store->link;
+                          p = p->next) {
+                        agx_instr *K = list_entry(p, agx_instr, link);
+                        if (K != first && !agx3_stack_pair_intervening_ok(K)) {
+                           can_move_store = false;
+                           break;
+                        }
+                        agx_foreach_dest(K, d) {
+                           if (agx3_reg_overlaps(K->dest[d],
+                                                 hoist_blocker_store->src[0]))
+                              can_move_store = false;
+                        }
+                        agx_foreach_src(K, s) {
+                           if (agx3_reg_overlaps(K->src[s],
+                                                 hoist_blocker_store->src[0]))
+                              can_move_store = false;
+                        }
+                        if (K->op == AGX_OPCODE_STACK_LOAD ||
+                            K->op == AGX_OPCODE_STACK_STORE) {
+                           uint32_t ks = 0, ke = 0;
+                           if (!agx3_static_stack_byte_range(K, &ks, &ke) ||
+                               (ks < s_end && s_start < ke))
+                              can_move_store = false;
+                        }
+                     }
+                     if (can_move_store) {
+                        list_del(&hoist_blocker_store->link);
+                        list_addtail(&hoist_blocker_store->link, &first->link);
+                        agx3_apply_w32_pair(first, J, lo_reg, lo_off, false,
+                                            true);
+                        next_pos = first->link.next;
+                        break;
+                     }
+                  }
+               } else {
+                  if (can_sink_first) {
+                     agx3_apply_w32_pair(J, first, lo_reg, lo_off, true, true);
+                     break;
+                  }
+                  if (can_hoist_second) {
+                     agx3_apply_w32_pair(first, J, lo_reg, lo_off, true,
+                                         hoist_store_kill_ok);
+                     next_pos = first->link.next;
+                     break;
+                  }
+               }
+               break;
+            }
+
+            if (!agx3_stack_pair_intervening_ok(J))
+               break;
+
+            uint32_t j_start = 0, j_end = 0;
+            const bool j_is_stack =
+               J->op == AGX_OPCODE_STACK_LOAD ||
+               J->op == AGX_OPCODE_STACK_STORE;
+            if (j_is_stack)
+               agx3_static_stack_byte_range(J, &j_start, &j_end);
+
+            if (!is_store) {
+               const bool writes_want = agx3_instr_writes_half(J, want_reg);
+               const bool reads_want = agx3_instr_reads_half(J, want_reg);
+               const bool stores_want_off =
+                  J->op == AGX_OPCODE_STACK_STORE &&
+                  (want_off < j_end && j_start < want_off + 2u);
+
+               if (writes_want || stores_want_off) {
+                  can_hoist_second = false;
+                  hoist_blocker_valid = false;
+               } else if (reads_want) {
+                  can_hoist_second = false;
+                  if (hoist_blocker_valid &&
+                      J->op == AGX_OPCODE_STACK_STORE &&
+                      !hoist_blocker_store) {
+                     hoist_blocker_store = J;
+                  } else {
+                     hoist_blocker_valid = false;
+                  }
+               }
+
+               if (agx3_instr_reads_half(J, a.reg) ||
+                   agx3_instr_writes_half(J, a.reg) ||
+                   (J->op == AGX_OPCODE_STACK_STORE &&
+                    (a.off < j_end && j_start < a.off + 2u))) {
+                  can_sink_first = false;
+               }
+            } else {
+               if (agx3_instr_writes_half(J, a.reg) ||
+                   (j_is_stack && (a.off < j_end && j_start < a.off + 2u)))
+                  can_sink_first = false;
+
+               if (agx3_instr_writes_half(J, want_reg) ||
+                   (j_is_stack &&
+                    (want_off < j_end && j_start < want_off + 2u)))
+                  can_hoist_second = false;
+               else if (agx3_instr_reads_half(J, want_reg))
+                  hoist_store_kill_ok = false;
+            }
+
+            if (!can_hoist_second && !can_sink_first &&
+                (!hoist_blocker_valid || is_store))
+               break;
+         }
+
+         pos = next_pos;
+      }
+   }
+}
+
 /*
  * Split a multi-component thread-private-storage access into scalar static TPS
  * instructions for AGX3, widening aligned 16-bit pairs (even GPR half and
@@ -514,4 +855,5 @@ agx3_split_vector_stack_access(agx_context *ctx)
    }
 
    agx3_widen_scalar_i16_stack_runs(ctx);
+   agx3_widen_scalar_i16_stack_window(ctx);
 }
