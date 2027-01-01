@@ -135,6 +135,9 @@ bool agx_nir_opt_factor_switch(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_coalesce_uniform_ifs(struct nir_shader *shader);
+/* For unit tests only. */
+bool agx_nir_opt_coalesce_uniform_ifs_with_alloc_hook(
+   struct nir_shader *shader, bool (*should_fail)(void *), void *data);
 bool agx_nir_opt_cse_guarded_ifs(struct nir_shader *shader);
 bool agx_nir_opt_hoist_sibling_if_alu(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);

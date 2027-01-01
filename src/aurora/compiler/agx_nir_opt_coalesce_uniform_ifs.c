@@ -104,6 +104,34 @@ struct live_walk {
    unsigned halves;
 };
 
+static inline void *
+coalesce_ralloc_context(bool (*alloc_fail_hook)(void *), void *alloc_fail_data)
+{
+   if (unlikely(alloc_fail_hook && alloc_fail_hook(alloc_fail_data)))
+      return NULL;
+   return ralloc_context(NULL);
+}
+
+static inline void *
+coalesce_rzalloc_array_size(const void *ctx, size_t size, unsigned count,
+                            bool (*alloc_fail_hook)(void *),
+                            void *alloc_fail_data)
+{
+   if (unlikely(alloc_fail_hook && alloc_fail_hook(alloc_fail_data)))
+      return NULL;
+   return rzalloc_array_size(ctx, size, count);
+}
+
+static inline void *
+coalesce_ralloc_array_size(const void *ctx, size_t size, unsigned count,
+                           bool (*alloc_fail_hook)(void *),
+                           void *alloc_fail_data)
+{
+   if (unlikely(alloc_fail_hook && alloc_fail_hook(alloc_fail_data)))
+      return NULL;
+   return ralloc_array_size(ctx, size, count);
+}
+
 static bool
 check_src_not_in_set(nir_src *src, void *data)
 {
@@ -169,21 +197,49 @@ live_walk_add_src(nir_src *src, void *data)
    return true;
 }
 
-static void
+static bool
 estimate_live_pressure(void *mem_ctx, nir_function_impl *impl,
-                       struct pressure_info *p)
+                       struct pressure_info *p,
+                       bool (*alloc_fail_hook)(void *),
+                       void *alloc_fail_data)
 {
+   if (!mem_ctx)
+      return false;
+
    nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_live_defs);
 
    p->num_blocks = impl->num_blocks;
-   p->out_halves = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
-   p->peak_halves = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
    p->shader_peak = 0;
+   p->out_halves = coalesce_rzalloc_array_size(
+      mem_ctx, sizeof(unsigned), impl->num_blocks, alloc_fail_hook,
+      alloc_fail_data);
+   if (!p->out_halves)
+      return false;
+
+   p->peak_halves = coalesce_rzalloc_array_size(
+      mem_ctx, sizeof(unsigned), impl->num_blocks, alloc_fail_hook,
+      alloc_fail_data);
+   if (!p->peak_halves)
+      return false;
 
    if (impl->ssa_alloc == 0)
-      return;
+      return true;
 
-   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, impl->ssa_alloc);
+   nir_def **defs = coalesce_rzalloc_array_size(
+      mem_ctx, sizeof(nir_def *), impl->ssa_alloc, alloc_fail_hook,
+      alloc_fail_data);
+   if (!defs)
+      return false;
+
+   const unsigned words = BITSET_WORDS(impl->ssa_alloc);
+   struct live_walk walk = {
+      .live = coalesce_ralloc_array_size(mem_ctx, sizeof(BITSET_WORD), words,
+                                         alloc_fail_hook, alloc_fail_data),
+      .halves = 0,
+   };
+   if (!walk.live)
+      return false;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          nir_def *def = nir_instr_def(instr);
@@ -191,12 +247,6 @@ estimate_live_pressure(void *mem_ctx, nir_function_impl *impl,
             defs[def->index] = def;
       }
    }
-
-   const unsigned words = BITSET_WORDS(impl->ssa_alloc);
-   struct live_walk walk = {
-      .live = ralloc_array(mem_ctx, BITSET_WORD, words),
-      .halves = 0,
-   };
 
    nir_foreach_block(block, impl) {
       memset(walk.live, 0, words * sizeof(BITSET_WORD));
@@ -232,6 +282,10 @@ estimate_live_pressure(void *mem_ctx, nir_function_impl *impl,
       if (peak > p->shader_peak)
          p->shader_peak = peak;
    }
+
+   ralloc_free(walk.live);
+   ralloc_free(defs);
+   return true;
 }
 
 static unsigned
@@ -400,25 +454,29 @@ list_is_trivial_arm(struct exec_list *list)
 }
 
 static bool
-cf_list_has_adjacent_same_cond_ifs(const struct exec_list *list)
+cf_list_has_adjacent_same_cond_ifs(const struct exec_list *list,
+                                   bool check_uniform)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
          const nir_if *nif = nir_cf_node_as_if(node);
-         nir_cf_node *mid = nir_cf_node_next(&((nir_if *)nif)->cf_node);
-         if (mid && mid->type == nir_cf_node_block) {
-            nir_cf_node *next = nir_cf_node_next(mid);
-            if (next && next->type == nir_cf_node_if &&
-                nir_cf_node_as_if(next)->condition.ssa == nif->condition.ssa)
-               return true;
+         if (!check_uniform || !nir_src_is_divergent(&nif->condition)) {
+            nir_cf_node *mid = nir_cf_node_next(&((nir_if *)nif)->cf_node);
+            if (mid && mid->type == nir_cf_node_block) {
+               nir_cf_node *next = nir_cf_node_next(mid);
+               if (next && next->type == nir_cf_node_if &&
+                   nir_cf_node_as_if(next)->condition.ssa == nif->condition.ssa)
+                  return true;
+            }
          }
-         if (cf_list_has_adjacent_same_cond_ifs(&nif->then_list) ||
-             cf_list_has_adjacent_same_cond_ifs(&nif->else_list))
+         if (cf_list_has_adjacent_same_cond_ifs(&nif->then_list, check_uniform) ||
+             cf_list_has_adjacent_same_cond_ifs(&nif->else_list, check_uniform))
             return true;
       } else if (node->type == nir_cf_node_loop) {
          const nir_loop *loop = nir_cf_node_as_loop(node);
-         if (cf_list_has_adjacent_same_cond_ifs(&loop->body) ||
-             cf_list_has_adjacent_same_cond_ifs(&loop->continue_list))
+         if (cf_list_has_adjacent_same_cond_ifs(&loop->body, check_uniform) ||
+             cf_list_has_adjacent_same_cond_ifs(&loop->continue_list,
+                                                check_uniform))
             return true;
       }
    }
@@ -787,7 +845,7 @@ find_phi_src_for_pred(const nir_phi_instr *phi, const nir_block *pred,
  * Case B) are cloned into both `if0->then_list` and `if0->else_list` right
  * before splicing `if1`'s arms. Updates all merge phis, folds absorbed block
  * pressure peaks into surviving stitched blocks, and removes `if1`. */
-static void
+static bool
 fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
              struct pressure_info *pressure)
 {
@@ -812,6 +870,12 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
    struct hash_table *then_map = _mesa_pointer_hash_table_create(NULL);
    struct hash_table *else_map = _mesa_pointer_hash_table_create(NULL);
    struct set *not_pre_if0 = _mesa_pointer_set_create(NULL);
+   if (!then_map || !else_map || !not_pre_if0) {
+      _mesa_hash_table_destroy(then_map, NULL);
+      _mesa_hash_table_destroy(else_map, NULL);
+      _mesa_set_destroy(not_pre_if0, NULL);
+      return false;
+   }
    struct util_dynarray mid_entries = UTIL_DYNARRAY_INIT;
    struct util_dynarray after_phis = UTIL_DYNARRAY_INIT;
    struct util_dynarray t_clones = UTIL_DYNARRAY_INIT;
@@ -994,6 +1058,7 @@ fuse_if_pair(nir_shader *shader, nir_if *if0, nir_if *if1,
    util_dynarray_fini(&after_phis);
    util_dynarray_fini(&t_clones);
    util_dynarray_fini(&e_clones);
+   return true;
 }
 
 static bool
@@ -1011,7 +1076,7 @@ def_used_outside_block(const nir_def *def, const nir_block *blk)
 /* Try Case A batching starting at `if0`: hoist independent pure/read-only
  * `mid_0..mid_{k-2}` into `prev_block` (within live-out GPR, local
  * occupancy-tier headroom, and instruction budgets) and fuse `if_0..if_{k-1}`.
- * Returns true if at least two `if`s were fused. */
+ * Returns true if the IR was modified (hoisted and/or fused). */
 static bool
 try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
                  unsigned initial_local_peak, struct pressure_info *pressure)
@@ -1076,6 +1141,8 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
    unsigned total_hoist_instrs = 0;
 
    struct set *forbidden_phis = _mesa_pointer_set_create(NULL);
+   if (!forbidden_phis)
+      return false;
    struct util_dynarray hoist_instrs = UTIL_DYNARRAY_INIT;
 
    nir_block *cur_mid = mid0;
@@ -1200,6 +1267,7 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
 
    /* Hoist all validated non-phi instructions from mid_0..mid_{k-2} to the end
     * of prev_block, leaving every intermediate mid block phis-only. */
+   const bool did_hoist = hoist_instrs.size > 0;
    util_dynarray_foreach(&hoist_instrs, nir_instr *, ip) {
       nir_instr *instr = *ip;
       exec_node_remove(&instr->node);
@@ -1209,8 +1277,15 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
    util_dynarray_fini(&hoist_instrs);
 
    /* Fuse if_1 .. if_{k-1} into if_0 (each intermediate mid is now phis-only). */
-   for (unsigned j = 1; j < k; j++)
-      fuse_if_pair(shader, if0, ifs[j], pressure);
+   bool did_fuse = false;
+   for (unsigned j = 1; j < k; j++) {
+      if (!fuse_if_pair(shader, if0, ifs[j], pressure))
+         break;
+      did_fuse = true;
+   }
+
+   if (!did_hoist && !did_fuse)
+      return false;
 
    /* Reflect hoisted live values and internal peaks in prev_block and if0's
     * arms so subsequent sibling batches and enclosing parent ifs observe the
@@ -1219,11 +1294,13 @@ try_case_a_batch(nir_shader *shader, nir_if *if0, bool if0_readonly,
    block_set_out_halves(pressure, prev_block, new_prev_out);
    block_merge_peak_halves(pressure, prev_block,
                            MAX2(new_prev_out, max_hoisted_prev_peak));
-   const unsigned post_hoist_peak = local_peak + hoisted_pressure_cost;
-   block_merge_peak_halves(pressure, nir_if_last_then_block(if0),
-                           post_hoist_peak);
-   block_merge_peak_halves(pressure, nir_if_last_else_block(if0),
-                           post_hoist_peak);
+   if (did_fuse) {
+      const unsigned post_hoist_peak = local_peak + hoisted_pressure_cost;
+      block_merge_peak_halves(pressure, nir_if_last_then_block(if0),
+                              post_hoist_peak);
+      block_merge_peak_halves(pressure, nir_if_last_else_block(if0),
+                              post_hoist_peak);
+   }
 
    return true;
 }
@@ -1246,6 +1323,8 @@ can_fuse_case_b(nir_if *if0, nir_block *mid, nir_if *if1,
 {
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&if1->cf_node));
    struct set *not_pre_if0 = _mesa_pointer_set_create(NULL);
+   if (!not_pre_if0)
+      return false;
    nir_foreach_phi(phi, mid) {
       _mesa_set_add(not_pre_if0, &phi->def);
    }
@@ -1281,12 +1360,21 @@ can_fuse_case_b(nir_if *if0, nir_block *mid, nir_if *if1,
                continue;
             if (block_is_inside_cf_node(ui->block, &if1->cf_node))
                continue;
-            if (ui->block == after && ui->type == nir_instr_type_phi)
+            if (ui->block == after && ui->type == nir_instr_type_phi) {
+               /* Even an uncleaned trivial phi(h, h) in `after` would
+                * materialize as phi(t_h, e_h) in fuse_if_pair Step 7. */
+               if (instr_must_never_become_phi(instr)) {
+                  ok = false;
+                  break;
+               }
                continue;
+            }
             escapes = true;
             break;
          }
       }
+      if (!ok)
+         break;
       if (escapes) {
          /* Never wrap chased bindless handles or constants in a merge phi. */
          if (instr_must_never_become_phi(instr)) {
@@ -1394,8 +1482,9 @@ coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
                     PRESSURE_SPILL_GUARD_HALVES ||
                  local_pressure_headroom(cand_peak) == 0))
                break;
+            if (!fuse_if_pair(shader, if0, if1, pressure))
+               break;
             local_peak = cand_peak;
-            fuse_if_pair(shader, if0, if1, pressure);
             if0_readonly = if1_ro;
             fused_count++;
             progress = true;
@@ -1417,7 +1506,8 @@ coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
                                      if_peak_halves(pressure, if1)));
             if (can_fuse_case_b(if0, mid, if1, pressure, cand_peak)) {
                bool if1_ro = if0_readonly && if_is_case_a_readonly(if1);
-               fuse_if_pair(shader, if0, if1, pressure);
+               if (!fuse_if_pair(shader, if0, if1, pressure))
+                  break;
                if0_readonly = if1_ro;
                local_peak = cand_peak;
                fused_count++;
@@ -1435,28 +1525,44 @@ coalesce_uniform_ifs_in_list(nir_shader *shader, struct exec_list *list,
    return progress;
 }
 
-bool
-agx_nir_opt_coalesce_uniform_ifs(nir_shader *shader)
+static bool
+agx_nir_opt_coalesce_uniform_ifs_impl(nir_shader *shader,
+                                      bool (*alloc_fail_hook)(void *),
+                                      void *alloc_fail_data)
 {
    bool progress = false;
    nir_function_impl *entry = nir_shader_get_entrypoint(shader);
 
    nir_foreach_function_impl(impl, shader) {
-      if (impl != entry || !cf_list_has_adjacent_same_cond_ifs(&impl->body)) {
+      const bool have_div =
+         (impl->valid_metadata & nir_metadata_divergence) != 0;
+      if (impl != entry ||
+          !cf_list_has_adjacent_same_cond_ifs(&impl->body, have_div)) {
          nir_no_progress(impl);
          continue;
       }
 
-      if (!(impl->valid_metadata & nir_metadata_divergence)) {
+      if (!have_div) {
          if (shader->options)
             nir_metadata_require(impl, nir_metadata_divergence);
          else
             nir_divergence_analysis_impl(impl, 0);
+
+         if (!cf_list_has_adjacent_same_cond_ifs(&impl->body, true)) {
+            nir_no_progress(impl);
+            continue;
+         }
       }
 
-      void *mem_ctx = ralloc_context(NULL);
-      struct pressure_info pressure;
-      estimate_live_pressure(mem_ctx, impl, &pressure);
+      void *mem_ctx = coalesce_ralloc_context(alloc_fail_hook, alloc_fail_data);
+      struct pressure_info pressure = {0};
+      if (!mem_ctx ||
+          !estimate_live_pressure(mem_ctx, impl, &pressure, alloc_fail_hook,
+                                  alloc_fail_data)) {
+         ralloc_free(mem_ctx);
+         nir_no_progress(impl);
+         continue;
+      }
 
       if (coalesce_uniform_ifs_in_list(shader, &impl->body, &pressure)) {
          nir_progress(true, impl, nir_metadata_none);
@@ -1469,4 +1575,18 @@ agx_nir_opt_coalesce_uniform_ifs(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_coalesce_uniform_ifs(nir_shader *shader)
+{
+   return agx_nir_opt_coalesce_uniform_ifs_impl(shader, NULL, NULL);
+}
+
+bool
+agx_nir_opt_coalesce_uniform_ifs_with_alloc_hook(nir_shader *shader,
+                                                 bool (*should_fail)(void *),
+                                                 void *data)
+{
+   return agx_nir_opt_coalesce_uniform_ifs_impl(shader, should_fail, data);
 }

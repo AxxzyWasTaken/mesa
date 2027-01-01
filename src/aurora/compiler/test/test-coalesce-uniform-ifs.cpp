@@ -2186,4 +2186,226 @@ TEST_F(AgxCoalesceUniformIfs, NonAgx3bTargetsSkipPass)
    ralloc_free(b.shader);
 }
 
+struct alloc_fail_state {
+   unsigned target;
+   unsigned calls;
+};
+
+static bool
+fail_on_nth_alloc(void *data)
+{
+   struct alloc_fail_state *st = static_cast<struct alloc_fail_state *>(data);
+   st->calls++;
+   return st->target > 0 && st->calls == st->target;
+}
+
+/* Verify every allocation in the live-pressure path (mem_ctx, out_halves,
+ * peak_halves, defs, walk.live) bails out cleanly with no crash, no leak, and
+ * untouched valid NIR on OOM, and succeeds once all 5 sites allocate. */
+TEST_F(AgxCoalesceUniformIfs, OomBailout_AllFiveLivePressureAllocSites)
+{
+   auto build_pair = []() -> nir_shader * {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "oom_pair");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *has_map =
+         nir_uge_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 16);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_def *v0 = emit_sparse_load_diamond(&b, has_map, buf, tid, 32);
+      nir_def *v1 = emit_sparse_load_diamond(&b, has_map, buf,
+                                             nir_iadd_imm(&b, tid, 1), 32);
+      nir_store_agx(&b, nir_iadd(&b, v0, v1), out, tid,
+                    .format = PIPE_FORMAT_R32_UINT);
+      nir_divergence_analysis(b.shader);
+      return b.shader;
+   };
+
+   for (unsigned site = 1; site <= 5; site++) {
+      nir_shader *s = build_pair();
+      struct alloc_fail_state st = {.target = site, .calls = 0};
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs_with_alloc_hook(
+         s, fail_on_nth_alloc, &st))
+         << "expected clean OOM bailout at site " << site;
+      EXPECT_EQ(st.calls, site) << "failed to stop at site " << site;
+      nir_validate_shader(s, "after OOM bailout");
+      EXPECT_EQ(count_ifs(s), 2u);
+      ralloc_free(s);
+   }
+
+   /* Control: with no forced OOM, all 5 sites run and the pair coalesces. */
+   nir_shader *s_ok = build_pair();
+   struct alloc_fail_state st_ok = {.target = 0, .calls = 0};
+   EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs_with_alloc_hook(
+      s_ok, fail_on_nth_alloc, &st_ok));
+   EXPECT_EQ(st_ok.calls, 5u);
+   nir_validate_shader(s_ok, "after OOM control run");
+   EXPECT_EQ(count_ifs(s_ok), 1u);
+   ralloc_free(s_ok);
+}
+
+/* Verify shaders with only divergent adjacent same-condition ifs bail out in
+ * the pre-scan without allocating or running estimate_live_pressure(), while
+ * uniform adjacent ifs nested inside a divergent outer if still coalesce. */
+TEST_F(AgxCoalesceUniformIfs, ColdBailout_DivergentOnlySkipsLivePressure)
+{
+   /* Subcase 1 & 2: divergent-only with valid and invalid divergence metadata. */
+   for (bool precompute_div : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "divergent_only_bailout");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0);
+
+      nir_def *v0 = emit_sparse_load_diamond(&b, div_cond, buf, tid, 32);
+      nir_def *v1 = emit_sparse_load_diamond(&b, div_cond, buf,
+                                             nir_iadd_imm(&b, tid, 1), 32);
+      nir_store_agx(&b, nir_iadd(&b, v0, v1), out, tid,
+                    .format = PIPE_FORMAT_R32_UINT);
+
+      if (precompute_div)
+         nir_divergence_analysis(b.shader);
+
+      struct alloc_fail_state st = {.target = 1, .calls = 0};
+      EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs_with_alloc_hook(
+         b.shader, fail_on_nth_alloc, &st))
+         << "precompute_div=" << precompute_div;
+      EXPECT_EQ(st.calls, 0u)
+         << "divergent-only shader should skip live-pressure estimation";
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      nir_validate_shader(b.shader, "after divergent-only bailout");
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 3: adjacent uniform ifs nested inside a divergent outer if must
+    * still be discovered by the pre-scan and coalesced. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "uniform_inside_divergent");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *has_map =
+         nir_uge_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 16);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *div_cond = nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0);
+
+      nir_push_if(&b, div_cond);
+      {
+         nir_def *v0 = emit_sparse_load_diamond(&b, has_map, buf, tid, 32);
+         nir_def *v1 = emit_sparse_load_diamond(&b, has_map, buf,
+                                                nir_iadd_imm(&b, tid, 1), 32);
+         nir_store_agx(&b, nir_iadd(&b, v0, v1), out, tid,
+                       .format = PIPE_FORMAT_R32_UINT);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 3u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after uniform inside divergent");
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Subcase 4: adjacent uniform ifs nested inside a loop must still be
+    * discovered by the pre-scan and coalesced. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "uniform_inside_loop");
+      b.shader->info.workgroup_size[0] = 32;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 16);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *has_map =
+         nir_uge_imm(&b, nir_load_preamble(&b, 1, 32, .base = 24), 16);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_push_loop(&b);
+      {
+         nir_def *v0 = emit_sparse_load_diamond(&b, has_map, buf, tid, 32);
+         nir_def *v1 = emit_sparse_load_diamond(&b, has_map, buf,
+                                                nir_iadd_imm(&b, tid, 1), 32);
+         nir_store_agx(&b, nir_iadd(&b, v0, v1), out, tid,
+                       .format = PIPE_FORMAT_R32_UINT);
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_EQ(count_ifs(b.shader), 2u);
+      EXPECT_TRUE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+      nir_validate_shader(b.shader, "after uniform inside loop");
+      EXPECT_EQ(count_ifs(b.shader), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Verify can_fuse_case_b() is self-contained for standalone callers: if `after`
+ * still holds an uncleaned trivial phi(h, h) of a mid-cloned bindless handle
+ * (not yet stripped by nir_opt_remove_phis), Case B refuses fusion rather than
+ * materializing phi(t_h, e_h). */
+TEST_F(AgxCoalesceUniformIfs,
+       Adversarial_CaseBRefusesUncleanedTrivialPhiOfBindlessHandle)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "case_b_uncleaned_bindless_phi");
+   b.shader->info.workgroup_size[0] = 32;
+
+   nir_def *u = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 16), 0);
+   nir_def *outA = nir_load_preamble(&b, 1, 64, .base = 20);
+   nir_def *outB = nir_load_preamble(&b, 1, 64, .base = 24);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   nir_push_if(&b, u);
+   nir_store_agx(&b, tid, outA, tid, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *idx_t = nir_imm_intN_t(&b, 1, 16);
+   nir_push_else(&b, NULL);
+   nir_store_agx(&b, tid, outB, tid, .format = PIPE_FORMAT_R32_UINT);
+   nir_def *idx_e = nir_imm_intN_t(&b, 2, 16);
+   nir_pop_if(&b, NULL);
+
+   /* Handle depends on if0's merge phi -> cannot hoist before if0. */
+   nir_def *idx_phi = nir_if_phi(&b, idx_t, idx_e);
+   nir_def *h = nir_bindless_image_agx(&b, idx_phi, .desc_set = 0);
+
+   nir_if *if1 = nir_push_if(&b, u);
+   nir_store_agx(&b, nir_iadd_imm(&b, tid, 1), outA, nir_iadd_imm(&b, tid, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_push_else(&b, NULL);
+   nir_store_agx(&b, nir_iadd_imm(&b, tid, 2), outB, nir_iadd_imm(&b, tid, 1),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_pop_if(&b, NULL);
+
+   /* Manually emit an uncleaned trivial phi(h, h) in `after` without running
+    * nir_opt_remove_phis beforehand. */
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&if1->cf_node));
+   nir_phi_instr *trivial_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&trivial_phi->instr, &trivial_phi->def, h->num_components,
+                h->bit_size);
+   nir_phi_instr_add_src(trivial_phi, nir_if_last_then_block(if1), h);
+   nir_phi_instr_add_src(trivial_phi, nir_if_last_else_block(if1), h);
+   nir_instr_insert(nir_before_block(after), &trivial_phi->instr);
+
+   b.cursor = nir_after_block(after);
+   nir_store_agx(&b, nir_u2u32(&b, &trivial_phi->def), outA,
+                 nir_iadd_imm(&b, tid, 2), .format = PIPE_FORMAT_R32_UINT);
+
+   nir_divergence_analysis(b.shader);
+   nir_validate_shader(b.shader, "before uncleaned trivial bindless phi");
+   EXPECT_EQ(count_ifs(b.shader), 2u);
+   EXPECT_FALSE(agx_nir_opt_coalesce_uniform_ifs(b.shader));
+   nir_validate_shader(b.shader, "after uncleaned trivial bindless phi");
+   EXPECT_EQ(count_ifs(b.shader), 2u);
+
+   ralloc_free(b.shader);
+}
+
 } // namespace
