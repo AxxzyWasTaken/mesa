@@ -192,14 +192,144 @@ vk_device_query_host_seq(struct vk_device *device, const void *src, uint32_t seq
           VK_HOST_SEQ_PASSED : VK_HOST_SEQ_PENDING;
 }
 
+/* Batch clock reads inside the host_seq spin loop once iteration 1 measures
+ * single-poll latency, scaling the power-of-2 batch factor to target ~2 us
+ * deadline overshoot (sub-microsecond for fast polls).
+ * On aarch64 the architectural virtual counter (cntvct_el0) removes vDSO calls
+ * from the spin loop entirely, with a periodic CLOCK_MONOTONIC sanity check.
+ */
+#define HOST_SEQ_SPIN_BATCH_OS_TIME 16u
+#define HOST_SEQ_SPIN_BATCH_CNTVCT  8u
+#define HOST_SEQ_SPIN_BATCH_BUDGET_NS 2000ull
+
 static inline void
 host_seq_cpu_pause(void)
 {
 #if defined(__aarch64__)
-   __asm__ volatile("yield" ::: "memory");
+   /* On Apple Silicon and most single-threaded ARM64 cores, `yield` is a
+    * 1-cycle NOP. `isb` pauses the pipeline (~10-15 ns on Apple Silicon)
+    * without burning execution/bus ports or trapping in EL0. */
+   __asm__ volatile("isb" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
    __asm__ volatile("pause" ::: "memory");
 #endif
+}
+
+#if defined(__aarch64__)
+static inline uint64_t
+host_seq_read_cntfrq(void)
+{
+   uint64_t freq;
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+   return freq;
+}
+
+static inline uint64_t
+host_seq_read_cntvct(void)
+{
+   uint64_t cnt;
+   __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cnt) :: "memory");
+   return cnt;
+}
+#endif
+
+struct host_seq_spin_clock {
+   uint64_t start;
+   uint64_t limit;        /* elapsed ticks (cntvct) or absolute deadline (ns) */
+   uint64_t batch_budget; /* max batch overshoot window in ticks or ns */
+#if defined(__aarch64__)
+   uint64_t os_deadline_ns; /* lazy CLOCK_MONOTONIC fallback guard for cntvct */
+#endif
+   uint32_t batch_mask;
+   bool use_cntvct;
+};
+
+static inline void
+host_seq_spin_clock_init(struct host_seq_spin_clock *clk,
+                         bool has_now_ns, uint64_t now_ns, uint64_t wait_ns)
+{
+#if defined(__aarch64__)
+   const uint64_t freq = host_seq_read_cntfrq();
+   if (likely(freq >= 1000000ull && freq <= 10000000000ull)) {
+      clk->use_cntvct = true;
+      clk->start = host_seq_read_cntvct();
+      /* ceil(wait_ns * freq / 1e9) without 64-bit overflow */
+      clk->limit = (uint64_t)(((__uint128_t)wait_ns * freq + 999999999ull) /
+                              1000000000ull);
+      clk->batch_budget =
+         (uint64_t)(((__uint128_t)HOST_SEQ_SPIN_BATCH_BUDGET_NS * freq) /
+                    1000000000ull);
+      if (clk->batch_budget == 0)
+         clk->batch_budget = 1;
+      clk->os_deadline_ns =
+         has_now_ns
+            ? ((UINT64_MAX - now_ns < wait_ns) ? UINT64_MAX : now_ns + wait_ns)
+            : 0;
+      clk->batch_mask = 0;
+      return;
+   }
+#endif
+
+   if (!has_now_ns)
+      now_ns = (uint64_t)os_time_get_nano();
+
+   clk->use_cntvct = false;
+   clk->start = now_ns;
+   clk->limit = (UINT64_MAX - now_ns < wait_ns) ? UINT64_MAX : now_ns + wait_ns;
+   clk->batch_budget = HOST_SEQ_SPIN_BATCH_BUDGET_NS;
+#if defined(__aarch64__)
+   clk->os_deadline_ns = clk->limit;
+#endif
+   clk->batch_mask = 0;
+}
+
+static inline bool
+host_seq_spin_clock_expired(struct host_seq_spin_clock *clk,
+                            uint32_t iter, uint64_t wait_ns)
+{
+   if ((iter & clk->batch_mask) != 0)
+      return false;
+
+   uint64_t elapsed;
+   bool expired;
+#if defined(__aarch64__)
+   if (clk->use_cntvct) {
+      elapsed = host_seq_read_cntvct() - clk->start;
+      expired = elapsed >= clk->limit;
+      /* Periodically cross-check CLOCK_MONOTONIC on long spins so a broken or
+       * misreported cntfrq_el0 cannot spin past the budget. */
+      if (!expired && unlikely((iter & 255u) == 0)) {
+         const uint64_t cur = (uint64_t)os_time_get_nano();
+         if (clk->os_deadline_ns == 0) {
+            clk->os_deadline_ns =
+               (UINT64_MAX - cur < wait_ns) ? UINT64_MAX : cur + wait_ns;
+         } else if (cur >= clk->os_deadline_ns) {
+            expired = true;
+         }
+      }
+   } else
+#endif
+   {
+      const uint64_t cur = (uint64_t)os_time_get_nano();
+      elapsed = cur - clk->start;
+      expired = cur >= clk->limit;
+   }
+
+   if (expired)
+      return true;
+
+   /* After the first iteration, choose the largest power-of-2 batch whose
+    * estimated duration fits within batch_budget (~2 us target), and only when
+    * the total budget is large enough that batching cannot materially overshoot. */
+   if (unlikely(iter == 1) &&
+       wait_ns >= 8ull * HOST_SEQ_SPIN_BATCH_BUDGET_NS) {
+      uint32_t batch = clk->use_cntvct ? HOST_SEQ_SPIN_BATCH_CNTVCT
+                                       : HOST_SEQ_SPIN_BATCH_OS_TIME;
+      while (batch > 1u && elapsed > clk->batch_budget / batch)
+         batch >>= 1;
+      clk->batch_mask = batch - 1u;
+   }
+   return false;
 }
 
 static inline void
@@ -607,14 +737,28 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
       return can_return_timeout ? VK_TIMEOUT : VK_INCOMPLETE;
 
    if (!can_spin || device->host_seq_spin_us == 0) {
-      if (can_return_timeout && os_time_get_nano() >= abs_timeout_ns)
+      if (can_return_timeout && abs_timeout_ns != OS_TIMEOUT_INFINITE &&
+          (uint64_t)os_time_get_nano() >= abs_timeout_ns)
          return VK_TIMEOUT;
       return VK_INCOMPLETE;
    }
 
-   const uint64_t now = os_time_get_nano();
-   if (abs_timeout_ns <= now)
-      return can_return_timeout ? VK_TIMEOUT : VK_INCOMPLETE;
+   const bool infinite_timeout = (abs_timeout_ns == OS_TIMEOUT_INFINITE);
+   const uint64_t spin_budget_ns = (uint64_t)device->host_seq_spin_us * 1000ull;
+   uint64_t now = 0;
+   uint64_t wait_ns = spin_budget_ns;
+   bool caller_bounded = false;
+
+   if (!infinite_timeout) {
+      now = (uint64_t)os_time_get_nano();
+      if (abs_timeout_ns <= now)
+         return can_return_timeout ? VK_TIMEOUT : VK_INCOMPLETE;
+      const uint64_t remaining_ns = abs_timeout_ns - now;
+      if (remaining_ns <= spin_budget_ns) {
+         wait_ns = remaining_ns;
+         caller_bounded = true;
+      }
+   }
 
    /* Skip the spin for a while after spins kept running out of budget */
    uint32_t skip = p_atomic_read(&device->host_seq_spin_skip);
@@ -626,9 +770,11 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
       skip = prev;
    }
 
-   const uint64_t spin_end = now + device->host_seq_spin_us * 1000ull;
-   const uint64_t deadline = MIN2(spin_end, abs_timeout_ns);
-   while (os_time_get_nano() < deadline) {
+   struct host_seq_spin_clock clk;
+   host_seq_spin_clock_init(&clk, !infinite_timeout, now, wait_ns);
+
+   uint32_t iter = 0;
+   for (;;) {
       host_seq_cpu_pause();
       st = is_any ? host_seq_eval_any(device, targets, target_count, &passed_idx)
                   : host_seq_eval_all(device, targets, target_count);
@@ -647,6 +793,28 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
       }
       if (st == VK_HOST_SEQ_UNKNOWN)
          return VK_INCOMPLETE;
+
+      iter++;
+      if (host_seq_spin_clock_expired(&clk, iter, wait_ns))
+         break;
+   }
+
+   /* On a caller-bounded finite timeout using cntvct_el0, ensure CLOCK_MONOTONIC
+    * has actually reached abs_timeout_ns before returning VK_TIMEOUT (guards
+    * against sub-microsecond NTP skew between cntvct_el0 and CLOCK_MONOTONIC).
+    */
+   if (caller_bounded && can_return_timeout && clk.use_cntvct) {
+      while ((uint64_t)os_time_get_nano() < abs_timeout_ns) {
+         host_seq_cpu_pause();
+         st = is_any ? host_seq_eval_any(device, targets, target_count, &passed_idx)
+                     : host_seq_eval_all(device, targets, target_count);
+         if (st == VK_HOST_SEQ_PASSED) {
+            p_atomic_set(&device->host_seq_spin_misses, 0);
+            return VK_SUCCESS;
+         }
+         if (st == VK_HOST_SEQ_UNKNOWN)
+            return VK_INCOMPLETE;
+      }
    }
 
    /* Final check at deadline so completions landing right at timeout aren't missed. */
@@ -671,7 +839,7 @@ vk_drm_syncobj_host_seq_wait(struct vk_device *device, uint32_t wait_count,
    /* Only a spin that used its whole budget is a miss; one cut short by
     * the caller's timeout says nothing about how long the GPU takes.
     */
-   if (abs_timeout_ns <= spin_end)
+   if (caller_bounded)
       return can_return_timeout ? VK_TIMEOUT : VK_INCOMPLETE;
 
    const uint32_t misses = p_atomic_inc_return(&device->host_seq_spin_misses);

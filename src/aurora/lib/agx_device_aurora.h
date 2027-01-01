@@ -7,6 +7,9 @@
 
 #pragma once
 
+#ifndef __cplusplus
+#include <stdalign.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +19,18 @@
 #include "agx_drm_g18_staged.h"
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
+
+/* Direct-mapped O(1) hint table mapping (queue_id & mask) -> (slot + 1).
+ * 0 means empty; collisions and test-initialized slots fall back to scan. */
+#define AGX_AURORA_V2_SLOT_HINT_SIZE 256u
+#define AGX_AURORA_V2_SLOT_HINT_MASK (AGX_AURORA_V2_SLOT_HINT_SIZE - 1u)
+
+/* Bit 31 of agx_aurora_v2_queue::progress_refs marks a slot that is being
+ * initialized or torn down so lock-free readers do not acquire a pin while
+ * q->progress is changing or being unmapped. Bits 0..30 hold active reader
+ * count. */
+#define AGX_AURORA_V2_PROGRESS_CLOSING (1u << 31)
+#define AGX_AURORA_V2_PROGRESS_REF_MAX (AGX_AURORA_V2_PROGRESS_CLOSING - 1u)
 
 /* Remember a bounded suffix of recent whole-attachment render footprints
  * across submissions on each queue so exact render prior narrowing works
@@ -37,9 +52,15 @@ struct agx_aurora_render_footprint {
 #define AGX_BIND_CACHED (1u << 5)
 
 struct agx_aurora_v2_queue {
-   bool active;
-   bool ordinals_desynced;
+   /* Lock-free progress reader fields kept on a dedicated 128B-aligned cache
+    * line separate from submit-time mutable state (ring/prod_bytes/lock) to
+    * prevent false sharing on both 64B (x86) and 128B (Apple Silicon) lines. */
+   alignas(128) uint32_t progress_refs;
    uint32_t queue_id;
+   const struct drm_aurora_queue_progress *progress;
+   bool active;
+
+   alignas(128) bool ordinals_desynced;
    uint32_t ring_bytes;
    uint32_t prod_bytes;
    uint64_t submitted_renders;
@@ -47,7 +68,6 @@ struct agx_aurora_v2_queue {
    struct agx_aurora_render_footprint *recent_renders;
    uint32_t recent_render_valid;
    uint8_t *ring; /* ring_bytes of command packets */
-   const struct drm_aurora_queue_progress *progress;
    simple_mtx_t lock;
 };
 
@@ -57,11 +77,19 @@ struct agx_aurora_v2_state {
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
    simple_mtx_t queues_lock;
+   uint8_t queue_slot_hint[AGX_AURORA_V2_SLOT_HINT_SIZE];
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
    int (*ioctl_fn)(int fd, unsigned long req, void *arg, void *user);
    void *ioctl_user;
 };
+
+static_assert(offsetof(struct agx_aurora_v2_queue, ordinals_desynced) % 128 == 0,
+              "agx_aurora_v2_queue writer state must start on a separate 128B cache line");
+static_assert(sizeof(struct agx_aurora_v2_queue) % 128 == 0,
+              "agx_aurora_v2_queue stride must be a multiple of 128B");
+static_assert(offsetof(struct agx_aurora_v2_state, queues) % 128 == 0,
+              "agx_aurora_v2_state.queues must be 128B-aligned");
 
 /* GPU-private allocations (pure DEVICE_LOCAL Vulkan memory tagged with
  * AGX_BO_GPU_CACHED, and private USC shader code heaps) are mapped with
