@@ -73,6 +73,17 @@ struct swtnl_tgsi_sampler {
    unsigned nr_samplers;
 };
 
+/* A range of a storage buffer that the CPU stages access. They work on a
+ * copy: atomics need cacheable memory. */
+struct swtnl_ssbo_range {
+   struct pipe_resource *res;
+   unsigned start;
+   unsigned end;
+   struct pipe_transfer *transfer;
+   uint8_t *mapped;
+   uint8_t *shadow;
+};
+
 struct agx_swtnl_render {
    struct vbuf_render base;
    struct agx_context *ctx;
@@ -103,22 +114,33 @@ struct agx_swtnl_render {
    uint16_t vertex_size, nr_vertices;
    enum mesa_prim prim;
 
-   /* What the draw produced, drawn on the GPU in one go at its end: the
-    * draw module hands its output over a primitive or a patch at a time. */
+   /* What the draw produced, drawn on the GPU at its end, or in portions if
+    * there is a lot of it: the draw module hands its output over a primitive
+    * or a patch at a time. */
    struct util_dynarray acc_vertices, acc_indices;
-   unsigned acc_count, cur_base;
+   unsigned acc_count, acc_vertex_size, cur_base;
    enum mesa_prim acc_prim;
+
+   /* The storage buffers of the draw in progress */
+   struct swtnl_ssbo_range *ssbo_ranges;
+   unsigned nr_ssbo_ranges;
 
    uint64_t written[PIPE_MAX_VERTEX_STREAMS];
    uint64_t generated[PIPE_MAX_VERTEX_STREAMS];
    struct pipe_query_data_pipeline_statistics statistics;
 };
 
+/* The most vertices, and the most indices, to collect before they are drawn:
+ * an upload and the indices into it have to stay well within 32 bits. */
+#define AGX_SWTNL_MAX_COLLECTED_BYTES (64u << 20)
+
 static struct agx_swtnl_render *
 agx_swtnl_render(struct vbuf_render *render)
 {
    return (struct agx_swtnl_render *)render;
 }
+
+static void swtnl_flush_portion(struct agx_swtnl_render *r);
 
 static const struct vertex_info *
 swtnl_get_vertex_info(struct vbuf_render *render)
@@ -132,6 +154,12 @@ swtnl_allocate_vertices(struct vbuf_render *render, uint16_t vertex_size,
 {
    struct agx_swtnl_render *r = agx_swtnl_render(render);
    size_t size = (size_t)vertex_size * nr_vertices;
+
+   /* All runs over the vertices collected so far are queued. */
+   if (r->acc_vertices.size &&
+       size > AGX_SWTNL_MAX_COLLECTED_BYTES -
+                 MIN2(r->acc_vertices.size, AGX_SWTNL_MAX_COLLECTED_BYTES))
+      swtnl_flush_portion(r);
 
    if (size == 0) {
       r->vertex_size = vertex_size;
@@ -189,6 +217,7 @@ swtnl_unmap_vertices(struct vbuf_render *render, uint16_t min_index,
       }
       memcpy(dst, r->vertices, bytes);
       r->acc_count += r->nr_vertices;
+      r->acc_vertex_size = r->vertex_size;
    }
 }
 
@@ -420,7 +449,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
          .src_format = r->psiz && i == nr_attribs - 1
                           ? PIPE_FORMAT_R32_FLOAT
                           : PIPE_FORMAT_R32G32B32A32_FLOAT,
-         .src_stride = r->vertex_size,
+         .src_stride = r->acc_vertex_size,
       };
    }
    void *velems = pctx->create_vertex_elements_state(pctx, nr_attribs, elements);
@@ -462,8 +491,8 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
    } else {
       /* Each primitive goes to the layer its provoking vertex names. */
       const unsigned per_prim = mesa_vertices_per_prim(r->acc_prim);
-      if (per_prim > 0 && r->vertex_size >= sizeof(uint32_t) &&
-          r->layer_offset_B <= r->vertex_size - sizeof(uint32_t)) {
+      if (per_prim > 0 && r->acc_vertex_size >= sizeof(uint32_t) &&
+          r->layer_offset_B <= r->acc_vertex_size - sizeof(uint32_t)) {
          const unsigned provoking =
             ctx->rast && ctx->rast->base.flatshade_first ? 0 : per_prim - 1;
          const unsigned layers = util_framebuffer_get_num_layers(layered);
@@ -476,7 +505,7 @@ agx_swtnl_flush(struct agx_swtnl_render *r)
                if (vidx >= nr_vertices)
                   continue;
                const size_t voff =
-                  (size_t)vidx * r->vertex_size + r->layer_offset_B;
+                  (size_t)vidx * r->acc_vertex_size + r->layer_offset_B;
                if (voff > r->acc_vertices.size ||
                    sizeof(uint32_t) > r->acc_vertices.size - voff)
                   continue;
@@ -516,6 +545,62 @@ reset:
    r->acc_count = r->cur_base = 0;
 }
 
+/* Map a storage buffer range and copy it for the CPU stages. This waits for
+ * the GPU where it uses the buffer. */
+static bool
+swtnl_map_ssbo(struct agx_context *ctx, struct swtnl_ssbo_range *sr,
+               unsigned usage)
+{
+   const unsigned len = sr->end - sr->start;
+
+   sr->mapped = (uint8_t *)pipe_buffer_map_range(
+      &ctx->base, sr->res, sr->start, len, usage, &sr->transfer);
+   if (!sr->mapped)
+      return false;
+
+   if (!sr->shadow)
+      sr->shadow = malloc(len);
+   if (!sr->shadow)
+      return false;
+
+   memcpy(sr->shadow, sr->mapped, len);
+   return true;
+}
+
+/* Give the GPU what the CPU stages left in a storage buffer range. */
+static void
+swtnl_unmap_ssbo(struct agx_context *ctx, struct swtnl_ssbo_range *sr,
+                 bool write)
+{
+   if (sr->mapped && sr->shadow && write)
+      memcpy(sr->mapped, sr->shadow, sr->end - sr->start);
+   if (sr->transfer)
+      pipe_buffer_unmap(&ctx->base, sr->transfer);
+   sr->transfer = NULL;
+   sr->mapped = NULL;
+}
+
+/* Draw what has been collected while the draw module still works on the draw.
+ * The fragment shader may use the storage buffers of the CPU stages, too: it
+ * gets what they have written so far, and they go on with what it leaves. */
+static void
+swtnl_flush_portion(struct agx_swtnl_render *r)
+{
+   for (unsigned k = 0; k < r->nr_ssbo_ranges; ++k)
+      swtnl_unmap_ssbo(r->ctx, &r->ssbo_ranges[k], true);
+
+   agx_swtnl_flush(r);
+
+   /* Wait for the GPU instead of moving the buffer: the draw has other
+    * mappings, which may be of the same one. */
+   for (unsigned k = 0; k < r->nr_ssbo_ranges; ++k) {
+      if (!swtnl_map_ssbo(r->ctx, &r->ssbo_ranges[k],
+                          PIPE_MAP_READ | PIPE_MAP_WRITE |
+                             TC_TRANSFER_MAP_NO_INVALIDATE))
+         mesa_loge_once("aurora: CPU vertex stages: a storage buffer could "
+                        "not be mapped again, writes to it are lost");
+   }
+}
 
 /* The list type a run of this primitive type is collected as: runs are
  * concatenated into one indexed draw, and concatenated strips, fans and
@@ -576,14 +661,18 @@ swtnl_collect(struct agx_swtnl_render *r, const uint16_t *indices,
       needed_indices = count > 2 ? (size_t)(count - 2) * 3 : 0;
    }
 
-   /* One GPU draw per primitive type: start over with this buffer. */
-   const bool switched = r->acc_indices.size && r->acc_prim != list;
-   const size_t base_indices = switched ? 0 : cur_indices;
+   /* One GPU draw per primitive type, and a limited one: start over with this
+    * buffer. */
+   const size_t max_indices = AGX_SWTNL_MAX_COLLECTED_BYTES / sizeof(uint32_t);
+   const bool restart =
+      cur_indices && (r->acc_prim != list || needed_indices > max_indices ||
+                      cur_indices > max_indices - needed_indices);
+   const size_t base_indices = restart ? 0 : cur_indices;
    if (needed_indices > UINT32_MAX / sizeof(uint32_t) - base_indices)
       return;
 
-   if (switched) {
-      agx_swtnl_flush(r);
+   if (restart) {
+      swtnl_flush_portion(r);
       const size_t bytes = (size_t)r->vertex_size * r->nr_vertices;
       if (!r->vertices || !bytes || bytes > UINT32_MAX)
          return;
@@ -593,6 +682,7 @@ swtnl_collect(struct agx_swtnl_render *r, const uint16_t *indices,
       memcpy(dst, r->vertices, bytes);
       r->cur_base = 0;
       r->acc_count = r->nr_vertices;
+      r->acc_vertex_size = r->vertex_size;
    }
 
    if (r->cur_base > UINT32_MAX - r->nr_vertices ||
@@ -2610,14 +2700,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct draw_context *draw = ctx->swtnl_draw;
    struct agx_swtnl_render *r = agx_swtnl_render(ctx->swtnl_render);
    struct pipe_transfer *transfers[MESA_SHADER_FRAGMENT][PIPE_MAX_CONSTANT_BUFFERS] = {0};
-   struct swtnl_ssbo_range {
-      struct pipe_resource *res;
-      unsigned start;
-      unsigned end;
-      struct pipe_transfer *transfer;
-      uint8_t *mapped;
-      uint8_t *shadow;
-   } ssbo_ranges[MESA_SHADER_FRAGMENT * PIPE_MAX_SHADER_BUFFERS] = {0};
+   struct swtnl_ssbo_range
+      ssbo_ranges[MESA_SHADER_FRAGMENT * PIPE_MAX_SHADER_BUFFERS] = {0};
    unsigned nr_ssbo_ranges = 0;
    uint32_t ssbo_masks[MESA_SHADER_FRAGMENT] = {0};
    unsigned cb_masks[MESA_SHADER_FRAGMENT] = {0};
@@ -2832,23 +2916,13 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* The executor's atomics (atomic counters, SSBO atomics) need cacheable
     * memory: on the write-combined BO mapping they raised SIGBUS (GLES31
     * opaque_type_indexing.atomic_counter.*_geometry). Map and shadow each
-    * merged range once and write it back once after draw_flush(). */
+    * merged range once and write it back once after draw_flush(), or between
+    * the portions of a large draw (swtnl_flush_portion()). */
    for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
-      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
-      const unsigned len = sr->end - sr->start;
-      sr->mapped = (uint8_t *)pipe_buffer_map_range(
-         &ctx->base, sr->res, sr->start, len,
-         swtnl_write_usage(written, &nr_written, sr->res), &sr->transfer);
-      if (!sr->mapped) {
+      if (!swtnl_map_ssbo(
+             ctx, &ssbo_ranges[k],
+             swtnl_write_usage(written, &nr_written, ssbo_ranges[k].res)))
          mapped = false;
-         continue;
-      }
-      sr->shadow = malloc(len);
-      if (sr->shadow) {
-         memcpy(sr->shadow, sr->mapped, len);
-      } else {
-         mapped = false;
-      }
    }
 
    for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
@@ -3035,6 +3109,8 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    util_dynarray_clear(&r->acc_vertices);
    util_dynarray_clear(&r->acc_indices);
    r->acc_count = r->cur_base = 0;
+   r->ssbo_ranges = ssbo_ranges;
+   r->nr_ssbo_ranges = nr_ssbo_ranges;
 
    /* A buffer or texture that could not be mapped or copied leaves the draw
     * out. */
@@ -3101,15 +3177,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          draw_set_mapped_shader_buffer(draw, s, i, NULL, 0);
    }
    for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
-      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
-      if (sr->shadow) {
-         if (mapped)
-            memcpy(sr->mapped, sr->shadow, sr->end - sr->start);
-         free(sr->shadow);
-      }
-      if (sr->transfer)
-         pipe_buffer_unmap(&ctx->base, sr->transfer);
+      swtnl_unmap_ssbo(ctx, &ssbo_ranges[k], mapped);
+      free(ssbo_ranges[k].shadow);
    }
+   r->ssbo_ranges = NULL;
+   r->nr_ssbo_ranges = 0;
    draw_bind_vertex_shader(draw, NULL);
    draw_bind_tess_ctrl_shader(draw, NULL);
    draw_bind_tess_eval_shader(draw, NULL);
@@ -3132,6 +3204,12 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
     * shadow writeback can overwrite GPU updates. */
    if (mapped)
       agx_swtnl_flush(r);
+
+   /* Do not keep the memory of a draw as large as a portion. */
+   if (r->acc_vertices.capacity >= AGX_SWTNL_MAX_COLLECTED_BYTES)
+      util_dynarray_trim(&r->acc_vertices);
+   if (r->acc_indices.capacity >= AGX_SWTNL_MAX_COLLECTED_BYTES)
+      util_dynarray_trim(&r->acc_indices);
 
    if (mapped && ctx->active_queries) {
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {

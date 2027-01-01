@@ -541,7 +541,7 @@ run_draw_auto_count(struct pipe_context *pipe,
 }
 
 static void *
-create_vs_many_varyings(struct pipe_context *pipe, unsigned nr_vars)
+create_vs_many_varyings(struct pipe_context *pipe, unsigned nr_vars, bool count)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, &agx_nir_options, "m5 swtnl many varyings VS");
@@ -573,8 +573,13 @@ create_vs_many_varyings(struct pipe_context *pipe, unsigned nr_vars)
 
    b.shader->info.num_ssbos = 1;
    nir_def *vid = nir_load_vertex_id(&b);
-   nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
-                  .write_mask = 0xf, .align_mul = 16);
+   if (count) {
+      nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                      nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+   } else {
+      nir_store_ssbo(&b, pos, nir_imm_int(&b, 0), nir_imul_imm(&b, vid, 16),
+                     .write_mask = 0xf, .align_mul = 16);
+   }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    struct pipe_shader_state state = {
@@ -725,7 +730,7 @@ check_swtnl_many_varyings(struct pipe_context *pipe,
                           void *orig_vs, void *orig_fs, unsigned nr_vars)
 {
    struct agx_context *ctx = agx_context(pipe);
-   void *vs_many = create_vs_many_varyings(pipe, nr_vars);
+   void *vs_many = create_vs_many_varyings(pipe, nr_vars, false);
    void *fs_many = create_fs_many_varyings(pipe, nr_vars);
    pipe->bind_vs_state(pipe, vs_many);
    pipe->bind_fs_state(pipe, fs_many);
@@ -1377,6 +1382,143 @@ check_swtnl_vbuf_wrap_and_nulls(struct pipe_context *pipe)
    pipe->draw_vbo = vbuf_probe_orig_draw_vbo;
    agx_swtnl_draw(ctx, &info, &range);
    pipe->flush(pipe, NULL, 0);
+}
+
+static struct {
+   void (*orig_draw_vbo)(struct pipe_context *, const struct pipe_draw_info *,
+                         unsigned, const struct pipe_draw_indirect_info *,
+                         const struct pipe_draw_start_count_bias *, unsigned);
+   struct pipe_resource *ssbo;
+   struct pipe_resource *indices;
+   unsigned calls, portions, max_index, portion_count;
+   uint64_t count;
+   uint32_t first_counter;
+} portion_probe;
+
+/* Every inner draw of a portion. The vertex shader has counted its vertices in
+ * word 0 of the storage buffer. Count there as a fragment shader would, and in
+ * a word that no CPU stage writes. */
+static void
+portion_probe_draw_vbo(struct pipe_context *pipe,
+                       const struct pipe_draw_info *info,
+                       unsigned drawid_offset,
+                       const struct pipe_draw_indirect_info *indirect,
+                       const struct pipe_draw_start_count_bias *draws,
+                       unsigned num_draws)
+{
+   CHECK(agx_context(pipe)->swtnl_inner && info->index_size == 4);
+   CHECK(num_draws == 1);
+
+   if (portion_probe.indices != info->index.resource) {
+      portion_probe.portions++;
+      portion_probe.portion_count = 0;
+      pipe_resource_reference(&portion_probe.indices, info->index.resource);
+   }
+   portion_probe.calls++;
+   portion_probe.count += draws[0].count;
+   portion_probe.portion_count += draws[0].count;
+   portion_probe.max_index = MAX2(portion_probe.max_index, info->max_index);
+   CHECK(portion_probe.portion_count <= (64u << 20) / sizeof(uint32_t));
+
+   if (portion_probe.ssbo) {
+      uint32_t *words = agx_bo_map(agx_resource(portion_probe.ssbo)->bo);
+      CHECK(words);
+      if (portion_probe.calls == 1)
+         portion_probe.first_counter = words[0];
+      CHECK(words[0] >= portion_probe.count);
+      words[0]++;
+      words[1]++;
+   }
+
+   portion_probe.orig_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                               num_draws);
+}
+
+static void
+portion_probe_begin(struct pipe_context *pipe, struct pipe_resource *ssbo)
+{
+   memset(&portion_probe, 0, sizeof(portion_probe));
+   portion_probe.ssbo = ssbo;
+   portion_probe.orig_draw_vbo = pipe->draw_vbo;
+   pipe->draw_vbo = portion_probe_draw_vbo;
+}
+
+static void
+portion_probe_end(struct pipe_context *pipe)
+{
+   pipe->draw_vbo = portion_probe.orig_draw_vbo;
+   pipe_resource_reference(&portion_probe.indices, NULL);
+}
+
+/* A draw with a lot of output goes to the GPU in portions. Its storage buffers
+ * have to be right between them for both the CPU stages and the fragment
+ * shader, and neither vertices nor indices may collect without a limit. */
+static void
+check_swtnl_portions(struct pipe_context *pipe, struct pipe_resource *ssbo_buf,
+                     void *orig_vs, void *orig_fs)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   void *vs = create_vs_many_varyings(pipe, 18, true);
+   void *fs = create_fs_many_varyings(pipe, 18);
+   const uint32_t zeros[2] = {0};
+
+   pipe->bind_vs_state(pipe, vs);
+   pipe->bind_fs_state(pipe, fs);
+   pipe_buffer_write(pipe, ssbo_buf, 0, sizeof(zeros), zeros);
+
+   struct pipe_draw_info info = {
+      .mode = MESA_PRIM_TRIANGLES,
+      .instance_count = 1,
+   };
+   /* 19 vec4 each */
+   struct pipe_draw_start_count_bias range = {.count = 600000};
+   portion_probe_begin(pipe, ssbo_buf);
+   agx_swtnl_draw(ctx, &info, &range);
+   portion_probe_end(pipe);
+
+   CHECK(portion_probe.portions == 3);
+   CHECK(portion_probe.count == range.count);
+   CHECK(portion_probe.first_counter < range.count);
+
+   uint32_t words[2];
+   pipe_buffer_read(pipe, ssbo_buf, 0, sizeof(words), words);
+   CHECK(words[0] == range.count + portion_probe.calls);
+   CHECK(words[1] == portion_probe.calls);
+
+   /* The draw module may use a few vertices many times. */
+   struct vbuf_render *render = ctx->swtnl_render;
+   static uint16_t indices[60000];
+   for (unsigned i = 0; i < ARRAY_SIZE(indices); ++i)
+      indices[i] = i % 3;
+
+   portion_probe_begin(pipe, NULL);
+   CHECK(render->allocate_vertices(render, 19 * 16, 3));
+   void *map = render->map_vertices(render);
+   CHECK(map);
+   memset(map, 0, 3 * 19 * 16);
+   render->unmap_vertices(render, 0, 2);
+   render->set_primitive(render, MESA_PRIM_TRIANGLES);
+   for (unsigned i = 0; i < 300; ++i)
+      render->draw_elements(render, indices, ARRAY_SIZE(indices));
+   CHECK(portion_probe.portions == 1);
+
+   /* Another type of primitive draws the rest. */
+   render->set_primitive(render, MESA_PRIM_LINES);
+   render->draw_arrays(render, 0, 2);
+   portion_probe_end(pipe);
+   CHECK(portion_probe.portions == 2);
+   CHECK(portion_probe.count == 300 * ARRAY_SIZE(indices));
+   CHECK(portion_probe.max_index == 2);
+
+   /* The next draw drops the lines. */
+   range.count = 3;
+   agx_swtnl_draw(ctx, &info, &range);
+   pipe->flush(pipe, NULL, 0);
+
+   pipe->bind_vs_state(pipe, orig_vs);
+   pipe->bind_fs_state(pipe, orig_fs);
+   pipe->delete_vs_state(pipe, vs);
+   pipe->delete_fs_state(pipe, fs);
 }
 
 static void *
@@ -2379,6 +2521,8 @@ main(int argc, char **argv)
          check_swtnl_clip_distances(pipe, vs, fs);
       else if (!strcmp(argv[1], "--check-swtnl-two-writes"))
          check_swtnl_two_writes(pipe, screen, in_data, vs);
+      else if (!strcmp(argv[1], "--check-swtnl-portions"))
+         check_swtnl_portions(pipe, ssbo_buf, vs, fs);
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          return 1;
@@ -2717,6 +2861,9 @@ main(int argc, char **argv)
 
    /* Case 27: Two writable mappings of one buffer that the GPU reads. */
    check_swtnl_two_writes(pipe, screen, in_data, vs);
+
+   /* Case 28: A draw with a lot of output goes to the GPU in portions. */
+   check_swtnl_portions(pipe, ssbo_buf, vs, fs);
 
 cleanup:;
    struct pipe_framebuffer_state none = {0};
