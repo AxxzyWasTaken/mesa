@@ -1082,11 +1082,14 @@ agx_swtnl_can_tessellate(void)
    return value;
 }
 
-/* M5 tessellates on the GPU (agx_draw_patches), as hk does, when the CPU path
- * cannot: in a build without LLVM the draw module drops every patch. With
- * LLVM the CPU path is the qualified one. The GPU path still loses some
- * shapes, among them tessellation feeding a geometry shader, which M5 does
- * not rasterize natively yet.
+/* M5 tessellates on the GPU (agx_draw_patches), as hk does.
+ *
+ * The CPU path (agx_swtnl.c) keeps the draws that need a geometry shader after
+ * the tessellation, which M5 does not rasterize natively yet: the one of the
+ * application, or the driver's own, for transform feedback and for corners
+ * that are points of their own sizes (agx_corners_as_points()). In a build
+ * without LLVM the draw module drops every patch, so there the GPU gets those
+ * draws too, and some are lost.
  */
 bool
 agx_m5_gpu_tess(struct agx_context *ctx)
@@ -1094,7 +1097,20 @@ agx_m5_gpu_tess(struct agx_context *ctx)
    if (!agx_chip_g17_m5(agx_device(ctx->base.screen)->chip))
       return false;
 
-   return !agx_swtnl_can_tessellate();
+   if (!agx_swtnl_can_tessellate())
+      return true;
+
+   if (ctx->stage[MESA_SHADER_GEOMETRY].shader)
+      return false;
+
+   const struct agx_uncompiled_shader *tes =
+      ctx->stage[MESA_SHADER_TESS_EVAL].shader;
+   if (tes && tes->has_xfb_info && ctx->streamout.num_targets)
+      return false;
+
+   const struct pipe_rasterizer_state *rs = ctx->rast ? &ctx->rast->base : NULL;
+   return !rs || rs->fill_front != PIPE_POLYGON_MODE_POINT ||
+          !rs->point_size_per_vertex;
 }
 
 /* Whether the M5 generators' programs are re-encoded as agx3d for dev. The
@@ -24867,8 +24883,7 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    }
 
    if (info->mode == MESA_PRIM_PATCHES) {
-      /* Where the CPU path can tessellate, the M5 GPUs tessellate only
-       * there (agx_m5_gpu_tess(), agx_swtnl_applies()): a patch draw that
+      /* A patch draw that needs the CPU path (agx_m5_gpu_tess()) but that the
        * path cannot take (indirect, or images before rasterization) has no
        * encoding here. */
       if (agx_chip_g17_m5(agx_device(ctx->base.screen)->chip) &&

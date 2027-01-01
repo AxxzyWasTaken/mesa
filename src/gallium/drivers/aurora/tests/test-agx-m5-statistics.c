@@ -637,7 +637,6 @@ main(void)
    CHECK(screen && agx_chip_g17_m5(agx_device(screen)->chip));
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
-   const bool cpu_tess = !agx_m5_gpu_tess(agx_context(pctx));
    real_draw_vbo = pctx->draw_vbo;
    pctx->draw_vbo = hook_draw_vbo;
 
@@ -754,16 +753,14 @@ main(void)
    test_many_draws(pctx, "many draws, discard, restart", &restart, 7, 1);
    pctx->bind_rasterizer_state(pctx, cso_rast);
 
-   if (!cpu_tess) {
-      /* The driver adds the control shader. */
-      pctx->bind_tes_state(pctx, tes);
-      test_gpu_stages(pctx, "tessellation on the GPU", &patches, 8, 1, 16, 4);
-      bind_targets(pctx, ms, 2);
-      test_gpu_stages(pctx, "tessellation on the GPU, two attachments",
-                      &patches_3x, 8, 2, 24, 6);
-      bind_targets(pctx, &rt, 1);
-      pctx->bind_tes_state(pctx, NULL);
-   }
+   /* The driver adds the control shader. */
+   pctx->bind_tes_state(pctx, tes);
+   test_gpu_stages(pctx, "tessellation", &patches, 8, 1, 16, 4);
+   bind_targets(pctx, ms, 2);
+   test_gpu_stages(pctx, "tessellation, two attachments", &patches_3x, 8, 2, 24,
+                   6);
+   bind_targets(pctx, &rt, 1);
+   pctx->bind_tes_state(pctx, NULL);
 
    uint64_t expected[] = {
       [PIPE_STAT_QUERY_IA_VERTICES] = 12,
@@ -813,6 +810,10 @@ main(void)
    };
    test_cpu_stages(pctx, "adjacency", &adjacency, 12, expected_adjacency);
 
+   /* Tessellation runs on the CPU only ahead of a geometry shader, and the draw
+    * module needs LLVM for it. */
+   pctx->bind_gs_state(pctx, gs);
+   const bool cpu_tess = !agx_m5_gpu_tess(agx_context(pctx));
    if (cpu_tess) {
       /* Each instance has two patches, and two vertices are left over. One
        * triangle comes out of a patch. */
@@ -820,17 +821,21 @@ main(void)
          [PIPE_STAT_QUERY_IA_VERTICES] = NOT_CHECKED,
          [PIPE_STAT_QUERY_IA_PRIMITIVES] = 4,
          [PIPE_STAT_QUERY_VS_INVOCATIONS] = NOT_CHECKED,
-         [PIPE_STAT_QUERY_C_INVOCATIONS] = 4,
-         [PIPE_STAT_QUERY_C_PRIMITIVES] = 4,
+         [PIPE_STAT_QUERY_GS_INVOCATIONS] = 4,
+         [PIPE_STAT_QUERY_GS_PRIMITIVES] = 8,
+         [PIPE_STAT_QUERY_C_INVOCATIONS] = 8,
+         [PIPE_STAT_QUERY_C_PRIMITIVES] = 8,
          [PIPE_STAT_QUERY_HS_INVOCATIONS] = 4,
          [PIPE_STAT_QUERY_DS_INVOCATIONS] = 12,
       };
       pctx->bind_tcs_state(pctx, tcs);
       pctx->bind_tes_state(pctx, tes);
-      test_cpu_stages(pctx, "tessellation", &patches, 8, expected_tess);
+      test_cpu_stages(pctx, "tessellation and geometry shader", &patches, 8,
+                      expected_tess);
       pctx->bind_tcs_state(pctx, NULL);
       pctx->bind_tes_state(pctx, NULL);
    }
+   pctx->bind_gs_state(pctx, NULL);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
@@ -855,7 +860,7 @@ main(void)
    screen->destroy(screen);
    glsl_type_singleton_decref();
 
-   printf("%s, tessellation on the %s: %u failures\n", chip,
-          cpu_tess ? "CPU" : "GPU", failures);
+   printf("%s%s: %u failures\n", chip, cpu_tess ? "" : ", without LLVM",
+          failures);
    return failures ? 1 : 0;
 }

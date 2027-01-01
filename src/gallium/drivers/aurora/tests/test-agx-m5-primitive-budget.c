@@ -447,8 +447,7 @@ main(void)
    pctx->bind_gs_state(pctx, NULL);
 
    /* The driver adds the control shader. */
-   if (agx_m5_gpu_tess(agx_context(pctx)))
-      ok &= test_tessellation(pctx, screen, tes);
+   ok &= test_tessellation(pctx, screen, tes);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);

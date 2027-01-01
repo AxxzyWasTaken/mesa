@@ -145,13 +145,17 @@ build_gs(void)
    b.shader->info.gs.invocations = 1;
    b.shader->info.gs.active_stream_mask = 1;
 
-   nir_variable *in[2];
-   for (unsigned i = 0; i < 2; ++i) {
+   static const gl_varying_slot slots[3] = {
+      VARYING_SLOT_POS, VARYING_SLOT_VAR0, VARYING_SLOT_VAR1,
+   };
+   nir_variable *in[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      const struct glsl_type *type = i == 2 ? glsl_uvec4_type() : glsl_vec4_type();
       in[i] = nir_create_variable_with_location(
-         b.shader, nir_var_shader_in, i ? VARYING_SLOT_VAR0 : VARYING_SLOT_POS,
-         glsl_array_type(glsl_vec4_type(), 0, 0));
-      in[i]->type = glsl_array_type(glsl_vec4_type(), 3, 0);
+         b.shader, nir_var_shader_in, slots[i], glsl_array_type(type, 0, 0));
+      in[i]->type = glsl_array_type(type, 3, 0);
    }
+   in[2]->data.interpolation = INTERP_MODE_FLAT;
    nir_variable *pos = nir_create_variable_with_location(
       b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
    nir_variable *smooth = nir_create_variable_with_location(
@@ -164,11 +168,15 @@ build_gs(void)
    nir_variable *id = nir_create_variable_with_location(
       b.shader, nir_var_shader_out, VARYING_SLOT_PRIMITIVE_ID, glsl_int_type());
 
-   /* The evaluation shader writes 1 to the last component of varying 0. */
-   nir_def *value = nir_iadd_imm(&b, nir_load_primitive_id(&b), GS_ID_BASE);
+   /* The evaluation shader writes 1 to the last component of varying 0, and the
+    * ID to varying 1: each vertex has to come from the patch of this triangle. */
+   nir_def *prim = nir_load_primitive_id(&b);
+   nir_def *value = nir_iadd_imm(&b, prim, GS_ID_BASE);
    for (unsigned v = 0; v < 3; ++v) {
       nir_def *var0 = nir_load_array_var_imm(&b, in[1], v);
-      nir_def *ok = nir_feq_imm(&b, nir_channel(&b, var0, 3), 1.0);
+      nir_def *var1 = nir_load_array_var_imm(&b, in[2], v);
+      nir_def *ok = nir_iand(&b, nir_feq_imm(&b, nir_channel(&b, var0, 3), 1.0),
+                             nir_ieq(&b, nir_channel(&b, var1, 0), prim));
       nir_store_var(&b, pos, nir_load_array_var_imm(&b, in[0], v), 0xf);
       nir_store_var(&b, smooth, var0, 0xf);
       nir_store_var(&b, flat,
@@ -480,7 +488,7 @@ set_low_levels(struct pipe_context *pctx)
 
 static void
 test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
-          bool gpu_tess, const struct tess_mode *mode, void *tes, void **fs)
+          const struct tess_mode *mode, void *tes, void **fs)
 {
    static const struct {
       const char *name;
@@ -490,24 +498,17 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
       {"instances", {MESA_PRIM_PATCHES, 3, 2, .first = 6, .base_instance = 5}},
       {"indirect", {MESA_PRIM_PATCHES, 3, 2, .first = 6, .base_instance = 5,
                     .indirect = true}},
-      /* The draw module takes this in parts, as does M5's GPU path. */
+      /* M5 takes this in parts. */
       {"large", {MESA_PRIM_PATCHES, 1500, 2, .first = 3}},
-      /* One part of this outputs more vertices than 16-bit indices reach. */
-      {"many vertices", {MESA_PRIM_PATCHES, 12000, 1}},
    };
 
-   /* The highest levels, for which M5's GPU path sets the most memory aside. */
-   if (gpu_tess)
-      pctx->set_tess_state(pctx, (float[]){64, 64, 64, 64}, (float[]){64, 64});
+   /* The highest levels, for which M5 sets the most memory aside. */
+   pctx->set_tess_state(pctx, (float[]){64, 64, 64, 64}, (float[]){64, 64});
    pctx->bind_tes_state(pctx, tes);
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       for (unsigned f = 0; f < ARRAY_SIZE(fs_reads); ++f) {
          const struct draw *d = &draws[i].draw;
          const struct fs_reads *reads = &fs_reads[f];
-
-         /* The draw module does not take these, and nothing else can. */
-         if (d->indirect && m5 && !gpu_tess)
-            continue;
 
          /* Forget what the patches before took from the heap. */
          agx_context(pctx)->tess_heap.patch_B = 0;
@@ -519,16 +520,13 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
          unsigned last_part = 0;
          for (unsigned l = 0; l < leaf_count; ++l) {
             EXPECT(!leaves[l].gs);
-            EXPECT(leaves[l].in_tess == (!m5 || gpu_tess));
-            EXPECT(leaves[l].swtnl == (m5 && !gpu_tess));
+            EXPECT(leaves[l].in_tess);
+            EXPECT(!leaves[l].swtnl);
             expect_exports(&leaves[l], reads);
-            EXPECT(leaves[l].counts ==
-                   varying_counts(reads, leaves[l].swtnl));
+            EXPECT(leaves[l].counts == varying_counts(reads, false));
             last_part = MAX2(last_part, leaves[l].first_patch);
          }
-         EXPECT((last_part > 0) == (gpu_tess && d->prims >= 1500));
-         if (m5 && !gpu_tess && reads->id)
-            expect_cpu_ids(d, 0);
+         EXPECT((last_part > 0) == (m5 && d->prims == 1500));
          pctx->flush(pctx, NULL, 0);
       }
    }
@@ -540,22 +538,31 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
 static void
 test_app_gs(struct pipe_context *pctx, bool cpu, void *tes, void *gs, void **fs)
 {
-   const struct draw d = {MESA_PRIM_PATCHES, 3, 2};
+   static const struct draw draws[] = {
+      {MESA_PRIM_PATCHES, 3, 2},
+      /* The draw module tessellates this into more vertices than 16-bit indices
+       * reach. */
+      {MESA_PRIM_PATCHES, 12000, 1},
+   };
 
    pctx->bind_tes_state(pctx, tes);
    pctx->bind_gs_state(pctx, gs);
-   for (unsigned f = 1; f < 3; ++f) {
-      snprintf(label, sizeof(label),
-               "application geometry shader, fragment shader reads %s",
-               fs_reads[f].name);
-      run_draw(pctx, NULL, &d, &fs_reads[f], fs[f]);
-      for (unsigned l = 0; l < leaf_count; ++l) {
-         EXPECT(leaves[l].gs == !cpu);
-         expect_exports(&leaves[l], &fs_reads[f]);
+   for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
+      for (unsigned f = 1; f < 3; ++f) {
+         const struct draw *d = &draws[i];
+
+         snprintf(label, sizeof(label),
+                  "application geometry shader, %u patches, fragment shader "
+                  "reads %s", d->prims, fs_reads[f].name);
+         run_draw(pctx, NULL, d, &fs_reads[f], fs[f]);
+         for (unsigned l = 0; l < leaf_count; ++l) {
+            EXPECT(leaves[l].gs == !cpu);
+            expect_exports(&leaves[l], &fs_reads[f]);
+         }
+         if (cpu)
+            expect_cpu_ids(d, GS_ID_BASE);
+         pctx->flush(pctx, NULL, 0);
       }
-      if (cpu)
-         expect_cpu_ids(&d, GS_ID_BASE);
-      pctx->flush(pctx, NULL, 0);
    }
    pctx->bind_gs_state(pctx, NULL);
    pctx->bind_tes_state(pctx, NULL);
@@ -1032,7 +1039,6 @@ main(void)
    util_dynarray_init(&cpu_prims, NULL);
 
    const bool m5 = agx_chip_g17_m5(agx_device(screen)->chip);
-   const bool gpu_tess = agx_m5_gpu_tess(ctx);
 
    struct pipe_rasterizer_state rast = {
       .depth_clip_near = true,
@@ -1093,7 +1099,7 @@ main(void)
    pctx->bind_vs_state(pctx, vs);
 
    for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m)
-      test_tess(pctx, args, m5, gpu_tess, &modes[m], tes[m], fs);
+      test_tess(pctx, args, m5, &modes[m], tes[m], fs);
    test_adjacency(pctx, m5, fs);
    if (m5) {
       bind_targets(pctx, ms, 2);
@@ -1104,7 +1110,12 @@ main(void)
       test_max_user_words(pctx, args);
       test_plain(pctx, fs);
    }
-   if (!gpu_tess)
+
+   /* M5 runs both stages in the draw module, if that has LLVM. */
+   pctx->bind_gs_state(pctx, gs);
+   const bool gs_on_gpu = agx_m5_gpu_tess(ctx);
+   pctx->bind_gs_state(pctx, NULL);
+   if (!gs_on_gpu)
       test_app_gs(pctx, m5, tes[0], gs, fs);
 
    pctx->bind_vs_state(pctx, NULL);
@@ -1129,6 +1140,6 @@ main(void)
    glsl_type_singleton_decref();
 
    printf("%s%s: %u failures\n", chip,
-          !m5 ? "" : gpu_tess ? " on the GPU" : " on the CPU", failures);
+          m5 && gs_on_gpu ? " without LLVM" : "", failures);
    return failures ? 1 : 0;
 }
