@@ -7664,8 +7664,8 @@ hk_cmd_push_constants_fast(struct hk_cmd_buffer *cmd,
                 !cmd->used_gfx ||
                 (cmd->state.fs2cs.pending && !cmd->state.fs2cs.end_held) ||
                 offset >= HK_MAX_PUSH_SIZE ||
-                size > HK_MAX_PUSH_SIZE - offset || (offset & 3u) != 0 ||
-                (size != 16 && size != 4 && size != 8))) {
+                size > HK_MAX_PUSH_SIZE - offset ||
+                (offset & 3u) != 0)) {
       hk_cmd_push_constants_slow(cmd, stageFlags, offset, size, pValues);
       return;
    }
@@ -7697,7 +7697,7 @@ hk_cmd_push_constants_fast(struct hk_cmd_buffer *cmd,
          return;
       changed_dwords = 1;
       memcpy(dst, &new0, 4);
-   } else {
+   } else if (size == 8) {
       desc->push_written_dwords |= UINT64_C(0x3) << first_dw;
       uint64_t old0, new0;
       memcpy(&old0, dst, 8);
@@ -7707,6 +7707,57 @@ hk_cmd_push_constants_fast(struct hk_cmd_buffer *cmd,
          return;
       changed_dwords = hk_push_pair_changed_dwords(diff);
       memcpy(dst, &new0, 8);
+   } else if (size == 20) {
+      desc->push_written_dwords |= UINT64_C(0x1f) << first_dw;
+      uint64_t old0, old1, new0, new1;
+      uint32_t old2, new2;
+      memcpy(&old0, dst, 8);
+      memcpy(&old1, dst + 8, 8);
+      memcpy(&old2, dst + 16, 4);
+      memcpy(&new0, pValues, 8);
+      memcpy(&new1, (const uint8_t *)pValues + 8, 8);
+      memcpy(&new2, (const uint8_t *)pValues + 16, 4);
+      const uint64_t diff0 = old0 ^ new0, diff1 = old1 ^ new1;
+      const uint32_t diff2 = old2 ^ new2;
+      if ((diff0 | diff1 | diff2) == 0)
+         return;
+      changed_dwords = hk_push_pair_changed_dwords(diff0) |
+                       (hk_push_pair_changed_dwords(diff1) << 2) |
+                       ((uint64_t)(diff2 != 0) << 4);
+      memcpy(dst, &new0, 8);
+      memcpy(dst + 8, &new1, 8);
+      memcpy(dst + 16, &new2, 4);
+   } else if (unlikely(size > 0 && size <= 32 && (size & 3u) == 0)) {
+      const uint32_t dw_count = size >> 2;
+      desc->push_written_dwords |= ((UINT64_C(1) << dw_count) - 1) << first_dw;
+      const uint8_t *src = pValues;
+      uint64_t changed = 0;
+      uint32_t pos = 0;
+      for (; pos + 8 <= size; pos += 8) {
+         uint64_t old_v, new_v;
+         memcpy(&old_v, dst + pos, 8);
+         memcpy(&new_v, src + pos, 8);
+         const uint64_t diff = old_v ^ new_v;
+         if (diff != 0) {
+            changed |= (uint64_t)hk_push_pair_changed_dwords(diff) << (pos >> 2);
+            memcpy(dst + pos, &new_v, 8);
+         }
+      }
+      if (pos < size) {
+         uint32_t old_v, new_v;
+         memcpy(&old_v, dst + pos, 4);
+         memcpy(&new_v, src + pos, 4);
+         if (old_v != new_v) {
+            changed |= UINT64_C(1) << (pos >> 2);
+            memcpy(dst + pos, &new_v, 4);
+         }
+      }
+      if (changed == 0)
+         return;
+      changed_dwords = changed;
+   } else {
+      hk_cmd_push_constants_slow(cmd, stageFlags, offset, size, pValues);
+      return;
    }
 
    hk_root_mark_push_dirty_mask(desc, changed_dwords << first_dw);
