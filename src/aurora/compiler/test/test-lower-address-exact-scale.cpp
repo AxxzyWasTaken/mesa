@@ -596,4 +596,121 @@ TEST(LowerAddressExactScale, AlignedStrideAndCompositeOffsetPeel)
    }
 }
 
+/* Narrow accesses (8-bit max_shift=2, 16-bit max_shift=3) and 32-bit atomics
+ * (max_shift=2) cannot fold a shift-4 LEA. When an address uses a relaxed
+ * 32-bit amul stride that is a multiple of 16 (e.g. Q4_K / Q5_K 144-byte or
+ * 176-byte superblocks), clamping the LEA shift before agx_nir_fuse_lea keeps
+ * the original 64-bit base pointer without lowering a 64-bit shifted add +
+ * high-word carry, while still producing the exact byte address.
+ */
+TEST(LowerAddressExactScale, NarrowAmulDoesNotOverShift)
+{
+   const uint64_t p_value = 0x0000123400000040ull;
+   const uint32_t test_xs[] = {0u, 1u, 7u, 1024u, 0x0001ffffu};
+
+   struct case_spec {
+      unsigned bit_size;
+      bool atomic;
+      bool byte_indices;
+      bool has_const_add;
+      uint32_t stride;
+      uint32_t add_k;
+   };
+
+   const struct case_spec cases[] = {
+      /* Q4_K / Q5_K r16_uint (max_shift=3) and r8_uint (max_shift=2) */
+      {16, false, true, false, 144u, 0u},
+      {16, false, true, true, 144u, 16u},
+      {16, false, false, false, 144u, 0u},
+      {16, false, false, true, 144u, 16u},
+      {16, false, false, true, 176u, 0xfffffff0u},
+      {8, false, true, false, 144u, 0u},
+      {8, false, true, true, 144u, 32u},
+      {8, false, false, false, 144u, 0u},
+      {8, false, false, true, 144u, 32u},
+      /* 32-bit global atomic (max_shift=2) */
+      {32, true, true, false, 144u, 0u},
+      {32, true, false, true, 144u, 16u},
+      /* Contrasting 32-bit load (max_shift=4): still folds cleanly */
+      {32, false, true, false, 144u, 0u},
+      {32, false, false, true, 144u, 16u},
+   };
+
+   for (const struct case_spec &c : cases) {
+      for (uint32_t x_val : test_xs) {
+         if (c.add_k >= (1u << 31) && x_val == 0u)
+            continue;
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_amul");
+         nir_def *p = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+         nir_def *off = nir_amul(&b, x, nir_imm_int(&b, c.stride));
+         if (c.has_const_add)
+            off = nir_iadd_imm(&b, off, c.add_k);
+         nir_def *addr = nir_iadd(&b, p, nir_u2u64(&b, off));
+
+         const unsigned align = c.bit_size / 8;
+         nir_def *v =
+            c.atomic ? nir_global_atomic(&b, c.bit_size, addr,
+                                         nir_imm_intN_t(&b, 1, c.bit_size),
+                                         .atomic_op = nir_atomic_op_iadd)
+                     : nir_load_global(&b, 1, c.bit_size, addr,
+                                       .align_mul = align);
+         nir_store_global(&b, v, nir_load_preamble(&b, 1, 64, .base = 8),
+                          .align_mul = align);
+
+         agx_nir_lower_address(b.shader, c.byte_indices, true, false);
+         nir_validate_shader(b.shader, "narrow_amul");
+
+         nir_intrinsic_instr *intr = NULL;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *i = nir_instr_as_intrinsic(instr);
+               if ((c.atomic && i->intrinsic == nir_intrinsic_global_atomic_agx) ||
+                   (!c.atomic && i->intrinsic == nir_intrinsic_load_agx))
+                  intr = i;
+            }
+         }
+         ASSERT_NE(intr, nullptr);
+
+         /* Base pointer must remain p directly (no expanded 64-bit carry add). */
+         EXPECT_EQ(intr->src[0].ssa, p)
+            << "bits=" << c.bit_size << " atomic=" << c.atomic
+            << " byte_idx=" << c.byte_indices << " add=" << c.has_const_add;
+
+         b.cursor = nir_before_impl(nir_shader_get_entrypoint(b.shader));
+         nir_def_rewrite_uses(p, nir_imm_int64(&b, p_value));
+         nir_def_rewrite_uses(x, nir_imm_int(&b, x_val));
+         nir_opt_constant_folding(b.shader);
+
+         ASSERT_TRUE(nir_src_is_const(intr->src[0]) &&
+                     nir_src_is_const(intr->src[1]));
+         const unsigned fs = util_logbase2(c.bit_size / 8);
+         unsigned scale = fs;
+         int64_t boff = 0;
+         if (!c.atomic) {
+            const unsigned mem_base = nir_intrinsic_base(intr);
+            scale = (mem_base & AGX_NIR_MEMORY_INDEX_BYTES)
+                       ? 0
+                       : fs + (mem_base & 7);
+            boff = (int16_t)(mem_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+         }
+         const uint32_t raw_idx = nir_src_as_uint(intr->src[1]);
+         const uint64_t actual = nir_src_as_uint(intr->src[0]) +
+                                 ((uint64_t)raw_idx << scale) + (uint64_t)boff;
+         const uint32_t expected_off =
+            x_val * c.stride + (c.has_const_add ? c.add_k : 0u);
+         const uint64_t expected = p_value + (uint64_t)expected_off;
+         EXPECT_EQ(actual, expected)
+            << std::hex << "bits=" << c.bit_size << " atomic=" << c.atomic
+            << " byte_idx=" << c.byte_indices << " add_k=0x" << c.add_k
+            << " x=0x" << x_val;
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace
