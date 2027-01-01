@@ -337,6 +337,18 @@ idep_vulkan_runtime = declare_dependency(
 
 if with_tests
   test(
+    'vk_descriptor_binding_order',
+    executable(
+      'vk_descriptor_binding_order_test',
+      'tests/vk_descriptor_binding_order_test.c',
+      include_directories : [inc_include, inc_src],
+      dependencies : [vulkan_lite_runtime_deps, idep_vulkan_lite_runtime_headers],
+      link_with : [libvulkan_lite_runtime, libvulkan_lite_instance],
+    ),
+    suite : ['vulkan', 'asahi'],
+    timeout : 10,
+  )
+  test(
     'vk_queue_dropped_signal',
     executable(
       'vk_queue_dropped_signal_test',
