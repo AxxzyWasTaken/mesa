@@ -508,8 +508,8 @@ vk_video_session_parameters_create(struct vk_device *device,
       uint32_t sps_size = params->h264_dec.max_h264_sps_count * sizeof(struct vk_video_h264_sps);
       uint32_t pps_size = params->h264_dec.max_h264_pps_count * sizeof(struct vk_video_h264_pps);
 
-      params->h264_dec.h264_sps = vk_alloc(&device->alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h264_dec.h264_pps = vk_alloc(&device->alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h264_dec.h264_sps = vk_alloc2(&device->alloc, alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h264_dec.h264_pps = vk_alloc2(&device->alloc, alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!params->h264_dec.h264_sps || !params->h264_dec.h264_pps) {
          vk_video_session_parameters_destroy(device, alloc, params);
          return NULL;
@@ -530,9 +530,9 @@ vk_video_session_parameters_create(struct vk_device *device,
       uint32_t sps_size = params->h265_dec.max_h265_sps_count * sizeof(struct vk_video_h265_sps);
       uint32_t pps_size = params->h265_dec.max_h265_pps_count * sizeof(struct vk_video_h265_pps);
 
-      params->h265_dec.h265_vps = vk_alloc(&device->alloc, vps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h265_dec.h265_sps = vk_alloc(&device->alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h265_dec.h265_pps = vk_alloc(&device->alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_dec.h265_vps = vk_alloc2(&device->alloc, alloc, vps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_dec.h265_sps = vk_alloc2(&device->alloc, alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_dec.h265_pps = vk_alloc2(&device->alloc, alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!params->h265_dec.h265_sps || !params->h265_dec.h265_pps || !params->h265_dec.h265_vps) {
          vk_video_session_parameters_destroy(device, alloc, params);
          return NULL;
@@ -563,8 +563,8 @@ vk_video_session_parameters_create(struct vk_device *device,
       uint32_t sps_size = params->h264_enc.max_h264_sps_count * sizeof(struct vk_video_h264_sps);
       uint32_t pps_size = params->h264_enc.max_h264_pps_count * sizeof(struct vk_video_h264_pps);
 
-      params->h264_enc.h264_sps = vk_alloc(&device->alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h264_enc.h264_pps = vk_alloc(&device->alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h264_enc.h264_sps = vk_alloc2(&device->alloc, alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h264_enc.h264_pps = vk_alloc2(&device->alloc, alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!params->h264_enc.h264_sps || !params->h264_enc.h264_pps) {
          vk_video_session_parameters_destroy(device, alloc, params);
          return NULL;
@@ -586,9 +586,9 @@ vk_video_session_parameters_create(struct vk_device *device,
       uint32_t sps_size = params->h265_enc.max_h265_sps_count * sizeof(struct vk_video_h265_sps);
       uint32_t pps_size = params->h265_enc.max_h265_pps_count * sizeof(struct vk_video_h265_pps);
 
-      params->h265_enc.h265_vps = vk_alloc(&device->alloc, vps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h265_enc.h265_sps = vk_alloc(&device->alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      params->h265_enc.h265_pps = vk_alloc(&device->alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_enc.h265_vps = vk_alloc2(&device->alloc, alloc, vps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_enc.h265_sps = vk_alloc2(&device->alloc, alloc, sps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      params->h265_enc.h265_pps = vk_alloc2(&device->alloc, alloc, pps_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
       if (!params->h265_enc.h265_sps || !params->h265_enc.h265_pps || !params->h265_enc.h265_vps) {
          vk_video_session_parameters_destroy(device, alloc, params);
          return NULL;
