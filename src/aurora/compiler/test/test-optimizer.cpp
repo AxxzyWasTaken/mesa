@@ -707,6 +707,47 @@ TEST_F(Optimizer, AGX3ConstantPopcountFoldsAndUnaryIntKeepsReg)
    }
 }
 
+/* AGX3 conversions take their value from a register. Only AGX2 can convert an
+ * inlined constant. */
+TEST_F(Optimizer, AGX3ConvertKeepsConstantInRegister)
+{
+   static const enum agx_convert modes[] = {
+      AGX_CONVERT_U8_TO_F,  AGX_CONVERT_S8_TO_F,  AGX_CONVERT_U16_TO_F,
+      AGX_CONVERT_S16_TO_F, AGX_CONVERT_U32_TO_F, AGX_CONVERT_S32_TO_F,
+      AGX_CONVERT_F_TO_U32, AGX_CONVERT_F_TO_S32,
+   };
+
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      for (enum agx_convert mode : modes) {
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         struct agx_shader_key key = {};
+         key.dev.encoding = enc;
+         actual->shader->key = &key;
+         expected->shader->key = &key;
+
+         const unsigned bits = mode <= AGX_CONVERT_S16_TO_F ? 16 : 32;
+         agx_index k = agx_mov_imm(actual, bits, 3);
+         agx_unit_test(
+            actual, agx_convert(actual, agx_immediate(mode), k, AGX_ROUND_RTE));
+
+         agx_index src = agx_temp(expected->shader, k.size);
+         if (enc == AGX_ISA_ENCODING_AGX2)
+            src = agx_immediate(3);
+         else
+            agx_mov_imm_to(expected, src, 3);
+
+         agx_unit_test(expected, agx_convert(expected, agx_immediate(mode), src,
+                                             AGX_ROUND_RTE));
+
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
 /* The comparison width is unknown once both operands are immediates, so a
  * signed compare of a 16-bit immediate with its top bit set stays a select.
  */

@@ -743,6 +743,47 @@ TEST(FeatureMatchingOpts, ForwardMergeLoadsSameBlockStraightLine)
    ralloc_free(b.shader);
 }
 
+/* A stored constant is forwarded to the load late, when constant folding does
+ * not always run again, so its conversion reaches the backend. AGX3 has no
+ * encoding for a conversion of an immediate and refused the whole shader. */
+TEST(FeatureMatchingOpts, ForwardedConstantConversionCompiles)
+{
+   static const struct {
+      nir_op op;
+      unsigned bits;
+   } conversions[] = {
+      {nir_op_u2f32, 8},  {nir_op_i2f32, 8},  {nir_op_u2f32, 16},
+      {nir_op_i2f32, 16}, {nir_op_u2f32, 32}, {nir_op_i2f32, 32},
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G15G, AGX_CHIP_G16G,
+                              AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      for (const auto &c : conversions) {
+         for (unsigned value : {0, 1, 255}) {
+            nir_builder b = make_compute("forwarded-constant-conversion");
+            nir_def *id =
+               nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+            nir_def *addr = buffer_addr(&b, nir_ishl_imm(&b, id, 2));
+            store_global_ex(&b, nir_imm_intN_t(&b, value, c.bits), addr,
+                            c.bits / 8);
+            nir_def *reloaded = load_global_ex(&b, 1, c.bits, addr, c.bits / 8);
+            store_global_ex(&b, nir_build_alu1(&b, c.op, reloaded),
+                            buffer_addr(&b, nir_ishl_imm(&b, id, 2), 8), 4);
+            agx_preprocess_nir(b.shader);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            struct agx_shader_part part = {};
+            EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+               << "chip " << chip << " " << nir_op_infos[c.op].name << " "
+               << c.bits << " bits, constant " << value;
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
 /* SFU-chain-only direct-body LICM hoists the invariant trig chain without
  * hoisting unrelated integer loop-invariant ALU. */
 TEST(FeatureMatchingOpts, LicmDirectSfuChainKeepsUnrelatedIntAlu)
