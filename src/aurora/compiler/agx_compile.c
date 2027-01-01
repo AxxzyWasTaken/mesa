@@ -37356,10 +37356,10 @@ agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
           base_threads;
 }
 
-/* Above the 104-half (1,024-thread) occupancy cliff, AGX3B occupancy steps are
- * nearly flat while breaking multi-tap sample batches into serialized fetches
- * regresses L2 and DRAM texture throughput. Refuse to trade away non-loop
- * sample overlap on any tier step that stays above 104 halves. */
+/* Breaking multi-tap sample batches into serialized fetches regresses L2 and
+ * DRAM texture throughput on AGX3B even when stepping down to the 104-half
+ * (1,024-thread) occupancy tier. Refuse to trade away non-loop sample overlap
+ * in dense-sample compute shaders across any occupancy step. */
 bool
 agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
                                            const struct agx_shader_info *cand)
@@ -37368,8 +37368,7 @@ agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
        base->stats.texture_operations < 8u)
       return true;
 
-   if (cand->nr_gprs > 104u &&
-       cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps)
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps)
       return false;
 
    return true;
@@ -37377,8 +37376,8 @@ agx3b_compute_occ_preserves_sample_overlap(const struct agx_shader_info *base,
 
 /* A loop body repeats the cost of the lost overlap on every iteration. Keep the
  * lower tier there, so that the unroll choice still sees the better loop.
- * Outside loops, also keep non-loop overlap on steps that stay above 104
- * halves, where AGX3B occupancy gains are flat compared to sample batching. */
+ * Outside loops, also preserve non-loop sample overlap in dense-sample shaders
+ * across all occupancy steps. */
 bool
 agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand)

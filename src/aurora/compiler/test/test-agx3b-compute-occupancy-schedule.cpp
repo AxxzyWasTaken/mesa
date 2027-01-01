@@ -985,9 +985,9 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
    cand.loop_sample_overlaps = 12;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
 
-   /* Outside loops, reaching the 104-half (1,024-thread) tier can trade
-    * non-loop overlap, while steps that remain above 104 halves must preserve
-    * multi-tap sample batching. */
+   /* Outside loops, dense-sample compute shaders must preserve multi-tap
+    * sample batching across all occupancy steps, including reaching the
+    * 104-half (1,024-thread) tier. */
    base = cand = {};
    base.nonloop_sample_overlaps = 6;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
@@ -1001,17 +1001,25 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
    EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
    EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
 
+   /* Reaching the 104-half (1,024-thread) tier also preserves dense non-loop
+    * sample overlap rather than serializing multi-tap bursts. */
+   cand.nr_gprs = 104;
+   cand.nonloop_sample_overlaps = 153;
+   EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
    /* Few-texture ALU shaders are unaffected so they can still step down. */
    base.stats.texture_operations = 2;
    EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
    base.stats.texture_operations = 49;
 
+   cand.nr_gprs = 128;
    cand.nonloop_sample_overlaps = 230;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
    EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
 
    cand.nr_gprs = 104;
-   cand.nonloop_sample_overlaps = 153;
+   cand.nonloop_sample_overlaps = 230;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
    EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
 }
