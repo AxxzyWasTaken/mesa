@@ -638,6 +638,10 @@ struct agx_uncompiled_shader {
       uint8_t nr_patch_outputs;
       bool ccw;
       bool point_mode;
+
+      /* M5: set by the first draw that tessellates on the GPU for this
+       * evaluation shader (agx_context::tess_heap). */
+      bool heap_seen;
    } tess;
 };
 
@@ -737,10 +741,8 @@ struct agx_encoder {
    uint8_t *end;
 };
 
-/* Primitives per G17G render; see agx_draw_vbo(). 128K tessellated
- * primitives in one render timed out the submission (GLES31
- * primitive_bounding_box.depth.user_defined_depth.per_primitive_bbox_equal,
- * two 64K-primitive draws); 64K passed. Keep a margin below that. */
+/* Primitives per G17G render drawn from the output of a tessellation or
+ * geometry stage on the CPU (agx_swtnl.c); see agx_draw_vbo(). */
 #define AGX_G17G_RENDER_PRIMS (32 * 1024)
 
 /* Primitives per G17G render of draws without a tessellation stage.
@@ -751,6 +753,10 @@ struct agx_encoder {
  * render and 4.1 ms split. 512K is the largest tried, not a measured
  * limit. */
 #define AGX_G17G_RENDER_PRIMS_PLAIN (512 * 1024)
+
+/* M5: most bytes that the vertex or the control shader of one draw with
+ * tessellation outputs; a larger draw is drawn in parts. */
+#define AGX_M5_TESS_MAX_OUTPUT_B (256ull << 20)
 
 struct agx_g17p_graphics_template;
 
@@ -838,6 +844,16 @@ struct agx_batch {
    /* G17G: this render holds the output of a tessellation stage and keeps
     * to AGX_G17G_RENDER_PRIMS. */
    bool g17g_small_budget;
+
+   /* M5: patches tessellated on the GPU in this batch, the bytes of the
+    * geometry heap set aside for them, whether the next draw had to go to
+    * another batch for lack of them, and agx_context::tess_heap.epoch. */
+   struct {
+      uint64_t patches;
+      uint64_t reserved_B;
+      uint32_t epoch;
+      bool full;
+   } tess_heap;
 
    struct agx_tilebuffer_layout tilebuffer_layout;
 
@@ -1584,13 +1600,23 @@ struct agx_context {
    bool in_tess;
    bool in_texture_subdata;
 
-   /* M5: the part of a patch draw being drawn, when one render cannot hold
+   /* M5: the part of a patch draw being drawn, when one batch cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
     */
    struct {
+      bool active;
       unsigned first_patch;
       unsigned first_instance;
    } tess_split;
+
+   /* M5: what a patch is expected to take from the geometry heap, from the
+    * batches that completed. Zero if unknown. The epoch counts the programs
+    * that tessellated first in this context: a batch from before the last one
+    * says nothing about it. */
+   struct {
+      uint32_t patch_B;
+      uint32_t epoch;
+   } tess_heap;
 
    struct blitter_context *blitter;
    void *clear_ds_rast;

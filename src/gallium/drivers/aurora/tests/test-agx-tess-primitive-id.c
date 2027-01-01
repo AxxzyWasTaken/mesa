@@ -473,6 +473,12 @@ expect_cpu_ids(const struct draw *d, unsigned base)
 }
 
 static void
+set_low_levels(struct pipe_context *pctx)
+{
+   pctx->set_tess_state(pctx, (float[]){2, 2, 2, 2}, (float[]){2, 2});
+}
+
+static void
 test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
           bool gpu_tess, const struct tess_mode *mode, void *tes, void **fs)
 {
@@ -490,6 +496,9 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
       {"many vertices", {MESA_PRIM_PATCHES, 12000, 1}},
    };
 
+   /* The highest levels, for which M5's GPU path sets the most memory aside. */
+   if (gpu_tess)
+      pctx->set_tess_state(pctx, (float[]){64, 64, 64, 64}, (float[]){64, 64});
    pctx->bind_tes_state(pctx, tes);
    for (unsigned i = 0; i < ARRAY_SIZE(draws); ++i) {
       for (unsigned f = 0; f < ARRAY_SIZE(fs_reads); ++f) {
@@ -499,6 +508,9 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
          /* The draw module does not take these, and nothing else can. */
          if (d->indirect && m5 && !gpu_tess)
             continue;
+
+         /* Forget what the patches before took from the heap. */
+         agx_context(pctx)->tess_heap.patch_B = 0;
 
          snprintf(label, sizeof(label), "%s, %s, fragment shader reads %s",
                   mode->name, draws[i].name, reads->name);
@@ -521,6 +533,7 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
       }
    }
    pctx->bind_tes_state(pctx, NULL);
+   set_low_levels(pctx);
 }
 
 /* An application's geometry shader writes the ID for the fragment shader. */
@@ -1057,7 +1070,7 @@ main(void)
    pctx->set_viewport_states(pctx, 0, 1, &vp);
    pctx->set_sample_mask(pctx, ~0u);
    pctx->set_patch_vertices(pctx, PATCH_VERTICES);
-   pctx->set_tess_state(pctx, (float[]){2, 2, 2, 2}, (float[]){2, 2});
+   set_low_levels(pctx);
 
    struct pipe_shader_state state = {.type = PIPE_SHADER_IR_NIR};
    void *tes[ARRAY_SIZE(modes)], *fs[ARRAY_SIZE(fs_reads)];

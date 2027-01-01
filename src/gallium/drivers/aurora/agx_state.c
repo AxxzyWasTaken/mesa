@@ -20608,6 +20608,103 @@ agx_tess_query_address(struct agx_batch *batch, struct agx_query *query)
    return agx_get_query_address(batch, repeated ? NULL : query);
 }
 
+/* Most bytes one patch can take from the geometry heap: a list of indices and
+ * one of domain points. A patch cut into at most n segments per edge has at
+ * most (n + 1)^2 points and two triangles for each of them; n is 64 when a
+ * control shader writes the levels, else the default levels bound it.
+ */
+static uint32_t
+agx_tess_max_heap_per_patch_B(const struct agx_context *ctx)
+{
+   uint32_t segments = 64;
+
+   if (!ctx->stage[MESA_SHADER_TESS_CTRL].shader) {
+      const float levels[6] = {
+         ctx->default_outer_level[0], ctx->default_outer_level[1],
+         ctx->default_outer_level[2], ctx->default_outer_level[3],
+         ctx->default_inner_level[0], ctx->default_inner_level[1],
+      };
+      float level = 1.0f;
+      bool bounded = true;
+
+      /* A NaN or larger level leaves the bound at 64. */
+      for (unsigned i = 0; i < ARRAY_SIZE(levels); ++i) {
+         bounded &= levels[i] <= 63.0f;
+         level = bounded ? MAX2(level, levels[i]) : level;
+      }
+
+      /* Fractional partitioning rounds up to the next odd or even count. */
+      if (bounded)
+         segments = MIN2((uint32_t)level + 2, 64);
+   }
+
+   const uint32_t points = (segments + 1) * (segments + 1);
+   return ALIGN_POT(points * 2 * 3 * sizeof(uint32_t), POLY_HEAP_UNIT_B) +
+          ALIGN_POT(points * sizeof(struct poly_tess_point), POLY_HEAP_UNIT_B);
+}
+
+/* Bytes of the geometry heap to set aside for each patch of a draw: what the
+ * patches of completed batches took, with a margin (agx_batch.c), or the most
+ * a patch can take as long as that is not known. */
+static uint32_t
+agx_tess_heap_per_patch_B(const struct agx_context *ctx)
+{
+   const uint32_t max_B = agx_tess_max_heap_per_patch_B(ctx);
+
+   return ctx->tess_heap.patch_B ? MIN2(ctx->tess_heap.patch_B, max_B) : max_B;
+}
+
+/* Size of the geometry heap that the batch uses, or will. */
+static uint32_t
+agx_tess_heap_size_B(const struct agx_context *ctx,
+                     const struct agx_batch *batch)
+{
+   if (batch && batch->heap_rsrc)
+      return batch->heap_rsrc->width0;
+
+   return agx_geometry_heap_target_size(
+      agx_device(ctx->base.screen)->total_ram_B, ctx->heap_size_B, 0);
+}
+
+/* Most patches, over all instances, to tessellate in one draw. */
+static unsigned
+agx_tess_max_patches(const struct agx_context *ctx)
+{
+   const struct agx_uncompiled_shader *tcs =
+      ctx->stage[MESA_SHADER_TESS_CTRL].shader;
+   uint64_t patches =
+      agx_tess_heap_size_B(ctx, NULL) / agx_tess_heap_per_patch_B(ctx);
+
+   /* A vertex index holds the number of its patch. */
+   patches = MIN2(patches, UINT32_MAX / POLY_TES_PATCH_ID_STRIDE);
+
+   /* The outputs of the vertex and the control shader are allocated whole. The
+    * driver's own control shader passes the vertices on. */
+   const uint64_t in_B = poly_tcs_in_size(MAX2(ctx->patch_vertices, 1), ~0u);
+   const uint64_t out_B = tcs ? tcs->tess.output_stride : 2 * in_B;
+   patches = MIN2(patches, AGX_M5_TESS_MAX_OUTPUT_B / MAX2(in_B, out_B));
+
+   return MAX2(patches, 1);
+}
+
+static uint64_t
+agx_tess_patches(const struct agx_context *ctx,
+                 const struct pipe_draw_info *info,
+                 const struct pipe_draw_start_count_bias *draw)
+{
+   return (uint64_t)(draw->count / MAX2(ctx->patch_vertices, 1)) *
+          info->instance_count;
+}
+
+/* Bytes of the geometry heap to set aside for a patch draw */
+static uint64_t
+agx_tess_reserve_B(const struct agx_context *ctx,
+                   const struct pipe_draw_info *info,
+                   const struct pipe_draw_start_count_bias *draw)
+{
+   return agx_tess_patches(ctx, info, draw) * agx_tess_heap_per_patch_B(ctx);
+}
+
 static void
 agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -20628,6 +20725,11 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (unlikely(!patch_vertices) ||
        (indirect == NULL && draws->count / patch_vertices == 0))
       return;
+
+   const bool m5 = agx_chip_g17_m5(dev->chip);
+
+   /* The default levels bound it, but only as long as there is no tcs. */
+   const uint64_t reserve_B = m5 ? agx_tess_reserve_B(ctx, info, draws) : 0;
 
    /* OpenGL allows omitting the tcs, fill in a passthrough program if needed.
     * In principle, we could optimize this case, but I don't think it matters.
@@ -20702,17 +20804,17 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    if (unlikely(!batch))
       goto out;
 
-   const bool m5 = agx_chip_g17_m5(dev->chip);
    if (agx_m5_compute_stream_full(batch)) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          goto out;
-      if (m5) {
-         /* Still a render of its own (agx_draw_vbo()). */
-         batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
-         batch->g17g_small_budget = true;
-      }
+   }
+
+   if (m5) {
+      batch->tess_heap.patches += agx_tess_patches(ctx, info, draws);
+      batch->tess_heap.reserved_B += reserve_B;
+      batch->tess_heap.epoch = ctx->tess_heap.epoch;
    }
 
    agx_batch_init_state(batch);
@@ -21564,47 +21666,13 @@ agx_g17g_layered_clear(struct agx_context *ctx, unsigned buffers,
    util_unreference_framebuffer_state(&saved);
 }
 
-/* Most primitives one patch can tessellate into. A patch cut into at most n
- * segments per edge yields at most 2 (n + 1)^2 primitives; n is 64 when a
- * control shader writes the levels, else the default levels bound it.
- */
-static unsigned
-agx_tess_max_prims_per_patch(const struct agx_context *ctx)
-{
-   unsigned segments = 64;
-
-   if (!ctx->stage[MESA_SHADER_TESS_CTRL].shader) {
-      const float levels[6] = {
-         ctx->default_outer_level[0], ctx->default_outer_level[1],
-         ctx->default_outer_level[2], ctx->default_outer_level[3],
-         ctx->default_inner_level[0], ctx->default_inner_level[1],
-      };
-      float level = 1.0f;
-      bool bounded = true;
-
-      /* A NaN or larger level leaves the bound at 64. */
-      for (unsigned i = 0; i < ARRAY_SIZE(levels); ++i) {
-         bounded &= levels[i] <= 63.0f;
-         level = bounded ? MAX2(level, levels[i]) : level;
-      }
-
-      /* Fractional partitioning rounds up to the next odd or even count. */
-      if (bounded)
-         segments = MIN2((unsigned)level + 2, 64);
-   }
-
-   return 2 * (segments + 1) * (segments + 1);
-}
-
-static_assert(2 * 65 * 65 <= AGX_G17G_RENDER_PRIMS,
-              "one patch fits an M5 render");
-
-/* Draw a direct patch draw in consecutive parts whose worst case each fits
- * one M5 render (agx_draw_vbo() gives each its own): whole instances when
- * one instance fits, else patch ranges of one instance. The parts run in API
- * order and keep the draw's IDs: gl_PrimitiveID counts from the part's first
- * patch and gl_InstanceID from its first instance (agx_draw_patches), while
- * start_instance, and with it gl_BaseInstance and instanced fetches, stays.
+/* Draw a direct patch draw in consecutive parts of at most max_patches, which
+ * go to further batches where one cannot hold them (agx_draw_vbo()): whole
+ * instances when one instance fits, else patch ranges of one instance. The
+ * parts run in API order and keep the draw's IDs: gl_PrimitiveID counts from
+ * the part's first patch and gl_InstanceID from its first instance
+ * (agx_draw_patches), while start_instance, and with it gl_BaseInstance and
+ * instanced fetches, stays.
  */
 static void
 agx_draw_patches_split(struct agx_context *ctx,
@@ -21619,6 +21687,7 @@ agx_draw_patches_split(struct agx_context *ctx,
    struct pipe_draw_info part = *info;
    struct pipe_draw_start_count_bias part_draw = *draw;
 
+   ctx->tess_split.active = true;
    for (unsigned i = 0; i < info->instance_count;) {
       part.instance_count = MIN2(instance_step, info->instance_count - i);
 
@@ -21638,6 +21707,7 @@ agx_draw_patches_split(struct agx_context *ctx,
       i += part.instance_count;
    }
 
+   ctx->tess_split.active = false;
    ctx->tess_split.first_patch = 0;
    ctx->tess_split.first_instance = 0;
 }
@@ -24591,25 +24661,23 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       return;
    }
 
-   /* The GPU writes a tessellated draw's primitive count, and one M5 render
-    * holds AGX_G17G_RENDER_PRIMS: past that the submission times out. Draw
-    * a patch draw that could exceed it in parts that cannot. Indirect patch
-    * draws were read back above; drop anything that still cannot be split.
-    */
-   if (info->mode == MESA_PRIM_PATCHES && agx_m5_gpu_tess(ctx)) {
-      const unsigned max_patches =
-         AGX_G17G_RENDER_PRIMS / agx_tess_max_prims_per_patch(ctx);
+   /* The size of a tessellated draw is known only on the GPU, and the heap it
+    * goes to is limited. Nothing would be drawn past the end, so draw a patch
+    * draw that might get there in parts that do not. Indirect patch draws were
+    * read back above. */
+   if (info->mode == MESA_PRIM_PATCHES && !ctx->tess_split.active &&
+       agx_m5_gpu_tess(ctx)) {
+      assert(!indirect);
 
-      if (indirect || !max_patches) {
-         static bool reported;
-         if (!reported) {
-            reported = true;
-            mesa_loge("aurora: dropping a tessellated draw that could exceed "
-                      "the M5 primitive budget of one render");
-         }
-         return;
+      struct agx_uncompiled_shader *tes =
+         ctx->stage[MESA_SHADER_TESS_EVAL].shader;
+      if (unlikely(tes && !p_atomic_read_relaxed(&tes->tess.heap_seen))) {
+         p_atomic_set(&tes->tess.heap_seen, true);
+         ctx->tess_heap.patch_B = 0;
+         ctx->tess_heap.epoch++;
       }
 
+      const unsigned max_patches = agx_tess_max_patches(ctx);
       const unsigned patches = draws->count / MAX2(ctx->patch_vertices, 1);
       if (patches > max_patches ||
           (patches && info->instance_count > max_patches / patches)) {
@@ -24698,26 +24766,24 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * tessellated triangles in one render timed out and left the GPU dead
     * (tessellation.invariance). Start a new render past the budget.
     *
-    * The small budget is for the output of a tessellation stage, where the
-    * timeouts were seen, on the GPU or on the CPU (agx_swtnl.c). A render of
-    * plain draws takes AGX_G17G_RENDER_PRIMS_PLAIN: every render started for
-    * the budget loads and stores the whole framebuffer again.
+    * The small budget is for the output of a tessellation stage on the CPU
+    * (agx_swtnl.c). A render of plain draws takes AGX_G17G_RENDER_PRIMS_PLAIN:
+    * every render started for the budget loads and stores the whole
+    * framebuffer again. Patches tessellated on the GPU are limited by the
+    * geometry heap below.
     *
     * Look at the batch from agx_get_batch(). A change of the framebuffer clears
     * ctx->batch, but not the render, which goes on if the framebuffer is bound
     * again. The batch may still be flushed here, before this draw adds to it. */
    const bool g17g_budget =
-      agx_chip_g17_m5(agx_device(pctx->screen)->chip) && !indirect;
-   const bool g17g_small = info->mode == MESA_PRIM_PATCHES || ctx->swtnl_inner;
-   /* A tessellated draw's output count is unknown here: give it a render of
-    * its own. */
+      agx_chip_g17_m5(agx_device(pctx->screen)->chip) && !indirect &&
+      info->mode != MESA_PRIM_PATCHES;
+   const bool g17g_small = ctx->swtnl_inner;
    const uint64_t prims =
       !g17g_budget ? 0
-      : info->mode == MESA_PRIM_PATCHES
-         ? AGX_G17G_RENDER_PRIMS
-         : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
-                                                     draws->count) *
-              info->instance_count;
+                   : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
+                                                               draws->count) *
+                        info->instance_count;
    struct agx_batch *batch = agx_get_batch(ctx);
    if (g17g_budget && batch && batch->g17g_prims &&
        batch->g17g_prims + prims >
@@ -24725,6 +24791,14 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               ? AGX_G17G_RENDER_PRIMS
               : AGX_G17G_RENDER_PRIMS_PLAIN)) {
       agx_flush_batch_for_reason(ctx, batch, "G17G primitive budget");
+      batch = agx_get_batch(ctx);
+   }
+   if (info->mode == MESA_PRIM_PATCHES && batch &&
+       batch->tess_heap.reserved_B && agx_m5_gpu_tess(ctx) &&
+       batch->tess_heap.reserved_B + agx_tess_reserve_B(ctx, info, draws) >
+          agx_tess_heap_size_B(ctx, batch)) {
+      batch->tess_heap.full = true;
+      agx_flush_batch_for_reason(ctx, batch, "M5 geometry heap full");
       batch = agx_get_batch(ctx);
    }
    if (unlikely(!batch))

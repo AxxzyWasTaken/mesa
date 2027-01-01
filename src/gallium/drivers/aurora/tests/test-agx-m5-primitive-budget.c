@@ -7,6 +7,9 @@
  * to hold if the framebuffer changes between the draws, too: the application
  * binds it again, or the driver does because it draws one attachment or one
  * layer at a time.
+ *
+ * Patches are limited by the geometry heap instead. The GPU does not run, so
+ * the test says how much of the heap they took.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -137,6 +140,9 @@ static struct {
 } renders[32];
 static unsigned num_renders;
 
+/* Bytes of the geometry heap that a patch takes */
+static uint32_t patch_heap_B;
+
 static void
 hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
               unsigned drawid_offset,
@@ -160,13 +166,18 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
          renders[num_renders++].seq = batch->seq;
       }
 
-      /* The GPU writes the size of a tessellated draw. The driver takes it for
-       * as large as a render may be. */
-      renders[r].prims +=
-         indirect ? AGX_G17G_RENDER_PRIMS
-                  : (uint64_t)u_decomposed_prims_for_vertices(info->mode,
-                                                              draws->count) *
-                       info->instance_count;
+      if (indirect) {
+         /* The output of the tessellation stage */
+         CHECK(batch->heap_cpu && batch->tess_heap.patches);
+         batch->heap_cpu->bottom = MIN2(
+            batch->tess_heap.patches * patch_heap_B / POLY_HEAP_UNIT_B,
+            UINT32_MAX);
+      } else {
+         renders[r].prims +=
+            (uint64_t)u_decomposed_prims_for_vertices(info->mode,
+                                                      draws->count) *
+            info->instance_count;
+      }
    }
    nested = true;
 }
@@ -193,14 +204,6 @@ static const struct draws geometry = {
    .count = 3 * 6000,
    .num = 4,
    .renders = 2,
-   .limit = AGX_G17G_RENDER_PRIMS,
-};
-
-static const struct draws patches = {
-   .info = {.mode = MESA_PRIM_PATCHES, .instance_count = 1},
-   .count = 3,
-   .num = 3,
-   .renders = 3,
    .limit = AGX_G17G_RENDER_PRIMS,
 };
 
@@ -231,6 +234,92 @@ test(struct pipe_context *pctx, const char *name, const struct draws *d,
    printf("%s: %s: %u renders of %u, at most %llu primitives of %llu\n",
           ok ? "ok" : "FAIL", name, num_renders, expected,
           (unsigned long long)most, (unsigned long long)d->limit);
+   return ok;
+}
+
+/* Draw patches that take used_B of the heap each, and wait for them. */
+static bool
+test_patches(struct pipe_context *pctx, const char *name, unsigned draws,
+             unsigned patches, unsigned instances, uint32_t used_B,
+             unsigned expected)
+{
+   num_renders = 0;
+   patch_heap_B = used_B;
+
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = instances,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = patches * 3};
+   for (unsigned i = 0; i < draws; ++i)
+      pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   agx_sync_all(agx_context(pctx), "test");
+
+   const bool ok = num_renders == expected;
+   printf("%s: %s: %u renders of %u\n", ok ? "ok" : "FAIL", name, num_renders,
+          expected);
+   return ok;
+}
+
+static bool
+expect(const char *name, uint32_t value, uint32_t expected)
+{
+   const bool ok = value == expected;
+   printf("%s: %s: %u of %u\n", ok ? "ok" : "FAIL", name, value, expected);
+   return ok;
+}
+
+static bool
+test_tessellation(struct pipe_context *pctx, struct pipe_screen *screen,
+                  void **tes)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   const uint64_t ram_B = agx_device(screen)->total_ram_B;
+   const uint32_t start_B = 128u << 20;
+   const bool can_grow = agx_geometry_heap_max_size_B(ram_B) > start_B;
+   CHECK(agx_geometry_heap_target_size(ram_B, ctx->heap_size_B, 0) == start_B);
+
+   /* A patch may take two triangles for each of 65 * 65 points, and the driver
+    * expects that of a new program: room for 992 patches. */
+   pctx->set_tess_state(pctx, (float[]){64, 64, 64, 64}, (float[]){64, 64});
+   pctx->bind_tes_state(pctx, tes[0]);
+   bool ok = test_patches(pctx, "a new program", 5, 400, 1, 2048, 3);
+
+   /* With four times 2 KiB each, there is room for 16384. */
+   ok &= test_patches(pctx, "a known program", 5, 400, 1, 2048, 1);
+   ok &= test_patches(pctx, "instances", 1, 400, 40, 2048, 1);
+
+   /* The heap grows if that is not enough. */
+   ok &= test_patches(pctx, "a large draw", 1, 40000, 1, 2048, 3);
+   ok &= expect("heap size", ctx->heap_size_B, can_grow ? 2 * start_B : start_B);
+   ok &= test_patches(pctx, "a large draw again", 1, 40000, 1, 2048,
+                      can_grow ? 2 : 3);
+
+   /* Small patches may be followed by larger ones again. */
+   ok &= test_patches(pctx, "small patches", 1, 400, 1, 16, 1);
+   ok &= expect("bytes for a patch", ctx->tess_heap.patch_B, 8192 - 8192 / 8);
+
+   /* A heap that overflowed says only that it was too small. */
+   ok &= test_patches(pctx, "larger patches than expected", 1, 16000, 1, 65536,
+                      1);
+   ok &= expect("bytes for a patch", ctx->tess_heap.patch_B, 0);
+
+   /* What the patches of one program take says nothing about another's. */
+   ok &= test_patches(pctx, "small patches again", 1, 400, 1, 16, 1);
+   ok &= expect("bytes for a patch", ctx->tess_heap.patch_B, 512);
+   const uint32_t size_B =
+      agx_geometry_heap_target_size(ram_B, ctx->heap_size_B, 0);
+   pctx->bind_tes_state(pctx, tes[1]);
+   ok &= test_patches(pctx, "another program", 1, 4000, 1, 16,
+                      DIV_ROUND_UP(4000, size_B / (start_B / 992)));
+
+   /* Without a control shader the default levels bound it: 512 bytes at level
+    * 1. */
+   pctx->set_tess_state(pctx, (float[]){1, 1, 1, 1}, (float[]){1, 1});
+   ctx->tess_heap.patch_B = 0;
+   ok &= test_patches(pctx, "low levels", 2, 80000, 1, 16, 1);
+
+   pctx->bind_tes_state(pctx, NULL);
    return ok;
 }
 
@@ -328,9 +417,9 @@ main(void)
    pctx->set_patch_vertices(pctx, 3);
    pctx->set_tess_state(pctx, (float[]){1, 1, 1, 1}, (float[]){1, 1});
 
-   void *vs = create_vs(pctx), *tes = create_tes(pctx);
-   void *gs = create_gs(pctx), *fs = create_fs(pctx);
-   CHECK(vs && tes && gs && fs);
+   void *vs = create_vs(pctx), *gs = create_gs(pctx), *fs = create_fs(pctx);
+   void *tes[2] = {create_tes(pctx), create_tes(pctx)};
+   CHECK(vs && gs && fs && tes[0] && tes[1]);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
 
@@ -357,17 +446,15 @@ main(void)
    ok &= test(pctx, "geometry shader", &geometry, single, 1, true, 1);
    pctx->bind_gs_state(pctx, NULL);
 
-   if (agx_m5_gpu_tess(agx_context(pctx))) {
-      /* The driver adds the control shader. */
-      pctx->bind_tes_state(pctx, tes);
-      ok &= test(pctx, "tessellation on the GPU", &patches, single, 1, true, 1);
-      pctx->bind_tes_state(pctx, NULL);
-   }
+   /* The driver adds the control shader. */
+   if (agx_m5_gpu_tess(agx_context(pctx)))
+      ok &= test_tessellation(pctx, screen, tes);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
    pctx->delete_vs_state(pctx, vs);
-   pctx->delete_tes_state(pctx, tes);
+   pctx->delete_tes_state(pctx, tes[0]);
+   pctx->delete_tes_state(pctx, tes[1]);
    pctx->delete_gs_state(pctx, gs);
    pctx->delete_fs_state(pctx, fs);
    pctx->delete_rasterizer_state(pctx, cso_rast);
