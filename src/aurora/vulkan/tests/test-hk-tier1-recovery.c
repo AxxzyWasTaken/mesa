@@ -2947,6 +2947,10 @@ gpl_link_prelinks_promoted_shaders(void)
    step = "gpl link prelinks promoted shaders";
    new_cache_dir();
    begin_run(NORMAL, NULL, 0);
+   /* No background compile may finish before the Tier 0 check below. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
 
    CHECK(vk_graphics_pipeline_library_get_state(NULL) == NULL);
 
@@ -3099,6 +3103,10 @@ gpl_link_prelinks_promoted_shaders(void)
    struct hk_api_shader *fs_t0 = container_of(vk_fs, struct hk_api_shader, vk);
    CHECK(is_fast(fs_t0, true));
 
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
    finish_background();
    CHECK(is_recovered(fs_t0));
    struct hk_api_shader *fs_t1 = p_atomic_read(&fs_t0->tier1_twin);
