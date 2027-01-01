@@ -2154,6 +2154,18 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
 {
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
    struct hk_device *dev = hk_cmd_pool_device(pool);
+   /* The returning submit worker or reaper can still own this link. */
+   if (p_atomic_read(&cmd->retire_tracked)) {
+      simple_mtx_lock(&dev->cmd_pending_lock);
+      if (p_atomic_read(&cmd->retire_tracked)) {
+         if (cmd->retire_complete)
+            p_atomic_dec(&pool->num_completed);
+         list_del(&cmd->retire_link);
+         cmd->retire_complete = false;
+         p_atomic_set(&cmd->retire_tracked, false);
+      }
+      simple_mtx_unlock(&dev->cmd_pending_lock);
+   }
    p_atomic_set(&cmd->pack_gen, 0);
    cmd->has_fused_copy = false;
    cmd->submit_flags = 0;
@@ -3279,6 +3291,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
     * only repeat the teardown and the full state memset. */
    if (!cmd->g17p_pristine)
       hk_reset_cmd_buffer(&cmd->vk, 0);
+   hk_recycle_completed(hk_cmd_buffer_pool(cmd));
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->g17p_pristine = false;
    cmd->recorded_while_lost =

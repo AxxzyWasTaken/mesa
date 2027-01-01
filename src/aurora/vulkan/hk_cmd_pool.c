@@ -904,6 +904,7 @@ hk_CreateCommandPool(VkDevice _device,
    }
 
    list_inithead(&pool->dirty_cmds);
+   list_inithead(&pool->completed);
    for (enum hk_cmd_bo_type type = 0; type < HK_CMD_BO_TYPE_COUNT; ++type) {
       list_inithead(&pool->free_bos[type]);
       pool->num_free_bos[type] = 0;
@@ -1475,6 +1476,9 @@ hk_cmd_pool_clean_vdm(const struct hk_vdm_allocation *allocation)
 /* Driver-owned buffers are pinned independently by each submission. */
 struct hk_cmd_pending {
    struct list_head link;
+   struct list_head retired;
+   bool allow_retire;
+   bool retire_async;
 
    /* One private binary syncobj per submit ioctl, whether its fence is
     * already known to have signalled without error, and scratch space for
@@ -1501,6 +1505,98 @@ struct hk_cmd_pending {
    struct agx_bo *inline_bos[HK_CMD_PENDING_INLINE_BOS];
 };
 
+static bool
+hk_can_retire(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->vk.pool && cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+          (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+          !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+          !list_is_empty(&cmd->uploader.main.bos);
+}
+
+/* Capture the recording before publishing any completion signal. Once
+ * the ioctl starts, a legal reset or free can race the returning worker.
+ * Reset detaches the link under cmd_pending_lock, including when it is
+ * still on this temporary list. Never walk submit->command_buffers again
+ * to decide which recordings completed. */
+bool
+hk_prepare_one_time(struct list_head *recordings,
+                    const struct vk_queue_submit *submit)
+{
+   list_inithead(recordings);
+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+      struct hk_cmd_buffer *cmd =
+         (struct hk_cmd_buffer *)submit->command_buffers[i];
+      if (!hk_can_retire(cmd) || p_atomic_read(&cmd->retire_tracked))
+         continue;
+
+      /* Vulkan excludes concurrent use of a one-time recording until
+       * the submit has been issued. No other thread sees this list yet. */
+      list_addtail(&cmd->retire_link, recordings);
+      p_atomic_set(&cmd->retire_tracked, true);
+   }
+   return !list_is_empty(recordings);
+}
+
+void
+hk_cmd_pending_allow_retire(struct hk_cmd_pending *p, bool target_async)
+{
+   if (p && p->attempted && p->attempted == p->chunks) {
+      p->allow_retire = true;
+      /* A sibling may have a different submit mode from the primary. */
+      p->retire_async = target_async;
+   }
+}
+
+/* Do not expose a recording to the reaper until the driver has finished
+ * reading it. On failure or a missed completion, use normal pool lifetime. */
+void
+hk_finish_one_time(struct hk_device *dev, struct hk_queue *queue,
+                   struct list_head *recordings, uint64_t point)
+{
+   simple_mtx_lock(&dev->cmd_pending_lock);
+   if (point && !list_is_empty(&queue->cmd_pending)) {
+      struct hk_cmd_pending *p =
+         list_last_entry(&queue->cmd_pending, struct hk_cmd_pending, link);
+      if (p->point == point && p->allow_retire) {
+         list_splicetail(recordings, &p->retired);
+         list_inithead(recordings);
+      }
+   }
+   list_for_each_entry_safe(struct hk_cmd_buffer, cmd, recordings, retire_link) {
+      list_del(&cmd->retire_link);
+      p_atomic_set(&cmd->retire_tracked, false);
+   }
+   simple_mtx_unlock(&dev->cmd_pending_lock);
+}
+
+/* Only the recording thread touches the pool's lock-free caches. */
+void
+hk_recycle_completed(struct hk_cmd_pool *pool)
+{
+   if (!p_atomic_read(&pool->num_completed))
+      return;
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   struct list_head ready;
+   list_inithead(&ready);
+   simple_mtx_lock(&dev->cmd_pending_lock);
+   list_splicetail(&pool->completed, &ready);
+   list_inithead(&pool->completed);
+   p_atomic_set(&pool->num_completed, 0);
+   simple_mtx_unlock(&dev->cmd_pending_lock);
+
+   /* vkBeginCommandBuffer externally synchronizes the pool. Reuse the
+    * normal reset path so alias patch sites and packing caches cannot
+    * continue to refer to recycled memory. Never reset under the lock. */
+   list_for_each_entry_safe(struct hk_cmd_buffer, cmd, &ready, retire_link) {
+      list_del(&cmd->retire_link);
+      cmd->retire_complete = false;
+      p_atomic_set(&cmd->retire_tracked, false);
+      if (!hk_device_lost_or_vm_error(dev))
+         hk_reset_cmd_buffer_quiesced(cmd, 0, true);
+   }
+}
+
 void
 hk_cmd_pending_init(struct hk_device *dev)
 {
@@ -1513,6 +1609,18 @@ hk_cmd_pending_init(struct hk_device *dev)
    list_inithead(&dev->cmd_lost_spans);
    list_inithead(&dev->cmd_lost_large_bos);
    dev->cmd_pending_ready = true;
+}
+
+static bool
+hk_cmd_pending_cache_locked(struct hk_device *dev, struct hk_cmd_pending *p)
+{
+   if (!p->pooled || !dev->cmd_pending_ready ||
+       dev->cmd_pending_free_count >= HK_CMD_PENDING_FREE_MAX)
+      return false;
+
+   list_add(&p->link, &dev->cmd_pending_free);
+   dev->cmd_pending_free_count++;
+   return true;
 }
 
 static void
@@ -1535,13 +1643,10 @@ hk_cmd_pending_release(struct hk_device *dev, struct hk_cmd_pending *p,
 
    if (p->pooled && !teardown && dev->cmd_pending_ready) {
       simple_mtx_lock(&dev->cmd_pending_lock);
-      if (dev->cmd_pending_free_count < HK_CMD_PENDING_FREE_MAX) {
-         list_add(&p->link, &dev->cmd_pending_free);
-         dev->cmd_pending_free_count++;
-         simple_mtx_unlock(&dev->cmd_pending_lock);
-         return;
-      }
+      bool cached = hk_cmd_pending_cache_locked(dev, p);
       simple_mtx_unlock(&dev->cmd_pending_lock);
+      if (cached)
+         return;
    }
 
    vk_free(&dev->vk.alloc, p);
@@ -1661,7 +1766,7 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       uint64_t queried = 0;
       const uint32_t qid = p_atomic_read(&queue->drm.id);
       const bool use_progress =
-         qid != UINT32_MAX && !queue->sib.used &&
+         qid != UINT32_MAX && !p_atomic_read(&queue->sib.used) &&
          p_atomic_read(&queue->drm.non_kick_timeline_point) <= reached;
       if ((use_progress &&
            agx_aurora_v2_queue_completed_timeline(&dev->dev, qid, &queried)) ||
@@ -1703,10 +1808,19 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       if (!signalled && !polls)
          break;
 
-      const enum hk_cmd_pending_state state =
-         (signalled && vm_clean && p->chunks == 1 && p->attempted == 1)
-            ? HK_PENDING_SUCCEEDED
-            : hk_cmd_pending_poll(dev, p, !signalled);
+      enum hk_cmd_pending_state state;
+      if (signalled && vm_clean && !p->retire_async && p->chunks == 1 &&
+          p->attempted == 1) {
+         state = HK_PENDING_SUCCEEDED;
+      } else if (signalled && !p->count && list_is_empty(&p->retired)) {
+         /* No storage to release. Discard the unverified fences rather
+          * than polling them or adding them to the reuse cache. */
+         list_del(&p->link);
+         list_addtail(&p->link, ready);
+         continue;
+      } else {
+         state = hk_cmd_pending_poll(dev, p, !signalled);
+      }
 
       switch (state) {
       case HK_PENDING_BUSY:
@@ -1714,9 +1828,20 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
             polls--;
          break;
       case HK_PENDING_SUCCEEDED:
+         list_for_each_entry_safe(struct hk_cmd_buffer, cmd, &p->retired,
+                                  retire_link) {
+            struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+            list_del(&cmd->retire_link);
+            list_addtail(&cmd->retire_link, &pool->completed);
+            cmd->retire_complete = true;
+            p_atomic_inc(&pool->num_completed);
+         }
          list_del(&p->link);
          hk_cmd_pending_recycle(dev, p);
-         list_addtail(&p->link, ready);
+         /* Retirement alone normally leaves nothing to release outside
+          * the lock. Return the record without taking the mutex again. */
+         if (p->count || p->chunks || !hk_cmd_pending_cache_locked(dev, p))
+            list_addtail(&p->link, ready);
          break;
       case HK_PENDING_FAILED:
          /* Its memory stays out of reuse until device destruction. */
@@ -1850,6 +1975,9 @@ hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
       simple_mtx_unlock(&dev->cmd_pending_lock);
    }
 
+   list_inithead(&p->retired);
+   p->allow_retire = false;
+   p->retire_async = false;
    for (; p->chunks < chunks; ++p->chunks) {
       if (drmSyncobjCreate(dev->dev.fd, 0, &p->signals[p->chunks])) {
          simple_mtx_lock(&dev->cmd_pending_lock);

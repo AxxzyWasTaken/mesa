@@ -18,10 +18,12 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include "c11/threads.h"
 
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device_aurora.h"
 #include "drm-uapi/asahi_drm.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -153,6 +155,7 @@ static uint32_t next_syncobj = 1000;
 static unsigned syncobj_creates;
 static unsigned syncobj_destroys;
 static unsigned arm_oom_at_syncobj_create;
+static bool fail_next_syncobj_create;
 static uint32_t created_syncobjs[16];
 static unsigned created_syncobj_count;
 
@@ -161,6 +164,10 @@ __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
 {
    (void)fd;
    (void)flags;
+   if (fail_next_syncobj_create) {
+      fail_next_syncobj_create = false;
+      return -ENOMEM;
+   }
    uint32_t h = next_syncobj++;
    *handle = h;
    syncobj_creates++;
@@ -376,6 +383,58 @@ mock_ioctl(struct agx_device *dev, unsigned request, void *arg)
    return -EINVAL;
 }
 
+/* Insert an internal command buffer before the application one. Exercise
+ * the real queue submission, completion and reset paths with different
+ * application and effective command lists, without constructing an image. */
+static struct hk_cmd_buffer *prep_cmd;
+
+VkResult __real_hk_g17p_storage_submit_prepare(
+   struct hk_device *, struct hk_queue *, struct vk_queue_submit *,
+   struct hk_g17p_storage_submit_ctx *, struct vk_queue_submit **);
+VkResult __wrap_hk_g17p_storage_submit_prepare(
+   struct hk_device *, struct hk_queue *, struct vk_queue_submit *,
+   struct hk_g17p_storage_submit_ctx *, struct vk_queue_submit **);
+
+VkResult
+__wrap_hk_g17p_storage_submit_prepare(
+   struct hk_device *dev, struct hk_queue *queue, struct vk_queue_submit *submit,
+   struct hk_g17p_storage_submit_ctx *ctx, struct vk_queue_submit **effective)
+{
+   VkResult result = __real_hk_g17p_storage_submit_prepare(
+      dev, queue, submit, ctx, effective);
+   if (result != VK_SUCCESS || !prep_cmd)
+      return result;
+
+   CHECK(*effective == submit && submit->command_buffer_count == 1);
+   ctx->inline_cbs[0] = &prep_cmd->vk;
+   ctx->inline_cbs[1] = submit->command_buffers[0];
+   ctx->effective_storage = *submit;
+   ctx->effective_storage.command_buffers = ctx->inline_cbs;
+   ctx->effective_storage.command_buffer_count = 2;
+   *effective = &ctx->effective_storage;
+   return VK_SUCCESS;
+}
+
+static struct hk_cmd_buffer *rerecord;
+static struct hk_cmd_bo replacement;
+
+/* The completion signal may reach a client before the submit ioctl
+ * returns to the worker. Re-record the same handle in that interval. */
+static int
+rerecord_after_signal(void *data)
+{
+   struct hk_cmd_buffer *cmd = data;
+   VkCommandBufferBeginInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   hk_cmd_buffer_ops.reset(&cmd->vk, 0);
+   CHECK(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(cmd), &info) ==
+         VK_SUCCESS);
+   list_addtail(&replacement.link, &cmd->uploader.main.bos);
+   return 0;
+}
+
 static int
 mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             struct agx_submit_virt *virt)
@@ -402,6 +461,12 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    if (total) {
       memcpy(r->syncs, (const void *)(uintptr_t)submit->syncs,
              total * sizeof(struct drm_asahi_sync));
+   }
+   if (rerecord) {
+      thrd_t client;
+      CHECK(thrd_create(&client, rerecord_after_signal, rerecord) ==
+            thrd_success);
+      CHECK(thrd_join(client, NULL) == thrd_success);
    }
    return 0;
 }
@@ -2103,9 +2168,134 @@ test_h2_sparse_multibatch_fence_ordering(void)
    printf("H2 sparse multi-batch fence ordering: PASS\n");
 }
 
+/* Observe the real publication boundary before the reaper can see a
+ * sibling point. The primary progress page cannot certify that point. */
+static bool expect_sibling;
+
+void __real_hk_cmd_pending_end(struct hk_device *, struct hk_cmd_pending *,
+                               struct hk_queue *, VkResult);
+void __wrap_hk_cmd_pending_end(struct hk_device *, struct hk_cmd_pending *,
+                               struct hk_queue *, VkResult);
+
+void
+__wrap_hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
+                          struct hk_queue *queue, VkResult result)
+{
+   if (expect_sibling) {
+      CHECK(p && result == VK_SUCCESS);
+      CHECK(recorded_count == 1 && recorded[0].queue_id == queue->sib.id[1]);
+      CHECK(p_atomic_read(&queue->sib.used));
+      expect_sibling = false;
+   }
+   __real_hk_cmd_pending_end(dev, p, queue, result);
+}
+
+enum retire_path { PRIMARY, SIBLING, PIN_OOM };
+
+static void
+test_retire_at_submit(enum retire_path path, bool overlap, bool splice)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G16G, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+   int32_t vm_ok = 0;
+   f.dev.vm_status_mirror.word = &vm_ok;
+   VkCommandPoolCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   };
+   VkCommandPool handle;
+   CHECK(hk_CreateCommandPool(hk_device_to_handle(&f.dev), &ci, NULL,
+                              &handle) == VK_SUCCESS);
+   struct hk_cmd_pool *pool = hk_cmd_pool_from_handle(handle);
+   struct vk_command_buffer *vk;
+   CHECK(hk_cmd_buffer_ops.create(&pool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)vk;
+   VkCommandBufferBeginInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   CHECK(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(cmd), &info) == VK_SUCCESS);
+   struct hk_cmd_bo original = {0};
+   list_addtail(&original.link, &cmd->uploader.main.bos);
+   uint8_t root[4096] = {0};
+   struct hk_cs *cs = hk_cs_create_at(cmd, false, (struct agx_ptr){
+      .gpu = 0x200000,
+      .cpu = root,
+   });
+   CHECK(cs);
+   cs->cmd = cmd;
+   cs->type = path == SIBLING ? HK_CS_CDM : HK_CS_VDM;
+   cs->addr = AGX_G17P_VDM_USER_BASE + UINT64_C(0x10000);
+   cs->stats.cmds = 1;
+   cs->sync.kind = path == SIBLING ? HK_SYNC_COMPUTE : HK_SYNC_GFX;
+   if (path == SIBLING) {
+      f.queue->sib.count = 2;
+      f.queue->sib.next = 1;
+      f.queue->sib.id[1] = 8;
+      expect_sibling = true;
+   }
+   list_addtail(&cs->node, &cmd->control_streams);
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = &vk,
+   };
+   struct hk_cmd_bo internal = {0};
+   if (splice) {
+      struct vk_command_buffer *prep;
+      CHECK(hk_cmd_buffer_ops.create(&pool->vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                     &prep) == VK_SUCCESS);
+      prep_cmd = (struct hk_cmd_buffer *)prep;
+      CHECK(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(prep_cmd), &info) ==
+            VK_SUCCESS);
+      list_addtail(&internal.link, &prep_cmd->uploader.main.bos);
+      prep_cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
+   }
+   fail_next_syncobj_create = path == PIN_OOM;
+   rerecord = overlap ? cmd : NULL;
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &submit) == VK_SUCCESS);
+   rerecord = NULL;
+   if (splice) {
+      CHECK(!prep_cmd->retire_tracked);
+      CHECK(prep_cmd->uploader.main.bos.next == &internal.link);
+      list_del(&internal.link);
+      prep_cmd = NULL;
+   }
+   CHECK(!expect_sibling && !fail_next_syncobj_create);
+   CHECK(recorded_count == 1);
+   CHECK(recorded[0].out_sync_count == (path == PIN_OOM ? 1 : 2));
+   hk_queue_note_signalled(f.queue, f.queue->drm.timeline_value);
+   hk_cmd_pending_reap(&f.dev);
+   hk_recycle_completed(pool);
+   CHECK(cmd->g17p_pristine == (!overlap && path != PIN_OOM));
+   if (path == PIN_OOM) {
+      CHECK(!cmd->retire_tracked && !pool->num_free_bos[HK_CMD_BO_MAIN]);
+      CHECK(cmd->uploader.main.bos.next == &original.link);
+      hk_cmd_buffer_ops.reset(vk, 0);
+   }
+   if (overlap) {
+      CHECK(cmd->vk.state == MESA_VK_COMMAND_BUFFER_STATE_RECORDING);
+      CHECK(cmd->uploader.main.bos.next == &replacement.link);
+      list_del(&replacement.link);
+   }
+   struct hk_cmd_bo *out;
+   CHECK(pool->num_free_bos[HK_CMD_BO_MAIN] == 1);
+   CHECK(hk_cmd_pool_alloc_bo(pool, HK_CMD_BO_MAIN, &out) == VK_SUCCESS);
+   CHECK(out == &original);
+   hk_DestroyCommandPool(hk_device_to_handle(&f.dev), handle, NULL);
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
+   test_retire_at_submit(PRIMARY, false, false);
+   test_retire_at_submit(PRIMARY, true, false);
+   test_retire_at_submit(PRIMARY, false, true);
+   test_retire_at_submit(PRIMARY, true, true);
+   test_retire_at_submit(PIN_OOM, false, false);
+   test_retire_at_submit(SIBLING, false, false);
    test_preflight_sync_oom_preserves_retryable_state();
    test_preflight_scratch_oom_preserves_retryable_state(false);
    test_preflight_scratch_oom_preserves_retryable_state(true);
