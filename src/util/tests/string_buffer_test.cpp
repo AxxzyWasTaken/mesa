@@ -27,7 +27,22 @@
 #include <string.h>
 #include <assert.h>
 #include <gtest/gtest.h>
+#include "util/ralloc.h"
+
+static unsigned crimp_count;
+static bool fail_crimp;
+
+static void *
+test_crimp_reralloc(const void *ctx, void *ptr, size_t size, unsigned count)
+{
+   crimp_count = count;
+   return fail_crimp ? nullptr : reralloc_array_size(ctx, ptr, size, count);
+}
+
+/* The inline crimp helper uses this test translation unit's allocator. */
+#define reralloc_array_size test_crimp_reralloc
 #include "util/string_buffer.h"
+#undef reralloc_array_size
 
 /**
  * \file string_buffer_test.cpp
@@ -119,4 +134,31 @@ TEST_F(string_buffer, string_buffer_tests)
    EXPECT_TRUE(strcmp(buf->buf, "a") == 0);
    EXPECT_TRUE(_mesa_string_buffer_append_char(buf, 'a'));
    EXPECT_TRUE(strcmp(buf->buf, "aa") == 0);
+}
+
+TEST_F(string_buffer, crimp_to_fit)
+{
+   struct _mesa_string_buffer *output =
+      _mesa_string_buffer_create(NULL, 4048);
+   ASSERT_NE(output, nullptr);
+   ASSERT_TRUE(_mesa_string_buffer_append(output, "shader"));
+   char *original = output->buf;
+
+   fail_crimp = true;
+   _mesa_string_buffer_crimp_to_fit(output);
+   fail_crimp = false;
+   EXPECT_EQ(crimp_count, 7u);
+   EXPECT_EQ(output->capacity, 4048u);
+   EXPECT_EQ(output->buf, original);
+   EXPECT_STREQ(output->buf, "shader");
+
+   _mesa_string_buffer_crimp_to_fit(output);
+   EXPECT_EQ(crimp_count, 7u);
+   EXPECT_EQ(output->capacity, 7u);
+   EXPECT_EQ(output->length, 6u);
+   EXPECT_STREQ(output->buf, "shader");
+
+   EXPECT_TRUE(_mesa_string_buffer_append(output, " text"));
+   EXPECT_STREQ(output->buf, "shader text");
+   _mesa_string_buffer_destroy(output);
 }
