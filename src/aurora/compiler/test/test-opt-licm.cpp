@@ -6,6 +6,7 @@
 #include <chrono>
 #include <vector>
 #include <gtest/gtest.h>
+#include "agx3_pack.h"
 #include "agx_debug.h"
 #include "agx_test.h"
 
@@ -2172,5 +2173,234 @@ TEST(OptCseUniformDom, ExtendedOpsRespectStageSrPinStageFlagBudgetAndLoops)
       EXPECT_EQ(count(pre2, AGX_OPCODE_MOV_IMM), 1u);
       EXPECT_EQ(count(pre2, AGX_OPCODE_GET_SR), 1u);
       ralloc_free(mem);
+   }
+}
+
+namespace {
+
+enum xblk_load_case {
+   XBLK_CASE_POS_BASIC,
+   XBLK_CASE_POS_MULTI_REMOTE_LOCAL_STORE,
+   XBLK_CASE_NEG_NON_AGX3D,
+   XBLK_CASE_NEG_FAST_COMPILE,
+   XBLK_CASE_NEG_REMAT_CAP,
+   XBLK_CASE_NEG_LOW_DEMAND,
+   XBLK_CASE_NEG_NON_REORDERABLE,
+   XBLK_CASE_NEG_COHERENT,
+   XBLK_CASE_NEG_DEVICE_STORE_HAZARD,
+   XBLK_CASE_NEG_SCOPED_BARRIER_HAZARD,
+   XBLK_CASE_NEG_THREADGROUP_BARRIER_HAZARD,
+   XBLK_CASE_NEG_CROSS_LOOP,
+   XBLK_CASE_NEG_UNIFORM_WRITTEN,
+   XBLK_CASE_NEG_PHI_USE,
+};
+
+struct xblk_load_fixture {
+   void *mem;
+   agx_builder *b;
+   agx_shader_key key;
+   agx_block *b0;
+   agx_block *b1;
+   agx_block *b2;
+   unsigned before_demand;
+   bool changed;
+
+   explicit xblk_load_fixture(enum xblk_load_case tc)
+   {
+      mem = ralloc_context(NULL);
+      b = agx_test_builder(mem);
+      key = {};
+      if (tc == XBLK_CASE_NEG_NON_AGX3D)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+      else
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.fast_compile = (tc == XBLK_CASE_NEG_FAST_COMPILE);
+
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+      if (tc == XBLK_CASE_NEG_REMAT_CAP)
+         b->shader->occupancy_remat_cap = 208;
+
+      b0 = agx_start_block(b->shader);
+      b1 = agx_test_block(b->shader);
+      b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      if (tc == XBLK_CASE_NEG_CROSS_LOOP) {
+         b1->loop_header = true;
+         agx_block_add_successor(b1, b1);
+         agx_block_add_successor(b1, b2);
+      } else if (tc == XBLK_CASE_NEG_PHI_USE) {
+         agx_block_add_successor(b0, b2);
+         agx_block_add_successor(b1, b2);
+      } else {
+         agx_block_add_successor(b1, b2);
+      }
+
+      /* Build 16 vec4 device_loads (128 halves) sharing 4 index SSA values (8
+       * halves), plus enough base live-across halves to push max_demand past
+       * 272 (except in XBLK_CASE_NEG_LOW_DEMAND where max_demand stays <=272). */
+      const unsigned nr_base_live =
+         tc == XBLK_CASE_NEG_LOW_DEMAND ? 20u : 80u;
+      const unsigned nr_loads = 16u;
+
+      b->cursor = agx_after_block(b0);
+      std::vector<agx_index> base_live(nr_base_live);
+      for (unsigned i = 0; i < nr_base_live; ++i) {
+         base_live[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_preload_to(b, base_live[i],
+                        agx_register((i % 64) * 2, AGX_SIZE_32));
+      }
+
+      if (tc == XBLK_CASE_NEG_UNIFORM_WRITTEN)
+         agx_mov_to(b, agx_uniform(0, AGX_SIZE_32), base_live[0]);
+
+      agx_index idx[4];
+      for (unsigned g = 0; g < 4; ++g)
+         idx[g] = agx_iadd(b, base_live[g], agx_immediate(g * 16), 0);
+
+      agx_index base_ptr = agx_uniform(32, AGX_SIZE_64);
+      agx_index chans[16][4];
+      agx_index acc0 = base_live[0];
+      for (unsigned i = 0; i < nr_loads; ++i) {
+         agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *ld = agx_device_load_to(
+            b, vec, base_ptr, idx[i / 4], AGX_FORMAT_I32, 0xf, 2,
+            tc == XBLK_CASE_NEG_COHERENT);
+         ld->memory_can_reorder = (tc != XBLK_CASE_NEG_NON_REORDERABLE);
+         ld->memory_byte_offset = (int16_t)((i % 4) * 64);
+         ld->memory_index_is_bytes = false;
+
+         agx_instr *sp = agx_split(b, 4, vec);
+         for (unsigned c = 0; c < 4; ++c) {
+            chans[i][c] = agx_temp(b->shader, AGX_SIZE_32);
+            sp->dest[c] = chans[i][c];
+            acc0 = agx_fadd(b, acc0, chans[i][c]);
+         }
+      }
+
+      if (tc == XBLK_CASE_POS_MULTI_REMOTE_LOCAL_STORE) {
+         agx_local_store(b, chans[0][0], agx_immediate(0), agx_immediate(0),
+                         AGX_FORMAT_I32, 0x1);
+      } else if (tc == XBLK_CASE_NEG_DEVICE_STORE_HAZARD) {
+         agx_device_store(b, chans[0][0], agx_uniform(40, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 0x1, 0, false);
+      } else if (tc == XBLK_CASE_NEG_SCOPED_BARRIER_HAZARD) {
+         agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_SUBGROUP_SHARED);
+      } else if (tc == XBLK_CASE_NEG_THREADGROUP_BARRIER_HAZARD) {
+         agx_threadgroup_barrier(b);
+      }
+      agx_unit_test(b, acc0);
+
+      b->cursor = agx_after_block(b1);
+      agx_index acc1 = base_live[0];
+      for (unsigned i = 1; i < nr_base_live; ++i)
+         acc1 = agx_iadd(b, acc1, base_live[i], 0);
+      for (unsigned i = 0; i < nr_loads; ++i) {
+         for (unsigned c = 0; c < 4; ++c)
+            acc1 = agx_fadd(b, acc1, chans[i][c]);
+      }
+      agx_unit_test(b, acc1);
+
+      b->cursor = agx_after_block(b2);
+      if (tc == XBLK_CASE_NEG_PHI_USE) {
+         agx_index phi_dsts[16];
+         for (unsigned i = 0; i < nr_loads; ++i) {
+            phi_dsts[i] = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *phi = agx_phi_to(b, phi_dsts[i], 2);
+            phi->src[0] = chans[i][0];
+            phi->src[1] = acc1;
+         }
+         agx_index phi_acc = acc1;
+         for (unsigned i = 0; i < nr_loads; ++i)
+            phi_acc = agx_fadd(b, phi_acc, phi_dsts[i]);
+         agx_unit_test(b, phi_acc);
+      } else if (tc == XBLK_CASE_POS_MULTI_REMOTE_LOCAL_STORE) {
+         agx_index acc2 = acc1;
+         for (unsigned i = 0; i < nr_loads; ++i)
+            acc2 = agx_fadd(b, acc2, chans[i][0]);
+         agx_unit_test(b, acc2);
+      } else {
+         agx_unit_test(b, acc1);
+      }
+
+      agx_compute_liveness(b->shader);
+      before_demand = agx_calc_register_demand(b->shader, false);
+      changed = agx_opt_sink_immediates(b->shader);
+   }
+
+   ~xblk_load_fixture()
+   {
+      ralloc_free(mem);
+   }
+};
+
+} /* namespace */
+
+TEST(OptLicm, RematsHighPressureCrossBlockDeviceLoadsOnAgx3d)
+{
+   {
+      xblk_load_fixture f(XBLK_CASE_POS_BASIC);
+      EXPECT_GT(f.before_demand, 272u);
+      EXPECT_TRUE(f.changed);
+      EXPECT_EQ(count(f.b0, AGX_OPCODE_DEVICE_LOAD), 16u);
+      EXPECT_EQ(count(f.b1, AGX_OPCODE_DEVICE_LOAD), 16u);
+      EXPECT_EQ(count(f.b1, AGX_OPCODE_SPLIT), 16u);
+      EXPECT_EQ(count(f.b2, AGX_OPCODE_DEVICE_LOAD), 0u);
+
+      /* Verify cloned loads preserve reorderable flag and byte offsets. */
+      unsigned idx = 0;
+      agx_foreach_instr_in_block(f.b1, I) {
+         if (I->op != AGX_OPCODE_DEVICE_LOAD)
+            continue;
+         EXPECT_TRUE(I->memory_can_reorder);
+         EXPECT_FALSE(I->coherent);
+         EXPECT_EQ(I->mask, 0xfu);
+         EXPECT_EQ(I->shift, 2u);
+         EXPECT_EQ(I->memory_byte_offset, (int16_t)((idx % 4) * 64));
+         idx++;
+      }
+      EXPECT_EQ(idx, 16u);
+
+      agx_compute_liveness(f.b->shader);
+      unsigned after_demand = agx_calc_register_demand(f.b->shader, false);
+      EXPECT_LT(after_demand + 80u, f.before_demand);
+      agx_validate(f.b->shader, "xblk_remat_basic");
+   }
+
+   /* Multiple dominated remote blocks + disjoint LOCAL_STORE allowed. */
+   {
+      xblk_load_fixture f(XBLK_CASE_POS_MULTI_REMOTE_LOCAL_STORE);
+      EXPECT_GT(f.before_demand, 272u);
+      EXPECT_TRUE(f.changed);
+      EXPECT_EQ(count(f.b0, AGX_OPCODE_DEVICE_LOAD), 16u);
+      EXPECT_EQ(count(f.b1, AGX_OPCODE_DEVICE_LOAD), 16u);
+      EXPECT_EQ(count(f.b2, AGX_OPCODE_DEVICE_LOAD), 16u);
+      agx_validate(f.b->shader, "xblk_remat_multi");
+   }
+}
+
+TEST(OptLicm, RejectsUnsafeOrLowDemandCrossBlockDeviceLoads)
+{
+   const enum xblk_load_case neg_cases[] = {
+      XBLK_CASE_NEG_NON_AGX3D,
+      XBLK_CASE_NEG_FAST_COMPILE,
+      XBLK_CASE_NEG_REMAT_CAP,
+      XBLK_CASE_NEG_LOW_DEMAND,
+      XBLK_CASE_NEG_NON_REORDERABLE,
+      XBLK_CASE_NEG_COHERENT,
+      XBLK_CASE_NEG_DEVICE_STORE_HAZARD,
+      XBLK_CASE_NEG_SCOPED_BARRIER_HAZARD,
+      XBLK_CASE_NEG_THREADGROUP_BARRIER_HAZARD,
+      XBLK_CASE_NEG_CROSS_LOOP,
+      XBLK_CASE_NEG_UNIFORM_WRITTEN,
+      XBLK_CASE_NEG_PHI_USE,
+   };
+
+   for (enum xblk_load_case tc : neg_cases) {
+      xblk_load_fixture f(tc);
+      EXPECT_FALSE(f.changed) << "case=" << tc;
+      EXPECT_EQ(count(f.b1, AGX_OPCODE_DEVICE_LOAD), 0u) << "case=" << tc;
+      EXPECT_EQ(count(f.b2, AGX_OPCODE_DEVICE_LOAD), 0u) << "case=" << tc;
    }
 }
