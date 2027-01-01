@@ -119,7 +119,8 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
                               struct draw_vertex_info *output_verts,
                               struct draw_prim_info *output_prims,
                               uint32_t **patch_lengths,
-                              uint16_t **elts_out);
+                              uint16_t **elts_out,
+                              unsigned *next_patch);
 
 bool draw_tess_init(struct draw_context *draw);
 

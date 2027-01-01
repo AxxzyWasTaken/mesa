@@ -321,6 +321,10 @@ llvm_tes_run(struct draw_context *draw,
 
 /**
  * Execute tess eval shader.
+ *
+ * It starts at patch *next_patch, and sets that to the first patch it did not
+ * run: the indices of the output have 16 bits, so one call outputs at most
+ * UINT16_MAX vertices. Call it until all patches are done.
  */
 int draw_tess_eval_shader_run(struct draw_context *draw,
                               const struct draw_tess_eval_shader *shader,
@@ -332,8 +336,10 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
                               struct draw_vertex_info *output_verts,
                               struct draw_prim_info *output_prims,
                               uint32_t **patch_lengths,
-                              uint16_t **elts_out)
+                              uint16_t **elts_out,
+                              unsigned *next_patch)
 {
+   const unsigned start_patch = *next_patch;
    unsigned num_outputs = draw_total_tes_outputs(draw);
    unsigned vertex_size = sizeof(struct vertex_header) + num_outputs * 4 * sizeof(float);
    uint16_t *elts = NULL;
@@ -352,7 +358,8 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
    output_prims->primitive_count = 0;
 
    if (patch_lengths) {
-      *patch_lengths = MALLOC(input_prims->primitive_count * sizeof(uint32_t));
+      *patch_lengths = MALLOC((input_prims->primitive_count - start_patch) *
+                              sizeof(uint32_t));
    }
 
 #if DRAW_LLVM_AVAILABLE
@@ -366,7 +373,8 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
                                                 draw->tess_ccw_flip ? !tess_info->vertex_order_ccw : tess_info->vertex_order_ccw,
                                                 tess_info->point_mode);
    unsigned first_patch = input_prims->start / draw->pt.vertices_per_patch;
-   for (unsigned i = 0; i < input_prims->primitive_count; i++) {
+   unsigned i;
+   for (i = start_patch; i < input_prims->primitive_count; i++) {
       uint32_t vert_start = output_verts->count;
       uint32_t prim_start = output_prims->primitive_count;
       uint32_t elt_start = output_prims->count;
@@ -386,6 +394,9 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
 
       if (data.num_domain_points == 0)
          continue;
+
+      if (vert_start && vert_start + data.num_domain_points > UINT16_MAX)
+         break;
 
       uint32_t old_verts = vert_start;
       uint32_t new_verts = vert_start + util_align_npot(data.num_domain_points, 4);
@@ -417,7 +428,7 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
       uint32_t prims_per_patch = data.num_indices / prim_len;
       output_prims->primitive_count += prims_per_patch;
       if (patch_lengths) {
-         (*patch_lengths)[i] = prims_per_patch;
+         (*patch_lengths)[i - start_patch] = prims_per_patch;
       }
 
       output_prims->primitive_lengths = REALLOC(output_prims->primitive_lengths, prim_start * sizeof(uint32_t),
@@ -427,6 +438,9 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
       }
    }
    p_tess_destroy(ptess);
+   *next_patch = i;
+#else
+   *next_patch = input_prims->primitive_count;
 #endif
 
    *elts_out = elts;
