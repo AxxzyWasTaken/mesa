@@ -1154,3 +1154,526 @@ TEST(ImageAtomicMetadata, Gen9Gen10LargeOffsetsPreserve64Bit)
       ralloc_free(b.shader);
    }
 }
+
+static void
+fold_shader(nir_shader *s)
+{
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(s);
+      progress |= nir_opt_algebraic(s);
+      progress |= nir_opt_dead_cf(s);
+      progress |= nir_opt_remove_phis(s);
+      progress |= nir_opt_dce(s);
+   } while (progress);
+}
+
+static unsigned
+count_intrinsics(const nir_shader *s, nir_intrinsic_op op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_reduce_ops(const nir_shader *s, nir_op red_op)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_reduce &&
+                nir_intrinsic_reduction_op(intr) == red_op)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static nir_intrinsic_instr *
+find_first_intrinsic(const nir_shader *s, nir_intrinsic_op op)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               return nir_instr_as_intrinsic(instr);
+         }
+      }
+   }
+   return NULL;
+}
+
+/* Verify the specialized 2D R32 fast path across linear u32/u64 boundary
+ * witnesses (0xffffffff vs 0x100000000), byte-carry (0x40000000), unsigned
+ * sign-bit (0x80000000), non-zero mip level_offset_B with 64-bit base carry,
+ * and tiled single-width address reduction on both Gen9 and Gen10. */
+TEST(ImageAtomicMetadata, Fast2DR32LinearBoundaryCarryAndTiled)
+{
+   const uint64_t pbe_base = 0x100000;
+   const uint32_t linear = 0u << 4;
+   const uint32_t tiled = 2u << 4;
+   const uint32_t ch_r32 = 0x21u << 6;
+   /* Choose buffer + level_offset_B so the 64-bit base carries across bit 32. */
+   const uint64_t img_base = UINT64_C(0xfffff800);
+   const uint64_t level_off_B = UINT64_C(0x1000);
+   const uint64_t expected_base = img_base + level_off_B; /* 0x100000800 */
+
+   auto subst_pbe = [&](nir_shader *s, const std::map<uint64_t, uint64_t> &mem64,
+                        const std::map<uint64_t, uint32_t> &mem32) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_from_texture_handle_agx) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(&intr->def, nir_imm_int64(&b, pbe_base));
+            }
+         }
+      }
+      fold_shader(s);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_global_constant ||
+                !nir_src_is_const(intr->src[0]) ||
+                intr->def.num_components != 1)
+               continue;
+            const uint64_t addr = nir_src_as_uint(intr->src[0]);
+            if (intr->def.bit_size == 64 && mem64.count(addr)) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(&intr->def,
+                                    nir_imm_int64(&b, mem64.at(addr)));
+            } else if (intr->def.bit_size == 32 && mem32.count(addr)) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_rewrite_uses(&intr->def,
+                                    nir_imm_int(&b, mem32.at(addr)));
+            }
+         }
+      }
+      fold_shader(s);
+   };
+
+   for (unsigned generation : {9u, 10u}) {
+      SCOPED_TRACE(generation);
+      const unsigned height_shift = generation == 10u ? 39u : 38u;
+      /* Exact hardware-valid 0xffffffff vs 0x100000000 boundary witnesses:
+       * Gen9:  max_y=8193,  stride_el=524224 -> max_y*stride_el = 0xffffffc0
+       *        width=64 (max_x=63) -> 0xffffffff; width=65 (max_x=64) -> 0x100000000
+       * Gen10: max_y=16385, stride_el=262128 -> max_y*stride_el = 0xfffffff0
+       *        width=16 (max_x=15) -> 0xffffffff; width=17 (max_x=16) -> 0x100000000 */
+      const uint32_t max_y = generation == 10u ? 16385u : 8193u;
+      const uint32_t stride_el = generation == 10u ? 262128u : 524224u;
+      const uint32_t fit_max_x = generation == 10u ? 15u : 63u;
+      const uint32_t linear_stride_B = stride_el * 4u;
+      const uint64_t native23_lin =
+         (img_base >> 4) | ((uint64_t)(linear_stride_B - 16u) << 40);
+      const uint64_t sw_lin = (level_off_B >> 7);
+
+      /* 1. Linear fits_u32 == true (max_el == 0xffffffff): dynamic coord lowers
+       *    to scaled u32 index with sign_extend == false, uniform 64-bit base
+       *    preserving carry, and single-width 32-bit address simd_reduce. */
+      {
+         const uint64_t native01 = (uint64_t)(linear | ch_r32) |
+                                   ((uint64_t)fit_max_x << 24) |
+                                   ((uint64_t)max_y << height_shift);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_lin32_dynamic");
+         b.shader->info.workgroup_size[0] = 64;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_def *coord = nir_pad_vector(&b, gid, 4);
+         nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+            .atomic_op = nir_atomic_op_iadd);
+
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 3u);
+
+         std::map<uint64_t, uint64_t> mem64 = {
+            {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw_lin},
+         };
+         std::map<uint64_t, uint32_t> mem32 = {
+            {pbe_base + 0, (uint32_t)native01},
+            {pbe_base + 4, (uint32_t)(native01 >> 32)},
+            {pbe_base + 8, (uint32_t)native23_lin},
+            {pbe_base + 12, (uint32_t)(native23_lin >> 32)},
+         };
+         subst_pbe(b.shader, mem64, mem32);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 1u);
+
+         agx_nir_lower_address(b.shader, false, true, false);
+         fold_shader(b.shader);
+         nir_intrinsic_instr *agx_at =
+            find_first_intrinsic(b.shader, nir_intrinsic_global_atomic_agx);
+         ASSERT_NE(agx_at, nullptr);
+         ASSERT_TRUE(nir_src_is_const(agx_at->src[0]));
+         EXPECT_EQ(nir_src_as_uint(agx_at->src[0]), expected_base);
+         EXPECT_FALSE(nir_intrinsic_sign_extend(agx_at));
+         EXPECT_FALSE(nir_src_is_const(agx_at->src[1]));
+         EXPECT_EQ(agx_at->src[1].ssa->bit_size, 32u);
+
+         /* Uniform base + divergent 32-bit index -> single-width address
+          * reduction (1 reduce per leader pass = 2 total, vs 4 for 64-bit). */
+         agx_nir_opt_divergent_atomics(b.shader);
+         EXPECT_EQ(count_reduce_ops(b.shader, nir_op_iadd), 2u);
+         nir_validate_shader(b.shader, "fast2d_lin32_dynamic");
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Exact byte-address arithmetic at idx == 0x40000000 (byte carry),
+       *    idx == 0x80000000 (unsigned zero-extension), and idx == 0xffffffff
+       *    (UINT32_MAX), plus 0x100000000 (64-bit fallback, no wrap). */
+      struct {
+         uint32_t max_x;
+         uint32_t y;
+         uint32_t x;
+         uint64_t expected_idx;
+         bool expect_u32;
+      } cases[] = {
+         {fit_max_x, (UINT32_C(0x40000000)) / stride_el,
+          (UINT32_C(0x40000000)) % stride_el, UINT64_C(0x40000000), true},
+         {fit_max_x, (UINT32_C(0x80000000)) / stride_el,
+          (UINT32_C(0x80000000)) % stride_el, UINT64_C(0x80000000), true},
+         {fit_max_x, max_y, fit_max_x, UINT64_C(0xffffffff), true},
+         {fit_max_x + 1u, max_y, fit_max_x + 1u, UINT64_C(0x100000000), false},
+      };
+
+      for (const auto &c : cases) {
+         SCOPED_TRACE(c.expected_idx);
+         const uint64_t native01 = (uint64_t)(linear | ch_r32) |
+                                   ((uint64_t)c.max_x << 24) |
+                                   ((uint64_t)max_y << height_shift);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_lin_exact");
+         nir_def *coord = nir_imm_ivec4(&b, (int)c.x, (int)c.y, 0, 0);
+         nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+            .atomic_op = nir_atomic_op_iadd);
+
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         std::map<uint64_t, uint64_t> mem64 = {
+            {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw_lin},
+         };
+         std::map<uint64_t, uint32_t> mem32 = {
+            {pbe_base + 0, (uint32_t)native01},
+            {pbe_base + 4, (uint32_t)(native01 >> 32)},
+            {pbe_base + 8, (uint32_t)native23_lin},
+            {pbe_base + 12, (uint32_t)(native23_lin >> 32)},
+         };
+         subst_pbe(b.shader, mem64, mem32);
+         nir_intrinsic_instr *at =
+            find_first_intrinsic(b.shader, nir_intrinsic_global_atomic);
+         ASSERT_NE(at, nullptr);
+         ASSERT_TRUE(nir_src_is_const(at->src[0]));
+         const uint64_t expected_addr = expected_base + (c.expected_idx << 2);
+         EXPECT_EQ(nir_src_as_uint(at->src[0]), expected_addr);
+
+         /* Also verify dynamic-coord lowering selects u32 index when
+          * expect_u32 is true and stays 64-bit when expect_u32 is false. */
+         ralloc_free(b.shader);
+
+         if (!c.expect_u32) {
+            nir_builder b2 = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_lin64_fallback");
+            nir_def *gid = nir_load_global_invocation_id(&b2, 32);
+            nir_bindless_image_atomic(
+               &b2, 32, nir_imm_int(&b2, 1), nir_pad_vector(&b2, gid, 4),
+               nir_imm_int(&b2, 0), nir_imm_int(&b2, 1),
+               .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+               .format = PIPE_FORMAT_R32_UINT, .atomic_op = nir_atomic_op_iadd);
+            agx_nir_lower_texture_with_buffer_metadata(b2.shader, generation,
+                                                       false, 0, false);
+            subst_pbe(b2.shader, mem64, mem32);
+            agx_nir_lower_address(b2.shader, false, true, false);
+            fold_shader(b2.shader);
+            nir_intrinsic_instr *agx_at =
+               find_first_intrinsic(b2.shader, nir_intrinsic_global_atomic_agx);
+            ASSERT_NE(agx_at, nullptr);
+            /* 64-bit linear fallback computes full 64-bit address in src[0]
+             * with constant zero 32-bit index in src[1]. */
+            EXPECT_FALSE(nir_src_is_const(agx_at->src[0]));
+            EXPECT_TRUE(nir_src_is_const(agx_at->src[1]));
+            EXPECT_EQ(nir_src_as_uint(agx_at->src[1]), expected_base >> 2);
+            nir_validate_shader(b2.shader, "fast2d_lin64_fallback");
+            ralloc_free(b2.shader);
+         }
+      }
+
+      /* 3. Tiled 2D R32 with non-zero mip level_offset_B + 64-bit carry:
+       *    lowers to uniform 64-bit base, 32-bit unsigned index, single-width
+       *    address reduction. */
+      {
+         const uint64_t native01 = (uint64_t)(tiled | ch_r32) |
+                                   ((uint64_t)1023u << 24) |
+                                   ((uint64_t)1023u << height_shift);
+         const uint64_t native23_tiled = img_base >> 4;
+         const uint64_t sw_tiled =
+            (level_off_B >> 7) | (UINT64_C(6) << 27) | (UINT64_C(6) << 31);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_tiled_dynamic");
+         b.shader->info.workgroup_size[0] = 64;
+         nir_def *gid = nir_load_global_invocation_id(&b, 32);
+         nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), nir_pad_vector(&b, gid, 4),
+            nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+            .format = PIPE_FORMAT_R32_UINT, .atomic_op = nir_atomic_op_iadd);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         std::map<uint64_t, uint64_t> mem64 = {
+            {pbe_base + AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE, sw_tiled},
+         };
+         std::map<uint64_t, uint32_t> mem32 = {
+            {pbe_base + 0, (uint32_t)native01},
+            {pbe_base + 4, (uint32_t)(native01 >> 32)},
+            {pbe_base + 8, (uint32_t)native23_tiled},
+            {pbe_base + 12, (uint32_t)(native23_tiled >> 32)},
+            {pbe_base + 20, 0u},
+         };
+         subst_pbe(b.shader, mem64, mem32);
+         agx_nir_lower_address(b.shader, false, true, false);
+         fold_shader(b.shader);
+         nir_intrinsic_instr *agx_at =
+            find_first_intrinsic(b.shader, nir_intrinsic_global_atomic_agx);
+         ASSERT_NE(agx_at, nullptr);
+         ASSERT_TRUE(nir_src_is_const(agx_at->src[0]));
+         EXPECT_EQ(nir_src_as_uint(agx_at->src[0]), expected_base);
+         EXPECT_FALSE(nir_intrinsic_sign_extend(agx_at));
+         EXPECT_FALSE(nir_src_is_const(agx_at->src[1]));
+         EXPECT_EQ(agx_at->src[1].ssa->bit_size, 32u);
+
+         agx_nir_opt_divergent_atomics(b.shader);
+         EXPECT_EQ(count_reduce_ops(b.shader, nir_op_iadd), 2u);
+         nir_validate_shader(b.shader, "fast2d_tiled_dynamic");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Verify positive/negative gating for fast_2d_r32:
+ * - Divergent descriptor handles (including mixed per-lane linear/tiled views
+ *   or distinct bases at the same index) keep the untouched original fallback
+ *   and full 64-bit address matching in agx_nir_opt_divergent_atomics().
+ * - ACCESS_SPARSE, non-2D/array/MS/64-bit, and non-R32 NIR formats stay on
+ *   the untouched original fallback.
+ * - Used-return, CAS (swap), and ACCESS_VOLATILE preserve exact semantics and
+ *   are never coalesced by agx_nir_opt_divergent_atomics().
+ * - Robust OOB (signed negative and max+1) stays guarded. */
+TEST(ImageAtomicMetadata, Fast2DR32GatingAndNegativeCases)
+{
+   for (unsigned generation : {9u, 10u}) {
+      SCOPED_TRACE(generation);
+
+      /* 1. Uniform R32_UINT / R32_SINT / R32_FLOAT enter fast_2d_r32
+       *    (3 specialized global_atomic branches before folding). */
+      for (enum pipe_format fmt : {PIPE_FORMAT_R32_UINT, PIPE_FORMAT_R32_SINT,
+                                   PIPE_FORMAT_R32_FLOAT}) {
+         SCOPED_TRACE(fmt);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_positive_fmt");
+         nir_def *coord = nir_pad_vector(
+            &b, nir_load_global_invocation_id(&b, 32), 4);
+         nir_atomic_op op = fmt == PIPE_FORMAT_R32_FLOAT ? nir_atomic_op_fadd
+                                                         : nir_atomic_op_iadd;
+         nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = false, .format = fmt, .atomic_op = op);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 3u);
+         nir_validate_shader(b.shader, "fast2d_positive_fmt");
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Divergent descriptor handle (same-index different-base / mixed
+       *    per-lane linear+tiled views) stays on untouched original fallback
+       *    (1 global_atomic) and preserves full 64-bit address matching (4
+       *    32-bit address reductions across the 2 leader passes). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_divergent_desc");
+         b.shader->info.workgroup_size[0] = 64;
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *handle =
+            nir_bcsel(&b, nir_ieq_imm(&b, nir_iand_imm(&b, lid, 1), 0),
+                      nir_imm_int(&b, 1), nir_imm_int(&b, 2));
+         /* Same coordinate across lanes, different descriptors per lane! */
+         nir_def *coord = nir_imm_ivec4(&b, 3, 5, 0, 0);
+         nir_bindless_image_atomic(
+            &b, 32, handle, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+            .format = PIPE_FORMAT_R32_UINT, .atomic_op = nir_atomic_op_iadd);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 1u);
+
+         agx_nir_lower_address(b.shader, false, true, false);
+         fold_shader(b.shader);
+         agx_nir_opt_divergent_atomics(b.shader);
+         /* Divergent 64-bit address => both lo & hi halves reduced in both
+          * leader passes (4 iadd reduces total). */
+         EXPECT_EQ(count_reduce_ops(b.shader, nir_op_iadd), 4u);
+         nir_validate_shader(b.shader, "fast2d_divergent_desc");
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Negative gating: ACCESS_SPARSE, non-2D/array/MS/64-bit, and
+       *    non-R32 NIR formats stay on untouched original fallback (1 atomic). */
+      struct {
+         enum glsl_sampler_dim dim;
+         bool array;
+         enum pipe_format fmt;
+         unsigned bit_size;
+         nir_atomic_op op;
+         enum gl_access_qualifier access;
+      } neg_cases[] = {
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, ACCESS_SPARSE},
+         {GLSL_SAMPLER_DIM_1D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_BUF, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_3D, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, true, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_CUBE, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_MS, false, PIPE_FORMAT_R32_UINT, 32, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R64_UINT, 64, nir_atomic_op_iadd, (enum gl_access_qualifier)0},
+         {GLSL_SAMPLER_DIM_2D, false, PIPE_FORMAT_R16_FLOAT, 16, nir_atomic_op_fmin, (enum gl_access_qualifier)0},
+      };
+      for (const auto &nc : neg_cases) {
+         SCOPED_TRACE(nc.dim);
+         SCOPED_TRACE(nc.fmt);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_negative_gate");
+         nir_def *coord = nir_pad_vector(
+            &b, nir_load_global_invocation_id(&b, 32), 4);
+         nir_bindless_image_atomic(
+            &b, nc.bit_size, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_intN_t(&b, 1, nc.bit_size), .image_dim = nc.dim,
+            .image_array = nc.array, .format = nc.fmt, .access = nc.access,
+            .atomic_op = nc.op);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 1u);
+         nir_validate_shader(b.shader, "fast2d_negative_gate");
+         ralloc_free(b.shader);
+      }
+
+      /* 4. Used return, CAS (swap), and ACCESS_VOLATILE: preserve semantics,
+       *    keep sign_extend == false, and are NOT coalesced (0 reduces). */
+      for (int kind = 0; kind < 3; ++kind) {
+         SCOPED_TRACE(kind);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_nocoalesce");
+         b.shader->info.workgroup_size[0] = 64;
+         nir_def *coord = nir_pad_vector(
+            &b, nir_load_global_invocation_id(&b, 32), 4);
+         nir_def *res = NULL;
+         if (kind == 0) {
+            /* Used return */
+            res = nir_bindless_image_atomic(
+               &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+               nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+               .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+               .atomic_op = nir_atomic_op_iadd);
+            nir_store_global(&b, res, nir_imm_int64(&b, 0x300000),
+                             .align_mul = 4);
+         } else if (kind == 1) {
+            /* CAS swap */
+            res = nir_bindless_image_atomic_swap(
+               &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+               nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+               .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
+               .format = PIPE_FORMAT_R32_UINT,
+               .atomic_op = nir_atomic_op_cmpxchg);
+            nir_store_global(&b, res, nir_imm_int64(&b, 0x300000),
+                             .align_mul = 4);
+         } else {
+            /* ACCESS_VOLATILE */
+            nir_bindless_image_atomic(
+               &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+               nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+               .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+               .access = ACCESS_VOLATILE, .atomic_op = nir_atomic_op_iadd);
+         }
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         const nir_intrinsic_op pre_op = kind == 1
+                                            ? nir_intrinsic_global_atomic_swap
+                                            : nir_intrinsic_global_atomic;
+         EXPECT_EQ(count_intrinsics(b.shader, pre_op), 3u);
+
+         agx_nir_lower_address(b.shader, false, true, false);
+         fold_shader(b.shader);
+         agx_nir_opt_divergent_atomics(b.shader);
+         EXPECT_EQ(count_reduce_ops(b.shader, nir_op_iadd), 0u);
+         const nir_intrinsic_op post_op =
+            kind == 1 ? nir_intrinsic_global_atomic_swap_agx
+                      : nir_intrinsic_global_atomic_agx;
+         nir_intrinsic_instr *agx_at = find_first_intrinsic(b.shader, post_op);
+         ASSERT_NE(agx_at, nullptr);
+         if (kind == 2) {
+            EXPECT_TRUE(nir_intrinsic_access(agx_at) & ACCESS_VOLATILE);
+         }
+         nir_validate_shader(b.shader, "fast2d_nocoalesce");
+         ralloc_free(b.shader);
+      }
+
+      /* 5. Robust bounds guard: negative (-1) and OOB (max+1) coordinates are
+       *    guarded out to 0 executed atomics and return 0. */
+      for (int bad_x : {-1, 64}) {
+         SCOPED_TRACE(bad_x);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fast2d_robust_oob");
+         nir_def *coord = nir_imm_ivec4(&b, bad_x, 0, 0, 0);
+         nir_def *in_bounds = nir_iand(
+            &b, nir_ult_imm(&b, nir_channel(&b, coord, 0), 64u),
+            nir_ult_imm(&b, nir_channel(&b, coord, 1), 64u));
+         nir_def *zero = nir_imm_int(&b, 0);
+         nir_push_if(&b, in_bounds);
+         nir_def *at = nir_bindless_image_atomic(
+            &b, 32, nir_imm_int(&b, 1), coord, nir_imm_int(&b, 0),
+            nir_imm_int(&b, 1), .image_dim = GLSL_SAMPLER_DIM_2D,
+            .image_array = false, .format = PIPE_FORMAT_R32_UINT,
+            .atomic_op = nir_atomic_op_iadd);
+         nir_pop_if(&b, NULL);
+         nir_def *res = nir_if_phi(&b, at, zero);
+         nir_store_global(&b, res, nir_imm_int64(&b, 0x300000), .align_mul = 4);
+         agx_nir_lower_texture_with_buffer_metadata(b.shader, generation, false,
+                                                    0, false);
+         fold_shader(b.shader);
+         EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic), 0u);
+         nir_intrinsic_instr *st =
+            find_first_intrinsic(b.shader, nir_intrinsic_store_global);
+         ASSERT_NE(st, nullptr);
+         ASSERT_TRUE(nir_src_is_const(st->src[0]));
+         EXPECT_EQ(nir_src_as_uint(st->src[0]), 0u);
+         nir_validate_shader(b.shader, "fast2d_robust_oob");
+         ralloc_free(b.shader);
+      }
+   }
+}

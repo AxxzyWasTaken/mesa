@@ -78,6 +78,11 @@ struct agx_texture_lower_options {
     * mapped to their preloaded buffer size (or NULL when ACCESS_IN_BOUNDS). */
    struct hash_table *raw_buffer_fallbacks;
 
+   /* Bindless 2D R32 image atomics whose descriptor handle is uniform at the
+    * atomic use block, collected once via nir_divergence_analysis() before
+    * lower_agx3_bindless_image_atomic() mutates control flow. */
+   struct set *uniform_2d_r32_atomics;
+
    /* Per-function-impl nir_unsigned_upper_bound() cache, owned by the pass
     * wrapper around each per-impl invocation. */
    struct hash_table **ranges;
@@ -4847,18 +4852,83 @@ lower_agx3_bindless_image_atomic(nir_builder *b, nir_intrinsic_instr *intr,
    const bool result_used = !list_is_empty(&intr->def.uses);
    nir_def *zero = result_used ? nir_imm_zero(b, num_comps, bit_size) : NULL;
 
+   const bool is_r32_format =
+      format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT ||
+      format == PIPE_FORMAT_R32_FLOAT;
+   const bool fast_2d_r32 =
+      dim == GLSL_SAMPLER_DIM_2D && !nir_intrinsic_image_array(intr) &&
+      !(nir_intrinsic_access(intr) & ACCESS_SPARSE) && num_comps == 1 &&
+      bit_size == 32 && blocksize_B == 4 && is_r32_format &&
+      options->uniform_2d_r32_atomics &&
+      _mesa_set_search(options->uniform_2d_r32_atomics, intr) != NULL;
+
    nir_push_if(b, valid);
-   nir_def *address = nir_bindless_image_texel_address(
-      b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
-      .image_dim = dim, .image_array = nir_intrinsic_image_array(intr),
-      .format = format, .access = nir_intrinsic_access(intr));
-   nir_def *global =
-      swap ? nir_global_atomic_swap(b, bit_size, address, intr->src[3].ssa,
-                                    intr->src[4].ssa, .atomic_op = atomic_op,
-                                    .access = nir_intrinsic_access(intr))
-           : nir_global_atomic(b, bit_size, address, intr->src[3].ssa,
-                               .atomic_op = atomic_op,
-                               .access = nir_intrinsic_access(intr));
+   nir_def *global = NULL;
+   if (fast_2d_r32) {
+      const bool sideband = options->buffer_metadata || options->image_sideband;
+      nir_def *sw_address =
+         nir_iadd_imm(b, desc_address,
+                      options->gen10 && !sideband
+                         ? AGX_GEN10_IMAGE_ATOMIC_SW_OFFSET
+                         : AGX_G17P_IMAGE_ATOMIC_SW_FROM_PBE);
+      nir_def *coord = intr->src[1].ssa;
+      nir_def *shift = nir_imm_int(b, 2);
+      nir_def *is_linear = libagx_pbe_is_linear_gen9(b, desc_address);
+
+      nir_push_if(b, is_linear);
+      nir_def *fits_u32 = libagx_pbe_linear_2d_fits_u32_gen9(
+         b, desc_address, shift, nir_imm_bool(b, options->gen10));
+      nir_push_if(b, fits_u32);
+      nir_def *addr_lin32 = libagx_image_texel_address_2d_linear_u32_gen9(
+         b, desc_address, sw_address, coord, shift);
+      nir_def *global_lin32 =
+         swap ? nir_global_atomic_swap(b, bit_size, addr_lin32, intr->src[3].ssa,
+                                       intr->src[4].ssa, .atomic_op = atomic_op,
+                                       .access = nir_intrinsic_access(intr))
+              : nir_global_atomic(b, bit_size, addr_lin32, intr->src[3].ssa,
+                                  .atomic_op = atomic_op,
+                                  .access = nir_intrinsic_access(intr));
+      nir_push_else(b, NULL);
+      nir_def *addr_lin64 = libagx_image_texel_address_2d_linear_u64_gen9(
+         b, desc_address, sw_address, coord, shift);
+      nir_def *global_lin64 =
+         swap ? nir_global_atomic_swap(b, bit_size, addr_lin64, intr->src[3].ssa,
+                                       intr->src[4].ssa, .atomic_op = atomic_op,
+                                       .access = nir_intrinsic_access(intr))
+              : nir_global_atomic(b, bit_size, addr_lin64, intr->src[3].ssa,
+                                  .atomic_op = atomic_op,
+                                  .access = nir_intrinsic_access(intr));
+      nir_pop_if(b, NULL);
+      nir_def *global_lin =
+         result_used ? nir_if_phi(b, global_lin32, global_lin64) : NULL;
+
+      nir_push_else(b, NULL);
+      nir_def *addr_tiled = libagx_image_texel_address_2d_tiled_u32_gen9(
+         b, desc_address, sw_address, coord, shift,
+         nir_imm_bool(b, options->gen10));
+      nir_def *global_tiled =
+         swap ? nir_global_atomic_swap(b, bit_size, addr_tiled, intr->src[3].ssa,
+                                       intr->src[4].ssa, .atomic_op = atomic_op,
+                                       .access = nir_intrinsic_access(intr))
+              : nir_global_atomic(b, bit_size, addr_tiled, intr->src[3].ssa,
+                                  .atomic_op = atomic_op,
+                                  .access = nir_intrinsic_access(intr));
+      nir_pop_if(b, NULL);
+
+      global = result_used ? nir_if_phi(b, global_lin, global_tiled) : NULL;
+   } else {
+      nir_def *address = nir_bindless_image_texel_address(
+         b, 64, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+         .image_dim = dim, .image_array = nir_intrinsic_image_array(intr),
+         .format = format, .access = nir_intrinsic_access(intr));
+      global =
+         swap ? nir_global_atomic_swap(b, bit_size, address, intr->src[3].ssa,
+                                       intr->src[4].ssa, .atomic_op = atomic_op,
+                                       .access = nir_intrinsic_access(intr))
+              : nir_global_atomic(b, bit_size, address, intr->src[3].ssa,
+                                  .atomic_op = atomic_op,
+                                  .access = nir_intrinsic_access(intr));
+   }
    nir_pop_if(b, NULL);
 
    b->shader->info.use_lowered_image_to_global = true;
@@ -6706,9 +6776,59 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
             (void *)&options);
 
    if (gen9 || options.gen10) {
+      bool has_2d_image_atomic = false;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if ((intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+                    intr->intrinsic ==
+                       nir_intrinsic_bindless_image_atomic_swap) &&
+                   nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+                   !nir_intrinsic_image_array(intr) &&
+                   !(nir_intrinsic_access(intr) & ACCESS_SPARSE)) {
+                  has_2d_image_atomic = true;
+                  break;
+               }
+            }
+            if (has_2d_image_atomic)
+               break;
+         }
+         if (has_2d_image_atomic)
+            break;
+      }
+
+      if (has_2d_image_atomic) {
+         nir_divergence_analysis(s);
+         options.uniform_2d_r32_atomics = _mesa_pointer_set_create(NULL);
+         nir_foreach_function_impl(impl, s) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if ((intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+                       intr->intrinsic ==
+                          nir_intrinsic_bindless_image_atomic_swap) &&
+                      nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_2D &&
+                      !nir_intrinsic_image_array(intr) &&
+                      !(nir_intrinsic_access(intr) & ACCESS_SPARSE) &&
+                      !nir_def_is_divergent_at_use_block(intr->src[0].ssa,
+                                                         block)) {
+                     _mesa_set_add(options.uniform_2d_r32_atomics, intr);
+                  }
+               }
+            }
+         }
+      }
+
       NIR_PASS(progress, s, nir_shader_intrinsics_pass,
                lower_agx3_bindless_image_atomic, nir_metadata_none,
                (void *)&options);
+      _mesa_set_destroy(options.uniform_2d_r32_atomics, NULL);
+      options.uniform_2d_r32_atomics = NULL;
    }
 
    NIR_PASS(progress, s, nir_lower_image_atomics_to_global, NULL, NULL);

@@ -314,6 +314,86 @@ libagx_pbe_atomic_valid_gen9(constant const struct agx_pbe_gen9_packed *ptr,
    return false;
 }
 
+bool
+libagx_pbe_is_linear_gen9(constant const struct agx_pbe_gen9_packed *ptr)
+{
+   return ((ptr->opaque[0] >> 4) & 0x3u) == AGX_LAYOUT_LINEAR;
+}
+
+bool
+libagx_pbe_linear_2d_fits_u32_gen9(
+   constant const struct agx_pbe_gen9_packed *ptr, uint shift_B, bool gen10)
+{
+   const uint64_t native01 =
+      (uint64_t)ptr->opaque[0] | ((uint64_t)ptr->opaque[1] << 32);
+   const uint64_t native23 =
+      (uint64_t)ptr->opaque[2] | ((uint64_t)ptr->opaque[3] << 32);
+   const uint dim_mask = gen10 ? 0x7fffu : 0x3fffu;
+   const uint height_shift = gen10 ? 39u : 38u;
+   const uint max_x = (uint)((native01 >> 24) & dim_mask);
+   const uint max_y = (uint)((native01 >> height_shift) & dim_mask);
+   const uint linear_stride_B = (uint)((native23 >> 40) & 0x1fffffu) + 16u;
+   const uint stride_el = linear_stride_B >> shift_B;
+   const uint64_t max_el = (uint64_t)max_y * stride_el + max_x;
+   return max_el <= 0xffffffffUL;
+}
+
+uint64_t
+libagx_image_texel_address_2d_linear_u32_gen9(
+   constant const struct agx_pbe_gen9_packed *ptr,
+   constant const uint64_t *sw_ptr, uint4 coord, uint shift_B)
+{
+   const uint64_t native23 =
+      (uint64_t)ptr->opaque[2] | ((uint64_t)ptr->opaque[3] << 32);
+   const uint64_t buffer = (native23 & 0xffffffffffUL) << 4;
+   const uint linear_stride_B = (uint)((native23 >> 40) & 0x1fffffu) + 16u;
+   const uint64_t level_offset_B = (*sw_ptr & 0x7ffffffUL) << 7;
+   const uint32_t total_px =
+      coord.y * (linear_stride_B >> shift_B) + coord.x;
+   return (buffer + level_offset_B) + ((uint64_t)total_px << shift_B);
+}
+
+uint64_t
+libagx_image_texel_address_2d_linear_u64_gen9(
+   constant const struct agx_pbe_gen9_packed *ptr,
+   constant const uint64_t *sw_ptr, uint4 coord, uint shift_B)
+{
+   const uint64_t native23 =
+      (uint64_t)ptr->opaque[2] | ((uint64_t)ptr->opaque[3] << 32);
+   const uint64_t buffer = (native23 & 0xffffffffffUL) << 4;
+   const uint linear_stride_B = (uint)((native23 >> 40) & 0x1fffffu) + 16u;
+   const uint64_t level_offset_B = (*sw_ptr & 0x7ffffffUL) << 7;
+   const uint64_t total_px =
+      (uint64_t)coord.y * (linear_stride_B >> shift_B) + coord.x;
+   return (buffer + level_offset_B) + (total_px << shift_B);
+}
+
+uint64_t
+libagx_image_texel_address_2d_tiled_u32_gen9(
+   constant const struct agx_pbe_gen9_packed *ptr,
+   constant const uint64_t *sw_ptr, uint4 coord, uint shift_B, bool gen10)
+{
+   const uint64_t native01 =
+      (uint64_t)ptr->opaque[0] | ((uint64_t)ptr->opaque[1] << 32);
+   const uint64_t native23 =
+      (uint64_t)ptr->opaque[2] | ((uint64_t)ptr->opaque[3] << 32);
+   const uint width_mask = gen10 ? 0x7fffu : 0x3fffu;
+   const uint width_px_lod0 = (uint)((native01 >> 24) & width_mask) + 1u;
+   const uint64_t buffer = (native23 & 0xfffffffffffUL) << 4;
+   const uint level = (ptr->opaque[5] >> 12) & 0xfu;
+   const uint64_t sw = *sw_ptr;
+   const uint64_t level_offset_B = (sw & 0x7ffffffUL) << 7;
+   const uint tile_width_px = 1u << ((sw >> 27) & 0xfu);
+   const uint tile_height_px = 1u << ((sw >> 31) & 0xfu);
+   const uint width_px = max(width_px_lod0 >> level, 1u);
+   const uint aligned_width_px =
+      (width_px + tile_width_px - 1u) & ~(tile_width_px - 1u);
+   const uint32_t total_px = libagx_twiddle_coordinates_gen9(
+      convert_ushort2(coord.xy), tile_width_px, tile_height_px,
+      aligned_width_px);
+   return (buffer + level_offset_B) + ((uint64_t)total_px << shift_B);
+}
+
 uint64_t
 libagx_image_texel_address_gen9(
    constant const struct agx_pbe_gen9_packed *ptr,
