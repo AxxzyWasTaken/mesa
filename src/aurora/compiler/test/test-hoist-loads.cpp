@@ -4812,3 +4812,182 @@ TEST_F(HoistLoads, G18GMatmadDirectLocalStoreBlocksHoist)
    run_case(true, 3, 0, true, false);   /* 1/4 direct (25%, quantized-like) */
    run_case(false, 1, 1, true, false);  /* Non-G18G (M5 / AGX3C): unaffected */
 }
+
+/* On AGX3 compute peak blocks (orig_demand > ra_cap), AGX_HOIST_RA_CAP_NARROW_FIRST
+ * (without SUBPEAK_ONLY) hoists narrow (<= 4-half) loads strictly without
+ * growing orig_demand while Pass 1 keeps wide (> 4-half) loads unhoisted.
+ * SUBPEAK_ONLY and non-compute (fragment) peak blocks stay unhoisted. */
+TEST_F(HoistLoads, ComputeNarrowFirstPeakBlockZeroGrowth)
+{
+   auto run_case = [](mesa_shader_stage stage, unsigned cap,
+                      bool expect_narrow_hoisted) {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+      b->shader->stage = stage;
+      b->shader->m5_hoist_ra_cap = cap;
+
+      agx_index base0 = agx_uniform(0, AGX_SIZE_64);
+      agx_index base1 = agx_uniform(4, AGX_SIZE_64);
+      agx_index off0 = agx_mov_imm(b, AGX_SIZE_32, 0);
+      agx_index off1 = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_index off2 = agx_mov_imm(b, AGX_SIZE_32, 0);
+
+      /* Early low-pressure decode phase: narrow load n0, ALU, narrow load n1. */
+      agx_index n0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, n0, base0, off0, AGX_FORMAT_I32, 0x1, 0, false);
+      agx_index alu0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *alu_inst =
+         agx_fadd_to(b, alu0, n0, agx_mov_imm(b, AGX_SIZE_32, 0x3f800000));
+      agx_index alu1 = agx_fadd(b, alu0, n0);
+
+      agx_index n1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *narrow_ld =
+         agx_device_load_to(b, n1, base0, off1, AGX_FORMAT_I32, 0x1, 0, false);
+      agx_index dec = agx_fadd(b, alu1, n1);
+
+      /* Later high-pressure peak phase (> 20h live): wide vec4 load w0. */
+      agx_index k[8];
+      for (unsigned i = 0; i < 8; i++)
+         k[i] = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000 + i);
+      agx_index peak_alu = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *peak_alu_inst = agx_fadd_to(b, peak_alu, dec, k[0]);
+
+      agx_index w0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *wide_ld =
+         agx_device_load_to(b, w0, base1, off2, AGX_FORMAT_I32, 0xf, 0, false);
+      agx_instr *wsp = agx_split(b, 4, w0);
+      for (unsigned i = 0; i < 4; i++)
+         wsp->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index out = peak_alu;
+      for (unsigned i = 0; i < 4; i++)
+         out = agx_fadd(b, out, wsp->dest[i]);
+      for (unsigned i = 1; i < 8; i++)
+         out = agx_fadd(b, out, k[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(b->shader, "before compute narrow-first peak block");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "after compute narrow-first peak block");
+
+      unsigned pos = 0, p_alu = ~0u, p_narrow = ~0u, p_peak_alu = ~0u,
+               p_wide = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == alu_inst) p_alu = pos;
+         else if (I == narrow_ld) p_narrow = pos;
+         else if (I == peak_alu_inst) p_peak_alu = pos;
+         else if (I == wide_ld) p_wide = pos;
+         pos++;
+      }
+      ASSERT_NE(p_alu, ~0u);
+      ASSERT_NE(p_narrow, ~0u);
+      ASSERT_NE(p_peak_alu, ~0u);
+      ASSERT_NE(p_wide, ~0u);
+      if (expect_narrow_hoisted)
+         EXPECT_LT(p_narrow, p_alu);
+      else
+         EXPECT_GT(p_narrow, p_alu);
+      /* Wide vector load must stay unhoisted past peak_alu in all cases. */
+      EXPECT_GT(p_wide, p_peak_alu);
+      ralloc_free(local);
+   };
+
+   /* Compute NARROW_FIRST hoists narrow_ld above decode ALU without growing
+    * peak demand, while keeping wide_ld unhoisted. */
+   run_case(MESA_SHADER_COMPUTE, 20u | AGX_HOIST_RA_CAP_NARROW_FIRST, true);
+
+   /* SUBPEAK_ONLY and non-compute (fragment) peak blocks stay unhoisted. */
+   run_case(MESA_SHADER_COMPUTE,
+            20u | AGX_HOIST_RA_CAP_NARROW_FIRST | AGX_HOIST_RA_CAP_SUBPEAK_ONLY,
+            false);
+   run_case(MESA_SHADER_FRAGMENT, 20u | AGX_HOIST_RA_CAP_NARROW_FIRST, false);
+}
+
+/* Unit test for agx3_compute_hoist_recovery_better() acceptance and rejection
+ * gates across spill-free and spilling AGX3 compute shaders. */
+TEST_F(HoistLoads, ComputeHoistRecoveryBetterGate)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 208;
+   base.stats.instrs = 2830;
+   base.stats.native = 2888;
+   base.stats.cf_drains = 1;
+   base.device_loads = 243;
+   base.loop_mem_overlaps = 80;
+   base.nonloop_mem_overlaps = 93;
+   base.loop_mem_issue_dist = 920;
+   base.nonloop_mem_issue_dist = 387;
+
+   /* Positive: in-tier spill-free loop memory overlap recovery. */
+   struct agx_shader_info cand = base;
+   cand.loop_mem_overlaps = 896;
+   cand.loop_mem_issue_dist = 7284;
+   EXPECT_TRUE(agx3_compute_hoist_recovery_better(&base, &cand, 208));
+
+   /* Reject occupancy tier drop or exceeding tier_limit. */
+   struct agx_shader_info bad_gprs = cand;
+   bad_gprs.nr_gprs = 232;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&base, &bad_gprs, 208));
+
+   /* Reject introducing any spill or scratch on a spill-free shader. */
+   struct agx_shader_info bad_spill = cand;
+   bad_spill.stats.spills = 1;
+   bad_spill.stats.fills = 1;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&base, &bad_spill, 208));
+
+   /* Reject extra CF drains or lost overlap. */
+   struct agx_shader_info bad_drain = cand;
+   bad_drain.stats.cf_drains = 2;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&base, &bad_drain, 208));
+
+   struct agx_shader_info bad_ovl = cand;
+   bad_ovl.nonloop_mem_overlaps = 92;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&base, &bad_ovl, 208));
+
+   /* Reject excessive instruction overhead (> 3.125%). */
+   struct agx_shader_info bad_instrs = cand;
+   bad_instrs.stats.instrs = base.stats.instrs + 200;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&base, &bad_instrs, 208));
+
+   /* Reject distance-only reorder that grows nr_gprs inside the tier. */
+   struct agx_shader_info dist_only = base;
+   dist_only.nr_gprs = 200;
+   struct agx_shader_info dist_grow = dist_only;
+   dist_grow.nr_gprs = 208;
+   dist_grow.loop_mem_issue_dist += 50;
+   EXPECT_FALSE(agx3_compute_hoist_recovery_better(&dist_only, &dist_grow, 208));
+
+   /* Spilling compute shader: accept equal or fewer spills with better overlap,
+    * reject any extra spill, fill, loop spill, or scratch growth. */
+   struct agx_shader_info spill_base = base;
+   spill_base.nr_gprs = 248;
+   spill_base.stats.spills = 5;
+   spill_base.stats.fills = 5;
+   spill_base.ra_spill_bytes = 20;
+   spill_base.scratch_size = 20;
+   spill_base.loop_ra_spill_ops = 8;
+
+   struct agx_shader_info spill_good = spill_base;
+   spill_good.stats.spills = 4;
+   spill_good.stats.fills = 4;
+   spill_good.ra_spill_bytes = 16;
+   spill_good.scratch_size = 16;
+   spill_good.loop_mem_overlaps = 1606;
+   spill_good.loop_mem_issue_dist = 12746;
+   EXPECT_TRUE(agx3_compute_hoist_recovery_better(&spill_base, &spill_good, 252));
+
+   struct agx_shader_info spill_worse = spill_good;
+   spill_worse.stats.spills = 6;
+   EXPECT_FALSE(
+      agx3_compute_hoist_recovery_better(&spill_base, &spill_worse, 252));
+
+   struct agx_shader_info scratch_worse = spill_good;
+   scratch_worse.scratch_size = 24;
+   EXPECT_FALSE(
+      agx3_compute_hoist_recovery_better(&spill_base, &scratch_worse, 252));
+}

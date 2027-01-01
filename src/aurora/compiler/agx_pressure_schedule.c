@@ -11737,14 +11737,19 @@ agx_hoist_loads(agx_context *ctx)
             narrow_first_cap && ra_size16 && hoist_pass == 0;
          if (narrow_first_cap && ra_size16) {
             if (hoist_pass == 0) {
-               /* Pass 0: on blocks already above ra_cap, stop after the
-                * surgical shared-grad group pass so unrelated high-width
-                * sample/gradient chains do not inflate RA above the tier.
-                * Sub-peak blocks hoist narrow loads and texture reads first
-                * strictly within ra_cap before Pass 1 hoists wide loads. */
-               if (orig_demand > ra_cap)
-                  continue;
-               block_eff_cap = ra_cap;
+               /* Pass 0: on non-compute blocks already above ra_cap, stop
+                * after the surgical shared-grad group pass so unrelated
+                * high-width sample/gradient chains do not inflate RA above
+                * the tier. On compute blocks (unless SUBPEAK_ONLY is set),
+                * hoist narrow (<= 4-half) loads strictly without growing
+                * orig_demand while Pass 1 still skips wide loads above ra_cap. */
+               if (orig_demand > ra_cap) {
+                  if (ctx->stage != MESA_SHADER_COMPUTE || subpeak_only_cap)
+                     continue;
+                  block_eff_cap = orig_demand;
+               } else {
+                  block_eff_cap = ra_cap;
+               }
             } else {
                /* Pass 1: strictly cap wide (> 4-half) vector loads at ra_cap
                 * so peak blocks do not overflow the tier with simultaneous
