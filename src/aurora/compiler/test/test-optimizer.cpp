@@ -548,6 +548,34 @@ TEST_F(Optimizer, G17PFoldsAConstantCompare)
    }
 }
 
+/* An inlined float constant keeps the absolute value taken of its source. */
+TEST_F(Optimizer, InlinedFloatImmediateKeepsAbs)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned bits : {16, 32}) {
+         SCOPED_TRACE(enc);
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         struct agx_shader_key key = {};
+         key.dev.encoding = enc;
+         actual->shader->key = &key;
+         expected->shader->key = &key;
+
+         agx_index x = agx_register(0, AGX_SIZE_32);
+         agx_index k = agx_mov_imm(actual, bits, bits == 16 ? 0xbc00 : fui(-1.0f));
+         agx_unit_test(actual, agx_fadd(actual, x, agx_abs(k)));
+         agx_temp(expected->shader, k.size);
+         agx_unit_test(expected, agx_fadd(expected, x, agx_immediate_f(1.0f)));
+
+         agx_optimize_and_dce(actual->shader);
+         agx_optimize_and_dce(expected->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
+   }
+}
+
 /* A not or imad of constants is a constant: AGX3 has no encoding for one with
  * every source inlined (PengVIn's `bitop d, #0, #0` and
  * `imad d, #0, #72, #48`). A constant half sign-extends into the word. */
