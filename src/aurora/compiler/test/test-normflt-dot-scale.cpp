@@ -1943,4 +1943,173 @@ TEST(NormfltDotScale, RescalesConstArmIcmpselBias)
    }
 }
 
+TEST(NormfltDotScale, SingleTermAffineProductsShareBiasAndFoldSplitImm16Scale255)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->key = &key;
+   b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+   agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+   agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+   agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+   agx_index sc0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index sc1 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   agx_index x[4], lanes[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = agx_preload(b, agx_register(8 + 2 * i, AGX_SIZE_32));
+   agx_index acc = agx_preload(b, agx_register(16, AGX_SIZE_32));
+
+   emit_u8_pair(b, h0, &lanes[0]);
+   emit_u8_pair(b, h1, &lanes[2]);
+
+   /* Match exact post-normflt_byte_pairs G18G IR: 255.0h extracted from a
+    * 32-bit mov_imm via split, narrowing fmul.f16, hadd -4.0h, then
+    * single-term `fmul(scale, leaf)` reused in the dot-product FMA chain. */
+   agx_index k255_32 = agx_mov_imm(b, 32, _mesa_float_to_half(255.0f));
+   agx_index k255h = agx_temp(b->shader, AGX_SIZE_16);
+   agx_instr *k255_sp = agx_split(b, 2, k255_32);
+   k255_sp->dest[0] = k255h;
+   k255_sp->dest[1] = agx_null();
+   agx_index kbias = agx_mov_imm(b, 16, _mesa_float_to_half(-4.0f));
+
+   agx_index sw[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      agx_index m = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fmul_to(b, m, lanes[i], k255h);
+      agx_index leaf = agx_temp(b->shader, AGX_SIZE_16);
+      agx_hadd_to(b, leaf, m, kbias);
+      sw[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, sw[i], i < 2 ? sc0 : sc1, leaf);
+   }
+
+   agx_index dot = agx_fmul(b, x[0], sw[0]);
+   for (unsigned i = 1; i < 4; ++i)
+      dot = agx_ffma(b, x[i], sw[i], dot);
+   agx_index res = agx_ffma(b, d_f16, dot, acc);
+   agx_unit_test(b, res);
+
+   agx_validate(b->shader, "before single-term affine q3k");
+   agx_opt_agx3_normflt_dot_scale(b->shader);
+   agx_validate(b->shader, "after single-term affine q3k");
+
+   /* All 4 `* 255.0h` and `hadd -4.0h` eliminated; only 2 shared
+    * `fmul(scale, -4.0f/255.0f)` + 1 exit `fmul(d_f16, 255.0f)` emitted. */
+   unsigned hadds = 0, bias_muls = 0, scale_ffmas = 0;
+   const uint32_t bias_bits = fui(-4.0f / 255.0f);
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_HADD)
+         hadds++;
+      if (I->op == AGX_OPCODE_FMUL) {
+         for (unsigned s = 0; s < 2; ++s) {
+            if (I->src[s].type == AGX_INDEX_NORMAL) {
+               agx_foreach_instr_global(b->shader, D) {
+                  if (D->op == AGX_OPCODE_MOV_IMM &&
+                      D->dest[0].value == I->src[s].value &&
+                      (uint32_t)D->imm == bias_bits)
+                     bias_muls++;
+               }
+            }
+         }
+      }
+      if (I->op == AGX_OPCODE_FFMA) {
+         for (unsigned i = 0; i < 4; ++i) {
+            if (I->dest[0].value == sw[i].value)
+               scale_ffmas++;
+         }
+      }
+   }
+   EXPECT_EQ(hadds, 0u);
+   EXPECT_EQ(bias_muls, 2u);
+   EXPECT_EQ(scale_ffmas, 4u);
+   EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 1u);
+
+   ralloc_free(mem);
+}
+
+TEST(NormfltDotScale, SingleTermAffineNegativeControls)
+{
+   /* 1. Single isolated term fails the net >= 2 instruction savings gate. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index sc0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index lanes[2];
+      emit_u8_pair(b, h0, lanes);
+
+      agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+      agx_index kbias = agx_mov_imm(b, 16, _mesa_float_to_half(-4.0f));
+      agx_index m = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fmul_to(b, m, lanes[0], k255h);
+      agx_index leaf = agx_temp(b->shader, AGX_SIZE_16);
+      agx_hadd_to(b, leaf, m, kbias);
+      agx_index sw = agx_fmul(b, sc0, leaf);
+      agx_unit_test(b, agx_fmul(b, d_f16, sw));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after single-term cost gate");
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 1u);
+      unsigned hadds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_HADD)
+            hadds++;
+      }
+      EXPECT_EQ(hadds, 1u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Exact / no_reassoc single-term fmul must not be rewritten. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index sc0 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index lanes[4];
+      emit_u8_pair(b, h0, &lanes[0]);
+      emit_u8_pair(b, h1, &lanes[2]);
+
+      agx_index k255h = agx_mov_imm(b, 16, _mesa_float_to_half(255.0f));
+      agx_index kbias = agx_mov_imm(b, 16, _mesa_float_to_half(-4.0f));
+
+      agx_index dot = agx_null();
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index m = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fmul_to(b, m, lanes[i], k255h);
+         agx_index leaf = agx_temp(b->shader, AGX_SIZE_16);
+         agx_hadd_to(b, leaf, m, kbias);
+         agx_index prod = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *fm = agx_fmul_to(b, prod, sc0, leaf);
+         fm->no_reassoc = true;
+         dot = agx_is_null(dot) ? prod : agx_fadd(b, dot, prod);
+      }
+      agx_unit_test(b, agx_fmul(b, d_f16, dot));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after no_reassoc single-term negative control");
+      unsigned hadds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_HADD)
+            hadds++;
+      }
+      EXPECT_EQ(hadds, 4u);
+      ralloc_free(mem);
+   }
+}
+
 } // namespace
