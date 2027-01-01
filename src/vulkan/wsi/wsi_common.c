@@ -1520,7 +1520,10 @@ wsi_CreateSwapchainKHR(VkDevice _device,
       VkSurfaceCapabilities2KHR caps2 = {
          .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
       };
-      iface->get_capabilities2(surface, wsi_device, NULL, &caps2);
+      VkResult result =
+         iface->get_capabilities2(surface, wsi_device, NULL, &caps2);
+      if (result != VK_SUCCESS)
+         return result;
 
       /* 0xffffffff (UINT32_MAX) indicates that the surface has no intrinsic extent, so the size of the
        * surface will be the size of the swapchain. In this case, overriding the swapchain size makes
@@ -1569,7 +1572,7 @@ wsi_CreateSwapchainKHR(VkDevice _device,
       result = wsi_device->CreateSemaphore(_device, &sem_info, alloc, &swapchain->present_id_timeline);
       if (result != VK_SUCCESS) {
          swapchain->destroy(swapchain, alloc);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return result;
       }
    }
 
