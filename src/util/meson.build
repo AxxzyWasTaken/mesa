@@ -539,6 +539,16 @@ if with_tests
     files_util_tests += files(
       'tests/u_thread_util_clamp_test.cpp',
     )
+    test(
+      'os_file_notify',
+      executable(
+        'os_file_notify_test',
+        files('tests/os_file_notify_test.c'),
+        dependencies : idep_mesautil,
+      ),
+      suite : ['util'],
+      timeout : 30,
+    )
   endif
 
   test(
