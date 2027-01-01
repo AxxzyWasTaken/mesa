@@ -43,6 +43,26 @@ TEST(timespec_test, timespec_add)
    EXPECT_EQ(r.tv_nsec, 1);
 }
 
+TEST(timespec_test, timespec_add_exact_carry)
+{
+   struct timespec a = { 1, NSEC_PER_SEC - 1 };
+   struct timespec b = { 2, 1 };
+   struct timespec r;
+
+   timespec_add(&r, &a, &b);
+   EXPECT_EQ(r.tv_sec, 4);
+   EXPECT_EQ(r.tv_nsec, 0);
+
+   timespec_add(&a, &a, &b);
+   EXPECT_EQ(a.tv_sec, 4);
+   EXPECT_EQ(a.tv_nsec, 0);
+
+   a = { 1, NSEC_PER_SEC - 1 };
+   timespec_add(&b, &a, &b);
+   EXPECT_EQ(b.tv_sec, 4);
+   EXPECT_EQ(b.tv_nsec, 0);
+}
+
 TEST(timespec_test, timespec_sub)
 {
    struct timespec a, b, r;
