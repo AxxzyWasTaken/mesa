@@ -218,6 +218,9 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
    struct u_thread_param *paramp = malloc(sizeof(*paramp));
    int ret = thrd_error;
 
+   if (!paramp)
+      return thrd_nomem;
+
    paramp->routine = routine;
    paramp->arg = param;
 
@@ -238,6 +241,9 @@ int u_thread_create(thrd_t *thrd, int (*routine)(void *), void *param)
 #else
    ret = thrd_create(thrd, thread_routine, paramp);
 #endif
+
+   if (ret != thrd_success)
+      free(paramp);
 
    return ret;
 }
