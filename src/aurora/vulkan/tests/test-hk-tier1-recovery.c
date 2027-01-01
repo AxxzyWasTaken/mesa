@@ -192,6 +192,8 @@ static struct {
    VkShaderModule cs, vs, fs;
    VkPipelineCache cache;
    bool paused;
+   bool rendering;
+   thrd_t render_thread;
 } run;
 
 #define PROC(name) ((PFN_vk##name)run.gdpa(run.device, "vk" #name))
@@ -347,9 +349,41 @@ begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
    p_atomic_set(&other_compiles, 0);
 }
 
+/* The driver takes the application for idle 500 ms after its last submission.
+ * Keep submitting until stop_rendering() or the end of the run, so that a slow
+ * machine doesn't make it idle in the middle of a check. */
+static int
+render_thread(void *data)
+{
+   while (p_atomic_read(&run.rendering)) {
+      hk_device_reopt_note_submit(run.dev);
+      os_time_sleep(10000);
+   }
+   return 0;
+}
+
+static void
+start_rendering(void)
+{
+   CHECK(!run.rendering);
+   hk_device_reopt_note_submit(run.dev);
+   p_atomic_set(&run.rendering, true);
+   CHECK(thrd_create(&run.render_thread, render_thread, NULL) == thrd_success);
+}
+
+static void
+stop_rendering(void)
+{
+   if (!run.rendering)
+      return;
+   p_atomic_set(&run.rendering, false);
+   thrd_join(run.render_thread, NULL);
+}
+
 static void
 end_run(void)
 {
+   stop_rendering();
    PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
    PROC(DestroyPipelineCache)(run.device, run.cache, NULL);
    PROC(DestroyShaderModule)(run.device, run.cs, NULL);
@@ -1697,7 +1731,7 @@ active_rendering_defers_cold_recovery(void)
    /* 2. Warm run with active frame submissions: loading cached Tier 0 shaders
     *    defers COLD recovery (0 compiles), then binding one compiles ONLY it. */
    begin_run(NORMAL, NULL, 0);
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    for (unsigned i = 0; i < COUNT; i++)
       CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
    CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
@@ -1709,7 +1743,6 @@ active_rendering_defers_cold_recovery(void)
 
    /* Dispatch only p[2]: it leaves recover_cold_pending -> recover_used_pending
     * and compiles to Tier 1 while the remaining 6 unused shaders stay idle. */
-   hk_device_reopt_note_submit(run.dev);
    struct hk_api_shader *used = tier0_of(dispatched(p[2]));
    CHECK(is_fast(used, true));
    finish_background();
@@ -1737,7 +1770,7 @@ active_rendering_defers_cold_recovery(void)
       os_time_sleep(1000);
    CHECK(p_atomic_read(&hold_abort_entered) == 1);
 
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    finish_background();
    CHECK(p_atomic_read(&hold_abort_preempted) == 1);
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
@@ -1748,7 +1781,7 @@ active_rendering_defers_cold_recovery(void)
    /* 4. Next warm run: seed 2 (used in step 2) hits Tier 1 directly from disk
     *    cache with 0 compiles, while never-used seed 1 stays deferred. */
    begin_run(NORMAL, NULL, 0);
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    CHECK(create_compute(2, (struct how){0}, &p[2]) == VK_SUCCESS);
    struct hk_api_shader *warm2 = compute_shader(p[2]);
    CHECK(!warm2->is_tier0 && !warm2->tier1_reopt &&
@@ -1769,7 +1802,7 @@ active_rendering_defers_cold_recovery(void)
    end_one(orig_p);
 
    begin_run(NORMAL, NULL, 0);
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    struct vk_shader *leader_vk = NULL, *follower_vk = NULL;
    CHECK(load(&t0_blob, t0_blob.size, &leader_vk) == VK_SUCCESS);
    CHECK(load(&t0_blob, t0_blob.size, &follower_vk) == VK_SUCCESS);
@@ -1781,7 +1814,6 @@ active_rendering_defers_cold_recovery(void)
    CHECK(!other_compiles && is_fast(leader_s, true) &&
          is_fast(follower_s, true));
 
-   hk_device_reopt_note_submit(run.dev);
    hk_tier1_reopt_note_use(run.dev, follower_s->tier1_reopt,
                            HK_REOPT_USE_WEIGHT_DIRECT);
    finish_background();
@@ -1891,7 +1923,7 @@ budget_evicts_cold_for_drawn_shaders(void)
     *    never-drawn shaders remain deferred with zero wasted compiles. */
    begin_run(NORMAL, NULL, 0);
    run.dev->reopt.max_jobs = CAP;
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    for (unsigned i = 0; i < TOTAL; i++)
       CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == CAP);
@@ -1909,7 +1941,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    mtx_unlock(&run.dev->reopt.pause_mtx);
 
    for (unsigned i = 10; i < 15; i++) {
-      hk_device_reopt_note_submit(run.dev);
       (void)dispatched(p[i]);
    }
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == CAP);
@@ -1930,7 +1961,6 @@ budget_evicts_cold_for_drawn_shaders(void)
 
    /* Now draw shader 14 (which was deferred while all CAP slots were held by
     * used jobs): it must recover cleanly now that slots are free. */
-   hk_device_reopt_note_submit(run.dev);
    (void)dispatched(p[14]);
    finish_background();
    CHECK(other_compiles == 5);
@@ -1942,7 +1972,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    /* Now draw two shaders (0 and 1) that were originally in
     * recover_cold_pending and got evicted above: both must also recover. */
    for (unsigned i = 0; i < 2; i++) {
-      hk_device_reopt_note_submit(run.dev);
       (void)dispatched(p[i]);
       finish_background();
       struct hk_api_shader *t0 = tier0_of(dispatched(p[i]));
@@ -1961,7 +1990,7 @@ budget_evicts_cold_for_drawn_shaders(void)
     *    while another never-drawn shader (15) recovers cleanly when drawn. */
    begin_run(NORMAL, NULL, 0);
    run.dev->reopt.max_jobs = CAP;
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    for (unsigned i = 0; i < TOTAL; i++)
       CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
    finish_background();
@@ -1976,7 +2005,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    }
    CHECK(!app_compiles && !other_compiles);
 
-   hk_device_reopt_note_submit(run.dev);
    (void)dispatched(p[15]);
    finish_background();
    CHECK(other_compiles == 1);
@@ -1999,7 +2027,7 @@ budget_evicts_cold_for_drawn_shaders(void)
    end_run();
 
    begin_run(NORMAL, NULL, 0);
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    CHECK(create_compute(0, (struct how){0}, &p[0]) == VK_SUCCESS);
    const uint64_t cs_bytes = p_atomic_read(&run.dev->reopt.recover_bytes);
    CHECK(cs_bytes > 0);
@@ -2021,7 +2049,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    mtx_lock(&run.dev->reopt.pause_mtx);
    run.dev->reopt.pause_count++;
    mtx_unlock(&run.dev->reopt.pause_mtx);
-   hk_device_reopt_note_submit(run.dev);
    (void)dispatched(p[9]);
    (void)dispatched(p[10]);
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 2);
@@ -2043,7 +2070,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    const unsigned drawn_cs[] = {11, 0};
    for (unsigned k = 0; k < ARRAY_SIZE(drawn_cs); k++) {
       const unsigned idx = drawn_cs[k];
-      hk_device_reopt_note_submit(run.dev);
       (void)dispatched(p[idx]);
       finish_background();
       CHECK(is_recovered(tier0_of(dispatched(p[idx]))) &&
@@ -2051,7 +2077,6 @@ budget_evicts_cold_for_drawn_shaders(void)
    }
    CHECK(other_compiles == 4);
 
-   hk_device_reopt_note_submit(run.dev);
    struct hk_api_shader *fs_t0 = fragment_shader(gfx);
    finish_background();
    CHECK(is_recovered(fs_t0));
@@ -2081,7 +2106,7 @@ budget_evicts_cold_for_drawn_shaders(void)
 
    begin_run(NORMAL, NULL, 0);
    run.dev->reopt.max_jobs = 1;
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    /* Load leader (seed 0) filling max_jobs=1, then two identical followers
     * (seed 0) that attach via zero-budget dedup, plus overflow_p (seed 1). */
    struct vk_shader *leader_vk = NULL, *fa_vk = NULL, *fb_vk = NULL;
@@ -2101,7 +2126,6 @@ budget_evicts_cold_for_drawn_shaders(void)
          is_fast(fb_s, true));
 
    /* Dispatching overflow_p evicts leader_s and detaches fa_s / fb_s. */
-   hk_device_reopt_note_submit(run.dev);
    (void)dispatched(overflow_p);
    finish_background();
    CHECK(other_compiles == 1);
@@ -2112,7 +2136,6 @@ budget_evicts_cold_for_drawn_shaders(void)
 
    /* Destroy evicted fb_s without ever using it, then use fa_s. */
    fb_vk->ops->destroy(&run.dev->vk, fb_vk, NULL);
-   hk_device_reopt_note_submit(run.dev);
    hk_tier1_reopt_note_shader_use(run.dev, fa_s, HK_REOPT_USE_WEIGHT_DIRECT);
    finish_background();
    CHECK(other_compiles == 2);
@@ -2155,7 +2178,7 @@ idle_resumes_cold_recovery(void)
     *    adding or binding any shader: all COUNT + 1 COLD jobs must resume
     *    and finish once the active-render window expires. */
    begin_run(NORMAL, NULL, 0);
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    for (unsigned i = 0; i < COUNT; i++)
       CHECK(create_compute(i, (struct how){0}, &p[i]) == VK_SUCCESS);
    CHECK(create_graphics((struct how){0}, &gfx) == VK_SUCCESS);
@@ -2163,7 +2186,8 @@ idle_resumes_cold_recovery(void)
    CHECK(!app_compiles && !other_compiles);
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == COUNT + 1);
 
-   const int64_t deadline = os_time_get_nano() + 5 * INT64_C(1000000000);
+   stop_rendering();
+   const int64_t deadline = os_time_get_nano() + 30 * INT64_C(1000000000);
    while (p_atomic_read(&run.dev->reopt.recover_jobs) > 0 &&
           os_time_get_nano() < deadline)
       os_time_sleep(10000);
@@ -2203,14 +2227,15 @@ idle_resumes_cold_recovery(void)
       os_time_sleep(1000);
    CHECK(p_atomic_read(&hold_abort_entered) == 1);
 
-   hk_device_reopt_note_submit(run.dev);
+   start_rendering();
    finish_background();
    CHECK(p_atomic_read(&hold_abort_preempted) == 1);
    CHECK(p_atomic_read(&run.dev->reopt.recover_jobs) == 1);
    p_atomic_set(&hold_until_abort, false);
 
    /* Stop submitting and do not touch p[0] until idle resume completes it. */
-   const int64_t yield_deadline = os_time_get_nano() + 5 * INT64_C(1000000000);
+   stop_rendering();
+   const int64_t yield_deadline = os_time_get_nano() + 30 * INT64_C(1000000000);
    while (p_atomic_read(&run.dev->reopt.recover_jobs) > 0 &&
           os_time_get_nano() < yield_deadline)
       os_time_sleep(10000);
@@ -2922,6 +2947,10 @@ gpl_link_prelinks_promoted_shaders(void)
    step = "gpl link prelinks promoted shaders";
    new_cache_dir();
    begin_run(NORMAL, NULL, 0);
+   /* No background compile may finish before the Tier 0 check below. */
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count++;
+   mtx_unlock(&run.dev->reopt.pause_mtx);
 
    CHECK(vk_graphics_pipeline_library_get_state(NULL) == NULL);
 
@@ -3074,6 +3103,10 @@ gpl_link_prelinks_promoted_shaders(void)
    struct hk_api_shader *fs_t0 = container_of(vk_fs, struct hk_api_shader, vk);
    CHECK(is_fast(fs_t0, true));
 
+   mtx_lock(&run.dev->reopt.pause_mtx);
+   run.dev->reopt.pause_count--;
+   cnd_broadcast(&run.dev->reopt.pause_cnd);
+   mtx_unlock(&run.dev->reopt.pause_mtx);
    finish_background();
    CHECK(is_recovered(fs_t0));
    struct hk_api_shader *fs_t1 = p_atomic_read(&fs_t0->tier1_twin);
