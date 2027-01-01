@@ -12372,7 +12372,7 @@ agx_g17p_compute_failed(const char *step)
  * the caller, so an unrecorded command never reaches the hardware. */
 static bool
 agx_record_cdm_dispatch(struct agx_batch *batch, uint32_t start, uint32_t end,
-                        struct agx_grid grid)
+                        struct agx_grid grid, bool joined)
 {
    struct agx_cdm_dispatch *dispatch =
       util_dynarray_grow(&batch->cdm_dispatch, struct agx_cdm_dispatch, 1);
@@ -12380,9 +12380,106 @@ agx_record_cdm_dispatch(struct agx_batch *batch, uint32_t start, uint32_t end,
       return false;
 
    *dispatch = (struct agx_cdm_dispatch){
-      .start = start, .end = end, .trace_mode = grid.mode,
+      .start = start, .end = end, .joined = joined, .trace_mode = grid.mode,
       .trace_indirect = agx_is_indirect(grid) ? grid.ptr : 0,
    };
+   return true;
+}
+
+/* The kernel stops a compute command that runs for too long, so an M5 command
+ * takes no further dispatch beyond this many, or beyond this much work: the
+ * threads times the bytes of the program. 2^32 is 0.3 ms of plain arithmetic on
+ * the 10 cores of an M5, and a quarter of a second of loads that all miss the
+ * caches. A program with loops can run for any time: at most one per command.
+ */
+#define AGX_M5_COMMAND_MAX_DISPATCHES 256
+#define AGX_M5_COMMAND_MAX_WORK (UINT64_C(1) << 32)
+
+/* A launch with the barrier behind it */
+#define AGX_M5_LAUNCH_MAX_SIZE (AGX3_CDM_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE)
+
+static uint64_t
+agx_m5_dispatch_work(struct agx_grid grid, uint32_t program_B)
+{
+   /* The size of an indirect grid is not known here: take 64K threads. */
+   uint64_t work = UINT64_C(1) << 16;
+   if (!agx_is_indirect(grid) &&
+       __builtin_mul_overflow((uint64_t)grid.count[0] * grid.count[1],
+                              grid.count[2], &work))
+      return UINT64_MAX;
+
+   if (__builtin_mul_overflow(work, program_B, &work))
+      return UINT64_MAX;
+   return work;
+}
+
+/* Append a packed M5 launch and its barrier to the stream. A command costs the
+ * firmware far more than a launch, so let the stream of the dispatch before this
+ * one go on: take back its terminator, and keep the barrier, which orders the
+ * two as two commands would be. Between two driver kernels that may overlap,
+ * take back the barrier as well; the one after the last of them orders all of
+ * them. Nothing changes if this fails. */
+static bool
+agx_m5_append_dispatch(struct agx_batch *batch,
+                       const struct agx3_compute_dispatch_sink *launch,
+                       struct agx_grid grid, uint64_t work, bool loops,
+                       bool overlap, bool overlap_end)
+{
+   struct agx_device *dev = agx_device(batch->ctx->base.screen);
+   uint8_t *base = batch->cdm.bo ? agx_bo_map(batch->cdm.bo) : NULL;
+   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   if (!base || !launch->length ||
+       !agx3_cdm_stream_terminate_pack(dev->chip, terminate))
+      return false;
+
+   const unsigned count =
+      util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch);
+   bool joined = false;
+   unsigned back = 0;
+
+   if (agx_m5_render_resources(dev) && count &&
+       batch->m5_command.dispatches < AGX_M5_COMMAND_MAX_DISPATCHES &&
+       !(loops && batch->m5_command.loops) &&
+       batch->m5_command.work < AGX_M5_COMMAND_MAX_WORK &&
+       work <= AGX_M5_COMMAND_MAX_WORK - batch->m5_command.work) {
+      const struct agx_cdm_dispatch *prev =
+         util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch);
+
+      joined = batch->cdm.current == base + prev->end;
+      if (joined) {
+         back = AGX3_CDM_STREAM_TERMINATE_SIZE +
+                (overlap && prev->overlap && !prev->overlap_end
+                    ? AGX3_CDM_BARRIER_SIZE : 0);
+         assert(prev->end - prev->start > back);
+      }
+   }
+
+   uint8_t *start = batch->cdm.current - back;
+   if ((size_t)(batch->cdm.end - start) < launch->length + sizeof(terminate))
+      return false;
+
+   uint8_t *end = start + launch->length + sizeof(terminate);
+   if (!agx_record_cdm_dispatch(batch, start - base, end - base, grid, joined))
+      return false;
+
+   struct agx_cdm_dispatch *dispatch =
+      util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch);
+   dispatch->overlap = overlap;
+   dispatch->overlap_end = overlap_end;
+   if (joined) {
+      dispatch[-1].end -= back;
+      batch->m5_command.dispatches++;
+      batch->m5_command.work += work;
+      batch->m5_command.loops |= loops;
+   } else {
+      batch->m5_command.dispatches = 1;
+      batch->m5_command.work = work;
+      batch->m5_command.loops = loops;
+   }
+
+   memcpy(start, launch->data, launch->length);
+   memcpy(start + launch->length, terminate, sizeof(terminate));
+   batch->cdm.current = end;
    return true;
 }
 
@@ -12969,18 +13066,10 @@ agx_g17p_append_compute(struct agx_batch *batch,
                                  program_length))
          return false;
 
-      /* Every caller allocates the encoder before launching, but a missing one
-       * here would be a null map rather than a refusal, and on G17G a refusal
-       * simply falls back to the AGX2 encoder. */
-      if (!batch->cdm.bo)
-         return false;
-      const uint8_t *cdm_base_map = agx_bo_map(batch->cdm.bo);
-      if (!cdm_base_map)
-         return false;
-      const uint32_t dispatch_start = batch->cdm.current - cdm_base_map;
+      uint8_t packed[AGX_M5_LAUNCH_MAX_SIZE];
       struct agx3_compute_dispatch_sink sink = {
-         .data = batch->cdm.current,
-         .capacity = batch->cdm.end - batch->cdm.current,
+         .data = packed,
+         .capacity = sizeof(packed),
       };
       if (indirect_local) {
          /* The kernel that writes this grid is already its own dispatch earlier
@@ -13004,36 +13093,24 @@ agx_g17p_append_compute(struct agx_batch *batch,
                      : agx3_g17p_native_compute_dispatch_append(&native.launch, &direct, &sink)))
             return false;
       }
-      batch->cdm.current += sink.length;
 
       /* This append bypasses agx_launch_internal(), so terminate and record the
-       * dispatch here too: the M5 profile covers one dispatch per command, and
-       * agx_batch_submit() sends each recorded extent as its own submission. A
+       * dispatch here too. agx_batch_submit() sends the recorded extents, and a
        * dispatch left unrecorded is a batch with no submittable compute. */
-      if (g17g) {
-         uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-         if (!agx3_cdm_stream_terminate_pack(dev->chip, terminate) ||
-             (size_t)(batch->cdm.end - batch->cdm.current) < sizeof(terminate))
-            return false;
+      if (!agx_m5_append_dispatch(
+             batch, &sink, grid, agx_m5_dispatch_work(grid, shader_binary_size),
+             info->has_loops || agx_is_indirect(grid), false, false))
+         return false;
 
-         memcpy(batch->cdm.current, terminate, sizeof(terminate));
-         batch->cdm.current += sizeof(terminate);
-
-         if (!agx_record_cdm_dispatch(batch, dispatch_start,
-                                     batch->cdm.current - cdm_base_map,
-                                     grid))
-            return false;
-
-         /* The dispatch's storage, as hk_m5_compute_resources() lists it. */
-         if (agx_m5_render_resources(dev)) {
-            const struct drm_asahi_compute_program profile = {
-               .primary_bytes = tps_size,
-               .threadgroup_bytes =
-                  shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
-               .threads = wg.x * wg.y * wg.z,
-            };
-            agx_batch_note_m5_compute_program(batch, &profile);
-         }
+      /* The dispatch's storage, as hk_m5_compute_resources() lists it. */
+      if (agx_m5_render_resources(dev)) {
+         const struct drm_asahi_compute_program profile = {
+            .primary_bytes = tps_size,
+            .threadgroup_bytes =
+               shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
+            .threads = wg.x * wg.y * wg.z,
+         };
+         agx_batch_note_m5_compute_program(batch, &profile);
       }
 
       if (constant_bo)
@@ -13619,7 +13696,7 @@ agx_g18_append_compute(struct agx_batch *batch,
 
    if (!agx_record_cdm_dispatch(batch, dispatch_start,
                                 batch->cdm.current - cdm_base_map,
-                                grid))
+                                grid, false))
       return false;
    struct agx_cdm_dispatch *dispatch = util_dynarray_element(
       &batch->cdm_dispatch, struct agx_cdm_dispatch,
@@ -13684,7 +13761,7 @@ agx_launch_internal(struct agx_batch *batch, struct agx_grid grid,
 
       if (!agx_record_cdm_dispatch(batch, start,
                                   (uint32_t)((uint8_t *)out - base),
-                                  grid)) {
+                                  grid, false)) {
          agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
          return;
       }
@@ -13960,7 +14037,7 @@ agx_launch_precomp_m5(struct agx_batch *batch, struct agx_grid grid,
     * command, and agx_batch_submit() sends each recorded extent alone. */
    if (!agx_record_cdm_dispatch(batch, dispatch_start,
                                 batch->cdm.current - cdm_base_map,
-                                grid)) {
+                                grid, false)) {
       agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
       return;
    }
@@ -14067,14 +14144,16 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 
 /* A precompiled kernel on G17G, G17S and G17C, as hk_dispatch_precomp_m5()
  * launches it: the M5 compute program with the kernel's spill frame and
- * threadgroup memory, and the M5 launch record. Unlike hk, each dispatch is
- * its own command (agx_batch_submit()), as on the API compute path. */
+ * threadgroup memory, and the M5 launch record. */
 static void
 agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                           enum agx_barrier barrier,
                           const struct agx_precompiled_shader *cs,
                           const void *args, size_t arg_size)
 {
+   if (batch->native_rejected)
+      return;
+
    /* Driver work, not an application dispatch (agx_batch_sibling_queue). */
    batch->compute_internal = true;
 
@@ -14148,16 +14227,10 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   const uint8_t *cdm_base_map =
-      batch->cdm.bo ? agx_bo_map(batch->cdm.bo) : NULL;
-   if (!cdm_base_map) {
-      agx_native_descriptor_reject_batch(batch, "precompiled compute launch");
-      return;
-   }
-   const uint32_t dispatch_start = batch->cdm.current - cdm_base_map;
+   uint8_t packed[AGX_M5_LAUNCH_MAX_SIZE];
    struct agx3_compute_dispatch_sink sink = {
-      .data = batch->cdm.current,
-      .capacity = batch->cdm.end - batch->cdm.current,
+      .data = packed,
+      .capacity = sizeof(packed),
    };
    const uint32_t local[3] = {cs->b.workgroup.x, cs->b.workgroup.y,
                               cs->b.workgroup.z};
@@ -14180,31 +14253,16 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                                         flags, &sink);
    }
 
-   uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
+   /* The loops of these kernels end soon: they go over a patch or a block. */
+   const bool overlap =
+      (barrier & AGX_BARRIER_OVERLAP) && !cs->info.agx3_tps_size;
    if (!launched ||
-       !agx3_cdm_stream_terminate_pack(dev->chip, terminate) ||
-       sink.capacity - sink.length < sizeof(terminate)) {
+       !agx_m5_append_dispatch(
+          batch, &sink, grid, agx_m5_dispatch_work(grid, cs->info.main_size),
+          agx_is_indirect(grid), overlap,
+          overlap && (barrier & AGX_BARRIER_ALL))) {
       agx_native_descriptor_reject_batch(batch, "precompiled compute launch");
       return;
-   }
-   memcpy(sink.data + sink.length, terminate, sizeof(terminate));
-   sink.length += sizeof(terminate);
-   batch->cdm.current += sink.length;
-
-   if (!agx_record_cdm_dispatch(batch, dispatch_start,
-                                batch->cdm.current - cdm_base_map,
-                                grid)) {
-      agx_native_descriptor_reject_batch(batch, "compute dispatch allocation");
-      return;
-   }
-
-   if (barrier & AGX_BARRIER_OVERLAP) {
-      struct agx_cdm_dispatch *dispatch = util_dynarray_element(
-         &batch->cdm_dispatch, struct agx_cdm_dispatch,
-         util_dynarray_num_elements(&batch->cdm_dispatch,
-                                    struct agx_cdm_dispatch) - 1);
-      dispatch->overlap = true;
-      dispatch->overlap_end = (barrier & AGX_BARRIER_ALL) != 0;
    }
 
    /* The spill frame and threadgroup memory, as hk_m5_compute_resources()
