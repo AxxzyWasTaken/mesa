@@ -85,6 +85,7 @@ agx_opt_compact_constants(agx_context *ctx)
                   I->op == AGX_OPCODE_UNIFORM_FADD_AGX3 ||
                   I->op == AGX_OPCODE_UNIFORM_FMUL_AGX3 ||
                   I->op == AGX_OPCODE_UNIFORM_FFMA_AGX3 ||
+                  I->op == AGX_OPCODE_RSQRT ||
                   (I->op == AGX_OPCODE_SRSQRT && I->nr_srcs == 1 &&
                    (I->src[0].abs || I->src[0].neg)));
       const bool agx3c_wide_fcmp =

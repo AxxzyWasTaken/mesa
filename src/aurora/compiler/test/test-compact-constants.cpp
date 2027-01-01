@@ -111,6 +111,32 @@ TEST_F(CompactConstants, Agx3WordAddCompactsConstant)
    }
 }
 
+/* An AGX3 rsqrt reads a source as wide as its destination, so the constant of
+ * a 32-bit rsqrt stays 32-bit. AGX2 extends a half source for free.
+ */
+TEST_F(CompactConstants, Agx3RsqrtKeepsWordConstant)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      b->shader->key = &key;
+
+      agx_index zero = agx_mov_imm(b, 32, 0);
+      agx_instr *rsqrt =
+         agx_rsqrt_to(b, agx_temp(b->shader, AGX_SIZE_32), zero);
+      agx_unit_test(b, rsqrt->dest[0]);
+
+      agx_opt_compact_constants(b->shader);
+
+      EXPECT_EQ(rsqrt->src[0].size,
+                enc == AGX_ISA_ENCODING_AGX2 ? AGX_SIZE_16 : AGX_SIZE_32);
+   }
+}
+
 TEST_F(CompactConstants, Agx3ModifiedSrsqrtKeepsWordConstant)
 {
    for (enum agx_isa_encoding enc :
