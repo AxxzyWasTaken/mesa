@@ -59,9 +59,11 @@ struct vk_command_buffer;
 /* Per-CB compact execution/memory barrier events for VK_IMAGE_LAYOUT_GENERAL
  * dead-clear VDM stripping across command buffers. */
 #define HK_CCLEAR_SYNC_EVENTS            128
-/* Maximum planes stored by one standalone/coalesced empty clear VDM
- * (HK_MAX_RTS + depth + stencil). */
-#define HK_DEAD_CLEAR_MAX_PLANES 10
+/* Maximum (attachment, layer) planes stored by one standalone/coalesced empty
+ * clear VDM. Fits in uint64_t bitmasks (e.g. multi-layer shadow-map depth
+ * arrays, cubemaps, or MRT + D/S passes). */
+#define HK_DEAD_CLEAR_MAX_PLANES 64
+#define HK_DEAD_CLEAR_SINGLE_LAYER_PLANES (HK_MAX_RTS + 2)
 
 /* 8-stage execution dependency model (Vulkan 1.3 §7.2.1):
  * Graphics pipeline order: PRE_FRAG < EARLY_Z < FRAG < LATE_Z < COLOR.
@@ -416,7 +418,7 @@ struct hk_dead_clear_info {
    uint32_t att_only_expose_gen;
    uint32_t sync_event_overflow_gen;
    uint32_t zclear_unknown_gen;
-   struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_MAX_PLANES];
+   struct hk_dead_clear_plane planes[];
 };
 
 /* On the first stream of a pass (hk_cs::cclear), owned by the command
@@ -620,7 +622,10 @@ void hk_cclear_note_image_non_att_use(struct hk_cmd_buffer *cmd,
                                       const struct hk_image *image);
 void hk_cclear_note_va_non_att_use(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs, uint64_t lo, uint64_t hi);
-struct hk_dead_clear_info *hk_dead_clear_add(struct hk_cmd_buffer *cmd);
+struct hk_dead_clear_info *hk_dead_clear_alloc(struct hk_cmd_buffer *cmd,
+                                               unsigned plane_count);
+struct hk_dead_clear_info *hk_dead_clear_add(struct hk_cmd_buffer *cmd,
+                                             unsigned plane_count);
 bool hk_dead_clear_plane_init_color(const struct hk_device *dev,
                                     const struct hk_image *image,
                                     unsigned layer, enum pipe_format format,

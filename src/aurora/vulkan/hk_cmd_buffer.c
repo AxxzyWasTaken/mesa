@@ -22246,7 +22246,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
       new_vdms[b]->zclear_unknown_gen = old_unknown_gen;
       if (cmd->zclear.enabled && !vk_command_buffer_has_error(&cmd->vk) &&
           hk_dead_clear_cs_eligible(new_vdms[b])) {
-         struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_MAX_PLANES];
+         struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_SINGLE_LAYER_PLANES];
          unsigned plane_count = 0;
          bool ok = true;
          for (unsigned c = 0; c < batch->color_count && ok; ++c) {
@@ -22259,7 +22259,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                 e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
-                plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
+                plane_count >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                 !hk_dead_clear_plane_init_color(
                    dev, e->image, e->base_array_layer,
                    hk_format_to_pipe_format(view_fmt), &e->value.color,
@@ -22281,7 +22281,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                 e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
-                plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
+                plane_count >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                 !hk_dead_clear_plane_init_zs(
                    dev, e->image, VK_IMAGE_ASPECT_DEPTH_BIT,
                    e->base_array_layer, &e->value.depthStencil,
@@ -22303,7 +22303,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
                 e->base_mip_level != 0 || !e->cclear_alias_gen_valid ||
                 e->image->vk.extent.width != batch->width ||
                 e->image->vk.extent.height != batch->height ||
-                plane_count >= HK_DEAD_CLEAR_MAX_PLANES ||
+                plane_count >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                 !hk_dead_clear_plane_init_zs(
                    dev, e->image, VK_IMAGE_ASPECT_STENCIL_BIT,
                    e->base_array_layer, &e->value.depthStencil,
@@ -22319,7 +22319,7 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
             }
          }
          if (ok && plane_count > 0) {
-            struct hk_dead_clear_info *dc = hk_dead_clear_add(cmd);
+            struct hk_dead_clear_info *dc = hk_dead_clear_add(cmd, plane_count);
             if (dc) {
                dc->plane_count = plane_count;
                dc->att_only_expose_mark = new_vdms[b]->att_only_expose_mark;
@@ -22928,7 +22928,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
             }
          }
          if (!group_ok || sib_plane_count == 0 ||
-             sib_plane_count > HK_DEAD_CLEAR_MAX_PLANES)
+             sib_plane_count > HK_DEAD_CLEAR_SINGLE_LAYER_PLANES)
             continue;
 
          struct hk_dead_clear_info *dc = vdm->dead_clear;
@@ -22956,7 +22956,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
                dc->planes[pi].general_layout = false;
             }
          } else {
-            struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_MAX_PLANES];
+            struct hk_dead_clear_plane planes[HK_DEAD_CLEAR_SINGLE_LAYER_PLANES];
             unsigned pcount = 0;
             bool built_ok = true;
             for (unsigned j = 0; j < count && built_ok; ++j) {
@@ -22967,7 +22967,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
                   const VkFormat view_fmt =
                      e->format != VK_FORMAT_UNDEFINED ? e->format
                                                       : e->image->vk.format;
-                  if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                  if (pcount >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                       !hk_dead_clear_plane_init_color(
                          dev, e->image, e->base_array_layer,
                          hk_format_to_pipe_format(view_fmt), &e->value.color,
@@ -22989,7 +22989,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
                   pcount++;
                } else {
                   if (e->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
-                     if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                     if (pcount >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                          !hk_dead_clear_plane_init_zs(
                             dev, e->image, VK_IMAGE_ASPECT_DEPTH_BIT,
                             e->base_array_layer, &e->value.depthStencil,
@@ -23011,7 +23011,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
                      pcount++;
                   }
                   if (e->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-                     if (pcount >= HK_DEAD_CLEAR_MAX_PLANES ||
+                     if (pcount >= HK_DEAD_CLEAR_SINGLE_LAYER_PLANES ||
                          !hk_dead_clear_plane_init_zs(
                             dev, e->image, VK_IMAGE_ASPECT_STENCIL_BIT,
                             e->base_array_layer, &e->value.depthStencil,
@@ -23036,7 +23036,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
             }
             if (!built_ok || pcount == 0)
                continue;
-            dc = hk_dead_clear_add(cmd);
+            dc = hk_dead_clear_add(cmd, pcount);
             if (!dc)
                continue;
             dc->plane_count = pcount;

@@ -16,9 +16,11 @@
  * Most chips turn such a clear into a fill. M5 keeps it as a render if the
  * image is compressed, so every case runs with and without compression.
  */
+#include "agx_device_aurora.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_queue.h"
 #include "vk_format.h"
 
 #undef NDEBUG
@@ -674,6 +676,245 @@ check_color(void)
    PROC(FreeMemory)(device, color.memory, NULL);
 }
 
+/* End-to-end multi-layer dead-clear VDM recording (hk_end_rendering) +
+ * submit-time selection (hk_queue_select_dead_clear_vdms) on real VkDevice
+ * command buffers, both cross-CB and intra-CB, plus partial/hazard refusals. */
+static void
+check_multilayer_dead_clear(void)
+{
+   if (!hk_zclear_device_enabled(dev) || !agx_uses_fragment_attachments(&dev->dev))
+      return;
+
+   /* 1. Cross-CB: 4-layer D16 clear in cb0 + 4 single-layer LOAD_OP_LOAD
+    *    cascades in cb1..cb4 (no READ transition in between). */
+   context = "multilayer dead-clear cross-CB";
+   {
+      struct target t = create_target(D16, 4, 1);
+      VkCommandBuffer clear_cb = begin();
+      render(clear_cb, (struct pass){.t = &t, .clear = Z, .depth = 1.0f});
+      end(clear_cb);
+
+      const bool has_vdm =
+         streams(clear_cb, HK_CS_VDM) == 1 && streams(clear_cb, HK_CS_CDM) == 0;
+      if (has_vdm) {
+         struct hk_cs *clear_cs = list_first_entry(
+            &hk_cmd_buffer_from_handle(clear_cb)->control_streams, struct hk_cs,
+            node);
+         CHECK(clear_cs->dead_clear != NULL);
+         CHECK(clear_cs->dead_clear->plane_count == 4);
+
+         struct hk_cs *cs[4];
+         for (unsigned l = 0; l < 4; ++l)
+            cs[l] = load_layer(&t, l);
+         resolve();
+         for (unsigned l = 0; l < 4; ++l)
+            expect_depth(cs[l], l, STARTS, 0xffff);
+
+         struct vk_command_buffer *vk_cbs[MAX_CBS];
+         for (unsigned i = 0; i < cb_count; ++i)
+            vk_cbs[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
+         struct vk_queue_submit sub = {
+            .command_buffer_count = cb_count,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         CHECK(n == 1);
+         CHECK(strip[0] && !pet[0]);
+         for (unsigned l = 0; l < 4; ++l)
+            CHECK(!strip[1 + l] && pet[1 + l]);
+      }
+      finish(&t);
+   }
+
+   /* 2. Intra-CB: 4-layer D16 clear + 4 single-layer LOAD_OP_LOAD cascades in
+    *    one command buffer. */
+   context = "multilayer dead-clear intra-CB";
+   {
+      struct target t = create_target(D16, 4, 1);
+      VkCommandBuffer cb = begin();
+      render(cb, (struct pass){.t = &t, .clear = Z, .depth = 1.0f});
+      struct hk_cs *cs[4];
+      for (unsigned l = 0; l < 4; ++l) {
+         cs[l] = render(cb, (struct pass){
+                               .t = &t, .base = l, .count = 1, .draws = true});
+      }
+      end(cb);
+
+      if (streams(cb, HK_CS_VDM) == 5 && streams(cb, HK_CS_CDM) == 0) {
+         resolve();
+         for (unsigned l = 0; l < 4; ++l)
+            expect_depth(cs[l], l, STARTS, 0xffff);
+         struct vk_command_buffer *vk_cbs[1] = {
+            &hk_cmd_buffer_from_handle(cb)->vk,
+         };
+         struct vk_queue_submit sub = {
+            .command_buffer_count = 1,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         CHECK(n == 1);
+         CHECK(strip[0] && !pet[0]);
+         for (unsigned l = 0; l < 4; ++l)
+            CHECK(!strip[1 + l] && pet[1 + l]);
+      }
+      finish(&t);
+   }
+
+   /* 3. Partial consumption (3 of 4 layers) must NOT strip the 4-layer VDM. */
+   context = "multilayer dead-clear partial 3/4";
+   {
+      struct target t = create_target(D16, 4, 1);
+      VkCommandBuffer clear_cb = begin();
+      render(clear_cb, (struct pass){.t = &t, .clear = Z, .depth = 1.0f});
+      end(clear_cb);
+
+      if (streams(clear_cb, HK_CS_VDM) == 1 &&
+          streams(clear_cb, HK_CS_CDM) == 0) {
+         for (unsigned l = 0; l < 3; ++l)
+            load_layer(&t, l);
+         resolve();
+         struct vk_command_buffer *vk_cbs[MAX_CBS];
+         for (unsigned i = 0; i < cb_count; ++i)
+            vk_cbs[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
+         struct vk_queue_submit sub = {
+            .command_buffer_count = cb_count,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[4] = {0}, pet[4] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 4, strip, pet);
+         CHECK(n == 0);
+         for (unsigned s = 0; s < 4; ++s)
+            CHECK(!strip[s] && !pet[s]);
+      }
+      finish(&t);
+   }
+
+   /* 4. Intervening ATT->READ transition before cascades must NOT strip. */
+   context = "multilayer dead-clear ATT->READ barrier";
+   {
+      struct target t = create_target(D16, 4, 1);
+      VkCommandBuffer clear_cb = begin();
+      render(clear_cb, (struct pass){.t = &t, .clear = Z, .depth = 1.0f});
+      transition(clear_cb, &t, ATT, READ, 0, 4);
+      end(clear_cb);
+
+      if (streams(clear_cb, HK_CS_VDM) == 1 &&
+          streams(clear_cb, HK_CS_CDM) == 0) {
+         for (unsigned l = 0; l < 4; ++l) {
+            VkCommandBuffer cb = begin();
+            transition(cb, &t, READ, ATT, l, 1);
+            render(cb, (struct pass){
+                          .t = &t, .base = l, .count = 1, .draws = true});
+            end(cb);
+         }
+         resolve();
+         struct vk_command_buffer *vk_cbs[MAX_CBS];
+         for (unsigned i = 0; i < cb_count; ++i)
+            vk_cbs[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
+         struct vk_queue_submit sub = {
+            .command_buffer_count = cb_count,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         CHECK(n == 0);
+         for (unsigned s = 0; s < 5; ++s)
+            CHECK(!strip[s] && !pet[s]);
+      }
+      finish(&t);
+   }
+
+   /* 5. Combined D32S8 4-layer clear (8 planes: 4 depth + 4 stencil) + 4
+    *    single-layer cascades loading both depth and stencil strips cleanly. */
+   context = "multilayer dead-clear D32S8 full ZS";
+   {
+      struct target t = create_target(D32S8, 4, 1);
+      VkCommandBuffer clear_cb = begin();
+      render(clear_cb, (struct pass){
+                          .t = &t, .clear = ZS, .depth = 1.0f, .stencil = 7});
+      end(clear_cb);
+
+      if (streams(clear_cb, HK_CS_VDM) == 1 &&
+          streams(clear_cb, HK_CS_CDM) == 0) {
+         struct hk_cs *clear_cs = list_first_entry(
+            &hk_cmd_buffer_from_handle(clear_cb)->control_streams, struct hk_cs,
+            node);
+         CHECK(clear_cs->dead_clear != NULL);
+         CHECK(clear_cs->dead_clear->plane_count == 8);
+
+         struct hk_cs *cs[4];
+         for (unsigned l = 0; l < 4; ++l)
+            cs[l] = load_layer(&t, l);
+         resolve();
+         for (unsigned l = 0; l < 4; ++l) {
+            expect_depth(cs[l], l, STARTS, fui(1.0f));
+            expect_stencil(cs[l], l, STARTS, 7);
+         }
+
+         struct vk_command_buffer *vk_cbs[MAX_CBS];
+         for (unsigned i = 0; i < cb_count; ++i)
+            vk_cbs[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
+         struct vk_queue_submit sub = {
+            .command_buffer_count = cb_count,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         CHECK(n == 1);
+         CHECK(strip[0] && !pet[0]);
+         for (unsigned l = 0; l < 4; ++l)
+            CHECK(!strip[1 + l] && pet[1 + l]);
+      }
+      finish(&t);
+   }
+
+   /* 6. Combined D32S8 4-layer clear + 4 single-layer depth-only cascades
+    *    leaves all 4 stencil planes unconsumed and must NOT strip. */
+   context = "multilayer dead-clear D32S8 depth-only refusal";
+   {
+      struct target t = create_target(D32S8, 4, 1);
+      VkCommandBuffer clear_cb = begin();
+      render(clear_cb, (struct pass){
+                          .t = &t, .clear = ZS, .depth = 1.0f, .stencil = 7});
+      end(clear_cb);
+
+      if (streams(clear_cb, HK_CS_VDM) == 1 &&
+          streams(clear_cb, HK_CS_CDM) == 0) {
+         for (unsigned l = 0; l < 4; ++l) {
+            VkCommandBuffer cb = begin();
+            render(cb, (struct pass){.t = &t,
+                                     .base = l,
+                                     .count = 1,
+                                     .attached = Z,
+                                     .draws = true});
+            end(cb);
+         }
+         resolve();
+         struct vk_command_buffer *vk_cbs[MAX_CBS];
+         for (unsigned i = 0; i < cb_count; ++i)
+            vk_cbs[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
+         struct vk_queue_submit sub = {
+            .command_buffer_count = cb_count,
+            .command_buffers = vk_cbs,
+         };
+         bool strip[5] = {0}, pet[5] = {0};
+         const unsigned n = hk_queue_select_dead_clear_vdms(
+            dev, &sub, NULL, true, 0, NULL, 0, NULL, NULL, 5, strip, pet);
+         CHECK(n == 0);
+         for (unsigned s = 0; s < 5; ++s)
+            CHECK(!strip[s] && !pet[s]);
+      }
+      finish(&t);
+   }
+}
+
 /* The pass comes from a secondary command buffer. */
 static void
 check_secondary(void)
@@ -765,6 +1006,7 @@ main(void)
       check_writes(true);
       check_aspects();
       check_color();
+      check_multilayer_dead_clear();
       check_secondary();
    }
 
