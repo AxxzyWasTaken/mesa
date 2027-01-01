@@ -37,6 +37,25 @@ vk_border_color_is_custom(VkBorderColor color)
           color == VK_BORDER_COLOR_INT_CUSTOM_EXT;
 }
 
+/* VUID-VkSamplerCreateInfo-addressModeU-01078 only requires a valid
+ * borderColor when an address mode uses the border.  Keep every valid color
+ * (including custom colors with independent descriptor/index requirements)
+ * unchanged, and canonicalize an out-of-range unused value.
+ */
+static inline VkBorderColor
+vk_sampler_effective_border_color(const VkSamplerCreateInfo *info)
+{
+   VkBorderColor color = info->borderColor;
+   if ((uint32_t)color <= VK_BORDER_COLOR_INT_OPAQUE_WHITE ||
+       vk_border_color_is_custom(color) ||
+       info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       info->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+       info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+      return color;
+
+   return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+}
+
 VkClearColorValue vk_border_color_value(VkBorderColor color);
 bool vk_border_color_is_int(VkBorderColor color);
 

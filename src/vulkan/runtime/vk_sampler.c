@@ -73,7 +73,8 @@ VkClearColorValue
 vk_sampler_border_color_value(const VkSamplerCreateInfo *pCreateInfo,
                               VkFormat *format_out)
 {
-   if (vk_border_color_is_custom(pCreateInfo->borderColor)) {
+   const VkBorderColor color = vk_sampler_effective_border_color(pCreateInfo);
+   if (vk_border_color_is_custom(color)) {
       const VkSamplerCustomBorderColorCreateInfoEXT *border_color_info =
          vk_find_struct_const(pCreateInfo->pNext,
                               SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
@@ -85,7 +86,7 @@ vk_sampler_border_color_value(const VkSamplerCreateInfo *pCreateInfo,
       if (format_out)
          *format_out = VK_FORMAT_UNDEFINED;
 
-      return vk_border_color_value(pCreateInfo->borderColor);
+      return vk_border_color_value(color);
    }
 }
 
@@ -114,13 +115,13 @@ vk_sampler_state_init(struct vk_sampler_state *state,
       state->compare_op = pCreateInfo->compareOp;
    state->min_lod = pCreateInfo->minLod;
    state->max_lod = pCreateInfo->maxLod;
-   state->border_color = pCreateInfo->borderColor;
+   state->border_color = vk_sampler_effective_border_color(pCreateInfo);
    state->unnormalized_coordinates = pCreateInfo->unnormalizedCoordinates;
 
    /* Defaults for if we don't find extensions */
    state->format = VK_FORMAT_UNDEFINED;
-   if (!vk_border_color_is_custom(pCreateInfo->borderColor))
-      state->border_color_value = vk_border_color_value(pCreateInfo->borderColor);
+   if (!vk_border_color_is_custom(state->border_color))
+      state->border_color_value = vk_border_color_value(state->border_color);
    state->reduction_mode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
    state->border_color_index = MESA_VK_MAX_CUSTOM_BORDER_COLOR;
 
