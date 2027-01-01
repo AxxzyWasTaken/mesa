@@ -12508,6 +12508,7 @@ struct agx_g17p_compute_template {
    uint16_t length;
    bool compiler_d_valid;
    bool constant_program_prelude;
+   bool constant_program_suppress_prelude;
    bool independent;
    uint8_t ldshdr_f1;
    uint8_t range_count;
@@ -12551,6 +12552,8 @@ agx_g17p_compute_template_matches(
        t->constant_program_va != d->constant_program.code_va ||
        t->constant_program_size != d->constant_program.code_size ||
        t->constant_program_prelude != d->constant_program.request_prelude ||
+       t->constant_program_suppress_prelude !=
+          d->constant_program.suppress_prelude ||
        t->cprog_inputs != d->cprog_inputs)
       return false;
 
@@ -12560,6 +12563,61 @@ agx_g17p_compute_template_matches(
          return false;
    }
    return true;
+}
+
+/* Compose the program that loads the uniforms of a dispatch and starts it. On
+ * M5 this is the graphics generator's form of it, as Borealis drives it. */
+static bool
+agx_compute_program_generate(const struct agx_device *dev,
+                             const struct agx3_g17p_compute_program_desc *desc,
+                             struct agx3_g17p_compute_program *program)
+{
+   if (!agx_chip_g17_m5(dev->chip))
+      return agx3_g17p_compute_program_generate(dev->chip, desc, program);
+
+   const struct agx3_g17p_graphics_program_desc m5_desc = {
+      .usc_clusters = dev->params.num_clusters_total,
+      .program_va = desc->program_va,
+      .shader_va = desc->shader_va,
+      .uniform_ranges = desc->uniform_ranges,
+      .uniform_range_count = desc->uniform_range_count,
+      .shader_binary_size = desc->shader_binary_size,
+      .scratch_size = desc->scratch_size,
+      .nr_gprs = desc->nr_gprs,
+      .compiler_d_valid = desc->compiler_d_valid,
+      .compiler_d = desc->compiler_d,
+      .threadgroup_memory_size_B = desc->threadgroup_memory_size_B,
+      .patchable = desc->patchable,
+      .constant_program = desc->constant_program,
+      .cprog_inputs = desc->cprog_inputs,
+   };
+   const struct agx3_g17p_native_compute_program_desc bind_desc = {
+      .program_va = desc->program_va,
+      .shader_va = desc->shader_va,
+      .launch_sources = desc->launch_sources,
+      .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
+   };
+   struct agx3_g17p_graphics_program_template *m5 = malloc(sizeof(*m5));
+   const bool ok =
+      m5 &&
+      agx3_g17g_compute_program_template_generate(dev->chip, &m5_desc, m5) &&
+      m5->program.length <= sizeof(program->bytes) &&
+      (!desc->relocations ||
+       (desc->relocation_count &&
+        m5->relocation_count <= desc->relocation_capacity)) &&
+      agx3_m5_native_compute_program_bind(dev->chip, &bind_desc,
+                                          &program->launch);
+   if (ok) {
+      program->length = m5->program.length;
+      memcpy(program->bytes, m5->program.bytes, m5->program.length);
+      if (desc->relocations) {
+         memcpy(desc->relocations, m5->relocations,
+                m5->relocation_count * sizeof(m5->relocations[0]));
+         *desc->relocation_count = m5->relocation_count;
+      }
+   }
+   free(m5);
+   return ok;
 }
 
 static struct agx_g17p_compute_template *
@@ -12618,7 +12676,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
       return NULL;
 
    struct agx_g17p_compute_template *tpl = NULL;
-   if (!agx3_g17p_compute_program_generate(dev->chip, &composed, generated))
+   if (!agx_compute_program_generate(dev, &composed, generated))
       goto out;
 
    tpl = calloc(1, sizeof(*tpl) + generated->length);
@@ -12640,6 +12698,8 @@ agx_g17p_compute_template_get(struct agx_device *dev,
       .length = generated->length,
       .compiler_d_valid = desc->compiler_d_valid,
       .constant_program_prelude = desc->constant_program.request_prelude,
+      .constant_program_suppress_prelude =
+         desc->constant_program.suppress_prelude,
       .independent = independent,
       .ldshdr_f1 = desc->ldshdr_f1,
       .range_count = desc->uniform_range_count,
@@ -12736,8 +12796,7 @@ agx_g17p_compute_program_emit_cached(
             verify_desc.program_va = program.gpu;
             verify_desc.patchable = tpl_independent;
             const bool ok =
-               agx3_g17p_compute_program_generate(dev->chip, &verify_desc,
-                                                  fresh) &&
+               agx_compute_program_generate(dev, &verify_desc, fresh) &&
                fresh->length == tpl_length &&
                memcmp(fresh->bytes, program.cpu, tpl_length) == 0;
             if (!ok) {
@@ -12768,8 +12827,7 @@ agx_g17p_compute_program_emit_cached(
    struct agx3_g17p_compute_program *native = malloc(sizeof(*native));
    if (!native)
       return false;
-   const bool ok =
-      agx3_g17p_compute_program_generate(dev->chip, &direct, native);
+   const bool ok = agx_compute_program_generate(dev, &direct, native);
    if (ok) {
       memcpy(program.cpu, native->bytes, native->length);
       agx_bo_assert_range(program_bo, program.gpu - program_bo->va->addr,
@@ -12953,25 +13011,41 @@ agx_g17p_append_compute(struct agx_batch *batch,
          compiler_d = (uint32_t)info->agx3_staging_halfs * 2;
       }
 
-      struct agx_bo *program_bo = NULL;
-      struct agx_ptr program = agx_pool_alloc_aligned_with_bo(
-         &batch->pipeline_pool, AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
-         AGX_IOTO_PROGRAM_ALIGNMENT, &program_bo);
-      if (!program.cpu || !program_bo || !agx_va_in_usc_window(dev, shader_va) ||
-          !agx_va_in_usc_window(dev, program.gpu))
-         return false;
-
       struct agx3_cdm_direct_template_sources launch_sources;
       if (!agx3_cdm_direct_template_sources_compute(
              info->uses_resource_info_query, info->uses_ray_traversal,
              info->ray_traversal_depth_nonzero, &launch_sources))
          return false;
 
+      struct agx_ioto_constant_program constant_program = {0};
+      const struct agx3_cprog_inputs *cprog_inputs = NULL;
+      if (cs_cprog) {
+         constant_program = (struct agx_ioto_constant_program){
+            .code = (const uint8_t *)agx_bo_map(constant_bo) +
+                    info->preamble_offset,
+            .code_size = info->preamble_size,
+            .code_va = constant_bo->va->addr + info->preamble_offset,
+            .force_external = true,
+            .absolute_branch = true,
+            .request_prelude = info->agx3_preamble_uniform_inputs,
+         };
+         if (info->agx3_preamble_tps_inputs)
+            cprog_inputs = &info->agx3_preamble_inputs;
+         const unsigned cprog_frame =
+            ALIGN_POT(MAX2((unsigned)info->agx3_preamble_inputs.storage_bytes,
+                           info->preamble_scratch_size),
+                      16);
+         launch_sources.ti_spill_bytes =
+            MAX2(launch_sources.ti_spill_bytes, cprog_frame);
+         nr_gprs = MAX2(nr_gprs, info->nr_preamble_gprs);
+         compiler_d = MAX2(compiler_d,
+                           (uint32_t)info->agx3_preamble_staging_halfs * 2u);
+      }
+
       const uint64_t shared = (uint64_t)info->local_size + variable_shared_mem;
       if (shared > UINT32_MAX)
          return false;
       const struct agx3_g17p_compute_program_desc desc = {
-         .program_va = program.gpu,
          .shader_va = shader_va,
          .uniform_ranges = ranges,
          .uniform_range_count = range_count,
@@ -12982,88 +13056,21 @@ agx_g17p_append_compute(struct agx_batch *batch,
          .compiler_d = compiler_d,
          .threadgroup_memory_size_B =
             shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
-         .imageblock_stride_B = info->imageblock_stride,
          .launch_sources = launch_sources,
-         /* The program announces how it will be launched.  An indirectly
-          * launched one takes its dimensions from the geometry block; a record
-          * that selects indirect mode while its program still announces
-          * DIRECT_ADD3 runs no invocations at all.  hk_cmd_dispatch.c picks the
-          * kind the same way. */
-         .ldshdr_f1 = indirect_local ? AGX3_G17P_INDIRECT_MAIN_LDSHDR_F1
-                                     : AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
+         .constant_program = constant_program,
+         .cprog_inputs = cprog_inputs,
       };
       /* G17G takes the captured M5 direct record: a four-word CDM Launch AGX3
        * header carrying a 48-bit pipeline VA, where agx_cdm_launch()'s AGX2
-       * packet has only a two-word header and a 26-bit pipeline field. The
-       * program is the graphics generator's non-fragment form, exactly as
-       * hk_cmd_dispatch.c drives it. */
-      struct agx3_g17p_compute_program native;
-      struct agx3_compute_program g17g_launch;
-      size_t program_length;
-      if (g17g) {
-         struct agx3_g17p_graphics_program_desc g17g_desc = {
-            .usc_clusters = dev->params.num_clusters_total,
-            .program_va = program.gpu,
-            .shader_va = shader_va,
-            .uniform_ranges = ranges,
-            .uniform_range_count = range_count,
-            .shader_binary_size = shader_binary_size,
-            .scratch_size = tps_size,
-            .nr_gprs = cs_cprog ? MAX2(nr_gprs, info->nr_preamble_gprs)
-                                : nr_gprs,
-            .compiler_d_valid = true,
-            .compiler_d =
-               cs_cprog
-                  ? MAX2(compiler_d,
-                         (uint32_t)info->agx3_preamble_staging_halfs * 2u)
-                  : compiler_d,
-            .threadgroup_memory_size_B =
-               shared ? MAX2(256u, ALIGN_POT((uint32_t)shared, 64u)) : 0,
-         };
-         if (cs_cprog) {
-            g17g_desc.constant_program = (struct agx_ioto_constant_program){
-               .code = (const uint8_t *)agx_bo_map(constant_bo) +
-                       info->preamble_offset,
-               .code_size = info->preamble_size,
-               .code_va = constant_bo->va->addr + info->preamble_offset,
-               .force_external = true,
-               .absolute_branch = true,
-               .request_prelude = info->agx3_preamble_uniform_inputs,
-            };
-            if (info->agx3_preamble_tps_inputs)
-               g17g_desc.cprog_inputs = &info->agx3_preamble_inputs;
-            const unsigned cprog_frame =
-               ALIGN_POT(MAX2((unsigned)info->agx3_preamble_inputs.storage_bytes,
-                              info->preamble_scratch_size),
-                         16);
-            launch_sources.ti_spill_bytes =
-               MAX2(launch_sources.ti_spill_bytes, cprog_frame);
-         }
-         struct agx3_g17p_graphics_program g17g_program;
-         const struct agx3_g17p_native_compute_program_desc bind_desc = {
-            .program_va = program.gpu,
-            .shader_va = shader_va,
-            .launch_sources = launch_sources,
-            .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
-         };
-         if (!agx3_g17g_compute_program_generate(dev->chip, &g17g_desc,
-                                                 &g17g_program) ||
-             g17g_program.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE ||
-             !agx3_m5_native_compute_program_bind(dev->chip, &bind_desc, &g17g_launch))
-            return false;
-         memcpy(program.cpu, g17g_program.bytes, g17g_program.length);
-         program_length = g17g_program.length;
-      } else {
-         if (!agx3_g17p_compute_program_generate(dev->chip, &desc, &native))
-            return false;
-         memcpy(program.cpu, native.bytes, native.length);
-         program_length = native.length;
-      }
-
-      if ((shader_bo && agx_bo_sync_for_device(shader_bo, shader_sync_offset,
-                                               shader_sync_size)) ||
-          agx_bo_sync_for_device(program_bo, program.gpu - program_bo->va->addr,
-                                 program_length))
+       * packet has only a two-word header and a 26-bit pipeline field. */
+      struct agx3_compute_program launch;
+      if (!agx_g17p_compute_program_emit_cached(
+             batch, cs ? &cs->template_lock : NULL,
+             cs ? &cs->g17p_compute_templates : NULL,
+             cs ? &cs->g17p_compute_templates_generated : NULL, &desc,
+             &launch) ||
+          (shader_bo && agx_bo_sync_for_device(shader_bo, shader_sync_offset,
+                                               shader_sync_size)))
          return false;
 
       uint8_t packed[AGX_M5_LAUNCH_MAX_SIZE];
@@ -13075,10 +13082,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
          /* The kernel that writes this grid is already its own dispatch earlier
           * in the stream, behind a full barrier, so the launch stands alone.
           * M5 reads the local size from the grid too (hk_dispatch_m5_native). */
-         if (!(g17g ? agx3_m5_native_indirect_dispatch_append(
-                         &g17g_launch, grid.ptr, NULL, 5, &sink)
-                    : agx3_g17p_native_indirect_compute_launch_append(
-                         &native.launch, grid.ptr, 0, &sink)))
+         if (!agx3_m5_native_indirect_dispatch_append(&launch, grid.ptr, NULL,
+                                                      5, &sink))
             return false;
       } else {
          const struct agx3_compute_direct_grid direct = {
@@ -13089,8 +13094,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
                              ? 3
                           : grid.count[1] != 1 || wg.y != 1 ? 2 : 1,
          };
-         if (!(g17g ? agx3_m5_native_compute_dispatch_append(&g17g_launch, &direct, 5, &sink)
-                     : agx3_g17p_native_compute_dispatch_append(&native.launch, &direct, &sink)))
+         if (!agx3_m5_native_compute_dispatch_append(&launch, &direct, 5,
+                                                     &sink))
             return false;
       }
 
@@ -14148,6 +14153,7 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
 static void
 agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                           enum agx_barrier barrier,
+                          enum libagx_program program,
                           const struct agx_precompiled_shader *cs,
                           const void *args, size_t arg_size)
 {
@@ -14178,15 +14184,14 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                         &range_count))
       return;
 
-   struct agx_bo *program_bo = NULL;
-   struct agx_ptr program = agx_pool_alloc_aligned_with_bo(
-      &batch->pipeline_pool, AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE,
-      AGX_IOTO_PROGRAM_ALIGNMENT, &program_bo);
-   const uint64_t shader_va = cs->ptr + cs->entry_offset;
-   const struct agx3_g17p_graphics_program_desc desc = {
-      .usc_clusters = dev->params.num_clusters_total,
-      .program_va = program.gpu,
-      .shader_va = shader_va,
+   struct agx3_cdm_direct_template_sources launch_sources;
+   if (!agx3_cdm_direct_template_sources_compute(false, false, false,
+                                                 &launch_sources)) {
+      agx_native_descriptor_reject_batch(batch, "precompiled M5 compute launch");
+      return;
+   }
+   const struct agx3_g17p_compute_program_desc desc = {
+      .shader_va = cs->ptr + cs->entry_offset,
       .uniform_ranges = ranges,
       .uniform_range_count = range_count,
       .shader_binary_size = cs->info.main_size,
@@ -14201,29 +14206,13 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
          cs->info.local_size
             ? MAX2(256u, ALIGN_POT(cs->info.local_size * 4, 64u))
             : 0,
+      .launch_sources = launch_sources,
    };
-   struct agx3_g17p_native_compute_program_desc bind_desc = {
-      .program_va = program.gpu,
-      .shader_va = shader_va,
-      .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
-   };
-   struct agx3_g17p_graphics_program generated;
    struct agx3_compute_program launch;
-   if (!program.cpu || !program_bo ||
-       !agx_va_in_usc_window(dev, program.gpu) ||
-       !agx_va_in_usc_window(dev, shader_va) ||
-       !agx3_cdm_direct_template_sources_compute(false, false, false,
-                                                 &bind_desc.launch_sources) ||
-       !agx3_g17g_compute_program_generate(dev->chip, &desc, &generated) ||
-       generated.length > AGX3_G17P_COMPUTE_PROGRAM_MAX_SIZE ||
-       !agx3_m5_native_compute_program_bind(dev->chip, &bind_desc, &launch)) {
+   if (!agx_g17p_compute_program_emit_cached(
+          batch, NULL, &batch->ctx->g17p_precomp_templates[program],
+          &batch->ctx->g17p_precomp_templates_generated, &desc, &launch)) {
       agx_native_descriptor_reject_batch(batch, "precompiled M5 compute Ioto");
-      return;
-   }
-   memcpy(program.cpu, generated.bytes, generated.length);
-   if (agx_bo_sync_for_device(program_bo, program.gpu - program_bo->va->addr,
-                              generated.length)) {
-      agx_native_descriptor_reject_batch(batch, "precompiled compute upload");
       return;
    }
 
@@ -14480,7 +14469,8 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
                  agx_m5_precomp_decompress(program) ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
-         agx_launch_precomp_g17_m5(batch, grid, barrier, cs, args, arg_size);
+         agx_launch_precomp_g17_m5(batch, grid, barrier, program, cs, args,
+                                   arg_size);
       else
          agx_native_descriptor_reject_batch(batch, "precompiled compute program");
       return;

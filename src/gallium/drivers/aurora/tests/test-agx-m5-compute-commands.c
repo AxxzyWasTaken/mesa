@@ -5,7 +5,8 @@
 /* How the compute dispatches of a batch become commands on M5: many in one,
  * up to a limit on their number and work and with one that loops at most, each
  * behind the barrier of the one before it unless both are driver kernels that
- * may overlap. */
+ * may overlap. And how their loader programs are kept: a few per shader, which
+ * are patched to what a dispatch would get on its own. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -154,6 +155,40 @@ submit(struct pipe_context *pctx, bool overlap)
                      (overlap ? commands[i - 1].cdm_barrier : n));
    }
    return num_commands;
+}
+
+/* Compares the loader programs of the batches with new ones from here on. The
+ * driver only logs a difference. */
+static FILE *
+begin_verify(struct agx_device *dev, int *saved_stderr)
+{
+   FILE *log = tmpfile();
+   CHECK(log);
+   fflush(stderr);
+   *saved_stderr = dup(STDERR_FILENO);
+   CHECK(*saved_stderr >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+   dev->debug |= AGX_DBG_VERIFY;
+   return log;
+}
+
+/* Returns whether all were the same. */
+static bool
+end_verify(struct agx_device *dev, FILE *log, int saved_stderr)
+{
+   dev->debug &= ~AGX_DBG_VERIFY;
+   fflush(stderr);
+   CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+   close(saved_stderr);
+
+   char line[512];
+   bool same = true;
+   rewind(log);
+   while (fgets(line, sizeof(line), log)) {
+      fputs(line, stderr);
+      same &= !strstr(line, "template mismatch");
+   }
+   fclose(log);
+   return same;
 }
 
 int
@@ -314,8 +349,47 @@ main(void)
    CHECK(ctx->batch == batch && submit(pctx, false) == 1);
    CHECK(commands[0].size == 3 * launch + end);
 
+   context = "loader programs";
+   void *fresh = create_cs(pctx, false);
+   int saved_stderr;
+   FILE *log = begin_verify(dev, &saved_stderr);
+
+   /* The uniforms of each are somewhere else. */
+   dispatch(pctx, fresh, 200, 1);
+   CHECK(submit(pctx, false) == 1);
+   CHECK(commands[0].size == 200 * launch + end);
+   const struct agx_compiled_shader *cs =
+      ((struct agx_uncompiled_shader *)fresh)->cached_cs[0];
+   CHECK(cs);
+   CHECK(cs->g17p_compute_templates_generated >= 1 &&
+         cs->g17p_compute_templates_generated <= 3);
+
+   /* More threadgroup memory is another program. There are more of them than
+    * are kept. */
+   const unsigned sizes = 12, generated = cs->g17p_compute_templates_generated;
+   for (unsigned i = 0; i < 2 * sizes; ++i) {
+      const struct pipe_grid_info grid = {
+         .block = {32, 1, 1},
+         .grid = {1, 1, 1},
+         .variable_shared_mem = 512 * (1 + i % sizes),
+      };
+      pctx->launch_grid(pctx, &grid);
+   }
+   CHECK(submit(pctx, false) == 1);
+   CHECK(cs->g17p_compute_templates_generated >= generated + sizes);
+
+   const unsigned kernels = ctx->g17p_precomp_templates_generated;
+   CHECK(kernels >= 1 && kernels <= 3);
+   for (unsigned i = 0; i < 50; ++i)
+      launch_kernel(ctx, buf, 1, AGX_BARRIER_ALL);
+   CHECK(submit(pctx, false) == 1);
+   CHECK(ctx->g17p_precomp_templates_generated <= 3);
+
+   CHECK(end_verify(dev, log, saved_stderr));
+
    pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 1, NULL, 0);
    pctx->bind_compute_state(pctx, NULL);
+   pctx->delete_compute_state(pctx, fresh);
    pctx->delete_compute_state(pctx, plain);
    pctx->delete_compute_state(pctx, loop);
    pipe_resource_reference(&buf, NULL);
