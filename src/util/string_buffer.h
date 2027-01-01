@@ -81,7 +81,7 @@ _mesa_string_buffer_crimp_to_fit(struct _mesa_string_buffer *str)
 {
     char *crimped =
        (char *) reralloc_array_size(str, str->buf, sizeof(char),
-                                    str->capacity);
+                                    str->length + 1);
     if (!crimped)
        return;
 
