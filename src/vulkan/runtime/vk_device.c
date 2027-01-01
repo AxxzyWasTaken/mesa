@@ -163,6 +163,7 @@ vk_device_init(struct vk_device *device,
                const VkDeviceCreateInfo *pCreateInfo,
                const VkAllocationCallbacks *alloc)
 {
+   VkResult result;
    memset(device, 0, sizeof(*device));
    vk_object_base_init(device, &device->base, VK_OBJECT_TYPE_DEVICE);
    if (alloc != NULL)
@@ -188,31 +189,36 @@ vk_device_init(struct vk_device *device,
             break;
       }
 
-      if (idx >= VK_DEVICE_EXTENSION_COUNT)
-         return vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
-                          "%s not supported",
-                          pCreateInfo->ppEnabledExtensionNames[i]);
+      if (idx >= VK_DEVICE_EXTENSION_COUNT) {
+         result = vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
+                            "%s not supported",
+                            pCreateInfo->ppEnabledExtensionNames[i]);
+         goto fail_base;
+      }
 
-      if (!physical_device->supported_extensions.extensions[idx])
-         return vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
-                          "%s not supported",
-                          pCreateInfo->ppEnabledExtensionNames[i]);
+      if (!physical_device->supported_extensions.extensions[idx]) {
+         result = vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
+                            "%s not supported",
+                            pCreateInfo->ppEnabledExtensionNames[i]);
+         goto fail_base;
+      }
 
 #ifdef ANDROID_STRICT
-      if (!vk_android_allowed_device_extensions.extensions[idx])
-         return vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
-                          "%s not supported",
-                          pCreateInfo->ppEnabledExtensionNames[i]);
+      if (!vk_android_allowed_device_extensions.extensions[idx]) {
+         result = vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
+                            "%s not supported",
+                            pCreateInfo->ppEnabledExtensionNames[i]);
+         goto fail_base;
+      }
 #endif
 
       device->enabled_extensions.extensions[idx] = true;
    }
 
-   VkResult result =
-      vk_physical_device_check_device_features(physical_device,
-                                               pCreateInfo);
+   result = vk_physical_device_check_device_features(physical_device,
+                                                     pCreateInfo);
    if (result != VK_SUCCESS)
-      return result;
+      goto fail_base;
 
    collect_enabled_features(device, pCreateInfo);
 
@@ -248,7 +254,10 @@ vk_device_init(struct vk_device *device,
       UNREACHABLE("Invalid timeline mode");
    }
 
-   mtx_init(&device->swapchain_private_mtx, mtx_plain);
+   if (mtx_init(&device->swapchain_private_mtx, mtx_plain) != thrd_success) {
+      result = vk_error(physical_device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto fail_base;
+   }
    device->swapchain_private = NULL;
 
    simple_mtx_init(&device->trace_mtx, mtx_plain);
@@ -292,7 +301,7 @@ vk_device_init(struct vk_device *device,
 
    result = vk_device_memory_report_init(device, pCreateInfo);
    if (result != VK_SUCCESS)
-      return result;
+      goto fail_locks;
 
    device->robustness_state = (struct vk_pipeline_robustness_state) {
       .uniform_buffers = vk_device_default_robust_buffer_behavior(device),
@@ -304,10 +313,8 @@ vk_device_init(struct vk_device *device,
    };
 
    result = vk_device_queue_list_init(device);
-   if (result != VK_SUCCESS) {
-      vk_free(&device->alloc, device->memory_reports);
-      return result;
-   }
+   if (result != VK_SUCCESS)
+      goto fail_memory_reports;
 
    simple_mtx_init(&device->shader_binary_validation.lock, mtx_plain);
    simple_mtx_init(&device->dynamic_state_ids.lock, mtx_plain);
@@ -331,6 +338,16 @@ vk_device_init(struct vk_device *device,
    device->debug_output = stdout;
 
    return VK_SUCCESS;
+
+fail_memory_reports:
+   vk_free(&device->alloc, device->memory_reports);
+fail_locks:
+   simple_mtx_destroy(&device->host_seq_mtx);
+   simple_mtx_destroy(&device->trace_mtx);
+   mtx_destroy(&device->swapchain_private_mtx);
+fail_base:
+   vk_object_base_finish(&device->base);
+   return result;
 }
 
 static void
