@@ -2876,12 +2876,16 @@ vtn_pointer_access(struct vtn_builder *b, const struct vtn_pointer *ptr,
     */
    if (b->options->mark_private_physical_access &&
        b->mem_model == SpvMemoryModelVulkan &&
-       ptr->mode == vtn_variable_mode_phys_ssbo &&
-       !(access & (SpvMemoryAccessNonPrivatePointerMask |
-                   SpvMemoryAccessVolatileMask |
-                   SpvMemoryAccessMakePointerAvailableMask |
-                   SpvMemoryAccessMakePointerVisibleMask)))
-      result |= ACCESS_VULKAN_PRIVATE;
+       ptr->mode == vtn_variable_mode_phys_ssbo) {
+      if (access & (SpvMemoryAccessNonPrivatePointerMask |
+                    SpvMemoryAccessMakePointerAvailableMask |
+                    SpvMemoryAccessMakePointerVisibleMask)) {
+         b->has_nonprivate_phys_ssbo_access = true;
+      } else if (!(access & SpvMemoryAccessVolatileMask)) {
+         b->has_private_phys_ssbo_access = true;
+         result |= ACCESS_VULKAN_PRIVATE;
+      }
+   }
 
    return result;
 }
@@ -3338,6 +3342,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, src_access, src_scope, src->mode);
 
+      vtn_record_phys_ssbo_nonprivate(b, dest, dest_access);
+      vtn_record_phys_ssbo_nonprivate(b, src, src_access);
       vtn_variable_copy(b, dest, src,
                         vtn_access_from_spirv(dest_access),
                         vtn_access_from_spirv(src_access));
@@ -3368,6 +3374,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
 
       vtn_emit_make_visible_barrier(b, src_access, src_scope, src->mode);
 
+      vtn_record_phys_ssbo_nonprivate(b, dest, dest_access);
+      vtn_record_phys_ssbo_nonprivate(b, src, src_access);
       nir_memcpy_deref_with_access(&b->nb,
                                    vtn_pointer_to_deref(b, dest),
                                    vtn_pointer_to_deref(b, src),

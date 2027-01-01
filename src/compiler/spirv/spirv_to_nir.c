@@ -7578,6 +7578,21 @@ fixup_dxc_image_derefs(nir_builder *b, nir_intrinsic_instr *intrin, void *ht)
    return false;
 }
 
+static bool
+vtn_clear_vulkan_private_intr(UNUSED nir_builder *b,
+                              nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (!nir_intrinsic_has_access(intr))
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (!(access & ACCESS_VULKAN_PRIVATE))
+      return false;
+
+   nir_intrinsic_set_access(intr, access & ~ACCESS_VULKAN_PRIVATE);
+   return true;
+}
+
 nir_shader *
 spirv_to_nir(const uint32_t *words, size_t word_count,
              struct nir_spirv_specialization *spec,
@@ -7893,6 +7908,18 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
     * validator a bit of heartburn.  Run dead code to get rid of them.
     */
    nir_opt_dce(b->shader);
+
+   /* Shaders compiled with GL_KHR_memory_scope_semantics without
+    * #pragma use_vulkan_memory_model (including Mesa's own BVH builders) emit
+    * OpMemoryModel PhysicalStorageBuffer64 Vulkan with zero NonPrivatePointer
+    * operands on any physical buffer access. Only preserve
+    * ACCESS_VULKAN_PRIVATE when the module actually uses non-private physical
+    * accesses.
+    */
+   if (b->has_private_phys_ssbo_access && !b->has_nonprivate_phys_ssbo_access) {
+      nir_shader_intrinsics_pass(b->shader, vtn_clear_vulkan_private_intr,
+                                 nir_metadata_all, NULL);
+   }
 
    if (stage == MESA_SHADER_FRAGMENT) {
       /* From the Vulkan 1.2.199 spec:
