@@ -15,10 +15,13 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <sched.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <xf86drm.h>
 
 #include "agx_bo.h"
@@ -43,12 +46,75 @@ agx_aurora_v2_ioctl(struct agx_device *dev, unsigned long req, void *arg)
    return ret;
 }
 
+static inline void
+agx_aurora_v2_cpu_pause(void)
+{
+#if defined(__aarch64__)
+   __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+   __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
+/* Mark a queue slot as closing and drain any lock-free readers currently
+ * dereferencing q->progress. Must be called under st->queues_lock. */
+static void
+agx_aurora_v2_queue_quiesce_progress_locked(struct agx_aurora_v2_queue *q)
+{
+   uint32_t refs =
+      __atomic_fetch_or(&q->progress_refs, AGX_AURORA_V2_PROGRESS_CLOSING,
+                        __ATOMIC_ACQ_REL);
+   unsigned spins = 0;
+   while ((refs & ~AGX_AURORA_V2_PROGRESS_CLOSING) != 0) {
+      if (++spins < 64) {
+         agx_aurora_v2_cpu_pause();
+      } else if (spins < 128) {
+         sched_yield();
+      } else {
+         /* Fall back to a short sleep so a real-time (SCHED_FIFO) destroyer
+          * cannot livelock a preempted normal-priority reader. */
+         struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000 };
+         nanosleep(&ts, NULL);
+      }
+      refs = __atomic_load_n(&q->progress_refs, __ATOMIC_ACQUIRE);
+   }
+}
+
+static void
+agx_aurora_v2_refresh_slot_hint_locked(struct agx_aurora_v2_state *st,
+                                       uint32_t queue_id)
+{
+   const uint32_t bucket = queue_id & AGX_AURORA_V2_SLOT_HINT_MASK;
+   uint8_t next = 0;
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
+      if (__atomic_load_n(&st->queues[i].active, __ATOMIC_RELAXED) &&
+          (__atomic_load_n(&st->queues[i].queue_id, __ATOMIC_RELAXED) &
+           AGX_AURORA_V2_SLOT_HINT_MASK) == bucket) {
+         next = (uint8_t)(i + 1u);
+         break;
+      }
+   }
+   __atomic_store_n(&st->queue_slot_hint[bucket], next, __ATOMIC_RELEASE);
+}
+
 static inline struct agx_aurora_v2_queue *
 agx_aurora_v2_find_queue_locked(struct agx_aurora_v2_state *st,
                                 uint32_t queue_id)
 {
+   const uint8_t hint = __atomic_load_n(
+      &st->queue_slot_hint[queue_id & AGX_AURORA_V2_SLOT_HINT_MASK],
+      __ATOMIC_RELAXED);
+   if (hint > 0 && hint <= AGX_AURORA_V2_MAX_QUEUES) {
+      struct agx_aurora_v2_queue *q = &st->queues[hint - 1u];
+      if (__atomic_load_n(&q->active, __ATOMIC_RELAXED) &&
+          __atomic_load_n(&q->queue_id, __ATOMIC_RELAXED) == queue_id)
+         return q;
+   }
+
    for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
-      if (st->queues[i].active && st->queues[i].queue_id == queue_id)
+      if (__atomic_load_n(&st->queues[i].active, __ATOMIC_RELAXED) &&
+          __atomic_load_n(&st->queues[i].queue_id, __ATOMIC_RELAXED) ==
+             queue_id)
          return &st->queues[i];
    }
    return NULL;
@@ -80,9 +146,13 @@ agx_aurora_v2_ring_has_space(const struct agx_aurora_v2_queue *q,
 bool
 agx_aurora_v2_open_device(struct agx_device *dev)
 {
-   struct agx_aurora_v2_state *st = calloc(1, sizeof(*st));
+   const size_t align = alignof(struct agx_aurora_v2_state);
+   const size_t size =
+      (sizeof(struct agx_aurora_v2_state) + align - 1u) & ~(align - 1u);
+   struct agx_aurora_v2_state *st = aligned_alloc(align, size);
    if (!st)
       return false;
+   memset(st, 0, sizeof(*st));
 
    simple_mtx_init(&st->queues_lock, mtx_plain);
    for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++)
@@ -99,19 +169,28 @@ agx_aurora_v2_close_device(struct agx_device *dev)
    if (!st)
       return;
 
+   /* Device teardown requires callers to be externally synchronized (no
+    * concurrent host_seq or submit threads). Clear active and quiesce readers
+    * defensively before unmapping queue state. */
    simple_mtx_lock(&st->queues_lock);
    for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
       struct agx_aurora_v2_queue *q = &st->queues[i];
       free(q->recent_renders);
       q->recent_renders = NULL;
       q->recent_render_valid = 0;
-      if (!q->active)
+      if (!__atomic_load_n(&q->active, __ATOMIC_RELAXED))
          continue;
-      if (q->progress)
-         munmap((void *)q->progress, st->info.vm_page_size ?: 16384);
+      __atomic_store_n(&q->active, false, __ATOMIC_RELEASE);
+      agx_aurora_v2_queue_quiesce_progress_locked(q);
+      const struct drm_aurora_queue_progress *prog =
+         __atomic_load_n(&q->progress, __ATOMIC_RELAXED);
+      __atomic_store_n(&q->progress, NULL, __ATOMIC_RELEASE);
+      if (prog)
+         munmap((void *)prog, st->info.vm_page_size ?: 16384);
       if (q->ring)
          munmap(q->ring, q->ring_bytes);
-      q->active = false;
+      q->ring = NULL;
+      __atomic_store_n(&q->progress_refs, 0u, __ATOMIC_RELEASE);
    }
    simple_mtx_unlock(&st->queues_lock);
 
@@ -171,6 +250,45 @@ agx_aurora_v2_has_progress_timeline(const struct agx_device *dev)
            DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE);
 }
 
+static bool
+agx_aurora_v2_try_read_queue_timeline(struct agx_aurora_v2_queue *q,
+                                      uint32_t queue_id, uint64_t *done_out)
+{
+   /* Fast reject without any atomic RMW when inactive or another queue. */
+   if (!__atomic_load_n(&q->active, __ATOMIC_ACQUIRE) ||
+       __atomic_load_n(&q->queue_id, __ATOMIC_RELAXED) != queue_id)
+      return false;
+
+   /* Pin q->progress against concurrent QUEUE_DESTROY munmap. */
+   uint32_t refs = __atomic_load_n(&q->progress_refs, __ATOMIC_ACQUIRE);
+   for (;;) {
+      if (unlikely(refs & AGX_AURORA_V2_PROGRESS_CLOSING))
+         return false;
+      if (unlikely((refs & ~AGX_AURORA_V2_PROGRESS_CLOSING) ==
+                   AGX_AURORA_V2_PROGRESS_REF_MAX))
+         return false;
+      if (__atomic_compare_exchange_n(&q->progress_refs, &refs, refs + 1u,
+                                      true, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE))
+         break;
+   }
+
+   bool ok = false;
+   if (likely(__atomic_load_n(&q->active, __ATOMIC_ACQUIRE) &&
+              __atomic_load_n(&q->queue_id, __ATOMIC_RELAXED) == queue_id)) {
+      const struct drm_aurora_queue_progress *prog =
+         __atomic_load_n(&q->progress, __ATOMIC_ACQUIRE);
+      if (likely(prog != NULL)) {
+         *done_out =
+            __atomic_load_n(&prog->completed_timeline, __ATOMIC_ACQUIRE);
+         ok = true;
+      }
+   }
+
+   __atomic_fetch_sub(&q->progress_refs, 1u, __ATOMIC_RELEASE);
+   return ok;
+}
+
 bool
 agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
                                        uint32_t queue_id, uint64_t *done_out)
@@ -179,16 +297,25 @@ agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
    if (!st || !(st->info.feat_compat & DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE))
       return false;
 
-   simple_mtx_lock(&st->queues_lock);
-   struct agx_aurora_v2_queue *q = agx_aurora_v2_find_queue_locked(st, queue_id);
-   bool ok = false;
-   if (q && q->progress) {
-      *done_out =
-         __atomic_load_n(&q->progress->completed_timeline, __ATOMIC_ACQUIRE);
-      ok = true;
+   const uint8_t hint = __atomic_load_n(
+      &st->queue_slot_hint[queue_id & AGX_AURORA_V2_SLOT_HINT_MASK],
+      __ATOMIC_ACQUIRE);
+   if (likely(hint > 0 && hint <= AGX_AURORA_V2_MAX_QUEUES)) {
+      if (agx_aurora_v2_try_read_queue_timeline(&st->queues[hint - 1u],
+                                                queue_id, done_out))
+         return true;
    }
-   simple_mtx_unlock(&st->queues_lock);
-   return ok;
+
+   /* Fallback for hash-bucket collisions or tests that populate st->queues[]
+    * directly without calling QUEUE_CREATE. */
+   for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
+      if (i + 1u == hint)
+         continue;
+      if (agx_aurora_v2_try_read_queue_timeline(&st->queues[i], queue_id,
+                                                done_out))
+         return true;
+   }
+   return false;
 }
 
 static ssize_t
@@ -773,9 +900,11 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
 
       simple_mtx_lock(&st->queues_lock);
       struct agx_aurora_v2_queue *slot = NULL;
+      unsigned slot_idx = 0;
       for (unsigned i = 0; i < AGX_AURORA_V2_MAX_QUEUES; i++) {
-         if (!st->queues[i].active) {
+         if (!__atomic_load_n(&st->queues[i].active, __ATOMIC_RELAXED)) {
             slot = &st->queues[i];
+            slot_idx = i;
             break;
          }
       }
@@ -785,9 +914,10 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
          goto fail_queue;
       }
 
-      slot->active = true;
+      simple_mtx_lock(&slot->lock);
+      agx_aurora_v2_queue_quiesce_progress_locked(slot);
       slot->ordinals_desynced = false;
-      slot->queue_id = v2.queue_id;
+      __atomic_store_n(&slot->queue_id, v2.queue_id, __ATOMIC_RELAXED);
       slot->ring_bytes = v2.ring_bytes;
       slot->prod_bytes = 0;
       slot->submitted_renders = 0;
@@ -795,7 +925,15 @@ agx_aurora_v2_simple_ioctl(struct agx_device *dev, unsigned cmd, void *req)
       slot->recent_renders = NULL;
       slot->recent_render_valid = 0;
       slot->ring = ring_map;
-      slot->progress = prog_map;
+      __atomic_store_n(&slot->progress, prog_map, __ATOMIC_RELEASE);
+      __atomic_store_n(&slot->active, true, __ATOMIC_RELEASE);
+      /* Clear CLOSING with release so lock-free readers observe active,
+       * queue_id, and progress once their acquire pin succeeds. */
+      __atomic_store_n(&slot->progress_refs, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(
+         &st->queue_slot_hint[v2.queue_id & AGX_AURORA_V2_SLOT_HINT_MASK],
+         (uint8_t)(slot_idx + 1u), __ATOMIC_RELEASE);
+      simple_mtx_unlock(&slot->lock);
       simple_mtx_unlock(&st->queues_lock);
 
       in->queue_id = v2.queue_id;
@@ -821,11 +959,17 @@ fail_queue:
          agx_aurora_v2_find_queue_locked(st, in->queue_id);
       if (q) {
          simple_mtx_lock(&q->lock);
-         if (q->progress)
-            munmap((void *)q->progress, pgsz);
+         __atomic_store_n(&q->active, false, __ATOMIC_RELEASE);
+         agx_aurora_v2_refresh_slot_hint_locked(st, in->queue_id);
+         agx_aurora_v2_queue_quiesce_progress_locked(q);
+         const struct drm_aurora_queue_progress *prog =
+            __atomic_load_n(&q->progress, __ATOMIC_RELAXED);
+         __atomic_store_n(&q->progress, NULL, __ATOMIC_RELEASE);
+         __atomic_store_n(&q->queue_id, 0u, __ATOMIC_RELAXED);
+         if (prog)
+            munmap((void *)prog, pgsz);
          if (q->ring)
             munmap(q->ring, q->ring_bytes);
-         q->progress = NULL;
          q->ring = NULL;
          q->submitted_renders = 0;
          q->submitted_computes = 0;
@@ -833,13 +977,13 @@ fail_queue:
          q->recent_renders = NULL;
          q->recent_render_valid = 0;
          q->ordinals_desynced = false;
-         q->active = false;
+         __atomic_store_n(&q->progress_refs, 0u, __ATOMIC_RELEASE);
          simple_mtx_unlock(&q->lock);
       }
       simple_mtx_unlock(&st->queues_lock);
 
       struct drm_aurora_queue_destroy v2 = { .queue_id = in->queue_id };
-      return drmIoctl(dev->fd, DRM_IOCTL_AURORA_QUEUE_DESTROY, &v2);
+      return agx_aurora_v2_ioctl(dev, DRM_IOCTL_AURORA_QUEUE_DESTROY, &v2);
    }
 
    if (cmd == DRM_IOCTL_ASAHI_GET_TIME) {
@@ -1410,20 +1554,45 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       return -1;
    }
 
-   simple_mtx_lock(&st->queues_lock);
-   struct agx_aurora_v2_queue *q =
-      agx_aurora_v2_find_queue_locked(st, submit->queue_id);
-   simple_mtx_unlock(&st->queues_lock);
-   if (!q) {
-      errno = ENOENT;
-      return -1;
+   struct agx_aurora_v2_queue *q = NULL;
+   const uint8_t hint = __atomic_load_n(
+      &st->queue_slot_hint[submit->queue_id & AGX_AURORA_V2_SLOT_HINT_MASK],
+      __ATOMIC_ACQUIRE);
+   if (likely(hint > 0 && hint <= AGX_AURORA_V2_MAX_QUEUES)) {
+      struct agx_aurora_v2_queue *cand = &st->queues[hint - 1u];
+      /* Pre-check before locking so a hash-bucket collision with another queue
+       * currently blocked inside KICK never stalls this submission. */
+      if (likely(__atomic_load_n(&cand->active, __ATOMIC_ACQUIRE) &&
+                 __atomic_load_n(&cand->queue_id, __ATOMIC_RELAXED) ==
+                    submit->queue_id)) {
+         simple_mtx_lock(&cand->lock);
+         if (likely(__atomic_load_n(&cand->active, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&cand->queue_id, __ATOMIC_RELAXED) ==
+                       submit->queue_id &&
+                    cand->ring)) {
+            q = cand;
+         } else {
+            simple_mtx_unlock(&cand->lock);
+         }
+      }
    }
+   if (unlikely(!q)) {
+      simple_mtx_lock(&st->queues_lock);
+      q = agx_aurora_v2_find_queue_locked(st, submit->queue_id);
+      simple_mtx_unlock(&st->queues_lock);
+      if (!q) {
+         errno = ENOENT;
+         return -1;
+      }
 
-   simple_mtx_lock(&q->lock);
-   if (!q->active || q->queue_id != submit->queue_id || !q->ring) {
-      simple_mtx_unlock(&q->lock);
-      errno = ENOENT;
-      return -1;
+      simple_mtx_lock(&q->lock);
+      if (!__atomic_load_n(&q->active, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&q->queue_id, __ATOMIC_RELAXED) != submit->queue_id ||
+          !q->ring) {
+         simple_mtx_unlock(&q->lock);
+         errno = ENOENT;
+         return -1;
+      }
    }
 
    const uint8_t *ptr = (const uint8_t *)(uintptr_t)submit->cmdbuf;

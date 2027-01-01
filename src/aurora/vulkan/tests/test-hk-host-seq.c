@@ -832,6 +832,91 @@ test_drm_id_replacement_drm_gen_and_monotonic_cas(void)
    printf("hk_host_seq drm_id_replacement_drm_gen_and_monotonic_cas: PASS\n");
 }
 
+struct replace_stress_ctx {
+   struct fixture *f;
+   uint32_t ready;
+   uint32_t stop;
+   uint64_t polls;
+};
+
+static int
+replace_stress_reader(void *arg)
+{
+   struct replace_stress_ctx *ctx = arg;
+   bool signaled_ready = false;
+   while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
+      enum vk_host_seq_status st =
+         hk_queue_host_seq_status(&ctx->f->dev.vk, ctx->f->q_a.host_seq_src, 50);
+      /* Active prog_a stays at 49 (or jumps to 500 only after drm.id has
+       * already moved away from 11) while prog_b stays at 10; seq 50 must
+       * NEVER report PASSED, and must never crash. */
+      CHECK(st == VK_HOST_SEQ_PENDING || st == VK_HOST_SEQ_UNKNOWN);
+      __atomic_fetch_add(&ctx->polls, 1u, __ATOMIC_RELAXED);
+      if (!signaled_ready) {
+         signaled_ready = true;
+         __atomic_fetch_add(&ctx->ready, 1u, __ATOMIC_RELEASE);
+      }
+   }
+   return 0;
+}
+
+static void
+test_concurrent_queue_replace_and_status_stress(void)
+{
+   struct fixture f;
+   fixture_init(&f, 0);
+
+   __atomic_store_n(&f.prog_a.completed_timeline, 49, __ATOMIC_RELEASE);
+   __atomic_store_n(&f.prog_b.completed_timeline, 10, __ATOMIC_RELEASE);
+
+   struct replace_stress_ctx ctx = { .f = &f };
+   thrd_t readers[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(readers); i++)
+      CHECK(thrd_create(&readers[i], replace_stress_reader, &ctx) ==
+            thrd_success);
+   while (__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) < ARRAY_SIZE(readers))
+      thrd_yield();
+
+   /* Phase 1: rapid drm_id switching with neither active queue reaching 50. */
+   for (unsigned iter = 0; iter < 5000; iter++) {
+      hk_queue_set_drm_id(&f.q_a, UINT32_MAX);
+      hk_queue_set_drm_id(&f.q_a, (iter & 1u) ? 22u : 11u);
+   }
+
+   const uint64_t polls_before_p2 = __atomic_load_n(&ctx.polls, __ATOMIC_RELAXED);
+
+   /* Phase 2: recycled kernel queue ID ABA stress. Start on queue 11 (49),
+    * detach via UINT32_MAX, immediately spike old queue 11's progress page to
+    * 500 (simulating kernel recycling ID 11 for another queue), then install
+    * queue 22 (10). Any concurrent reader that cached drm_id == 11 before
+    * detach and reads 500 after must observe drm_gen changed, discard 500,
+    * and never publish >= 50 to slot->signalled_value or return PASSED. */
+   for (unsigned iter = 0; iter < 2000; iter++) {
+      hk_queue_set_drm_id(&f.q_a, UINT32_MAX);
+      __atomic_store_n(&f.prog_a.completed_timeline, 49, __ATOMIC_RELEASE);
+      hk_queue_set_drm_id(&f.q_a, 11u);
+
+      hk_queue_set_drm_id(&f.q_a, UINT32_MAX);
+      __atomic_store_n(&f.prog_a.completed_timeline, 500, __ATOMIC_RELEASE);
+      hk_queue_set_drm_id(&f.q_a, 22u);
+   }
+   while (__atomic_load_n(&ctx.polls, __ATOMIC_RELAXED) == polls_before_p2)
+      thrd_yield();
+
+   __atomic_store_n(&ctx.stop, 1u, __ATOMIC_RELEASE);
+   for (unsigned i = 0; i < ARRAY_SIZE(readers); i++)
+      CHECK(thrd_join(readers[i], NULL) == thrd_success);
+
+   CHECK(__atomic_load_n(&ctx.polls, __ATOMIC_RELAXED) > polls_before_p2);
+   /* Neither active queue ever reached 50, so signalled_value must never have
+    * been poisoned to >= 50 across 7000 concurrent transitions. */
+   CHECK(__atomic_load_n(&f.q_a.host_seq_slot->signalled_value,
+                         __ATOMIC_ACQUIRE) < 50);
+
+   fixture_fini(&f);
+   printf("hk_host_seq concurrent_queue_replace_and_status_stress: PASS\n");
+}
+
 int
 main(void)
 {
@@ -844,5 +929,6 @@ main(void)
    test_binary_multi_fence_and_wait_elision();
    test_queue_teardown_lifetime_safety();
    test_drm_id_replacement_drm_gen_and_monotonic_cas();
+   test_concurrent_queue_replace_and_status_stress();
    return EXIT_SUCCESS;
 }

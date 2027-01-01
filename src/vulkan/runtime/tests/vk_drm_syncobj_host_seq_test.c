@@ -8,6 +8,7 @@
 
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
+#include "c11/threads.h"
 #include "util/os_time.h"
 #include "util/u_sync_provider.h"
 
@@ -34,6 +35,7 @@ static unsigned passed_calls;
 static const void *passed_src;
 static bool force_unknown;
 static bool binary_wait_returns_etime;
+static uint32_t status_delay_ns;
 
 static void
 require(bool condition, const char *message)
@@ -145,11 +147,16 @@ host_seq_status(struct vk_device *device, const void *src, uint32_t seq)
 {
    passed_calls++;
    passed_src = src;
+   if (status_delay_ns) {
+      struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)status_delay_ns };
+      thrd_sleep(&ts, NULL);
+   }
    if (force_unknown)
       return VK_HOST_SEQ_UNKNOWN;
    if (gpu_seq_advance_after && passed_calls >= gpu_seq_advance_after)
       gpu_seq = gpu_seq_next;
-   uint32_t cur = (src == &queue_b) ? gpu_seq_b : gpu_seq;
+   uint32_t cur = (src == &queue_b) ? __atomic_load_n(&gpu_seq_b, __ATOMIC_ACQUIRE)
+                                    : __atomic_load_n(&gpu_seq, __ATOMIC_ACQUIRE);
    return (int32_t)(cur - seq) >= 0 ? VK_HOST_SEQ_PASSED : VK_HOST_SEQ_PENDING;
 }
 
@@ -178,6 +185,7 @@ fixture_init(struct fixture *f, uint32_t spin_us)
    passed_src = NULL;
    force_unknown = false;
    binary_wait_returns_etime = false;
+   status_delay_ns = 0;
 
    memset(f, 0, sizeof(*f));
    f->device._lost.reported = true;
@@ -220,6 +228,7 @@ fixture_init(struct fixture *f, uint32_t spin_us)
    passed_src = NULL;
    force_unknown = false;
    binary_wait_returns_etime = false;
+   status_delay_ns = 0;
 }
 
 static VkResult
@@ -587,6 +596,7 @@ test_binary_fence_poll_spin_and_reset(void)
            "unknown status did not fall back to kernel");
    force_unknown = false;
    binary_wait_returns_etime = false;
+   status_delay_ns = 0;
 
    /* Spin sees completion land without kernel wait. */
    f.device.host_seq_spin_us = 10000;
@@ -807,6 +817,146 @@ test_binary_invalidation_paths(void)
    printf("binary invalidation paths: PASS\n");
 }
 
+struct delayed_signal_ctx {
+   uint32_t *seq_ptr;
+   uint32_t target;
+   uint32_t delay_ns;
+};
+
+static int
+delayed_signal_thread(void *arg)
+{
+   struct delayed_signal_ctx *c = arg;
+   struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)c->delay_ns };
+   thrd_sleep(&ts, NULL);
+   __atomic_store_n(c->seq_ptr, c->target, __ATOMIC_RELEASE);
+   return 0;
+}
+
+static void
+test_contrasting_spin_workloads(void)
+{
+   struct fixture f;
+   fixture_init(&f, 200);
+   f.device.host_seq_status = host_seq_status;
+
+   /* (a) Immediate-ready wait: 0 spins (1 status eval, 0 kernel waits). */
+   vk_drm_syncobj_set_host_seq(&f.device, &f.timeline.base, &queue_a, 10, 1);
+   __atomic_store_n(&gpu_seq, 10, __ATOMIC_RELEASE);
+   passed_calls = 0;
+   require(wait_one_timeout(&f, &f.timeline, 1, VK_SYNC_WAIT_COMPLETE,
+                            OS_TIMEOUT_INFINITE) == VK_SUCCESS &&
+           passed_calls == 1 && f.provider.kernel_waits == 0,
+           "immediate-ready infinite wait spun or hit kernel");
+
+   /* (b) Short wait (~30 us signal from another thread) with OS_TIMEOUT_INFINITE. */
+   f.device.host_seq_spin_us = 20000; /* 20 ms budget for deterministic CI wake */
+   vk_drm_syncobj_set_host_seq(&f.device, &f.timeline.base, &queue_a, 11, 2);
+   struct delayed_signal_ctx sig = {
+      .seq_ptr = &gpu_seq,
+      .target = 11,
+      .delay_ns = 30000,
+   };
+   thrd_t thr;
+   require(thrd_create(&thr, delayed_signal_thread, &sig) == thrd_success,
+           "thrd_create short wait");
+   require(wait_one_timeout(&f, &f.timeline, 2, VK_SYNC_WAIT_COMPLETE,
+                            OS_TIMEOUT_INFINITE) == VK_SUCCESS,
+           "short wait failed");
+   require(thrd_join(thr, NULL) == thrd_success, "thrd_join short wait");
+   require(f.provider.kernel_waits == 0 &&
+           p_atomic_read(&f.device.host_seq_spin_misses) == 0,
+           "short wait hit kernel or recorded miss");
+
+   /* (c) Long wait exceeding host_seq_spin_us with OS_TIMEOUT_INFINITE:
+    * falls back cleanly without gross overshoot and triggers backoff on 2nd miss. */
+   f.device.host_seq_spin_us = 200;
+   vk_drm_syncobj_set_host_seq(&f.device, &f.timeline.base, &queue_a, 12, 3);
+   int64_t t0 = os_time_get_nano();
+   require(wait_one_timeout(&f, &f.timeline, 3, VK_SYNC_WAIT_COMPLETE,
+                            OS_TIMEOUT_INFINITE) == VK_SUCCESS,
+           "long wait miss 1 failed");
+   int64_t dt1 = os_time_get_nano() - t0;
+   require(f.provider.kernel_waits == 1 && dt1 >= 150000 && dt1 < 500000000,
+           "long wait miss 1 duration out of bounds");
+   require(wait_one_timeout(&f, &f.timeline, 3, VK_SYNC_WAIT_COMPLETE,
+                            OS_TIMEOUT_INFINITE) == VK_SUCCESS,
+           "long wait miss 2 failed");
+   require(f.provider.kernel_waits == 2 &&
+           p_atomic_read(&f.device.host_seq_spin_skip) == 2,
+           "long wait miss 2 did not engage backoff");
+
+   /* Backed-off OS_TIMEOUT_INFINITE wait skips spin with single eval. */
+   passed_calls = 0;
+   require(wait_one_timeout(&f, &f.timeline, 3, VK_SYNC_WAIT_COMPLETE,
+                            OS_TIMEOUT_INFINITE) == VK_SUCCESS &&
+           passed_calls == 1 && f.provider.kernel_waits == 3,
+           "backed-off infinite wait spun");
+
+   /* (d) Contrasting slow-callback test: status takes ~25 us per call and
+    * finite timeout is 60 us. Adaptive batching must NOT batch 16x and
+    * overshoot to 400+ us; it must stop within a few iterations. */
+   p_atomic_set(&f.device.host_seq_spin_skip, 0);
+   p_atomic_set(&f.device.host_seq_spin_misses, 0);
+   f.device.host_seq_spin_us = 10000;
+   struct vk_drm_syncobj b_slow;
+   init_binary(&f, &b_slow, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &b_slow.base, &queue_a, 99, 0);
+   status_delay_ns = 25000; /* 25 us per eval */
+   passed_calls = 0;
+   const uint64_t slow_deadline = os_time_get_absolute_timeout(60000); /* 60 us */
+   require(wait_one_timeout(&f, &b_slow, 0, VK_SYNC_WAIT_COMPLETE,
+                            slow_deadline) == VK_TIMEOUT,
+           "slow callback finite timeout did not time out");
+   /* Initial check (1) + at most a few loop checks (far below 16x batch) + final check. */
+   require(passed_calls <= 6,
+           "slow callback overshot due to uncalibrated clock batching");
+   require(f.provider.kernel_waits == 3 &&
+           p_atomic_read(&f.device.host_seq_spin_misses) == 0,
+           "slow callback finite timeout hit kernel or counted miss");
+   status_delay_ns = 0;
+
+   /* (e) Already-expired finite timeout: 0 spins, returns VK_TIMEOUT without miss. */
+   passed_calls = 0;
+   require(wait_one_timeout(&f, &b_slow, 0, VK_SYNC_WAIT_COMPLETE, 1) ==
+           VK_TIMEOUT && passed_calls == 1 &&
+           p_atomic_read(&f.device.host_seq_spin_misses) == 0,
+           "already-expired binary wait spun or counted miss");
+
+   /* (f) Multi-syncobj WAIT_ALL and WAIT_ANY with OS_TIMEOUT_INFINITE. */
+   struct vk_drm_syncobj b1, b2;
+   init_binary(&f, &b1, 0);
+   init_binary(&f, &b2, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &b1.base, &queue_a, 20, 0);
+   vk_drm_syncobj_set_binary_host_seq(&f.device, &b2.base, &queue_b, 30, 0);
+   const struct vk_sync_wait both[2] = {
+      { .sync = &b1.base }, { .sync = &b2.base },
+   };
+   __atomic_store_n(&gpu_seq, 20, __ATOMIC_RELEASE);
+   __atomic_store_n(&gpu_seq_b, 29, __ATOMIC_RELEASE);
+   require(wait_many_timeout(&f, 2, both, VK_SYNC_WAIT_ANY,
+                             OS_TIMEOUT_INFINITE) == VK_SUCCESS &&
+           f.provider.kernel_waits == 3,
+           "multi-syncobj WAIT_ANY infinite hit kernel");
+
+   f.device.host_seq_spin_us = 20000;
+   struct delayed_signal_ctx sig_b = {
+      .seq_ptr = &gpu_seq_b,
+      .target = 30,
+      .delay_ns = 30000,
+   };
+   require(thrd_create(&thr, delayed_signal_thread, &sig_b) == thrd_success,
+           "thrd_create multi WAIT_ALL");
+   require(wait_many_timeout(&f, 2, both, VK_SYNC_WAIT_COMPLETE,
+                             OS_TIMEOUT_INFINITE) == VK_SUCCESS,
+           "multi-syncobj WAIT_ALL infinite failed");
+   require(thrd_join(thr, NULL) == thrd_success, "thrd_join multi WAIT_ALL");
+   require(f.provider.kernel_waits == 3,
+           "multi-syncobj WAIT_ALL infinite hit kernel");
+
+   printf("contrasting spin workloads: PASS\n");
+}
+
 int
 main(void)
 {
@@ -822,5 +972,6 @@ main(void)
    test_binary_fence_poll_spin_and_reset();
    test_binary_multi_fence_all_any_and_mixed();
    test_binary_invalidation_paths();
+   test_contrasting_spin_workloads();
    return EXIT_SUCCESS;
 }
