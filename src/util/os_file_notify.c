@@ -99,27 +99,39 @@ os_file_notifier_thread(void *data)
                   /* The directory was deleted/moved, we cannot watch it or
                    * the file anymore. */
                   dir_deleted = true;
-               } else if (strcmp(event->name, notifier->filename) == 0) {
+               } else if (event->len &&
+                          strcmp(event->name, notifier->filename) == 0) {
                   /* If it's a file event, ensure that the event is about the
                    * file we are watching. */
-                  if (event->mask & IN_CREATE) {
+                  if (event->mask & (IN_CREATE | IN_MOVED_TO)) {
                      created = true;
 
                      /* The file was just created, add a watch to it. */
+                     int old_wd = notifier->file_wd;
                      notifier->file_wd = inotify_add_watch(
                         notifier->ifd, notifier->file_path, IN_CLOSE_WRITE);
-                     if (notifier->file_wd == -1) {
+                     if (notifier->file_wd == -1 && errno != ENOENT) {
                         mesa_logw("Failed to add inotify watch for file");
                         return -1;
                      }
-                  } else if (event->mask & IN_DELETE) {
+                     if (old_wd != -1 && old_wd != notifier->file_wd)
+                        inotify_rm_watch(notifier->ifd, old_wd);
+                  } else if (event->mask & (IN_DELETE | IN_MOVED_FROM)) {
                      deleted = true;
 
                      /* The file was deleted, we cannot watch it anymore. */
-                     inotify_rm_watch(notifier->ifd, notifier->file_wd);
+                     if (notifier->file_wd != -1)
+                        inotify_rm_watch(notifier->ifd, notifier->file_wd);
                      notifier->file_wd = -1;
+                  } else {
+                     continue;
                   }
+               } else {
+                  continue;
                }
+            } else if (event->wd != notifier->file_wd ||
+                       !(event->mask & IN_CLOSE_WRITE)) {
+               continue;
             }
 
             notifier->cb(notifier->data, notifier->file_path, created,
