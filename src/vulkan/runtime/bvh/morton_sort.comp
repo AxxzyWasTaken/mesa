@@ -551,6 +551,41 @@ per_wg_merge(uint32_t kv_count, uint32_t wg_id, uint32_t dst_wgs_per_list, KEY_R
    uint32_t src_b_start = src_a_start + src_a_len;
    uint32_t src_b_len = min(src_list_len, kv_count - src_b_start);
 
+#ifdef MORTON_SORT_PACKED64
+   /* One subgroup per endpoint. Probe the same diagonal as
+    * find_first_src_elem(), but issue a subgroup of independent global
+    * reads before narrowing it. A single subgroup handles both endpoints
+    * if the entire workgroup fits in it. */
+   for (uint edge = gl_SubgroupID; edge < 2u; edge += gl_NumSubgroups) {
+      uint target = first_dst_elem + edge * items_to_write;
+      uint lo = target - min(target, src_b_len);
+      uint hi = min(target, src_a_len);
+      uint lane = subgroupBallotExclusiveBitCount(subgroupBallot(true));
+
+      /* The split lies in [lo, hi]. Rank zero always probes lo, even
+       * in a partial subgroup. Clamp the last probe below hi so that
+       * both loads are in range. Equal keys come from B first. */
+      while (lo < hi) {
+         uint step_size = 1u + (hi - lo - 1u) / gl_SubgroupSize;
+         uint probe = min(lo + lane * step_size, hi - 1u);
+         KEY_T a = DEREF(INDEX(KEY_T, src, src_a_start + probe));
+         KEY_T b = DEREF(INDEX(KEY_T, src, src_b_start + target - 1u - probe));
+         bool take_a = KEY_COMPARE(a, b);
+         lo = subgroupMax(take_a ? probe + 1u : lo);
+         hi = subgroupMin(take_a ? hi : probe);
+      }
+
+      if (subgroupElect()) {
+         if (edge == 0u) {
+            shared_first_a_index = lo;
+            shared_first_b_index = target - lo;
+         } else {
+            shared_next_a_index = lo;
+            shared_next_b_index = target - lo;
+         }
+      }
+   }
+#else
    /* Lanes 0 and 1 run the start-of-WG and end-of-WG merge-path binary searches
     * in lockstep within subgroup 0, halving the serialized global-memory latency
     * and keeping a single inlined copy of global find_first_src_elem(). */
@@ -566,6 +601,7 @@ per_wg_merge(uint32_t kv_count, uint32_t wg_id, uint32_t dst_wgs_per_list, KEY_R
          shared_next_b_index = b_idx;
       }
    }
+#endif
 
    barrier();
    uint32_t first_a_index = shared_first_a_index;

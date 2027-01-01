@@ -1225,6 +1225,12 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
    nir_remove_non_entrypoints(nir);
    nir_lower_variable_initializers(nir, ~nir_var_function_temp);
    hk_preprocess_nir_internal(&pdev.vk, nir);
+   /* AGX lowers NumSubgroups in terms of the workgroup size. Resolve it
+    * before descriptor lowering, as hk_preprocess_nir() does. */
+   const nir_lower_compute_system_values_options csv_opts = {
+      .has_base_workgroup_id = true,
+   };
+   nir_lower_compute_system_values(nir, &csv_opts);
    nir_lower_explicit_io(nir, nir_var_mem_push_const,
                          nir_address_format_32bit_offset);
    nir_lower_explicit_io(nir, nir_var_mem_global,
@@ -1328,6 +1334,38 @@ check_m5_plan_spirv_and_compile(void)
       }
    }
    glsl_type_singleton_decref();
+}
+
+static void
+check_packed_morton_compile(void)
+{
+   static const uint32_t spv[] = {
+#include "vulkan/runtime/bvh/morton_sort_packed64.spv.h"
+   };
+   const uint32_t constants[][2] = {
+      {SUBGROUP_SIZE_ID, 32},
+      {BVH_BOUNDS_OFFSET_ID, 0x50},
+      {BUILD_FLAGS_ID, VK_BUILD_FLAG_PACKED_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON},
+      {ROOT_FLAGS_OFFSET_ID, 0},
+      {MORTON_SORT_WORKGROUP_SIZE_ID, 512},
+      {MORTON_SORT_KVS_PER_THREAD_ID, 4},
+      {MORTON_PHASE_DISPATCH_ID, true},
+   };
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(ARRAY_SIZE(constants));
+   assert(spec);
+   for (unsigned k = 0; k < ARRAY_SIZE(constants); ++k) {
+      const bool added = vtn_add_specialization_entry(
+         spec, k, constants[k][0], sizeof(uint32_t), &constants[k][1], false);
+      assert(added);
+   }
+   glsl_type_singleton_init_or_ref();
+   const struct compiled sort = compile_spirv(
+      AGX_CHIP_G15S, "packed Morton", spv, sizeof(spv), spec);
+   assert(sort.scratch_size == 0 && sort.spill_ops == 0);
+   assert(sort.threads == 1024);
+   glsl_type_singleton_decref();
+   vtn_free_specialization(spec);
 }
 
 /* The merge credit keeps the occupancy of the H-PLOC shaders, and adds no
@@ -2626,6 +2664,7 @@ main(void)
    check_m5_plan_opacity_hint();
    check_m5_plan_schedule();
    check_m5_plan_spirv_and_compile();
+   check_packed_morton_compile();
    check_merge_credit_compile();
    unsigned m5 = 0, gen1 = 0;
    for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip) {
