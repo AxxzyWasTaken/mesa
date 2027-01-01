@@ -72,13 +72,9 @@ vk_common_EnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
                                          uint32_t *pPropertyCount,
                                          VkLayerProperties *pProperties)
 {
-   if (pProperties == NULL) {
-      *pPropertyCount = 0;
-      return VK_SUCCESS;
-   }
-
-   /* None supported at this time */
-   return VK_ERROR_LAYER_NOT_PRESENT;
+   /* Device layers are supplied by the loader, not by the driver. */
+   *pPropertyCount = 0;
+   return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
