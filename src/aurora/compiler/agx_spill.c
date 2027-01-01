@@ -7033,12 +7033,49 @@ group_spilling_accum_chains(agx_context *ctx, unsigned k)
          continue;
       }
 
+      /* Require simultaneously-live grouped chains (not just a sum across
+       * disjoint sequential phases) to exceed k / 2 halves before reordering. */
       const unsigned region_len = (unsigned)(region_end - region_start + 1);
+      int32_t *live_delta = rzalloc_array(tmp, int32_t, region_len + 1);
+      if (!live_delta) {
+         ralloc_free(tmp);
+         continue;
+      }
+      for (unsigned c = 0; c < nr_chains; ++c) {
+         if (chains[c].chunk_id < 0)
+            continue;
+         const int32_t sz = (int32_t)agx_size_align_16(
+            instrs[chains[c].steps[0]]->dest[0].size);
+         live_delta[chains[c].steps[0] - region_start] += sz;
+         live_delta[chains[c].steps[chains[c].len - 1] - region_start + 1] -=
+            sz;
+      }
+      int32_t cur_halves = 0;
+      unsigned peak_chain_halves = 0;
+      for (unsigned i = 0; i < region_len; ++i) {
+         cur_halves += live_delta[i];
+         if (cur_halves > (int32_t)peak_chain_halves)
+            peak_chain_halves = (unsigned)cur_halves;
+      }
+      if (peak_chain_halves <= k / 2) {
+         ralloc_free(tmp);
+         continue;
+      }
+
       bool *is_chain_or_load = rzalloc_array(tmp, bool, region_len);
       bool *emitted = rzalloc_array(tmp, bool, region_len);
       int32_t *out_order = ralloc_array(tmp, int32_t, region_len);
       int32_t *dfs_nodes = ralloc_array(tmp, int32_t, region_len);
       uint16_t *dfs_src_idx = ralloc_array(tmp, uint16_t, region_len);
+
+      /* Never hoist mid-region device/local loads (or dequantization trees
+       * derived from them) ahead of chunk 0; step 2 emits each chunk's load
+       * dependencies just-in-time via DFS. */
+      for (int32_t p = region_start; p <= region_end; ++p) {
+         if (instrs[p]->op == AGX_OPCODE_DEVICE_LOAD ||
+             instrs[p]->op == AGX_OPCODE_LOCAL_LOAD)
+            is_chain_or_load[p - region_start] = true;
+      }
 
       /* Mark chain instructions and the tile loads/splits feeding them. */
       for (unsigned c = 0; c < nr_chains; ++c) {
