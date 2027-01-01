@@ -1722,4 +1722,225 @@ TEST(NormfltDotScale, SharedSubblockPartnerMultiColumnExitAccounting)
    }
 }
 
+TEST(NormfltDotScale, RescalesConstArmIcmpselBias)
+{
+   /* Positive: 8 normflt*255 leaves added to a shared constant-arm icmpsel
+    * bias (-2.125 / -1.875) and multiplied at exit by dl = fmul(d_f16,
+    * u2f(1 + (sc << 1))). All 8 *255 fmuls disappear, icmpsel arms rescale
+    * in-place to (-2.125/255, -1.875/255), and a single *255 fmul folds into
+    * d_f16. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index qh = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x[8];
+      for (unsigned i = 0; i < 8; ++i)
+         x[i] = agx_preload(b, agx_register(8 + 2 * i, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(24, AGX_SIZE_32));
+
+      agx_index sc_raw = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, sc_raw, agx_zero(), qh, agx_immediate(12), 3);
+      agx_index sc_odd = agx_temp(b->shader, AGX_SIZE_32);
+      agx_iadd_to(b, sc_odd, agx_immediate(1), sc_raw, 1);
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), sc_odd,
+                     AGX_ROUND_RTE);
+      agx_index dl = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, dl, d_f16, sc_f);
+
+      agx_index c_lo = agx_mov_imm(b, 32, fui(-2.125f));
+      agx_index c_hi = agx_mov_imm(b, 32, fui(-1.875f));
+      agx_index delta = agx_icmpsel(b, qh, agx_zero(), c_lo, c_hi,
+                                    AGX_ICOND_UEQ);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i) {
+         agx_index scaled = agx_fmul(b, lanes[i], k255);
+         w[i] = agx_fadd(b, scaled, delta);
+      }
+
+      agx_index dot = agx_fmul(b, x[0], w[0]);
+      for (unsigned i = 1; i < 8; ++i)
+         dot = agx_ffma(b, x[i], w[i], dot);
+      agx_unit_test(b, agx_ffma(b, dl, dot, acc));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after icmpsel bias");
+
+      agx_instr *dK_mul = nullptr;
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f, &dK_mul), 1u);
+      ASSERT_NE(dK_mul, nullptr);
+      EXPECT_EQ(dK_mul->src[0].value, d_f16.value);
+
+      unsigned icmpsel_count = 0;
+      agx_instr *sel_instr = nullptr;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_ICMPSEL) {
+            icmpsel_count++;
+            sel_instr = I;
+         }
+      }
+      EXPECT_EQ(icmpsel_count, 1u);
+      ASSERT_NE(sel_instr, nullptr);
+      EXPECT_TRUE(is_imm_float(b->shader, sel_instr->src[2], -2.125f / 255.0f));
+      EXPECT_TRUE(is_imm_float(b->shader, sel_instr->src[3], -1.875f / 255.0f));
+
+      ralloc_free(mem);
+   }
+
+   /* Negative: out-of-range icmpsel arm (|c| > 256) must NOT propagate
+    * scale_exp, leaving all 8 *255 fmuls untouched. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index qh = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index c_lo = agx_mov_imm(b, 32, fui(-512.0f));
+      agx_index c_hi = agx_mov_imm(b, 32, fui(1.0f));
+      agx_index delta = agx_icmpsel(b, qh, agx_zero(), c_lo, c_hi,
+                                    AGX_ICOND_UEQ);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fadd(b, agx_fmul(b, lanes[i], k255), delta);
+
+      agx_index dot = agx_fmul(b, x0, w[0]);
+      for (unsigned i = 1; i < 8; ++i)
+         dot = agx_ffma(b, x0, w[i], dot);
+      agx_unit_test(b, agx_ffma(b, d_f16, dot, acc));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after out-of-range icmpsel bias");
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 8u);
+
+      ralloc_free(mem);
+   }
+
+   /* Negative / fallback: when icmpsel has an unrelated external use outside
+    * the winning component, it is NOT mutated in-place; a single rescaled
+    * clone is emitted for the winning component while the external user still
+    * observes the unscaled arms. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index qh = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index c_lo = agx_mov_imm(b, 32, fui(-2.125f));
+      agx_index c_hi = agx_mov_imm(b, 32, fui(-1.875f));
+      agx_index delta = agx_icmpsel(b, qh, agx_zero(), c_lo, c_hi,
+                                    AGX_ICOND_UEQ);
+      agx_instr *ext_user = agx_unit_test(b, delta);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fadd(b, agx_fmul(b, lanes[i], k255), delta);
+
+      agx_index dot = agx_fmul(b, x0, w[0]);
+      for (unsigned i = 1; i < 8; ++i)
+         dot = agx_ffma(b, x0, w[i], dot);
+      agx_unit_test(b, agx_ffma(b, d_f16, dot, acc));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after shared-external icmpsel bias");
+
+      unsigned icmpsel_count = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_ICMPSEL)
+            icmpsel_count++;
+      }
+      EXPECT_EQ(icmpsel_count, 2u);
+      EXPECT_EQ(ext_user->src[0].value, delta.value);
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 1u);
+
+      ralloc_free(mem);
+   }
+
+   /* Negative: invert_cond or non-zero integer immediate arm on icmpsel must
+    * not be matched as a constant float select bias. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      SCOPED_TRACE(mode);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index qh = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index c_lo = agx_mov_imm(b, 32, fui(-2.125f));
+      agx_index c_hi =
+         (mode == 1) ? agx_immediate(1) : agx_mov_imm(b, 32, fui(-1.875f));
+      agx_index delta = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *sel =
+         agx_icmpsel_to(b, delta, qh, agx_zero(), c_lo, c_hi, AGX_ICOND_UEQ);
+      if (mode == 0)
+         sel->invert_cond = true;
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fadd(b, agx_fmul(b, lanes[i], k255), delta);
+
+      agx_index dot = agx_fmul(b, x0, w[0]);
+      for (unsigned i = 1; i < 8; ++i)
+         dot = agx_ffma(b, x0, w[i], dot);
+      agx_unit_test(b, agx_ffma(b, d_f16, dot, acc));
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after guarded icmpsel bias");
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 8u);
+
+      ralloc_free(mem);
+   }
+}
+
 } // namespace

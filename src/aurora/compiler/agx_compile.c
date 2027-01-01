@@ -19669,6 +19669,7 @@ pre_preamble_resumed:
    if (m5) {
       bool packed_3bit = false;
       NIR_PASS(packed_3bit, nir, agx_nir_fold_packed_3bit_signed);
+      NIR_PASS(packed_3bit, nir, agx_nir_opt_packed_sbfe);
       if (packed_3bit) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_constant_folding);
