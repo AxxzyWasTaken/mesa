@@ -697,7 +697,8 @@ image_write_source_can_be_immediate(agx_instr *I, unsigned s)
 /* The constant operand of a bitwise operation, as an immediate or through
  * the mov_imm that materialized it. */
 static bool
-agx_bitop_constant(agx_instr **defs, agx_index src, uint64_t *value)
+agx_bitop_constant(agx_instr **defs, unsigned nr_defs, agx_index src,
+                   uint64_t *value)
 {
    if (src.abs || src.neg || src.memory)
       return false;
@@ -705,10 +706,10 @@ agx_bitop_constant(agx_instr **defs, agx_index src, uint64_t *value)
       *value = src.value;
       return true;
    }
-   if (src.type != AGX_INDEX_NORMAL)
+   if (src.type != AGX_INDEX_NORMAL || src.value >= nr_defs)
       return false;
    const agx_instr *def = defs[src.value];
-   if (!def || def->op != AGX_OPCODE_MOV_IMM)
+   if (!def || def->op != AGX_OPCODE_MOV_IMM || def->nr_dests != 1)
       return false;
    const unsigned bits =
       agx_size_align_16(MIN2(def->dest[0].size, src.size)) * 16;
@@ -724,6 +725,52 @@ agx_bitop_plain_reg(agx_index idx, enum agx_size size)
           agx_channels(idx) == 1;
 }
 
+static uint64_t
+agx_known_nonzero_mask(agx_instr **defs, unsigned nr_defs, agx_index v,
+                       unsigned bits)
+{
+   const uint64_t full = BITFIELD64_MASK(bits);
+   if (v.type != AGX_INDEX_NORMAL || v.abs || v.neg || v.memory ||
+       agx_channels(v) != 1 || v.value >= nr_defs)
+      return full;
+
+   const agx_instr *def = defs[v.value];
+   if (!def || def->nr_dests != 1 || def->saturate)
+      return full;
+
+   if (def->op == AGX_OPCODE_BFEIL && def->nr_srcs == 3 &&
+       def->dest[0].size == v.size && agx_is_equiv(def->src[0], agx_zero())) {
+      if (def->imm > 0 && def->imm < bits)
+         return BITFIELD64_MASK(def->imm);
+      if (def->imm == 0 && def->src[2].type == AGX_INDEX_IMMEDIATE &&
+          !def->src[2].abs && !def->src[2].neg && !def->src[2].memory) {
+         const unsigned src_bits = agx_size_align_16(def->src[1].size) * 16;
+         if (src_bits <= bits && def->src[2].value < src_bits)
+            return BITFIELD64_MASK(src_bits - def->src[2].value);
+      }
+      return full;
+   }
+
+   if (def->op == AGX_OPCODE_BITOP && def->nr_srcs == 2 &&
+       def->truth_table == UTIL_LUT2(a & b) && def->dest[0].size == v.size) {
+      uint64_t m = 0;
+      for (unsigned s = 0; s < 2; ++s) {
+         if (agx_bitop_constant(defs, nr_defs, def->src[s], &m))
+            return m & full;
+      }
+      return full;
+   }
+
+   if (def->op == AGX_OPCODE_MOV && def->nr_srcs == 1 &&
+       def->dest[0].size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16 &&
+       v.size == AGX_SIZE_32 && !def->src[0].abs && !def->src[0].neg &&
+       !def->src[0].memory) {
+      return 0xffffull & agx_known_nonzero_mask(defs, nr_defs, def->src[0], 16);
+   }
+
+   return full;
+}
+
 /* Fold constant-operand and nested constant bitwise ops (AND/OR/XOR) across
  * all encodings (AGX2, AGX3B, AGX3C, AGX3D) for 16-bit and 32-bit widths:
  *   - Identities: x & 0 -> 0, x & ~0 -> x, x | 0 -> x, x | ~0 -> ~0, x ^ 0 -> x
@@ -733,7 +780,8 @@ agx_bitop_plain_reg(agx_index idx, enum agx_size size)
  * Returns the replacement instruction (MOV / MOV_IMM) if I was replaced and
  * removed, or NULL if I was updated in place or left unchanged. */
 static agx_instr *
-agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
+agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, unsigned nr_defs,
+                          agx_instr *I)
 {
    if (I->op != AGX_OPCODE_BITOP || I->saturate || I->nr_dests != 1 ||
        I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
@@ -754,7 +802,7 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
    unsigned const_idx = 2;
    uint64_t m2_raw = 0;
    for (unsigned s = 0; s < 2; ++s) {
-      if (agx_bitop_constant(defs, I->src[s], &m2_raw)) {
+      if (agx_bitop_constant(defs, nr_defs, I->src[s], &m2_raw)) {
          const_idx = s;
          break;
       }
@@ -770,7 +818,7 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
    /* Constant-constant fold. */
    uint64_t v_const = 0;
-   if (agx_bitop_constant(defs, v, &v_const)) {
+   if (agx_bitop_constant(defs, nr_defs, v, &v_const)) {
       const uint64_t lhs = v_const & width_mask;
       const uint64_t res =
          tt == UTIL_LUT2(a & b)   ? (lhs & m2)
@@ -806,10 +854,21 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
       return mov;
    }
 
+   if (tt == UTIL_LUT2(a & b) && agx_bitop_plain_reg(v, size)) {
+      const unsigned bits = agx_size_align_16(size) * 16;
+      const uint64_t known = agx_known_nonzero_mask(defs, nr_defs, v, bits);
+      if ((known & m2) == known) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+         agx_remove_instruction(I);
+         return mov;
+      }
+   }
+
    /* Nested constant bitwise op: (inner op m1) op m2. */
    const bool can_complement_imm =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding);
-   if (v.type == AGX_INDEX_NORMAL && v.size == size) {
+   if (v.type == AGX_INDEX_NORMAL && v.size == size && v.value < nr_defs) {
       const agx_instr *def = defs[v.value];
       if (def && def->op == AGX_OPCODE_BITOP && def->truth_table == tt &&
           !def->saturate && def->nr_dests == 1 && def->nr_srcs == 2 &&
@@ -817,7 +876,7 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
          unsigned inner_const_idx = 2;
          uint64_t m1_raw = 0;
          for (unsigned s = 0; s < 2; ++s) {
-            if (agx_bitop_constant(defs, def->src[s], &m1_raw)) {
+            if (agx_bitop_constant(defs, nr_defs, def->src[s], &m1_raw)) {
                inner_const_idx = s;
                break;
             }
@@ -931,6 +990,274 @@ agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
       I->src[0] = v;
       I->src[1] = agx_immediate(m2 ^ width_mask);
    }
+   return NULL;
+}
+
+static bool
+agx_match_zext16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                 agx_index *out_h16)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.memory || agx_channels(idx) != 1 || idx.value >= nr_defs)
+      return false;
+
+   const agx_instr *def = defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_MOV || def->saturate ||
+       def->nr_dests != 1 || def->nr_srcs != 1 ||
+       def->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   const agx_index s = def->src[0];
+   if (s.type != AGX_INDEX_NORMAL || s.size != AGX_SIZE_16 || s.abs || s.neg ||
+       s.memory || agx_channels(s) != 1)
+      return false;
+
+   *out_h16 = s;
+   return true;
+}
+
+static bool
+agx_match_shl_zext16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                     unsigned shift_want, agx_index *out_h16)
+{
+   if (idx.type != AGX_INDEX_NORMAL || idx.size != AGX_SIZE_32 || idx.abs ||
+       idx.neg || idx.memory || agx_channels(idx) != 1 || idx.value >= nr_defs)
+      return false;
+
+   const agx_instr *def = defs[idx.value];
+   if (!def || def->op != AGX_OPCODE_BFI || def->saturate ||
+       def->nr_dests != 1 || def->nr_srcs != 3 || def->bfi_mask != 0 ||
+       def->dest[0].size != AGX_SIZE_32 ||
+       !agx_is_equiv(def->src[0], agx_zero()) ||
+       def->src[2].type != AGX_INDEX_IMMEDIATE ||
+       def->src[2].abs || def->src[2].neg || def->src[2].memory ||
+       def->src[2].value != shift_want)
+      return false;
+
+   return agx_match_zext16(defs, nr_defs, def->src[1], out_h16);
+}
+
+static bool
+agx_match_imm_shift16(agx_instr **defs, unsigned nr_defs, agx_index idx,
+                      unsigned *out_sh)
+{
+   if (idx.abs || idx.neg || idx.memory || agx_channels(idx) != 1)
+      return false;
+   uint64_t v = 0;
+   if (idx.type == AGX_INDEX_IMMEDIATE) {
+      v = idx.value;
+   } else if (idx.type == AGX_INDEX_NORMAL && idx.value < nr_defs &&
+              defs[idx.value] && defs[idx.value]->op == AGX_OPCODE_MOV_IMM) {
+      v = defs[idx.value]->imm;
+   } else {
+      return false;
+   }
+   if (v >= 16)
+      return false;
+   *out_sh = (unsigned)v;
+   return true;
+}
+
+static bool
+agx_match_narrow_split_zext16(agx_instr **defs, unsigned nr_defs,
+                              const uint8_t *uses, unsigned nr_uses,
+                              const agx_instr *I, unsigned *out_zext,
+                              agx_index *out_x16, unsigned *out_imm)
+{
+   if (!uses || I->op != AGX_OPCODE_SPLIT || I->nr_dests != 2 ||
+       I->nr_srcs != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].size != AGX_SIZE_16 || I->dest[0].memory ||
+       agx_channels(I->dest[0]) != 1 ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[0].size != AGX_SIZE_32 ||
+       I->src[0].memory || agx_channels(I->src[0]) != 1 ||
+       I->src[0].value >= nr_uses || I->src[0].value >= nr_defs ||
+       uses[I->src[0].value] != 1)
+      return false;
+
+   const bool hi_dead =
+      agx_is_null(I->dest[1]) ||
+      (I->dest[1].type == AGX_INDEX_NORMAL && I->dest[1].value < nr_uses &&
+       uses[I->dest[1].value] == 0);
+   if (!hi_dead)
+      return false;
+
+   const agx_instr *op = defs[I->src[0].value];
+   if (!op || op == I || op->saturate || op->nr_dests != 1 ||
+       op->dest[0].size != AGX_SIZE_32)
+      return false;
+
+   if (op->op == AGX_OPCODE_BITOP && op->nr_srcs == 2 &&
+       (op->truth_table == UTIL_LUT2(a & b) ||
+        op->truth_table == UTIL_LUT2(a | b) ||
+        op->truth_table == UTIL_LUT2(a ^ b))) {
+      for (unsigned s = 0; s < 2; ++s) {
+         uint64_t c = 0;
+         if (agx_bitop_constant(defs, nr_defs, op->src[s], &c) &&
+             (c & 0xffffull) <= 0xffull &&
+             agx_match_zext16(defs, nr_defs, op->src[1 - s], out_x16)) {
+            *out_zext = op->src[1 - s].value;
+            *out_imm = (unsigned)(c & 0xffull);
+            return true;
+         }
+      }
+   } else if (op->op == AGX_OPCODE_BFEIL && op->nr_srcs == 3 && op->imm == 0 &&
+              agx_is_equiv(op->src[0], agx_zero()) &&
+              agx_match_imm_shift16(defs, nr_defs, op->src[2], out_imm) &&
+              agx_match_zext16(defs, nr_defs, op->src[1], out_x16)) {
+      *out_zext = op->src[1].value;
+      return true;
+   } else if (op->op == AGX_OPCODE_BFI && op->nr_srcs == 3 &&
+              op->bfi_mask == 0 && agx_is_equiv(op->src[0], agx_zero()) &&
+              agx_match_imm_shift16(defs, nr_defs, op->src[2], out_imm) &&
+              agx_match_zext16(defs, nr_defs, op->src[1], out_x16)) {
+      *out_zext = op->src[1].value;
+      return true;
+   }
+
+   return false;
+}
+
+/* Narrow low-16-only splits of 32-bit bitwise/shift operations fed by a
+ * zero-extended 16-bit SSA value when every use of that zero-extension is
+ * narrowable (eliminating both the widening move and the split without
+ * keeping both widths live simultaneously, e.g. mxfp4 nibble unpacks). */
+static agx_instr *
+agx_optimizer_narrow_split_zext16(agx_context *ctx, agx_instr **defs,
+                                  unsigned nr_defs, const uint8_t *uses,
+                                  const uint8_t *zext_narrow_uses,
+                                  unsigned nr_uses, agx_instr *I)
+{
+   unsigned zext_val = 0, imm = 0;
+   agx_index x16;
+   if (!zext_narrow_uses ||
+       !agx_match_narrow_split_zext16(defs, nr_defs, uses, nr_uses, I,
+                                      &zext_val, &x16, &imm))
+      return NULL;
+
+   if (zext_val >= nr_uses || uses[zext_val] == UINT8_MAX ||
+       zext_narrow_uses[zext_val] != uses[zext_val])
+      return NULL;
+
+   agx_instr *op = defs[I->src[0].value];
+   agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+   agx_instr *repl = NULL;
+
+   if (op->op == AGX_OPCODE_BITOP) {
+      repl = agx_bitop_to(&b, I->dest[0], x16, agx_immediate(imm),
+                          op->truth_table);
+   } else if (op->op == AGX_OPCODE_BFEIL) {
+      unsigned sh = imm;
+      agx_index src16 = x16;
+      if (sh > 0 && x16.value < nr_defs) {
+         const agx_instr *xdef = defs[x16.value];
+         if (xdef && xdef->op == AGX_OPCODE_BFEIL && !xdef->saturate &&
+             xdef->nr_dests == 1 && xdef->nr_srcs == 3 && xdef->imm == 0 &&
+             xdef->dest[0].size == AGX_SIZE_16 &&
+             agx_is_equiv(xdef->src[0], agx_zero()) &&
+             xdef->src[1].type == AGX_INDEX_NORMAL &&
+             xdef->src[1].size == AGX_SIZE_16 && !xdef->src[1].abs &&
+             !xdef->src[1].neg && !xdef->src[1].memory &&
+             agx_channels(xdef->src[1]) == 1 &&
+             xdef->src[2].type == AGX_INDEX_IMMEDIATE &&
+             !xdef->src[2].abs && !xdef->src[2].neg && !xdef->src[2].memory &&
+             xdef->src[2].value < 16 - sh) {
+            src16 = xdef->src[1];
+            sh += xdef->src[2].value;
+         }
+      }
+      repl = sh == 0
+                ? agx_mov_to(&b, I->dest[0], src16)
+                : agx_bfeil_to(&b, I->dest[0], agx_zero(), src16,
+                               agx_immediate(sh), 0);
+   } else if (op->op == AGX_OPCODE_BFI) {
+      repl = imm == 0
+                ? agx_mov_to(&b, I->dest[0], x16)
+                : agx_bfi_to(&b, I->dest[0], agx_zero(), x16,
+                             agx_immediate(imm), 0);
+   }
+
+   if (!repl)
+      return NULL;
+
+   if (I->dest[1].type == AGX_INDEX_NORMAL && I->dest[1].value < nr_defs)
+      defs[I->dest[1].value] = NULL;
+   agx_remove_instruction(I);
+   if (repl->op == AGX_OPCODE_BITOP) {
+      agx_instr *folded = agx_optimizer_bitop_const(ctx, defs, nr_defs, repl);
+      if (folded)
+         repl = folded;
+   }
+   return repl;
+}
+
+/* Fold byte-reassembly and two-half-pack 32-bit OR idioms on G18G:
+ *   or(bfi(#0, zext32(x16 >> 8), #8), zext32(x16 & 255)) -> mov zext32(x16)
+ *   or(bfi(#0, zext32(hi16), #16), zext32(lo16))         -> collect(lo16, hi16)
+ */
+static agx_instr *
+agx_optimizer_fold_byte_reassembly_or(agx_context *ctx, agx_instr **defs,
+                                      unsigned nr_defs, agx_instr *I)
+{
+   if (!ctx->key || !agx_is_agx3d(&ctx->key->dev) ||
+       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a | b) ||
+       I->saturate || I->nr_dests != 1 || I->nr_srcs != 2 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return NULL;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      agx_index hi, lo;
+      if (agx_match_shl_zext16(defs, nr_defs, I->src[s], 8, &hi) &&
+          agx_match_zext16(defs, nr_defs, I->src[1 - s], &lo) &&
+          hi.value < nr_defs && lo.value < nr_defs) {
+         const agx_instr *hi_def = defs[hi.value];
+         const agx_instr *lo_def = defs[lo.value];
+         if (hi_def && hi_def->op == AGX_OPCODE_BFEIL && !hi_def->saturate &&
+             hi_def->nr_dests == 1 && hi_def->nr_srcs == 3 &&
+             hi_def->imm == 0 && hi_def->dest[0].size == AGX_SIZE_16 &&
+             agx_is_equiv(hi_def->src[0], agx_zero()) &&
+             hi_def->src[1].type == AGX_INDEX_NORMAL &&
+             hi_def->src[1].size == AGX_SIZE_16 && !hi_def->src[1].abs &&
+             !hi_def->src[1].neg && !hi_def->src[1].memory &&
+             agx_channels(hi_def->src[1]) == 1 &&
+             hi_def->src[2].type == AGX_INDEX_IMMEDIATE &&
+             !hi_def->src[2].abs && !hi_def->src[2].neg &&
+             !hi_def->src[2].memory && hi_def->src[2].value == 8 &&
+             lo_def && lo_def->op == AGX_OPCODE_BITOP && !lo_def->saturate &&
+             lo_def->nr_dests == 1 && lo_def->nr_srcs == 2 &&
+             lo_def->truth_table == UTIL_LUT2(a & b) &&
+             lo_def->dest[0].size == AGX_SIZE_16) {
+            const agx_index orig = hi_def->src[1];
+            bool lo_ok = false;
+            for (unsigned ls = 0; ls < 2; ++ls) {
+               uint64_t mask = 0;
+               if (agx_bitop_constant(defs, nr_defs, lo_def->src[ls], &mask) &&
+                   (mask & 0xffffull) == 0xffull &&
+                   agx_is_equiv(lo_def->src[1 - ls], orig)) {
+                  lo_ok = true;
+                  break;
+               }
+            }
+            if (lo_ok) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               agx_instr *mov = agx_mov_to(&b, I->dest[0], orig);
+               agx_remove_instruction(I);
+               return mov;
+            }
+         }
+      }
+
+      if (agx_match_shl_zext16(defs, nr_defs, I->src[s], 16, &hi) &&
+          agx_match_zext16(defs, nr_defs, I->src[1 - s], &lo)) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *col = agx_collect_to(&b, I->dest[0], 2);
+         col->src[0] = lo;
+         col->src[1] = hi;
+         agx_remove_instruction(I);
+         return col;
+      }
+   }
+
    return NULL;
 }
 
@@ -3885,6 +4212,8 @@ agx_optimizer_forward(agx_context *ctx)
 
    uint8_t stack_uses[1024];
    uint8_t *uses = NULL;
+   uint8_t stack_zext_narrow[1024];
+   uint8_t *zext_narrow_uses = NULL;
    unsigned nr_uses = 0;
    if (ctx->key && agx_is_agx3d(&ctx->key->dev)) {
       uses = initial_alloc <= ARRAY_SIZE(stack_uses)
@@ -3895,13 +4224,46 @@ agx_optimizer_forward(agx_context *ctx)
          if (uses == stack_uses)
             memset(stack_uses, 0, initial_alloc * sizeof(*stack_uses));
 
+         bool has_split_32_to_16 = false;
          agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_dest(I, d) {
+               if (I->dest[d].value < initial_alloc)
+                  defs[I->dest[d].value] = I;
+            }
+            if (I->op == AGX_OPCODE_SPLIT && I->nr_dests == 2 &&
+                I->nr_srcs == 1 && I->dest[0].size == AGX_SIZE_16 &&
+                I->src[0].size == AGX_SIZE_32)
+               has_split_32_to_16 = true;
             agx_foreach_ssa_src(I, s) {
                unsigned v = I->src[s].value;
-               if (v < nr_uses && uses[v] < 2)
+               if (v < nr_uses && uses[v] < UINT8_MAX)
                   uses[v]++;
             }
          }
+
+         if (has_split_32_to_16) {
+            zext_narrow_uses =
+               initial_alloc <= ARRAY_SIZE(stack_zext_narrow)
+                  ? stack_zext_narrow
+                  : calloc(initial_alloc, sizeof(*zext_narrow_uses));
+            if (zext_narrow_uses) {
+               if (zext_narrow_uses == stack_zext_narrow)
+                  memset(stack_zext_narrow, 0,
+                         initial_alloc * sizeof(*stack_zext_narrow));
+               agx_foreach_instr_global(ctx, I) {
+                  unsigned zext_val = 0, imm = 0;
+                  agx_index x16;
+                  if (agx_match_narrow_split_zext16(defs, initial_alloc, uses,
+                                                    nr_uses, I, &zext_val,
+                                                    &x16, &imm) &&
+                      zext_val < nr_uses &&
+                      zext_narrow_uses[zext_val] < UINT8_MAX)
+                     zext_narrow_uses[zext_val]++;
+               }
+            }
+         }
+
+         memset(defs, 0, initial_alloc * sizeof(*defs));
       }
    }
 
@@ -3909,11 +4271,20 @@ agx_optimizer_forward(agx_context *ctx)
       struct agx_opcode_info info = agx_opcodes_info[I->op];
 
       agx_foreach_ssa_dest(I, d) {
-         defs[I->dest[d].value] = I;
+         if (I->dest[d].value < initial_alloc)
+            defs[I->dest[d].value] = I;
       }
 
       /* Optimize moves */
       agx_optimizer_copyprop(ctx, defs, uses, nr_uses, I);
+
+      agx_instr *narrow_split = agx_optimizer_narrow_split_zext16(
+         ctx, defs, initial_alloc, uses, zext_narrow_uses, nr_uses, I);
+      if (narrow_split) {
+         if (narrow_split->dest[0].value < initial_alloc)
+            defs[narrow_split->dest[0].value] = narrow_split;
+         continue;
+      }
 
       agx_instr *folded_int = agx_optimizer_fold_constant_int(ctx, defs, I);
       if (folded_int) {
@@ -3942,9 +4313,14 @@ agx_optimizer_forward(agx_context *ctx)
           I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
          agx_optimizer_inline_imm(ctx, defs, I);
 
-      agx_instr *bitop_repl = agx_optimizer_bitop_const(ctx, defs, I);
+      agx_instr *bitop_repl =
+         agx_optimizer_bitop_const(ctx, defs, initial_alloc, I);
+      if (!bitop_repl)
+         bitop_repl =
+            agx_optimizer_fold_byte_reassembly_or(ctx, defs, initial_alloc, I);
       if (bitop_repl) {
-         defs[bitop_repl->dest[0].value] = bitop_repl;
+         if (bitop_repl->dest[0].value < initial_alloc)
+            defs[bitop_repl->dest[0].value] = bitop_repl;
          continue;
       }
       agx_optimizer_convert_u8(ctx, defs, I);
@@ -3998,8 +4374,9 @@ agx_optimizer_forward(agx_context *ctx)
          agx_optimizer_ballot(ctx, defs, I);
       } else if (I->op == AGX_OPCODE_BITOP) {
          agx_optimizer_bitop(ctx, defs, I);
-         agx_instr *repl = agx_optimizer_bitop_const(ctx, defs, I);
-         if (repl)
+         agx_instr *repl =
+            agx_optimizer_bitop_const(ctx, defs, initial_alloc, I);
+         if (repl && repl->dest[0].value < initial_alloc)
             defs[repl->dest[0].value] = repl;
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(ctx, defs, I);
@@ -4038,6 +4415,8 @@ agx_optimizer_forward(agx_context *ctx)
 
    agx_optimizer_factor_fadd_cmp(ctx, defs, initial_alloc);
 
+   if (zext_narrow_uses && zext_narrow_uses != stack_zext_narrow)
+      free(zext_narrow_uses);
    if (uses && uses != stack_uses)
       free(uses);
    if (defs != stack_defs)

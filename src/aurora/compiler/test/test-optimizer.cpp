@@ -6350,3 +6350,312 @@ TEST_F(Optimizer, G18gZext16BfeilRegisterShift)
    free(part.binary);
    ralloc_free(nb.shader);
 }
+
+TEST_F(Optimizer, KnownNonzeroMaskElidesRedundantAnd)
+{
+   auto run_case = [&](unsigned shift, unsigned width, uint32_t mask,
+                       bool expect_elided) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index x = agx_preload(b, wx);
+      agx_index ext = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, ext, agx_zero(), x, agx_immediate(shift), width);
+      agx_index out = agx_temp(b->shader, AGX_SIZE_32);
+      agx_and_to(b, out, ext, agx_mov_imm(b, 32, mask));
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+
+      unsigned bitops = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP)
+            bitops++;
+      }
+      EXPECT_EQ(bitops, expect_elided ? 0u : 1u)
+         << "shift=" << shift << " width=" << width << " mask=" << mask;
+   };
+
+   /* 32-bit >> 24 fits in 8 bits -> & 0xff is redundant. */
+   run_case(24, 0, 0xffu, true);
+   /* Width-8 bfeil fits in 8 bits -> & 0xff is redundant. */
+   run_case(8, 8, 0xffu, true);
+   /* 32-bit >> 23 has 9 live bits -> & 0xff is required. */
+   run_case(23, 0, 0xffu, false);
+   /* Width-9 bfeil has 9 live bits -> & 0xff is required. */
+   run_case(0, 9, 0xffu, false);
+}
+
+TEST_F(Optimizer, G18GNarrowSplitZext16)
+{
+   /* Positive: single-use 32-bit AND/BFEIL/BFI on zext16 with dead high half
+    * (both null and unused normal dest[1]), including chained 16-bit shift. */
+   for (bool null_hi : {true, false}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index h = agx_preload(b, hx);
+      agx_index h_shr4 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, h_shr4, agx_zero(), h, agx_immediate(4), 0);
+
+      agx_index z0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, z0, h);
+      agx_index and32 = agx_and(b, z0, agx_immediate(0xf));
+      agx_instr *sp0 = agx_split(b, 2, and32);
+      sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp0->dest[1] = null_hi ? agx_null() : agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index z1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, z1, h_shr4);
+      agx_index shr32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, shr32, agx_zero(), z1, agx_immediate(4), 0);
+      agx_instr *sp1 = agx_split(b, 2, shr32);
+      sp1->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp1->dest[1] = null_hi ? agx_null() : agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_index z2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, z2, h);
+      agx_index shl32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, shl32, agx_zero(), z2, agx_immediate(3), 0);
+      agx_instr *sp2 = agx_split(b, 2, shl32);
+      sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp2->dest[1] = null_hi ? agx_null() : agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_unit_test(b, sp0->dest[0]);
+      agx_unit_test(b, sp1->dest[0]);
+      agx_unit_test(b, sp2->dest[0]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after g18g narrow split zext16");
+
+      unsigned splits = 0, bfeil_shift8 = 0, width32_ops = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT)
+            splits++;
+         if (I->op == AGX_OPCODE_BFEIL && I->dest[0].size == AGX_SIZE_16 &&
+             I->src[1].value == h.value && I->src[2].value == 8u)
+            bfeil_shift8++;
+         if ((I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_BFEIL ||
+              I->op == AGX_OPCODE_BFI) &&
+             I->dest[0].size == AGX_SIZE_32)
+            width32_ops++;
+      }
+      EXPECT_EQ(splits, 0u) << null_hi;
+      EXPECT_EQ(width32_ops, 0u) << null_hi;
+      EXPECT_EQ(bfeil_shift8, 1u) << null_hi;
+   }
+
+   /* Negative: live high half or non-G18G target must keep the split. */
+   for (enum agx_chip chip : {AGX_CHIP_G18G, AGX_CHIP_G17S}) {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+
+      agx_index h = agx_preload(b, hx);
+      agx_index z = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, z, h);
+      agx_index shl32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, shl32, agx_zero(), z, agx_immediate(4), 0);
+      agx_instr *sp = agx_split(b, 2, shl32);
+      sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp->dest[1] =
+         chip == AGX_CHIP_G18G ? agx_temp(b->shader, AGX_SIZE_16) : agx_null();
+      agx_unit_test(b, sp->dest[0]);
+      if (chip == AGX_CHIP_G18G)
+         agx_unit_test(b, sp->dest[1]);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after g18g narrow split negative");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT)
+            splits++;
+      }
+      EXPECT_EQ(splits, 1u) << chip;
+   }
+
+   /* Negative: if zext16 has another non-narrowable 32-bit use (e.g. bfeil
+    * with nonzero width as in iq4_nl), do NOT narrow so both widths are not
+    * kept live simultaneously. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index h = agx_preload(b, hx);
+      agx_index z = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, z, h);
+      agx_index lo32 = agx_and(b, z, agx_immediate(0xf));
+      agx_instr *sp0 = agx_split(b, 2, lo32);
+      sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+      sp0->dest[1] = agx_null();
+      agx_index mid32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, mid32, agx_zero(), z, agx_immediate(4), 4);
+      agx_unit_test(b, sp0->dest[0]);
+      agx_unit_test(b, mid32);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after partial zext16 uses");
+
+      unsigned splits = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT)
+            splits++;
+      }
+      EXPECT_EQ(splits, 1u);
+   }
+}
+
+TEST_F(Optimizer, G18GFoldByteReassemblyOr)
+{
+   /* 1. or(bfi(#0, zext32(x16 >> 8), #8), zext32(x16 & 255)) -> mov zext32(x16) */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index x16 = agx_preload(b, hx);
+      agx_index hi = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, hi, agx_zero(), x16, agx_immediate(8), 0);
+      agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+      agx_and_to(b, lo, x16, agx_immediate(0xff));
+
+      agx_index hi32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, hi32, hi);
+      agx_index hi_shl = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, hi_shl, agx_zero(), hi32, agx_immediate(8), 0);
+      agx_index lo32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, lo32, lo);
+      agx_index out = agx_or(b, hi_shl, lo32);
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after byte reassembly fold");
+
+      unsigned bitops = 0, bfis = 0, mov_x16 = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP)
+            bitops++;
+         if (I->op == AGX_OPCODE_BFI)
+            bfis++;
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].size == AGX_SIZE_32 &&
+             I->src[0].value == x16.value)
+            mov_x16++;
+      }
+      EXPECT_EQ(bitops, 0u);
+      EXPECT_EQ(bfis, 0u);
+      EXPECT_EQ(mov_x16, 1u);
+   }
+
+   /* 2. or(bfi(#0, zext32(hi16), #16), zext32(lo16)) -> collect(lo16, hi16) */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index lo16 = agx_preload(b, hx);
+      agx_index hi16 = agx_preload(b, hy);
+      agx_index hi32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, hi32, hi16);
+      agx_index hi_shl = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, hi_shl, agx_zero(), hi32, agx_immediate(16), 0);
+      agx_index lo32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, lo32, lo16);
+      agx_index out = agx_or(b, hi_shl, lo32);
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after two-half collect fold");
+
+      unsigned bitops = 0, collects = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP)
+            bitops++;
+         if (I->op == AGX_OPCODE_COLLECT && I->nr_srcs == 2 &&
+             I->src[0].value == lo16.value && I->src[1].value == hi16.value)
+            collects++;
+      }
+      EXPECT_EQ(bitops, 0u);
+      EXPECT_EQ(collects, 1u);
+   }
+
+   /* 3. Negative: mismatched sources in byte reassembly must NOT fold. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+
+      agx_index x16 = agx_preload(b, hx);
+      agx_index y16 = agx_preload(b, hy);
+      agx_index hi = agx_temp(b->shader, AGX_SIZE_16);
+      agx_bfeil_to(b, hi, agx_zero(), x16, agx_immediate(8), 0);
+      agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+      agx_and_to(b, lo, y16, agx_immediate(0xff));
+
+      agx_index hi32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, hi32, hi);
+      agx_index hi_shl = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, hi_shl, agx_zero(), hi32, agx_immediate(8), 0);
+      agx_index lo32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, lo32, lo);
+      agx_index out = agx_or(b, hi_shl, lo32);
+      agx_unit_test(b, out);
+
+      agx_optimize_and_dce(b->shader);
+      agx_validate(b->shader, "after mismatched byte reassembly");
+
+      unsigned or_ops = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a | b))
+            or_ops++;
+      }
+      EXPECT_EQ(or_ops, 1u);
+   }
+}
+
+TEST_F(Optimizer, G18GNarrowSplitZext16WithZeroAndOneDestInstrs)
+{
+   /* Regression test: ensure agx_match_narrow_split_zext16() checks opcode
+    * and operand counts before reading I->dest[1] when scanning shaders with
+    * 0-dest (wait/stop/unit_test) and 1-dest instructions alongside a 32->16
+    * split on G18G. */
+   agx_builder *b = agx_test_builder(mem_ctx);
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->key = &key;
+
+   agx_index h = agx_preload(b, hx);
+   agx_wait(b, 0);
+   agx_index z = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, z, h);
+   agx_index and32 = agx_and(b, z, agx_immediate(0xf));
+   agx_instr *sp = agx_split(b, 2, and32);
+   sp->dest[0] = agx_temp(b->shader, AGX_SIZE_16);
+   sp->dest[1] = agx_null();
+   agx_unit_test(b, sp->dest[0]);
+   agx_stop(b);
+
+   agx_optimize_and_dce(b->shader);
+   agx_validate(b->shader, "after g18g narrow split with 0-dest and 1-dest");
+
+   unsigned splits = 0, bitops16 = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_SPLIT)
+         splits++;
+      if (I->op == AGX_OPCODE_BITOP && I->nr_dests == 1 &&
+          I->dest[0].size == AGX_SIZE_16)
+         bitops16++;
+   }
+   EXPECT_EQ(splits, 0u);
+   EXPECT_EQ(bitops16, 1u);
+}
