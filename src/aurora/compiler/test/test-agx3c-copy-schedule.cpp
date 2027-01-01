@@ -7,6 +7,7 @@
 #include "agx_test_check.h"
 extern "C" {
 #include "agx3_matrix_core.h"
+#include "agx3_pack.h"
 #include "agx_debug.h"
 }
 
@@ -6936,6 +6937,311 @@ TEST(M5CopySchedule, G18gCompute384ThreadTierWideDevLoadRescue)
          EXPECT_LE(peak, 232u);
       else
          EXPECT_GT(peak, 232u);
+      ralloc_free(s.mem);
+   }
+}
+
+/* On G18G compute, K-paired wide-load rescue checks RA demand <= 208 halves
+ * with killed-split coalescing so a block that truly fits in the 512-thread
+ * tier (<= 208 coalesced halves, > 208 uncoalesced) is adopted while a block
+ * just over 208 coalesced halves (or non-G18G) stays untouched. */
+TEST(M5CopySchedule, G18gCompute384ThreadTierKPairSplitCoalescing)
+{
+   struct Case {
+      unsigned live_pad;
+      bool emit_agx3d;
+      bool expect_sliced;
+   };
+   const Case cases[] = {
+      /* 4 K-groups x 2 shared vec4 A-loads (16 halves/group, 64 halves total)
+       * x 8 columns x 4 vec4 B-loads (32 halves/col). Unsliced opens all 8
+       * columns across a K-group (> 232 halves); BATCH holds all 4 K-groups
+       * of A live across each column (> 232 halves); K_PAIR opens 2 K-groups
+       * and 2 vec4 B-loads per column at a time. At live_pad=61, K_PAIR lands
+       * > 208 halves uncoalesced and <= 208 coalesced; at live_pad=65 it
+       * exceeds 208 even coalesced. */
+      {61u, true, true},
+      {65u, true, false},
+      {61u, false, false},
+   };
+   for (const Case &tc : cases) {
+      SCOPED_TRACE(testing::Message()
+                   << "live_pad=" << tc.live_pad
+                   << " emit_agx3d=" << tc.emit_agx3d);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.emit_agx3d = tc.emit_agx3d;
+      s.key.has_scratch = true;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      ctx->compute_split_remat = true;
+      agx_block *entry = s.body;
+      agx_block *body = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      std::vector<agx_index> live_vals;
+      live_vals.reserve(tc.live_pad);
+      for (unsigned i = 0; i < tc.live_pad; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(i + 1), 0);
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x1, 2, false);
+         live_vals.push_back(v);
+      }
+
+      b->cursor = agx_after_block(body);
+      constexpr unsigned NR_GROUPS = 4;
+      constexpr unsigned NR_ROWS = 2;
+      constexpr unsigned NR_COLS = 8;
+      agx_index shared_w[NR_GROUPS][NR_ROWS][4];
+      for (unsigned g = 0; g < NR_GROUPS; ++g) {
+         for (unsigned r = 0; r < NR_ROWS; ++r) {
+            agx_index off =
+               agx_iadd(b, idx, agx_immediate(200 + (g * NR_ROWS + r) * 4), 0);
+            agx_index w = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_device_load_to(b, w, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+            agx_instr *sp = agx_split(b, 4, w);
+            for (unsigned k = 0; k < 4; ++k)
+               shared_w[g][r][k] = sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+         }
+      }
+
+      agx_index col_vals[NR_COLS][NR_GROUPS][4];
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         for (unsigned g = 0; g < NR_GROUPS; ++g) {
+            agx_index off =
+               agx_iadd(b, idx, agx_immediate(c * 16 + g * 4), 0);
+            agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0xf, 2, false);
+            agx_instr *sp = agx_split(b, 4, v);
+            for (unsigned k = 0; k < 4; ++k)
+               col_vals[c][g][k] = sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+         }
+      }
+
+      agx_index col_accs[NR_ROWS][NR_COLS];
+      for (unsigned r = 0; r < NR_ROWS; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            col_accs[r][c] = live_vals[r * NR_COLS + c];
+      for (unsigned g = 0; g < NR_GROUPS; ++g) {
+         for (unsigned r = 0; r < NR_ROWS; ++r) {
+            for (unsigned k = 0; k < 4; ++k) {
+               for (unsigned c = 0; c < NR_COLS; ++c) {
+                  col_accs[r][c] = agx_ffma(b, col_vals[c][g][k],
+                                            shared_w[g][r][k], col_accs[r][c]);
+               }
+            }
+         }
+      }
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = col_accs[0][0];
+      for (unsigned r = 0; r < NR_ROWS; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            out = agx_fadd(b, out, col_accs[r][c]);
+      for (unsigned i = 0; i < live_vals.size(); ++i)
+         out = agx_fadd(b, out, live_vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "g18g k-pair coalesced split pre-pressure");
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "g18g k-pair coalesced split post-pressure");
+
+      agx_compute_liveness(ctx);
+      const unsigned peak_coalesced = agx_calc_register_demand(ctx, false);
+      ctx->compute_split_remat = false;
+      const unsigned peak_uncoalesced = agx_calc_register_demand(ctx, false);
+      EXPECT_EQ(body->dev_load_sliced, tc.expect_sliced)
+         << "peak_coalesced=" << peak_coalesced
+         << " peak_uncoalesced=" << peak_uncoalesced;
+      if (tc.expect_sliced) {
+         EXPECT_LE(peak_coalesced, 208u);
+         EXPECT_GT(peak_uncoalesced, 208u);
+      } else {
+         EXPECT_GT(peak_coalesced, 208u);
+      }
+      ralloc_free(s.mem);
+   }
+}
+
+/* On G18G compute, non-spilling 384-thread blocks (232 < cur_ra <= 248) with
+ * compiler-only AGX3_BARRIER_SCOPE_SUBGROUP_SHARED barriers may use
+ * column-batched wide device-load slicing across the subgroup-shared barrier
+ * when it drops RA demand to <= 208 halves. Non-reorderable loads, real
+ * threadgroup barriers, non-384-thread blocks (<= 232), and over-budget
+ * (> 248) remat-margin blocks must not cross the barrier. */
+TEST(M5CopySchedule, G18gCompute384ThreadTierSubgroupSharedBarrierBatchRescue)
+{
+   enum case_kind {
+      CASE_POS_SUBGROUP_SHARED,
+      CASE_NEG_NON_REORDERABLE,
+      CASE_NEG_THREADGROUP_BARRIER,
+      CASE_NEG_ALREADY_448T,
+      CASE_NEG_OVER_BUDGET_REMAT_MARGIN,
+   };
+
+   const case_kind cases[] = {
+      CASE_POS_SUBGROUP_SHARED,
+      CASE_NEG_NON_REORDERABLE,
+      CASE_NEG_THREADGROUP_BARRIER,
+      CASE_NEG_ALREADY_448T,
+      CASE_NEG_OVER_BUDGET_REMAT_MARGIN,
+   };
+
+   for (case_kind kind : cases) {
+      SCOPED_TRACE(testing::Message() << "kind=" << kind);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.emit_agx3d = true;
+      s.key.has_scratch = true;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      agx_block *entry = s.body;
+      agx_block *loop = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index laddr = agx_preload(b, agx_register(10, AGX_SIZE_16));
+      agx_index base_a = agx_uniform(0, AGX_SIZE_64);
+      agx_index base_b = agx_uniform(4, AGX_SIZE_64);
+      agx_index iv = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      /* 4 columns x 4 vec4 (32 halves/col = 128 halves of B) live across the
+       * second subgroup-shared barrier unless column-batched slicing moves
+       * columns 1..3 after it. Choose live_pad to place unsliced demand in
+       * <= 232 (448t), (232, 248] (384t), or (248, 272] (remat margin). */
+      const unsigned live_pad =
+         kind == CASE_NEG_ALREADY_448T ? 20u
+         : (kind == CASE_NEG_OVER_BUDGET_REMAT_MARGIN ? 58u : 48u);
+      std::vector<agx_index> live_vals;
+      live_vals.reserve(live_pad);
+      for (unsigned i = 0; i < live_pad; ++i) {
+         agx_index off = agx_iadd(b, iv, agx_immediate(i + 1), 0);
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base_a, off, AGX_FORMAT_I32, 0x1, 2, false);
+         live_vals.push_back(v);
+      }
+
+      b->cursor = agx_after_block(loop);
+      constexpr unsigned NR_COLS = 4;
+      constexpr unsigned NR_VECS = 4;
+      const bool reorderable = kind != CASE_NEG_NON_REORDERABLE;
+      const enum agx3_barrier_scope scope =
+         kind == CASE_NEG_THREADGROUP_BARRIER
+            ? AGX3_BARRIER_SCOPE_THREADGROUP
+            : AGX3_BARRIER_SCOPE_SUBGROUP_SHARED;
+
+      auto make_load = [&](agx_index dst, agx_index base, agx_index idx,
+                           unsigned mask) {
+         agx_instr *L = agx_device_load_to(b, dst, base, idx, AGX_FORMAT_I32,
+                                           mask, 0, false);
+         L->memory_can_reorder = reorderable;
+         return L;
+      };
+
+      agx_index s0_in = agx_temp(ctx, AGX_SIZE_32);
+      make_load(s0_in, base_a, iv, 0x1);
+      agx_local_store(b, s0_in, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_index s0 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s0, agx_immediate(128), laddr, AGX_FORMAT_I32, 0x1);
+
+      agx_index b_elems[NR_COLS][NR_VECS][4];
+      agx_index acc[2][NR_COLS];
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         agx_index sum = live_vals[c];
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            agx_index off =
+               agx_iadd(b, iv, agx_immediate((c * NR_VECS + v) * 4), 0);
+            agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            make_load(vec, base_b, off, 0xf);
+            agx_instr *sp = agx_split(b, 4, vec);
+            for (unsigned k = 0; k < 4; ++k) {
+               sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               b_elems[c][v][k] = sp->dest[k];
+               sum = agx_ffma(b, b_elems[c][v][k], s0, sum);
+            }
+         }
+         acc[0][c] = sum;
+      }
+
+      agx_index s1_off = agx_iadd(b, iv, agx_immediate(4), 0);
+      agx_index s1_in = agx_temp(ctx, AGX_SIZE_32);
+      make_load(s1_in, base_a, s1_off, 0x1);
+      agx_local_store(b, s1_in, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+      agx_scoped_barrier_agx3(b, scope);
+      agx_index s1 = agx_temp(ctx, AGX_SIZE_32);
+      agx_local_load_to(b, s1, agx_immediate(0), laddr, AGX_FORMAT_I32, 0x1);
+
+      for (unsigned c = 0; c < NR_COLS; ++c) {
+         agx_index sum = live_vals[NR_COLS + c];
+         for (unsigned v = 0; v < NR_VECS; ++v) {
+            for (unsigned k = 0; k < 4; ++k)
+               sum = agx_ffma(b, b_elems[c][v][k], s1, sum);
+         }
+         acc[1][c] = sum;
+      }
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc[0][0];
+      for (unsigned r = 0; r < 2; ++r)
+         for (unsigned c = 0; c < NR_COLS; ++c)
+            out = agx_fadd(b, out, acc[r][c]);
+      for (unsigned i = 0; i < live_vals.size(); ++i)
+         out = agx_fadd(b, out, live_vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "g18g subgroup barrier rescue pre-pressure");
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "g18g subgroup barrier rescue post-pressure");
+
+      std::vector<enum agx_opcode> local_seq;
+      unsigned vec4_after_second_bar = 0;
+      unsigned barriers_seen = 0;
+      agx_foreach_instr_in_block(loop, I) {
+         if (I->op == AGX_OPCODE_LOCAL_STORE ||
+             I->op == AGX_OPCODE_LOCAL_LOAD ||
+             I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3) {
+            local_seq.push_back(I->op);
+            if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3)
+               barriers_seen++;
+         } else if (barriers_seen == 2 && I->op == AGX_OPCODE_DEVICE_LOAD &&
+                    agx_index_size_16(I->dest[0]) == 8) {
+            vec4_after_second_bar++;
+         }
+      }
+      const std::vector<enum agx_opcode> expected_seq = {
+         AGX_OPCODE_LOCAL_STORE, AGX_OPCODE_SCOPED_BARRIER_AGX3,
+         AGX_OPCODE_LOCAL_LOAD,  AGX_OPCODE_LOCAL_STORE,
+         AGX_OPCODE_SCOPED_BARRIER_AGX3, AGX_OPCODE_LOCAL_LOAD,
+      };
+      EXPECT_EQ(local_seq, expected_seq);
+
+      agx_compute_liveness(ctx);
+      const unsigned peak = agx_calc_register_demand(ctx, false);
+      if (kind == CASE_POS_SUBGROUP_SHARED) {
+         EXPECT_TRUE(loop->dev_load_sliced) << "peak=" << peak;
+         EXPECT_LE(peak, 208u);
+         EXPECT_GE(vec4_after_second_bar, (NR_COLS - 1u) * NR_VECS);
+      } else {
+         EXPECT_EQ(vec4_after_second_bar, 0u) << "peak=" << peak;
+         EXPECT_FALSE(loop->dev_load_sliced) << "peak=" << peak;
+      }
       ralloc_free(s.mem);
    }
 }
