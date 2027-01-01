@@ -359,3 +359,142 @@ TEST_F(SpillAccumChains, RematOnlyDoesNotReorder)
    agx_spill(b->shader, 48 + agx_reserved_registers(b->shader), true);
    EXPECT_TRUE(tile_loads_are_row_major());
 }
+
+TEST_F(SpillAccumChains, SequentialPhasesBelowPeakBudgetDoNotReorder)
+{
+   /* Four sequential phases, each with 16 fp32 chains (32 halves <= k / 2 = 32
+    * at k = 64). Total chains = 64 (128 halves > k / 2), but peak
+    * simultaneously-live grouped chain halves is only 32 <= k / 2, matching
+    * unrolled quantized matmul rows (e.g. mxfp4 n=8). Reordering must skip so
+    * later phases' loads/dequantizations are not hoisted ahead of phase 0. */
+   const unsigned nr_phases = 4;
+   const unsigned nr_chunks = 4;
+   const unsigned lanes_per_chunk = 4;
+   const unsigned phase_chains = nr_chunks * lanes_per_chunk;
+   const unsigned nr_fma_steps = 5;
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index scale = agx_uniform(0, AGX_SIZE_32);
+
+   for (unsigned ph = 0; ph < nr_phases; ++ph) {
+      std::vector<agx_index> acc(phase_chains);
+      for (unsigned i = 0; i < phase_chains; ++i) {
+         acc[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, acc[i], base,
+                            agx_immediate((ph * phase_chains + i) * 4),
+                            AGX_FORMAT_I32, 0x1, 0, false);
+         acc[i] = agx_fmul(b, acc[i], scale);
+      }
+
+      /* Emit a phase-local dequantization via local_load (like MXFP4 LUT). */
+      agx_index lut_idx = agx_uniform(4 + 2 * ph, AGX_SIZE_16);
+      agx_index lut = agx_temp(b->shader, AGX_SIZE_16);
+      agx_local_load_to(b, lut, agx_immediate(0), lut_idx, AGX_FORMAT_I16, 0x1);
+      agx_index deq = agx_fadd(b, agx_uniform(20 + 2 * ph, AGX_SIZE_32), scale);
+
+      for (unsigned s = 0; s < nr_fma_steps; ++s) {
+         for (unsigned g = 0; g < nr_chunks; ++g) {
+            agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, lanes_per_chunk);
+            unsigned off =
+               1024 + ((ph * nr_fma_steps + s) * nr_chunks + g) * 16;
+            agx_device_load_to(b, vec, base, agx_immediate(off), AGX_FORMAT_I32,
+                               (1u << lanes_per_chunk) - 1, 0, false);
+            agx_instr *sp = agx_split(b, lanes_per_chunk, vec);
+            for (unsigned l = 0; l < lanes_per_chunk; ++l)
+               sp->dest[l] = agx_temp(b->shader, AGX_SIZE_32);
+            for (unsigned l = 0; l < lanes_per_chunk; ++l) {
+               unsigned idx = g * lanes_per_chunk + l;
+               acc[idx] = agx_ffma(b, sp->dest[l], deq, acc[idx]);
+            }
+         }
+      }
+
+      agx_unit_test(b, lut);
+      for (unsigned i = 0; i < phase_chains; ++i)
+         agx_unit_test(b, acc[i]);
+   }
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 64);
+   agx_compute_liveness(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false),
+             64u + agx_reserved_registers(b->shader));
+   EXPECT_TRUE(tile_loads_are_row_major());
+}
+
+TEST_F(SpillAccumChains, DoesNotHoistMidRegionLoadsAheadOfChunkZero)
+{
+   /* Overlapping spilling block (64 fp16 chains > k / 2 = 24 at k = 48) where
+    * a later chunk's FMA step also consumes a value derived from a mid-region
+    * local_load (simulating a dequantized weight tile). Reordering must still
+    * run chunk-major, and must keep the mid-region local_load after chunk 0's
+    * first FMA instead of hoisting it ahead of chunk 0 in step 1. */
+   const unsigned nr_chunks = 16;
+   const unsigned lanes_per_chunk = 4;
+   const unsigned total = nr_chunks * lanes_per_chunk;
+   const unsigned nr_fma_steps = 5;
+
+   agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+   agx_index scale = agx_uniform(0, AGX_SIZE_16);
+
+   std::vector<agx_index> acc(total);
+   for (unsigned i = 0; i < total; ++i) {
+      acc[i] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_device_load_to(b, acc[i], base, agx_immediate(i * 2), AGX_FORMAT_I16,
+                         0x1, 0, false);
+   }
+   for (unsigned i = 0; i < total; ++i)
+      acc[i] = agx_hmul(b, acc[i], scale);
+
+   /* Mid-region local_load + ALU feeding only the last chunk (chunk 15). */
+   agx_index mid_lut = agx_temp(b->shader, AGX_SIZE_16);
+   agx_local_load_to(b, mid_lut, agx_immediate(0), agx_uniform(6, AGX_SIZE_16),
+                     AGX_FORMAT_I16, 0x1);
+   agx_index mid_weight = agx_hmul(b, mid_lut, agx_uniform(8, AGX_SIZE_16));
+
+   for (unsigned s = 0; s < nr_fma_steps; ++s) {
+      agx_index w = agx_hadd(b, agx_uniform(10 + 2 * s, AGX_SIZE_16), scale);
+      for (unsigned g = 0; g < nr_chunks; ++g) {
+         agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_16, lanes_per_chunk);
+         unsigned off = 1024 + (s * nr_chunks + g) * 16;
+         agx_device_load_to(b, vec, base, agx_immediate(off), AGX_FORMAT_I16,
+                            (1u << lanes_per_chunk) - 1, 0, false);
+         agx_instr *sp = agx_split(b, lanes_per_chunk, vec);
+         for (unsigned l = 0; l < lanes_per_chunk; ++l)
+            sp->dest[l] = agx_temp(b->shader, AGX_SIZE_16);
+         agx_index step_w = (g == nr_chunks - 1 && s == 0) ? mid_weight : w;
+         for (unsigned l = 0; l < lanes_per_chunk; ++l) {
+            unsigned idx = g * lanes_per_chunk + l;
+            acc[idx] = agx_hfma(b, sp->dest[l], step_w, acc[idx]);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < total; ++i)
+      agx_unit_test(b, acc[i]);
+   agx_stop(b);
+
+   agx_compute_liveness(b->shader);
+   agx_test_spill(b->shader, 48);
+   agx_compute_liveness(b->shader);
+   EXPECT_FALSE(b->shader->ra_failed);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false),
+             48u + agx_reserved_registers(b->shader));
+   EXPECT_FALSE(tile_loads_are_row_major());
+
+   int first_hfma = -1;
+   int local_ld_pos = -1;
+   int pos = 0;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (first_hfma < 0 && I->op == AGX_OPCODE_HFMA)
+         first_hfma = pos;
+      if (local_ld_pos < 0 && I->op == AGX_OPCODE_LOCAL_LOAD)
+         local_ld_pos = pos;
+      pos++;
+   }
+   ASSERT_GE(first_hfma, 0);
+   ASSERT_GE(local_ld_pos, 0);
+   EXPECT_GT(local_ld_pos, first_hfma);
+}
