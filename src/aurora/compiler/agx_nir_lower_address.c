@@ -2733,6 +2733,134 @@ amul_to_imul(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
    return true;
 }
 
+/* agx_nir_fuse_lea greedily extracts up to shift 4 from 32-bit relaxed
+ * `base + u2u64(amul(x, c))` and `base + u2u64(#k + amul(x, c))` addresses.
+ * For narrow accesses (8-bit max_shift=2, 16-bit max_shift=3) or atomics
+ * (max_shift=format_shift), shift 4 exceeds the hardware index scale, so
+ * pass() cannot fold the LEA and agx_nir_lower_lea expands it back into a
+ * 64-bit shifted add with a bogus high-word carry.
+ *
+ * Pre-wrap only those over-shifted 32-bit amul addresses in a ulea_agx whose
+ * shift fits max_shift (shift 0 byte index on AGX3 non-atomics so sibling
+ * fields share the unsplit `x * c` multiply; max_shift on AGX2/atomics).
+ */
+static bool
+clamp_amul_lea_for_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global &&
+       intr->intrinsic != nir_intrinsic_load_global_constant &&
+       intr->intrinsic != nir_intrinsic_global_atomic &&
+       intr->intrinsic != nir_intrinsic_global_atomic_swap &&
+       intr->intrinsic != nir_intrinsic_store_global)
+      return false;
+
+   const struct lower_address_options *options = data;
+   const unsigned bitsize = intr->intrinsic == nir_intrinsic_store_global
+                               ? nir_src_bit_size(intr->src[0])
+                               : intr->def.bit_size;
+   const unsigned format_shift =
+      util_logbase2(util_format_get_blocksize(format_for_bitsize(bitsize)));
+   const bool shift_must_match =
+      intr->intrinsic == nir_intrinsic_global_atomic ||
+      intr->intrinsic == nir_intrinsic_global_atomic_swap;
+   const unsigned max_shift = format_shift + (shift_must_match ? 0 : 2);
+   if (max_shift >= 4)
+      return false;
+
+   nir_src *orig_offset = nir_get_io_offset_src(intr);
+   nir_scalar addr = nir_scalar_resolved(orig_offset->ssa, 0);
+   if (addr.def->bit_size != 64 || !nir_scalar_is_alu(addr) ||
+       nir_scalar_alu_op(addr) != nir_op_iadd)
+      return false;
+
+   nir_scalar ptr = {0};
+   nir_scalar off32 = {0};
+   bool found_u2u64 = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(addr, i));
+      if (nir_scalar_is_alu(t) && nir_scalar_alu_op(t) == nir_op_u2u64) {
+         nir_scalar s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(t, 0));
+         if (s.def->bit_size == 32) {
+            off32 = s;
+            ptr = nir_scalar_chase_alu_src(addr, 1 - i);
+            found_u2u64 = true;
+            break;
+         }
+      }
+   }
+   if (!found_u2u64 || !nir_scalar_is_alu(off32))
+      return false;
+
+   const nir_op off_op = nir_scalar_alu_op(off32);
+   bool has_const_add = false;
+   uint32_t add_k = 0;
+   nir_scalar mul_s = off32;
+   if (off_op == nir_op_iadd) {
+      bool matched_add = false;
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(off32, i);
+         nir_scalar m =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(off32, 1 - i));
+         if (nir_scalar_is_const(k) && nir_scalar_is_alu(m) &&
+             nir_scalar_alu_op(m) == nir_op_amul) {
+            add_k = (uint32_t)nir_scalar_as_uint(k);
+            mul_s = m;
+            has_const_add = true;
+            matched_add = true;
+            break;
+         }
+      }
+      if (!matched_add || add_k == 0)
+         return false;
+   } else if (off_op != nir_op_amul) {
+      return false;
+   }
+
+   nir_scalar mul_x = {0};
+   uint32_t stride = 0;
+   bool matched_mul = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar c = nir_scalar_chase_alu_src(mul_s, i);
+      if (nir_scalar_is_const(c)) {
+         stride = (uint32_t)nir_scalar_as_uint(c);
+         mul_x = nir_scalar_chase_alu_src(mul_s, 1 - i);
+         matched_mul = true;
+         break;
+      }
+   }
+   if (!matched_mul || stride == 0)
+      return false;
+
+   const uint32_t align_bits = has_const_add ? (add_k | stride) : stride;
+   const unsigned fuse_shift = MIN2((unsigned)__builtin_ctz(align_bits), 4u);
+   if (fuse_shift <= max_shift)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *ptr_def = nir_channel(b, ptr.def, ptr.comp);
+   nir_def *lea;
+   if ((options->byte_indices && !shift_must_match) || max_shift == 0) {
+      lea = nir_ulea_agx(b, ptr_def, nir_channel(b, off32.def, off32.comp),
+                         nir_imm_int(b, 0));
+   } else {
+      nir_def *x_def = nir_channel(b, mul_x.def, mul_x.comp);
+      const uint32_t scaled_stride = stride >> max_shift;
+      nir_def *prod = (scaled_stride == 1)
+                         ? x_def
+                         : nir_imul_imm(b, x_def, scaled_stride);
+      nir_def *idx = prod;
+      if (has_const_add) {
+         idx = nir_iadd_imm(b, prod, add_k >> max_shift);
+         if (add_k >= (1u << 31))
+            idx = nir_iand_imm(b, idx, (1u << (32u - max_shift)) - 1u);
+      }
+      lea = nir_ulea_agx(b, ptr_def, idx, nir_imm_int(b, max_shift));
+   }
+
+   nir_src_rewrite(orig_offset, lea);
+   return true;
+}
+
 bool
 agx_nir_lower_address_ex(nir_shader *nir, bool byte_indices, bool byte_offsets,
                          bool checked_offsets, bool full_u32_range)
@@ -2759,6 +2887,11 @@ agx_nir_lower_address_ex(nir_shader *nir, bool byte_indices, bool byte_offsets,
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_dce);
    } while (progress);
+
+   /* Prevent agx_nir_fuse_lea from over-shifting 32-bit relaxed amul offsets
+    * past a narrow access's hardware max_shift. */
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass,
+            clamp_amul_lea_for_access, nir_metadata_control_flow, &options);
 
    /* Then, fuse as many lea as possible */
    NIR_PASS(progress, nir, agx_nir_fuse_lea);
