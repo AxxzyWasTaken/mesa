@@ -2571,6 +2571,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
          cmd->state.gfx.g17p_launch_victim_mask[0] = 0;
          cmd->state.gfx.g17p_launch_victim_mask[1] = 0;
          cmd->state.gfx.g17p_combined_sampler_valid_mask = 0;
+         cmd->state.gfx.g17p_combined_sampler_lru = 0;
          cmd->state.gfx.g17p_smooth_memo_valid_mask = 0;
          cmd->state.gfx.g17p_vdm_update_cache_valid_mask = 0;
          hk_gfx_invalidate_bind_tail_cache(&cmd->state.gfx);
@@ -9637,12 +9638,9 @@ hk_g17p_graphics_uniform_ranges(
        * lifetime, just like the per-draw graphics state. Both shader indices
        * are zero.
        */
-      const unsigned cache_index =
-         ((pointers[0] >> 4) ^ (pointers[0] >> 32) ^
-          (pointers[1] >> 4) ^ (pointers[1] >> 32)) &
-         (ARRAY_SIZE(cmd->state.gfx.g17p_combined_sampler_pointers) - 1);
-      __typeof__(cmd->state.gfx.g17p_combined_sampler_pointers[0]) *cached =
-         &cmd->state.gfx.g17p_combined_sampler_pointers[cache_index];
+      static_assert(
+         ARRAY_SIZE(cmd->state.gfx.g17p_combined_sampler_pointers) == 32,
+         "16-set x 2-way combined sampler pointer cache");
       const bool stable = set && hk_g17p_static_binding(descriptors, 0);
       const bool copied = pointers[0] & (HK_G17P_TEXTURE_STATE_ALIGN - 1);
       /* At least 32 of these bytes were bounds-checked above. */
@@ -9650,6 +9648,53 @@ hk_g17p_graphics_uniform_ranges(
          (const uint8_t *)set_map + binding->texture_offset_B;
       const uint32_t source_B =
          hk_g17p_texture_state_copy_B(set_size - binding->texture_offset_B);
+      const uint32_t push_uploaded_B =
+         (!set && descriptors->push[0] &&
+          !(descriptors->push_dirty & BITFIELD_BIT(0)))
+            ? descriptors->set_sizes[0]
+            : 0;
+      /* Push descriptors allocate a fresh immutable command-pool GPU address on
+       * every set-0 flush (even when only an unrelated VS UBO changed). Keying
+       * them by (sampler_va, texture descriptor bytes) reuses the prior aligned
+       * texture VA and 16-byte pointer pair whenever texture and sampler are
+       * unchanged, keeping the FS Ioto program identical and avoiding PPP
+       * churn while still invalidating immediately on any texture or sampler
+       * change. Only content-key when the published texture pointer stays
+       * immutable in command-buffer memory for all source_B bytes. */
+      const bool push_content_key =
+         !set && descriptors->push[0] &&
+         (copied ||
+          (push_uploaded_B != 0 &&
+           binding->texture_offset_B <= push_uploaded_B &&
+           push_uploaded_B - binding->texture_offset_B >= source_B));
+
+      uint64_t h;
+      if (push_content_key) {
+         h = (pointers[1] * UINT64_C(0x9e3779b97f4a7c15)) ^
+             ((uint64_t)source_B * UINT64_C(0xbf58476d1ce4e5b9));
+         unsigned off = 0;
+         for (; off + 8 <= source_B; off += 8) {
+            uint64_t w;
+            memcpy(&w, source + off, sizeof(w));
+            h = (h ^ (w * UINT64_C(0xbf58476d1ce4e5b9))) *
+                UINT64_C(0x94d049bb133111eb);
+         }
+         for (; off < source_B; ++off)
+            h = (h ^ source[off]) * UINT64_C(0x94d049bb133111eb);
+      } else {
+         h = (pointers[0] * UINT64_C(0x9e3779b97f4a7c15)) ^
+             (pointers[1] * UINT64_C(0xbf58476d1ce4e5b9));
+      }
+      /* Full 64-bit avalanche so 128B/256B-strided static sets and high bits
+       * of content descriptors spread evenly across all 16 cache sets. */
+      h ^= h >> 30;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+      h ^= h >> 27;
+      h *= UINT64_C(0x94d049bb133111eb);
+      h ^= h >> 31;
+      const unsigned set_idx = (unsigned)h & 15u;
+      const unsigned base = set_idx * 2u;
+
       /* A misaligned texture state is a copy of source_B bytes, the texture
        * word and the software fields that descriptor crawls read through
        * the same pointer. The copy is a function of those bytes alone, so it
@@ -9657,13 +9702,35 @@ hk_g17p_graphics_uniform_ranges(
        * in it was written; reusing it keeps the pointer pair's address and
        * with it the Ioto program. Launch replay of a static set 0
        * (HK_IOTO_RANGE_SOURCE_COMBINED_SAMPLER) still checks update_seq. */
-      uint64_t pointers_va;
-      if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
-          !memcmp(cached->pointers, pointers, sizeof(pointers)) &&
-          (!copied || (cached->source_B == source_B &&
-                       !memcmp(cached->source, source, source_B)))) {
-         pointers_va = cached->address;
-      } else {
+      uint64_t pointers_va = 0;
+      for (unsigned w = 0; w < 2u; ++w) {
+         const unsigned slot = base + w;
+         if (!hk_g17p_combined_sampler_valid(&cmd->state.gfx, slot))
+            continue;
+         const __typeof__(cmd->state.gfx.g17p_combined_sampler_pointers[0])
+            *entry = &cmd->state.gfx.g17p_combined_sampler_pointers[slot];
+         const bool match =
+            push_content_key
+               ? (entry->pointers[0] == 0 &&
+                  entry->pointers[1] == pointers[1] &&
+                  entry->source_B == source_B &&
+                  memcmp(entry->source, source, source_B) == 0)
+               : (entry->pointers[0] == pointers[0] &&
+                  entry->pointers[1] == pointers[1] &&
+                  (!copied || (entry->source_B == source_B &&
+                               memcmp(entry->source, source, source_B) == 0)));
+         if (match) {
+            pointers_va = entry->address;
+            if (w == 0)
+               cmd->state.gfx.g17p_combined_sampler_lru |=
+                  (uint16_t)(1u << set_idx);
+            else
+               cmd->state.gfx.g17p_combined_sampler_lru &=
+                  (uint16_t)~(1u << set_idx);
+            break;
+         }
+      }
+      if (!pointers_va) {
          /* Publish the aligned state, retaining the original key. */
          const uint64_t published[2] = {
             hk_g17p_texture_state_pointer(
@@ -9675,14 +9742,31 @@ hk_g17p_graphics_uniform_ranges(
             ? hk_pool_upload(cmd, published, sizeof(published), 8)
             : 0;
          if (pointers_va) {
-            memcpy(cached->pointers, pointers, sizeof(pointers));
+            unsigned way;
+            if (!hk_g17p_combined_sampler_valid(&cmd->state.gfx, base))
+               way = 0;
+            else if (!hk_g17p_combined_sampler_valid(&cmd->state.gfx, base + 1u))
+               way = 1;
+            else
+               way = (cmd->state.gfx.g17p_combined_sampler_lru >> set_idx) & 1u;
+            const unsigned slot = base + way;
+            __typeof__(cmd->state.gfx.g17p_combined_sampler_pointers[0])
+               *cached = &cmd->state.gfx.g17p_combined_sampler_pointers[slot];
+            cached->pointers[0] = push_content_key ? 0 : pointers[0];
+            cached->pointers[1] = pointers[1];
             memcpy(cached->published, published, sizeof(published));
             cached->address = pointers_va;
-            cached->source_B = copied ? source_B : 0;
-            if (copied)
+            const bool save_source = push_content_key || copied;
+            cached->source_B = save_source ? source_B : 0;
+            if (save_source)
                memcpy(cached->source, source, source_B);
-            hk_g17p_combined_sampler_set_valid(&cmd->state.gfx, cache_index,
-                                               true);
+            hk_g17p_combined_sampler_set_valid(&cmd->state.gfx, slot, true);
+            if (way == 0)
+               cmd->state.gfx.g17p_combined_sampler_lru |=
+                  (uint16_t)(1u << set_idx);
+            else
+               cmd->state.gfx.g17p_combined_sampler_lru &=
+                  (uint16_t)~(1u << set_idx);
             cmd->g17p_gfx_caches_used = true;
          }
       }
@@ -12394,7 +12478,8 @@ hk_ioto_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
       launch->push_min_B = push_min_B;
       launch->push_size_B = (uint16_t)(push_max_B - push_min_B);
    }
-   if (s->info.stage == MESA_SHADER_FRAGMENT)
+   if (s->info.stage == MESA_SHADER_FRAGMENT &&
+       !s->info.agx3_combined_sampler_valid)
       hk_ioto_launch_record_fs_root_copy(launch, s, linked, root_header_B);
    if (all_inline_push && (inline_push_dwords > 0 || inline_has_draw_params) &&
        inline_total_dwords > 0) {
@@ -17457,11 +17542,29 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       hk_ioto_launch_find_slot(gfx, 1, fast->linked_fs, fast->hw_vs);
    struct hk_ioto_launch *vs_launch = &gfx->g17p_launch[0][vs_slot];
    struct hk_ioto_launch *fs_launch = &gfx->g17p_launch[1][fs_slot];
-   const bool launches_match =
+   const bool vs_launch_matches =
       hk_ioto_launch_matches(dev, cmd, 0, vs_slot, vs, fast->linked_vs,
-                             vs_flags, NULL) &&
+                             vs_flags, NULL);
+   const bool fs_launch_matches =
       hk_ioto_launch_matches(dev, cmd, 1, fs_slot, fs, fast->linked_fs,
                              fs_flags, fast->hw_vs);
+   const bool fs_combined_root_free =
+      fs->info.agx3_combined_sampler_valid &&
+      fs->info.set_count == 0 &&
+      !fs->info.agx3_gen1_fragment_rq &&
+      !hk_cmd_uses_blend_constant(cmd) &&
+      !fast->linked_fs->host_unif.n_out &&
+      !fast->linked_fs->g17p_prolog_uses_root &&
+      !fast->linked_fs->g17p_unrecorded_reads &&
+      !fs->b.info.agx3_uniform_dma_count &&
+      !(fs->b.info.agx3_root_uniform_usage_valid
+           ? (fs->b.info.agx3_main_uses_root_uniform ||
+              (fs->b.info.has_preamble &&
+               fs->b.info.agx3_preamble_uses_root_uniform))
+           : fs->info.agx3_uses_root);
+   const bool fs_late_lazy = hk_gfx_fs_late_lazy(cmd);
+   const bool fast_plan_ok =
+      vs_launch_matches && (fs_launch_matches || fs_combined_root_free);
 
    const uint8_t eff_dirty = desc->root_change.dirty_mask;
    const bool other_non_sets = desc->root_change.other_non_sets_dirty;
@@ -17480,11 +17583,12 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    bool need_root_upload;
    bool vs_need_update;
    bool fs_need_update;
-   if (likely(launches_match)) {
+   if (likely(fast_plan_ok)) {
       const bool vs_needs_root =
          (dep_dirty & vs_launch->root_dirty_deps) != 0;
       const bool fs_needs_root =
-         (dep_dirty & fs_launch->root_dirty_deps) != 0;
+         fs_launch_matches ? (dep_dirty & fs_launch->root_dirty_deps) != 0
+                           : false;
       const struct hk_api_shader *vs_api =
          !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
          !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH]
@@ -17498,7 +17602,6 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
            hk_descriptor_state_may_need_late_minmax(desc, vs_api->minmax_set_mask)) ||
           vs_api->min_lod_source || vs_api->lod_bias_source ||
           vs_api->long_texel_source || vs_api->store_window_source);
-      const bool fs_late_lazy = hk_gfx_fs_late_lazy(cmd);
       need_root_upload = !fast->root_growth_ok || other_non_sets ||
                          vs_needs_root || fs_needs_root ||
                          ((vs_late_lazy || fs_late_lazy) && hk_root_dirty(desc));
@@ -17509,7 +17612,8 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       const bool vs_root_growth =
          !fast->root_growth_ok && vs_launch->root_dirty_deps != 0;
       const bool fs_root_growth =
-         !fast->root_growth_ok && fs_launch->root_dirty_deps != 0;
+         fs_launch_matches && !fast->root_growth_ok &&
+         fs_launch->root_dirty_deps != 0;
       vs_need_update =
          vs_launch->recheck_ranges || vs_needs_root || vs_root_growth ||
          (vs_late_lazy && hk_root_dirty(desc) &&
@@ -17519,14 +17623,18 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
          (vs_launch->reads_dynbuf && dynbuf_may_change) ||
          (vs_launch->set_mask & dirty_sets) != 0;
       fs_need_update =
-         fs_launch->recheck_ranges || fs_needs_root || fs_root_growth ||
-         (fs_late_lazy && hk_root_dirty(desc) &&
-          fs_launch->root_dirty_deps != 0) ||
-         (need_root_upload &&
-          (gfx->fs_root_slice.launched || gfx->lazy_fs_blend_cpu != NULL ||
-           (fs_launch->root_dirty_deps != 0 && !gfx->fs_root))) ||
-         (fs_launch->reads_dynbuf && dynbuf_may_change) ||
-         (fs_launch->set_mask & dirty_sets) != 0;
+         fs_launch_matches
+            ? (fs_launch->recheck_ranges || fs_needs_root || fs_root_growth ||
+               (fs_late_lazy && hk_root_dirty(desc) &&
+                fs_launch->root_dirty_deps != 0) ||
+               (need_root_upload &&
+                (gfx->fs_root_slice.launched ||
+                 gfx->lazy_fs_blend_cpu != NULL ||
+                 (fs_launch->root_dirty_deps != 0 && !gfx->fs_root))) ||
+               (fs_launch->reads_dynbuf && dynbuf_may_change) ||
+               (fs_launch->set_mask & dirty_sets) != 0)
+            : (!fs_combined_root_free || fs_late_lazy || !current_fs_program ||
+               (dirty_sets & BITFIELD_BIT(0)) != 0);
    } else {
       need_root_upload = hk_root_dirty(desc) || !fast->root_growth_ok;
       vs_need_update = true;
@@ -17546,12 +17654,12 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       gfx->root = new_root;
       hk_root_mark_clean(desc);
       uploaded_root = true;
-   } else if (likely(launches_match)) {
+   } else if (likely(fast_plan_ok)) {
       const unsigned sets_bytes = MAX2(
          vs_need_update && vs_launch->root_sets_only
             ? (unsigned)vs_launch->root_sets_only_bytes
             : 0u,
-         fs_need_update && fs_launch->root_sets_only
+         fs_launch_matches && fs_need_update && fs_launch->root_sets_only
             ? (unsigned)fs_launch->root_sets_only_bytes
             : 0u);
       if (sets_bytes) {
@@ -17638,7 +17746,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
 
    uint64_t vs_prog = fast->last_vs_program;
    if (vs_need_update) {
-      vs_prog = likely(launches_match)
+      vs_prog = likely(vs_launch_matches)
                    ? hk_ioto_launch_replay_ex(cmd, vs_launch, fast->linked_vs,
                                               &gfx->g17p_ioto[0], gfx->root,
                                               gfx->root,
@@ -17670,7 +17778,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    uint64_t fs_prog = current_fs_program;
    if (fs_need_update) {
       hk_gfx_reset_fs_slices(gfx);
-      if (likely(launches_match)) {
+      if (likely(fs_launch_matches)) {
          const bool use_fs_root =
             !sets_slice_va &&
             (fs_launch->root_dirty_deps || fs_launch->root_sets_only);
@@ -17690,7 +17798,10 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       if (unlikely(!fs_prog)) {
          if (vk_command_buffer_has_error(&cmd->vk))
             return false;
-         if (!uploaded_root && hk_root_dirty(desc)) {
+         if (fs_launch_matches)
+            hk_ioto_launch_slot_set_valid(gfx, 1, fs_slot, false);
+         if (!uploaded_root && hk_root_dirty(desc) &&
+             (!fs_combined_root_free || fs_late_lazy)) {
             const uint64_t new_root =
                hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
             if (unlikely(!new_root))

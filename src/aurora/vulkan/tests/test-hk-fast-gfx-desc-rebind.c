@@ -1357,12 +1357,20 @@ test_declines_and_guardrails(void)
       .index_buffer_range_B = gfx->index.buffer.range,
    };
 
-   /* Arm declines desc_rebind_ready on combined samplers, gen1_fragment_rq,
-    * and local_read_nir; image-reading VS now stays armed. */
+   /* Arm keeps desc_rebind_ready on combined-sampler FS (declining
+    * fs_template_pending and can_retain_desc_root), while declining
+    * desc_rebind_ready on combined-sampler VS, gen1_fragment_rq, and
+    * local_read_nir; image-reading VS stays armed. */
    fs->info.agx3_combined_sampler_valid = true;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
-   CHECK(fast->valid && !fast->desc_rebind_ready);
+   CHECK(fast->valid && fast->desc_rebind_ready &&
+         !fast->fs_template_pending && !fast->can_retain_desc_root);
    fs->info.agx3_combined_sampler_valid = false;
+
+   hw_vs->info.agx3_combined_sampler_valid = true;
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
+   CHECK(fast->valid && !fast->desc_rebind_ready);
+   hw_vs->info.agx3_combined_sampler_valid = false;
 
    hw_vs->info.reads_images = true;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
@@ -4343,6 +4351,1067 @@ test_preamble_root_dirty_deps_and_per_category_vs_bypass(void)
    printf("PASS test_preamble_root_dirty_deps_and_per_category_vs_bypass\n");
 }
 
+
+static void
+read_combined_sampler_published(const struct hk_cmd_buffer *cmd,
+                                uint64_t *tex_va_out, uint64_t *samp_va_out,
+                                uint64_t *pair_va_out)
+{
+   const struct hk_graphics_ioto_cache_entry *cached =
+      &cmd->state.gfx.g17p_ioto[1];
+   CHECK(cached->loader_range_count >= 1);
+   const uint64_t pair_va = cached->loader_ranges[0].address;
+   CHECK(pair_va >= cmd->uploader.main.base &&
+         pair_va + 2 * sizeof(uint64_t) <=
+            cmd->uploader.main.base + cmd->uploader.main.offset);
+   uint64_t pair[2];
+   memcpy(pair, cmd->uploader.main.map + (pair_va - cmd->uploader.main.base),
+          sizeof(pair));
+   *tex_va_out = pair[0];
+   *samp_va_out = pair[1];
+   if (pair_va_out)
+      *pair_va_out = pair_va;
+}
+
+static void
+fill_combined_push_desc(struct hk_push_descriptor_set *push, uint32_t tex_off,
+                        uint32_t samp_off, uint64_t vs_ubo_addr,
+                        uint8_t tex_tag, uint16_t sampler_idx)
+{
+   struct hk_buffer_address ba = {
+      .base_addr = vs_ubo_addr,
+      .size = 64,
+   };
+   memcpy(push->data, &ba, sizeof(ba));
+   const uint32_t tex_len = sizeof(struct hk_sampled_image_descriptor);
+   for (uint32_t i = 0; i < tex_len; ++i)
+      push->data[tex_off + i] = (uint8_t)(tex_tag ^ (uint8_t)(i * 7u + 3u));
+   memcpy(push->data + samp_off, &sampler_idx, sizeof(sampler_idx));
+   push->size = tex_off + tex_len;
+   push->data_dirty = true;
+}
+
+static void
+check_published_texture_matches(const struct hk_cmd_buffer *cmd,
+                                uint64_t tex_va, const uint8_t *expected,
+                                uint32_t expected_B)
+{
+   CHECK((tex_va & (HK_G17P_TEXTURE_STATE_ALIGN - 1)) == 0);
+   CHECK(tex_va >= cmd->uploader.main.base &&
+         tex_va + expected_B <=
+            cmd->uploader.main.base + cmd->uploader.main.offset);
+   const uint8_t *published =
+      cmd->uploader.main.map + (tex_va - cmd->uploader.main.base);
+   CHECK(memcmp(published, expected, expected_B) == 0);
+}
+
+static void
+run_combined_sampler_push_case(uint32_t tex_off)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_descriptor_state *desc = &gfx->descriptors;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+   struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs = &f.fs_api->variants[0];
+
+   const uint32_t tex_len = sizeof(struct hk_sampled_image_descriptor);
+   const uint32_t samp_off = tex_off + 40;
+   const uint32_t samp_elem_B =
+      agx_chip_sampler_heap_element_size(f.dev.dev.chip);
+
+   f.dev.samplers.table.bo = &f.shader_bo;
+   f.dev.samplers.table.alloc = 16;
+
+   fs->info.agx3_combined_sampler_valid = true;
+   fs->info.set_count = 0;
+   fs->info.agx3_uses_root = false;
+   fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+   fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+   fs->b.info.agx3_root_uniform_usage_valid = true;
+   fs->b.info.agx3_main_uses_root_uniform = false;
+   fs->b.info.agx3_uniform_halfs[0] = 0;
+   fs->b.info.agx3_uniform_dma_count = 0;
+
+   struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+   CHECK(push0 != NULL);
+   fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x41000000),
+                           0x11, 0);
+   desc->push[0] = push0;
+   desc->push_active = BITFIELD_BIT(0);
+   desc->push_dirty = BITFIELD_BIT(0);
+   hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(desc);
+
+   const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &f.linked_vs);
+   const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+   CHECK(vs_prog0 != 0 && fs_prog0 != 0);
+   f.cs.g17p_bind_tail.fs_program = fs_prog0;
+   gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+   gfx->g17p_bind_tail.valid = true;
+   gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+   gfx->g17p_bind_tail.root = gfx->root;
+   gfx->g17p_bind_tail.fragment_program = fs_prog0;
+   gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+
+   struct agx_draw draw = {
+      .b = agx_3d(3, 1, 1),
+      .indexed = true,
+      .index_size = AGX_INDEX_SIZE_U16,
+      .index_buffer = gfx->index.buffer.addr,
+      .index_buffer_range_B = gfx->index.buffer.range,
+   };
+   hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
+   CHECK(fast->valid && fast->desc_rebind_ready &&
+         !fast->fs_template_pending && !fast->can_retain_desc_root);
+   const unsigned fs_slot =
+      hk_ioto_launch_find_slot(gfx, 1, &f.linked_fs, hw_vs);
+   CHECK(!hk_ioto_launch_slot_valid(gfx, 1, fs_slot));
+
+   uint64_t tex_va0 = 0, samp_va0 = 0, pair_va0 = 0;
+   read_combined_sampler_published(cmd, &tex_va0, &samp_va0, &pair_va0);
+   check_published_texture_matches(cmd, tex_va0, push0->data + tex_off,
+                                   tex_len);
+   CHECK(samp_va0 == f.shader_va.addr + 0 * samp_elem_B);
+
+   /* 1. Steady combined sampler + changing VS push UBO on every draw:
+    *    hits fast path, zero full root uploads, zero FS program/PPP churn,
+    *    and exact VS UBO address updates. */
+   const uint64_t initial_root = gfx->root;
+   const uint32_t initial_root_off = cmd->uploader.root.offset;
+   for (unsigned i = 1; i <= 8; ++i) {
+      const uint64_t ubo_va = UINT64_C(0x41000000) + i * UINT64_C(0x100);
+      fill_combined_push_desc(push0, tex_off, samp_off, ubo_va, 0x11, 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      uint8_t *vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(cmd->uploader.root.offset == initial_root_off);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK((size_t)((uint8_t *)f.cs.current - vdm_before) ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28u);
+      CHECK(gfx->g17p_ioto[0].loader_ranges[2].address == ubo_va);
+      uint64_t tex_va = 0, samp_va = 0, pair_va = 0;
+      read_combined_sampler_published(cmd, &tex_va, &samp_va, &pair_va);
+      CHECK(pair_va == pair_va0);
+      CHECK(tex_va == tex_va0);
+      CHECK(samp_va == samp_va0);
+   }
+
+   /* 2. Adversarial contrasting workload #1: alternating sampler view +
+    *    sampler index + VS push UBO on EVERY draw. Must invalidate and switch
+    *    FS program accurately every draw, and after warmup incur zero new
+    *    pointer-pair uploads or FS Ioto program emissions (2-way cache hit). */
+   uint64_t fs_prog_a = fs_prog0;
+   uint64_t fs_prog_b = 0;
+   uint64_t pair_va_a = pair_va0;
+   uint64_t pair_va_b = 0;
+   for (unsigned i = 0; i < 12; ++i) {
+      const bool use_b = (i & 1u) == 0;
+      const uint8_t tag = use_b ? 0x22 : 0x11;
+      const uint16_t sidx = use_b ? 1 : 0;
+      const uint64_t ubo_va = UINT64_C(0x42000000) + i * UINT64_C(0x100);
+      fill_combined_push_desc(push0, tex_off, samp_off, ubo_va, tag, sidx);
+      desc->push_dirty = BITFIELD_BIT(0);
+      uint8_t *vdm_before = f.cs.current;
+      const uint32_t ioto_before = cmd->ioto.programs;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(cmd->uploader.root.offset == initial_root_off);
+      CHECK((size_t)((uint8_t *)f.cs.current - vdm_before) ==
+            AGX_VDM_PPP_STATE_CORE_LENGTH + AGX_VDM_STATE_UPDATE_LENGTH + 28u);
+      CHECK(gfx->g17p_ioto[0].loader_ranges[2].address == ubo_va);
+
+      uint64_t tex_va = 0, samp_va = 0, pair_va = 0;
+      read_combined_sampler_published(cmd, &tex_va, &samp_va, &pair_va);
+      check_published_texture_matches(cmd, tex_va, push0->data + tex_off,
+                                      tex_len);
+      CHECK(samp_va == f.shader_va.addr + sidx * samp_elem_B);
+
+      if (i == 0) {
+         fs_prog_b = f.cs.g17p_bind_tail.fs_program;
+         pair_va_b = pair_va;
+         CHECK(fs_prog_b != fs_prog_a && pair_va_b != pair_va_a);
+      } else if (use_b) {
+         CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_b);
+         CHECK(pair_va == pair_va_b);
+         /* Only VS allocates a new Ioto program (new UBO VA); FS hits cache. */
+         CHECK(cmd->ioto.programs == ioto_before + 1u);
+      } else {
+         CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_a);
+         CHECK(pair_va == pair_va_a);
+         CHECK(cmd->ioto.programs == ioto_before + 1u);
+      }
+   }
+
+   /* Set-1-only rebind with root-free combined-sampler FS skips FS upload. */
+   {
+      VkDescriptorSet ds1b = hk_descriptor_set_to_handle(f.set1_b);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1,
+                               &ds1b, 0, NULL);
+      const uint32_t main_off_before = cmd->uploader.main.offset;
+      const uint32_t ioto_before = cmd->ioto.programs;
+      const uint64_t fs_before = f.cs.g17p_bind_tail.fs_program;
+      uint8_t *vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_before);
+      CHECK(cmd->uploader.main.offset == main_off_before);
+      CHECK(cmd->ioto.programs == ioto_before);
+      CHECK((size_t)((uint8_t *)f.cs.current - vdm_before) == 28u);
+   }
+
+   /* Texture-only change (same sampler 0) and sampler-only change (same tex). */
+   fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x43000000),
+                           0x33, 0);
+   desc->push_dirty = BITFIELD_BIT(0);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   const uint64_t fs_prog_c0 = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog_c0 != fs_prog_a && fs_prog_c0 != fs_prog_b);
+   {
+      uint64_t tex_va = 0, samp_va = 0;
+      read_combined_sampler_published(cmd, &tex_va, &samp_va, NULL);
+      check_published_texture_matches(cmd, tex_va, push0->data + tex_off,
+                                      tex_len);
+      CHECK(samp_va == f.shader_va.addr + 0 * samp_elem_B);
+   }
+
+   fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x43000100),
+                           0x33, 2);
+   desc->push_dirty = BITFIELD_BIT(0);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.g17p_bind_tail.fs_program != fs_prog_c0);
+   {
+      uint64_t tex_va = 0, samp_va = 0;
+      read_combined_sampler_published(cmd, &tex_va, &samp_va, NULL);
+      check_published_texture_matches(cmd, tex_va, push0->data + tex_off,
+                                      tex_len);
+      CHECK(samp_va == f.shader_va.addr + 2 * samp_elem_B);
+   }
+
+   /* 3. Adversarial contrasting workload #2: 40 unique streaming textures
+    *    (> 32 cache slots, 100% miss + LRU eviction) + changing VS push UBO. */
+   uint64_t prev_stream_fs = f.cs.g17p_bind_tail.fs_program;
+   for (unsigned i = 0; i < 40; ++i) {
+      f.cs.current = f.vdm_buf;
+      const uint8_t tag = (uint8_t)(0x40u + i);
+      const uint16_t sidx = (uint16_t)(i & 7u);
+      const uint64_t ubo_va = UINT64_C(0x44000000) + i * UINT64_C(0x100);
+      fill_combined_push_desc(push0, tex_off, samp_off, ubo_va, tag, sidx);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(cmd->uploader.root.offset == initial_root_off);
+      CHECK(f.cs.g17p_bind_tail.fs_program != prev_stream_fs);
+      prev_stream_fs = f.cs.g17p_bind_tail.fs_program;
+      uint64_t tex_va = 0, samp_va = 0;
+      read_combined_sampler_published(cmd, &tex_va, &samp_va, NULL);
+      check_published_texture_matches(cmd, tex_va, push0->data + tex_off,
+                                      tex_len);
+      CHECK(samp_va == f.shader_va.addr + sidx * samp_elem_B);
+   }
+
+   /* Explicit 2-way LRU verification: find 3 tags landing in the same cache
+    * set, touch A -> B -> A (making B LRU), insert C -> B is evicted while A
+    * remains a hit with its original pointer pair VA. */
+   {
+      uint8_t same_set_tags[3];
+      unsigned found = 0;
+      unsigned target_set = 0;
+      for (unsigned t = 0x80u; t < 0xffu && found < 3; ++t) {
+         fill_combined_push_desc(push0, tex_off, samp_off,
+                                 UINT64_C(0x44800000) + t * 64u, (uint8_t)t, 0);
+         desc->push_dirty = BITFIELD_BIT(0);
+         hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+         gfx->g17p_combined_sampler_valid_mask = 0;
+         gfx->g17p_combined_sampler_lru = 0;
+         CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+         const uint32_t mask = gfx->g17p_combined_sampler_valid_mask;
+         CHECK(util_bitcount(mask) == 1);
+         const unsigned set_idx = (unsigned)(ffs(mask) - 1) / 2u;
+         if (found == 0) {
+            target_set = set_idx;
+            same_set_tags[found++] = (uint8_t)t;
+         } else if (set_idx == target_set) {
+            same_set_tags[found++] = (uint8_t)t;
+         }
+      }
+      CHECK(found == 3);
+      gfx->g17p_combined_sampler_valid_mask = 0;
+      gfx->g17p_combined_sampler_lru = 0;
+
+      /* Insert A (way 0), B (way 1), touch A (B becomes LRU), insert C
+       * (evicts B into way 1, keeping A in way 0). */
+      uint64_t pair_a = 0, pair_b = 0, pair_c = 0, tmp_tex = 0, tmp_samp = 0;
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900000),
+                              same_set_tags[0], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_a);
+
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900100),
+                              same_set_tags[1], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_b);
+      CHECK(pair_b != pair_a);
+
+      /* Touch A so B is LRU. */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900200),
+                              same_set_tags[0], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      uint64_t pair_a2 = 0;
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_a2);
+      CHECK(pair_a2 == pair_a);
+
+      /* Insert C -> must evict B, NOT A. */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900300),
+                              same_set_tags[2], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_c);
+      CHECK(pair_c != pair_a && pair_c != pair_b);
+
+      /* Re-query A -> must still hit pair_a! Re-query B -> must miss pair_b! */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900400),
+                              same_set_tags[0], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      uint64_t pair_a3 = 0;
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_a3);
+      CHECK(pair_a3 == pair_a);
+
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x44900500),
+                              same_set_tags[1], 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+      CHECK(hk_upload_usc_words(cmd, fs, &f.linked_fs) != 0);
+      uint64_t pair_b2 = 0;
+      read_combined_sampler_published(cmd, &tmp_tex, &tmp_samp, &pair_b2);
+      CHECK(pair_b2 != pair_b);
+   }
+
+   /* 4. Out-of-range sampler index fails closed without advancing VDM stream. */
+   f.cs.current = f.vdm_buf;
+   fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x45000000),
+                           0x99, 99);
+   desc->push_dirty = BITFIELD_BIT(0);
+   uint8_t *vdm_before = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(f.cs.current == vdm_before);
+   CHECK(vk_command_buffer_has_error(&cmd->vk));
+
+   /* State invalidation clears both combined-sampler cache mask and LRU. */
+   hk_cmd_invalidate_graphics_state(cmd);
+   CHECK(gfx->g17p_combined_sampler_valid_mask == 0);
+   CHECK(gfx->g17p_combined_sampler_lru == 0);
+
+   desc->push[0] = NULL;
+   desc->push_active = 0;
+   free(push0);
+   fixture_fini(&f);
+}
+
+static void
+test_combined_sampler_fast_desc_rebind_and_adversarial(void)
+{
+   /* Run both aligned (offset 64) and misaligned (offset 72) layouts. */
+   run_combined_sampler_push_case(64);
+   run_combined_sampler_push_case(sizeof(struct hk_sampled_image_descriptor));
+
+   /* 5. Root-reading combined-sampler FS must still upload dirty root when
+    *    push constants + set-0 push descriptors change together. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      const uint32_t tex_off = 64;
+      const uint32_t samp_off = tex_off + 40;
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+      fs->info.agx3_push_read_dwords = BITFIELD_BIT(0);
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = true;
+      fs->b.info.agx3_uniform_halfs[0] =
+         BITFIELD64_RANGE(AGX_ABI_FUNI_ROOT, 4);
+      fs->b.info.agx3_uniform_dma_count = 0;
+
+      struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+      CHECK(push0 != NULL);
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x46000000),
+                              0x55, 0);
+      desc->push[0] = push0;
+      desc->push_active = BITFIELD_BIT(0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+      gfx->root =
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gfx->root != 0);
+      hk_root_mark_clean(desc);
+      const uint64_t vs_prog0 = hk_upload_usc_words(cmd, hw_vs, &f.linked_vs);
+      const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+      CHECK(vs_prog0 != 0 && fs_prog0 != 0);
+      f.cs.g17p_bind_tail.fs_program = fs_prog0;
+      gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+      gfx->g17p_bind_tail.valid = true;
+      gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+      gfx->g17p_bind_tail.root = gfx->root;
+      gfx->g17p_bind_tail.fragment_program = fs_prog0;
+      gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+
+      struct agx_draw draw = {
+         .b = agx_3d(3, 1, 1),
+         .indexed = true,
+         .index_size = AGX_INDEX_SIZE_U16,
+         .index_buffer = gfx->index.buffer.addr,
+         .index_buffer_range_B = gfx->index.buffer.range,
+      };
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready &&
+            !fast->fs_template_pending);
+
+      const uint64_t old_root = gfx->root;
+      const uint32_t old_root_off = cmd->uploader.root.offset;
+      push_dwords(&f, 0, 1, (const uint32_t[]){0xdeadbeef});
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x46000100),
+                              0x55, 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != old_root);
+      CHECK(cmd->uploader.root.offset > old_root_off);
+      CHECK(f.cs.g17p_bind_tail.fs_program != fs_prog0);
+
+      desc->push[0] = NULL;
+      desc->push_active = 0;
+      free(push0);
+      fixture_fini(&f);
+   }
+
+   /* 6. Static set 0 combined sampler: rebind (set0_a <-> set0_b) and in-place
+    *    update_seq++ on the same handle both invalidate and update FS cleanly. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      const uint32_t tex_off = 16; /* misaligned -> forces copy */
+      const uint32_t samp_off = 56;
+      const uint32_t samp_elem_B =
+         agx_chip_sampler_heap_element_size(f.dev.dev.chip);
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+
+      /* Expand static set 0 buffers to fit UBO (0..16) + 72B sampled desc. */
+      uint8_t s0a_buf[128] = {0};
+      uint8_t s0b_buf[128] = {0};
+      struct hk_buffer_address ba_a = {.base_addr = UINT64_C(0x47001000),
+                                       .size = 64};
+      struct hk_buffer_address ba_b = {.base_addr = UINT64_C(0x47002000),
+                                       .size = 64};
+      memcpy(s0a_buf, &ba_a, sizeof(ba_a));
+      memcpy(s0b_buf, &ba_b, sizeof(ba_b));
+      memset(s0a_buf + tex_off, 0xa1,
+             sizeof(struct hk_sampled_image_descriptor));
+      memset(s0b_buf + tex_off, 0xb2,
+             sizeof(struct hk_sampled_image_descriptor));
+      const uint16_t s0 = 0, s1 = 1;
+      memcpy(s0a_buf + samp_off, &s0, sizeof(s0));
+      memcpy(s0b_buf + samp_off, &s1, sizeof(s1));
+      f.set0_a->mapped_ptr = s0a_buf;
+      f.set0_a->size = sizeof(s0a_buf);
+      f.set0_b->mapped_ptr = s0b_buf;
+      f.set0_b->size = sizeof(s0b_buf);
+      f.dsl0.native_sampler_indices = true;
+
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = false;
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = false;
+      fs->b.info.agx3_uniform_halfs[0] = 0;
+      fs->b.info.agx3_uniform_dma_count = 0;
+
+      bind_initial_and_arm(&f, false);
+      CHECK(fast->valid && fast->desc_rebind_ready &&
+            !fast->can_retain_desc_root);
+      const uint64_t fs_prog_a = f.cs.g17p_bind_tail.fs_program;
+      const uint64_t initial_root = gfx->root;
+
+      VkDescriptorSet ds_b = hk_descriptor_set_to_handle(f.set0_b);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                               &ds_b, 0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      const uint64_t fs_prog_b = f.cs.g17p_bind_tail.fs_program;
+      CHECK(fs_prog_b != fs_prog_a);
+      {
+         uint64_t tex_va = 0, samp_va = 0;
+         read_combined_sampler_published(cmd, &tex_va, &samp_va, NULL);
+         check_published_texture_matches(
+            cmd, tex_va, s0b_buf + tex_off,
+            sizeof(struct hk_sampled_image_descriptor));
+         CHECK(samp_va == f.shader_va.addr + 1 * samp_elem_B);
+      }
+
+      /* Mutate set0_b in place, bump update_seq, rebind same handle. */
+      memset(s0b_buf + tex_off, 0xc3,
+             sizeof(struct hk_sampled_image_descriptor));
+      const uint16_t s3 = 3;
+      memcpy(s0b_buf + samp_off, &s3, sizeof(s3));
+      f.set0_b->update_seq++;
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                               &ds_b, 0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(f.cs.g17p_bind_tail.fs_program != fs_prog_b);
+      {
+         uint64_t tex_va = 0, samp_va = 0;
+         read_combined_sampler_published(cmd, &tex_va, &samp_va, NULL);
+         check_published_texture_matches(
+            cmd, tex_va, s0b_buf + tex_off,
+            sizeof(struct hk_sampled_image_descriptor));
+         CHECK(samp_va == f.shader_va.addr + 3 * samp_elem_B);
+      }
+
+      fixture_fini(&f);
+   }
+
+   /* 7. Static set 0 stride dispersion (128B and 256B strides, 8 materials):
+    *    cycling all 8 materials on a second pass must hit the 2-way cache with
+    *    zero new pointer-pair uploads and zero new FS Ioto programs. */
+   for (unsigned stride_idx = 0; stride_idx < 2; ++stride_idx) {
+      const uint64_t stride = stride_idx == 0 ? 128u : 256u;
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      const uint32_t tex_off = 64;
+      const uint32_t samp_off = 104;
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+      f.dsl0.native_sampler_indices = true;
+
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = false;
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = false;
+      fs->b.info.agx3_uniform_halfs[0] = 0;
+      fs->b.info.agx3_uniform_dma_count = 0;
+
+      struct hk_descriptor_set *mats[8];
+      uint8_t mat_mem[8][192];
+      memset(mat_mem, 0, sizeof(mat_mem));
+      for (unsigned m = 0; m < 8; ++m) {
+         mats[m] = create_ubo_set(&f.dev, &f.dsl0,
+                                  UINT64_C(0x32000000) + m * stride,
+                                  mat_mem[m], UINT64_C(0x48000000) + m * 0x100,
+                                  64);
+         mats[m]->size = sizeof(mat_mem[m]);
+         memset(mat_mem[m] + tex_off, (int)(0x30u + m),
+                sizeof(struct hk_sampled_image_descriptor));
+         /* All 8 materials share sampler 0 to stress VA-only set hashing. */
+         const uint16_t s0 = 0;
+         memcpy(mat_mem[m] + samp_off, &s0, sizeof(s0));
+      }
+
+      VkDescriptorSet ds0 = hk_descriptor_set_to_handle(mats[0]);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1, &ds0,
+                               0, NULL);
+      gfx->root =
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      hk_root_mark_clean(desc);
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+      CHECK(fs_prog0 != 0);
+      f.cs.g17p_bind_tail.fs_program = fs_prog0;
+      gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+      gfx->g17p_bind_tail.valid = true;
+      gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+      gfx->g17p_bind_tail.root = gfx->root;
+      gfx->g17p_bind_tail.fragment_program = fs_prog0;
+      gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+      struct agx_draw draw = {
+         .b = agx_3d(3, 1, 1),
+         .indexed = true,
+         .index_size = AGX_INDEX_SIZE_U16,
+         .index_buffer = gfx->index.buffer.addr,
+         .index_buffer_range_B = gfx->index.buffer.range,
+      };
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready);
+
+      /* Pass 1: warm all 8 strided static sets. */
+      uint64_t pair_vas[8] = {0};
+      uint64_t fs_progs[8] = {0};
+      uint64_t tmp_t = 0, tmp_s = 0;
+      read_combined_sampler_published(cmd, &tmp_t, &tmp_s, &pair_vas[0]);
+      fs_progs[0] = fs_prog0;
+      for (unsigned m = 1; m < 8; ++m) {
+         f.cs.current = f.vdm_buf;
+         VkDescriptorSet dsm = hk_descriptor_set_to_handle(mats[m]);
+         hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                  &dsm, 0, NULL);
+         CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+         read_combined_sampler_published(cmd, &tmp_t, &tmp_s, &pair_vas[m]);
+         fs_progs[m] = f.cs.g17p_bind_tail.fs_program;
+      }
+
+      /* Pass 2: cycling all 8 materials must hit the cache with zero new
+       * pointer-pair uploads or Ioto program allocations. */
+      const uint32_t main_after_p1 = cmd->uploader.main.offset;
+      const uint32_t ioto_after_p1 = cmd->ioto.programs;
+      for (unsigned m = 0; m < 8; ++m) {
+         f.cs.current = f.vdm_buf;
+         VkDescriptorSet dsm = hk_descriptor_set_to_handle(mats[m]);
+         hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  vk_pipeline_layout_to_handle(&f.pl), 0, 1,
+                                  &dsm, 0, NULL);
+         CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+         uint64_t pva = 0;
+         read_combined_sampler_published(cmd, &tmp_t, &tmp_s, &pva);
+         CHECK(pva == pair_vas[m]);
+         CHECK(f.cs.g17p_bind_tail.fs_program == fs_progs[m]);
+      }
+      CHECK(cmd->uploader.main.offset == main_after_p1);
+      CHECK(cmd->ioto.programs == ioto_after_p1);
+
+      for (unsigned m = 0; m < 8; ++m)
+         free(mats[m]);
+      fixture_fini(&f);
+   }
+
+   /* 8. All remaining fs_combined_root_free exclusions must upload dirty root:
+    *    preamble root reads, prolog root, unrecorded reads, uniform DMA,
+    *    late-lazy twin, and live blend constants. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      const uint32_t tex_off = 64;
+      const uint32_t samp_off = 104;
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = false;
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = false;
+      fs->b.info.agx3_uniform_halfs[0] = 0;
+      fs->b.info.agx3_uniform_dma_count = 0;
+
+      if (mode == 0) {
+         /* Preamble reads root uniform. */
+         fs->b.info.has_preamble = true;
+         fs->code_ptr = f.shader_code;
+         fs->code_size = sizeof(f.shader_code);
+         fs->b.info.preamble_offset = 0x100;
+         fs->b.info.preamble_size = 64;
+         fs->b.info.binary_size = sizeof(f.shader_code);
+         fs->b.info.nr_preamble_gprs = 8;
+         fs->b.info.agx3_preamble_staging_known = true;
+         fs->b.info.agx3_preamble_in_base_half = AGX_ABI_FUNI_ROOT;
+         fs->b.info.agx3_preamble_in_size_halfs = 4;
+         fs->b.info.agx3_preamble_out_start_half = 32;
+         fs->b.info.agx3_preamble_out_size_halfs = 8;
+         fs->b.info.agx3_preamble_uses_root_uniform = true;
+      } else if (mode == 1) {
+         /* Prolog reads root. */
+         f.linked_fs.g17p_prolog_uses_root = true;
+      } else if (mode == 2) {
+         /* Unrecorded reads. */
+         f.linked_fs.g17p_unrecorded_reads = true;
+         fs->info.agx3_uses_root = true;
+      } else if (mode == 3) {
+         /* Uniform DMA reading push constants from root. */
+         fs->b.info.agx3_uniform_dma_count = 1;
+         fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_POINTER,
+            .pointer = fs->info.agx3_root_uniform,
+            .offset_B = hk_root_descriptor_offset(push),
+            .dest = 40,
+            .halfs = 4,
+         };
+      } else if (mode == 4) {
+         /* Late-lazy twin (min_lod_source). */
+         f.fs_api->late_desc_lazy_twin = true;
+         f.fs_api->min_lod_source = (void *)0x1;
+      } else if (mode == 5) {
+         /* Live blend constants active. */
+         cmd->vk.dynamic_graphics_state.cb.attachment_count = 1;
+         cmd->vk.dynamic_graphics_state.cb.attachments[0].blend_enable = true;
+         cmd->vk.dynamic_graphics_state.cb.attachments[0]
+            .src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+         f.linked_fs.g17p_blend_constant_base = 24;
+      }
+
+      struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+      CHECK(push0 != NULL);
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x49000000),
+                              0x61, 0);
+      desc->push[0] = push0;
+      desc->push_active = BITFIELD_BIT(0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+      gfx->root =
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gfx->root != 0);
+      hk_root_mark_clean(desc);
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+      CHECK(fs_prog0 != 0);
+      f.cs.g17p_bind_tail.fs_program = fs_prog0;
+      gfx->g17p_bind_tail_memo.fs_fields.stage_program = fs_prog0;
+      gfx->g17p_bind_tail.valid = true;
+      gfx->g17p_bind_tail.fs_record_in_tail_valid = true;
+      gfx->g17p_bind_tail.root = gfx->root;
+      gfx->g17p_bind_tail.fragment_program = fs_prog0;
+      gfx->g17p_bind_tail.fragment_dma_set_index = -1;
+
+      struct agx_draw draw = {
+         .b = agx_3d(3, 1, 1),
+         .indexed = true,
+         .index_size = AGX_INDEX_SIZE_U16,
+         .index_buffer = gfx->index.buffer.addr,
+         .index_buffer_range_B = gfx->index.buffer.range,
+      };
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready);
+
+      const uint64_t old_root = gfx->root;
+      const uint32_t old_root_off = cmd->uploader.root.offset;
+      push_dwords(&f, 0, 1, (const uint32_t[]){0xcafebabe});
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x49000100),
+                              0x61, 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != old_root);
+      CHECK(cmd->uploader.root.offset > old_root_off);
+
+      desc->push[0] = NULL;
+      desc->push_active = 0;
+      free(push0);
+      fixture_fini(&f);
+   }
+
+   /* 9. AGX3D / M5 (HAL300) combined-sampler FS both without preamble (reuses
+    *    FS program / zero PPP churn on steady sampler) and with preamble
+    *    (uses uncached hk_g18g_upload_graphics_program while staying on fast
+    *    direct draw with zero full root uploads). */
+   for (unsigned has_preamble = 0; has_preamble <= 1; ++has_preamble) {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      f.pdev.dev.chip = AGX_CHIP_G18G;
+      f.dev.dev.chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      gfx->render.g17p_rt0_layout_supported = false;
+      cmd->uploader.vdm.vdm_alias = 0;
+      cmd->uploader.main.base = UINT64_C(0x1000500000);
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+
+      const uint32_t tex_off = 64;
+      const uint32_t samp_off = 104;
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = false;
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = false;
+      fs->b.info.agx3_uniform_halfs[0] = 0;
+      fs->b.info.agx3_uniform_dma_count = 0;
+      if (has_preamble) {
+         fs->b.info.has_preamble = true;
+         fs->code_ptr = f.shader_code;
+         fs->code_size = sizeof(f.shader_code);
+         fs->b.info.preamble_offset = 0x100;
+         fs->b.info.preamble_size = 64;
+         fs->b.info.binary_size = sizeof(f.shader_code);
+         fs->b.info.nr_preamble_gprs = 8;
+         fs->b.info.agx3_preamble_staging_known = true;
+         fs->b.info.agx3_preamble_in_base_half = 0;
+         fs->b.info.agx3_preamble_in_size_halfs = 0;
+         fs->b.info.agx3_preamble_out_start_half = 32;
+         fs->b.info.agx3_preamble_out_size_halfs = 4;
+         fs->b.info.agx3_preamble_uses_root_uniform = false;
+      }
+
+      struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+      CHECK(push0 != NULL);
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4a000000),
+                              0x71, 0);
+      desc->push[0] = push0;
+      desc->push_active = BITFIELD_BIT(0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+      gfx->root =
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gfx->root != 0);
+      hk_root_mark_clean(desc);
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+      CHECK(fs_prog0 != 0);
+
+      struct agx_ppp_hal300_graphics_fields init_ppp = {
+         .fragment_program = fs_prog0,
+         .cull_mode = VK_CULL_MODE_NONE,
+         .front_face_ccw = true,
+         .uvs_words = 4,
+      };
+      CHECK(agx_ppp_hal300_graphics_core_pack(AGX_CHIP_G18G, &init_ppp,
+                                              &f.cs.m5_ppp_emitted_state));
+      f.cs.m5_ppp_emitted = init_ppp;
+      f.cs.m5_ppp_emitted_valid = true;
+
+      struct agx_draw draw = {
+         .b = agx_3d(3, 1, 1),
+         .indexed = true,
+         .index_size = AGX_INDEX_SIZE_U16,
+         .index_buffer = gfx->index.buffer.addr,
+         .index_buffer_range_B = gfx->index.buffer.range,
+      };
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready && !fast->is_native_agx3);
+
+      const uint64_t initial_root = gfx->root;
+      const uint32_t initial_root_off = cmd->uploader.root.offset;
+      /* Steady sampler + changing VS push UBO: fast path, 0 root uploads. */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4a000100),
+                              0x71, 0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(cmd->uploader.root.offset == initial_root_off);
+      if (!has_preamble)
+         CHECK(f.cs.m5_ppp_emitted.fragment_program == fs_prog0);
+      else
+         CHECK(f.cs.m5_ppp_emitted.fragment_program != 0);
+
+      /* Changing texture + sampler updates m5_ppp_emitted.fragment_program. */
+      const uint64_t prev_m5_fs = f.cs.m5_ppp_emitted.fragment_program;
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4a000200),
+                              0x72, 1);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == initial_root);
+      CHECK(cmd->uploader.root.offset == initial_root_off);
+      CHECK(f.cs.m5_ppp_emitted.fragment_program != prev_m5_fs);
+
+      desc->push[0] = NULL;
+      desc->push_active = 0;
+      free(push0);
+      fixture_fini(&f);
+   }
+
+   /* 11. Combined #5328 + #5333 interaction:
+    * Preamble VS with per-category root bypass (reads VERTEX_INPUT + push span,
+    * root_bypass_ok == true) paired with a root-free combined-sampler FS:
+    * (a) Push-only draw takes zero-root-upload narrow VS push bypass with
+    *     fs_template_pending == false and zero FS republication.
+    * (b) Subsequent set-0 push descriptor change flushes the pending VS push
+    *     root update alongside combined-sampler FS publication.
+    * (c) Clean-root set-0 push descriptor change updates combined-sampler FS
+    *     with zero root uploads.
+    * (d) VB-only draw with steady set 0 short-circuits VS preamble bypass to
+    *     desc_rebind, uploads root, replays VS (clearing lazy_vs_bypass.active),
+    *     and skips combined-sampler FS republication because set 0 is clean. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      const uint32_t tex_off = 64;
+      const uint32_t samp_off = 104;
+      f.dev.samplers.table.bo = &f.shader_bo;
+      f.dev.samplers.table.alloc = 16;
+
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      hw_vs->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
+
+      fs->info.agx3_combined_sampler_valid = true;
+      fs->info.set_count = 0;
+      fs->info.agx3_uses_root = false;
+      fs->info.agx3_combined_sampler.texture_offset_B = tex_off;
+      fs->info.agx3_combined_sampler.sampler_index_offset_B = samp_off;
+      fs->b.info.agx3_root_uniform_usage_valid = true;
+      fs->b.info.agx3_main_uses_root_uniform = false;
+      fs->b.info.agx3_uniform_halfs[0] = 0;
+      fs->b.info.agx3_uniform_dma_count = 0;
+
+      struct hk_push_descriptor_set *push0 = calloc(1, sizeof(*push0));
+      CHECK(push0 != NULL);
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4b000000),
+                              0x81, 0);
+      desc->push[0] = push0;
+      desc->push_active = BITFIELD_BIT(0);
+      desc->push_dirty = BITFIELD_BIT(0);
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+      gfx->root =
+         hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      CHECK(gfx->root != 0);
+      hk_root_mark_clean(desc);
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      const uint64_t fs_prog0 = hk_upload_usc_words(cmd, fs, &f.linked_fs);
+      CHECK(fs_prog0 != 0);
+
+      f.cs.g17p_bind_tail.fs_program = fs_prog0;
+      gfx->g17p_bind_tail_memo.valid = true;
+      gfx->g17p_bind_tail_memo.state_compact =
+         f.cs.g17p_bind_tail.state_compact;
+
+      struct agx_draw draw = {
+         .b = agx_3d(3, 1, 1),
+         .indexed = true,
+         .index_size = AGX_INDEX_SIZE_U16,
+         .index_buffer = gfx->index.buffer.addr,
+         .index_buffer_range_B = gfx->index.buffer.range,
+      };
+      hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false,
+                                   false);
+      CHECK(fast->valid && fast->desc_rebind_ready && fast->root_bypass_ok &&
+            fast->vs_template_pending && !fast->fs_template_pending &&
+            !fast->can_retain_desc_root);
+
+      const uint64_t root0 = gfx->root;
+
+      /* (a) Push-only draw takes #5328 narrow VS push bypass, 0 root upload,
+       *     and leaves combined-sampler FS untouched. */
+      const uint32_t pc_only[5] = {11, 22, 33, 44, 55};
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc_only),
+                          pc_only);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == root0);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+
+      /* (b) Set-0 push descriptor update while VS push root is still dirty
+       *     uploads root for VS and publishes the new combined-sampler FS. */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4b000100),
+                              0x82, 1);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != root0);
+      const uint64_t root1 = gfx->root;
+      const uint64_t fs_prog1 = f.cs.g17p_bind_tail.fs_program;
+      CHECK(fs_prog1 != fs_prog0);
+
+      /* (c) Steady texture + sampler with changing VS push UBO in set 0:
+       *     preamble VS reads root_desc_addr so root uploads for VS, while
+       *     combined-sampler FS hits the content-keyed 2-way cache and keeps
+       *     the exact same FS program with zero FS PPP churn. */
+      fill_combined_push_desc(push0, tex_off, samp_off, UINT64_C(0x4b000200),
+                              0x82, 1);
+      desc->push_dirty = BITFIELD_BIT(0);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != root1);
+      const uint64_t root2 = gfx->root;
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog1);
+
+      /* (d) VB-only draw with steady set 0 replays VS (clearing
+       *     lazy_vs_bypass.active) and skips combined-sampler FS update. */
+      const struct hk_addr_range vb1 = {
+         .addr = UINT64_C(0x76000000),
+         .range = 4096,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb1);
+      gfx->lazy_vs_bypass.active = true;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != root2 && fast->root == gfx->root);
+      CHECK(!gfx->lazy_vs_bypass.active);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog1);
+
+      desc->push[0] = NULL;
+      desc->push_active = 0;
+      free(push0);
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_combined_sampler_fast_desc_rebind_and_adversarial\n");
+}
+
 int
 main(void)
 {
@@ -4371,5 +5440,6 @@ main(void)
    test_fast_single_set_dynbuf_bind();
    test_agx3d_fs_bypass_layout_and_fs_dirty_mask();
    test_bind_descriptor_sets2_fast_and_primary_dispatch();
+   test_combined_sampler_fast_desc_rebind_and_adversarial();
    return 0;
 }

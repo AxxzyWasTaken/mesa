@@ -3210,6 +3210,7 @@ struct hk_graphics_state {
    uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_launch_victim_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
+   uint16_t g17p_combined_sampler_lru;
    uint64_t g17p_smooth_memo_valid_mask;
    struct hk_ioto_launch g17p_launch[2][HK_IOTO_LAUNCH_SLOTS];
 #define HK_G17P_SMOOTH_MEMO_SLOTS 64u

@@ -453,6 +453,7 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
       }
       hk_gfx_invalidate_ioto_prog_cache(gfx);
       gfx->g17p_combined_sampler_valid_mask = 0;
+      gfx->g17p_combined_sampler_lru = 0;
       gfx->g17p_vdm_update_cache_valid_mask = 0;
       hk_gfx_invalidate_bind_tail_cache(gfx);
       hk_gfx_invalidate_sets_slice_cache(gfx);
@@ -37502,7 +37503,6 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->last_vs_program = gfx->g17p_ioto[0].loader_program;
    fast->desc_rebind_ready =
       (is_native_agx3 || is_hal300) && fs && !fs->local_read_nir &&
-      !fs_src->info.agx3_combined_sampler_valid &&
       !hw_vs->info.agx3_combined_sampler_valid &&
       !fs_src->info.agx3_gen1_fragment_rq && fast->last_vs_program != 0 &&
       (is_native_agx3
@@ -37543,7 +37543,9 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Only a draw that patches the vertex program reads its template. The first
     * one makes it (hk_agx3_fast_make_vs_template()). */
    fast->vs_template_pending = fast->root_bypass_ok || uses_base_param;
-   fast->fs_template_pending = fast->root_bypass_ok && fast->desc_rebind_ready;
+   fast->fs_template_pending = fast->root_bypass_ok &&
+                               fast->desc_rebind_ready &&
+                               !fs_src->info.agx3_combined_sampler_valid;
    fast->fs_template_stale = false;
    fast->fs_template_ready = false;
 
