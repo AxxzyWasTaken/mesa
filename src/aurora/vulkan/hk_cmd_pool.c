@@ -1808,11 +1808,19 @@ hk_cmd_pending_reap_queue(struct hk_device *dev, struct hk_queue *queue,
       if (!signalled && !polls)
          break;
 
-      const enum hk_cmd_pending_state state =
-         (signalled && vm_clean && !p->retire_async && p->chunks == 1 &&
-          p->attempted == 1)
-            ? HK_PENDING_SUCCEEDED
-            : hk_cmd_pending_poll(dev, p, !signalled);
+      enum hk_cmd_pending_state state;
+      if (signalled && vm_clean && !p->retire_async && p->chunks == 1 &&
+          p->attempted == 1) {
+         state = HK_PENDING_SUCCEEDED;
+      } else if (signalled && !p->count && list_is_empty(&p->retired)) {
+         /* No storage to release. Discard the unverified fences rather
+          * than polling them or adding them to the reuse cache. */
+         list_del(&p->link);
+         list_addtail(&p->link, ready);
+         continue;
+      } else {
+         state = hk_cmd_pending_poll(dev, p, !signalled);
+      }
 
       switch (state) {
       case HK_PENDING_BUSY:

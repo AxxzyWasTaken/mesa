@@ -2979,7 +2979,7 @@ test_one_time_recycle(void)
    struct list_head recordings;
    assert(!hk_prepare_one_time(&recordings, &submit));
    info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-   for (unsigned n = 1; n <= 5; n++) {
+   for (unsigned n = 1; n <= 6; n++) {
       assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(once), &info) ==
              VK_SUCCESS);
       once->vk.state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
@@ -3009,16 +3009,32 @@ test_one_time_recycle(void)
       if (n == 2)
          hk_cmd_buffer_ops.reset(&once->vk, 0);
       hk_queue_note_signalled(&queue, n);
+      if (n == 5) {
+         /* No VM mirror and no readable fence (fd = -1). While the
+          * recording is attached, the timeline alone cannot release it.
+          * Reset detaches the last owner and reaps the empty record. */
+         dev.vm_status_mirror.word = NULL;
+         hk_cmd_pending_reap(&dev);
+         assert(!list_is_empty(&queue.cmd_pending));
+         assert(once->retire_tracked && !pool.num_completed);
+         hk_cmd_buffer_ops.reset(&once->vk, 0);
+         assert(list_is_empty(&queue.cmd_pending));
+         assert(!dev.cmd_pending_active && !dev.cmd_syncobj_count);
+         assert(list_is_empty(&dev.cmd_pending_failed));
+         dev.vm_status_mirror.word = &vm_ok;
+         dev.cmd_syncobjs[0] = 0xcafe;
+         dev.cmd_syncobj_count = 1;
+      }
       hk_cmd_pending_reap(&dev);
-      assert(pool.num_completed == (n != 2 && n != 4));
+      assert(pool.num_completed == (n != 2 && n != 4 && n != 5));
       if (n == 3 || n == 4)
          hk_cmd_buffer_ops.reset(&once->vk, 0);
-      if (n == 5)
+      if (n == 6)
          vm_ok = 1;
       assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(other), &info) ==
              VK_SUCCESS);
       assert(pool.num_completed == 0 && !once->retire_tracked);
-      if (n == 5) {
+      if (n == 6) {
          assert(!list_is_empty(&once->uploader.main.bos));
          hk_cmd_buffer_ops.reset(&once->vk, 0);
          assert(!pool.num_free_bos[HK_CMD_BO_MAIN]);
