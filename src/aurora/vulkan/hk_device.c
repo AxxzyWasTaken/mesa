@@ -1760,6 +1760,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * tail-branch directly to hk_Cmd*() with zero stack frame or indirect jump. */
    dispatch_table.CmdDraw = hk_primary_CmdDraw;
    dispatch_table.CmdDrawIndexed = hk_primary_CmdDrawIndexed;
+   dispatch_table.CmdDrawMultiIndexedEXT = hk_primary_CmdDrawMultiIndexedEXT;
    dispatch_table.CmdBindDescriptorSets = hk_primary_CmdBindDescriptorSets;
    dispatch_table.CmdBindDescriptorSets2 = hk_primary_CmdBindDescriptorSets2KHR;
    dispatch_table.CmdBindVertexBuffers = hk_primary_CmdBindVertexBuffers;

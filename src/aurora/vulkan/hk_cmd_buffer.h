@@ -12862,6 +12862,9 @@ bool hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
                                           uint32_t firstIndex,
                                           int32_t vertexOffset,
                                           uint32_t firstInstance);
+bool hk_agx3_fast_leaf_vb_push(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                               struct hk_agx3_direct_draw_fast *fast,
+                               bool vb_dirty, uint8_t **out_p);
 
 bool hk_agx3_try_fast_direct_dispatch(struct hk_cmd_buffer *cmd,
                                       uint32_t baseGroupX, uint32_t baseGroupY,
@@ -14786,6 +14789,10 @@ VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDraw(VkCommandBuffer commandBuffer,
 VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDrawIndexed(
    VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hk_primary_CmdDrawMultiIndexedEXT(
+   VkCommandBuffer commandBuffer, uint32_t drawCount,
+   const VkMultiDrawIndexedInfoEXT *pIndexInfo, uint32_t instanceCount,
+   uint32_t firstInstance, uint32_t stride, const int32_t *pVertexOffset);
 VKAPI_ATTR void VKAPI_CALL hk_primary_CmdBindDescriptorSets(
    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
    VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
