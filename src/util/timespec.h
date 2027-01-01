@@ -55,7 +55,7 @@ timespec_add(struct timespec *r,
 {
    r->tv_sec = a->tv_sec + b->tv_sec;
    r->tv_nsec = a->tv_nsec + b->tv_nsec;
-   if (r->tv_nsec > NSEC_PER_SEC) {
+   if (r->tv_nsec >= NSEC_PER_SEC) {
       r->tv_sec++;
       r->tv_nsec -= NSEC_PER_SEC;
    }
