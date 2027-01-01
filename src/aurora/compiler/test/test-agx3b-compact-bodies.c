@@ -213,6 +213,299 @@ rebase_index(const struct compact_spec *spec,
    return -1;
 }
 
+
+struct triangle_injected_slot {
+   const char *label;
+   unsigned k;
+};
+
+static bool
+instr_bytes_match(const char *name, const char *label, const uint8_t *code,
+                  const struct instrs *fi, unsigned k, const uint8_t *want,
+                  unsigned want_len, const char *want_mn_prefix, bool quiet)
+{
+   const unsigned got_len = instr_size(fi, k);
+   const uint8_t *got = code + fi->start[k];
+   const char *disp = NULL;
+   const signed dec_len = agx3b_instr_length(got, got_len, &disp);
+   if (got_len != want_len || memcmp(got, want, want_len) != 0 ||
+       dec_len != (signed)want_len ||
+       (want_mn_prefix && (!disp || strncmp(disp, want_mn_prefix, strlen(want_mn_prefix)) != 0))) {
+      if (!quiet) {
+         fail(name, "injected %s at instr %u encoding mismatch (got disp=%s)",
+              label, k, disp ? disp : "<null>");
+         print_bytes("expected", want, want_len);
+         print_bytes("got", got, got_len);
+      }
+      return false;
+   }
+   return true;
+}
+
+static bool
+verify_triangle_injected_ops(const char *name, const uint8_t *code,
+                             const struct instrs *fi, const int *target,
+                             const bool *bn, const int *k_of_op, bool quiet,
+                             struct triangle_injected_slot out_slots[12])
+{
+   const int k156 = k_of_op[156], k260 = k_of_op[260], k297 = k_of_op[297];
+   const int k415 = k_of_op[415], k425 = k_of_op[425], k428 = k_of_op[428];
+   const int k429 = k_of_op[429], k443 = k_of_op[443], k449 = k_of_op[449];
+   const int k450 = k_of_op[450], k454 = k_of_op[454], k459 = k_of_op[459];
+   if (k156 < 0 || k260 < 0 || k297 < 0 || k415 < 0 || k425 < 0 || k428 < 0 ||
+       k429 < 0 || k443 < 4 || k449 < 0 || k450 < 0 || k454 < 0 || k459 < 0)
+      return quiet ? false : fail(name, "missing anchor op for triangle guard check");
+
+   const struct triangle_injected_slot slots[12] = {
+      {"clr16 r96 (after op 156)", (unsigned)(k156 + 1)},
+      {"ldimm16 r96=1 (after op 415)", (unsigned)(k415 + 1)},
+      {"simdiballot r98,(r96==1) (op 428+1)", (unsigned)(k428 + 1)},
+      {"non-opaque join b -> op 429 (op 428+2)", (unsigned)(k428 + 2)},
+      {"opaque pad cndend 1 (op 428+3)", (unsigned)(k428 + 3)},
+      {"opaque pad clr32 r98 (op 428+4)", (unsigned)(k428 + 4)},
+      {"qcheck band r98,r98(discard),r4(none) (op 443-4)", (unsigned)(k443 - 4)},
+      {"qcheck icmp.ugt r98,0 (op 443-3)", (unsigned)(k443 - 3)},
+      {"qcheck cndst 0,false,1 (op 443-2)", (unsigned)(k443 - 2)},
+      {"qcheck skip bn -> op 450 (op 443-1)", (unsigned)(k443 - 1)},
+      {"qcheck close cndend 1 (after op 449)", (unsigned)(k449 + 1)},
+      {"hitword skip bn -> op 459 (after op 454)", (unsigned)(k454 + 1)},
+   };
+   if (out_slots)
+      memcpy(out_slots, slots, sizeof(slots));
+
+   uint8_t want[16];
+   uint8_t n = 0;
+
+   /* [0] clr16 r96 after op 156 */
+   {
+      const struct agx3_field_kv f[] = {{2, 96}, {9, 2}, {10, 1}};
+      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[0].label, code, fi, slots[0].k, want, n, "clr", quiet))
+         return false;
+   }
+   /* [1] ldimm16 r96 = 1 after op 415 */
+   {
+      const struct agx3_field_kv f[] = {{2, 96}, {9, 2}, {10, 1}, {14, 1}};
+      if (!agx3_bind_compose(ENC, AGX3_MN_ldimm, 1, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[1].label, code, fi, slots[1].k, want, n, "ldimm", quiet))
+         return false;
+   }
+   /* [2] simdiballot r98, (r96 == 1) after op 428 */
+   {
+      const struct agx3_field_kv f[] = {
+         {2, 98}, {9, 2}, {10, 2}, {16, 96}, {23, 2}, {24, 1},
+         {27, 1}, {30, 1}, {38, 1}, {39, 1},
+      };
+      if (!agx3_bind_compose(ENC, AGX3_MN_simdiballot, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[2].label, code, fi, slots[2].k, want, n, "simdiballot", quiet))
+         return false;
+   }
+   /* [3] non-opaque join b -> op 429 */
+   {
+      const int64_t disp = (int64_t)fi->start[k429] - (int64_t)fi->start[slots[3].k];
+      if (bn[slots[3].k] || target[slots[3].k] != k429 ||
+          !make_branch(false, disp, want) ||
+          !instr_bytes_match(name, slots[3].label, code, fi, slots[3].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "b", quiet))
+         return quiet ? false : fail(name, "non-opaque join b should land on op 429");
+   }
+   /* [4] opaque pad cndend 1 (target of op 260) */
+   {
+      if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+          !instr_bytes_match(name, slots[4].label, code, fi, slots[4].k, want, n, "cndend", quiet))
+         return false;
+   }
+   /* [5] opaque pad clr32 r98 */
+   {
+      const struct agx3_field_kv f[] = {{2, 98}, {9, 2}, {10, 2}};
+      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f, ARRAY_SIZE(f), NULL, 0, want, &n) ||
+          !instr_bytes_match(name, slots[5].label, code, fi, slots[5].k, want, n, "clr", quiet))
+         return false;
+   }
+   /* [6] qcheck band r98, r98(discard), r4(none) — r4 must NOT be discarded */
+   {
+      const uint16_t src[2] = {98, 4};
+      const enum agx3_alu_hint hints[2] = {AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE};
+      if (!agx3_alu_bit_reg(ENC, AGX3_ALU_BAND, 98, src, hints, 0, want, &n) ||
+          !instr_bytes_match(name, slots[6].label, code, fi, slots[6].k, want, n, "bit_and", quiet))
+         return false;
+   }
+   /* [7] qcheck icmp.ugt r98, 0 */
+   {
+      if (!agx3_cf_icmp_imm_wait(ENC, AGX3_CF_ICOND_UGT, 0, 98, 0, 0, want, &n) ||
+          !instr_bytes_match(name, slots[7].label, code, fi, slots[7].k, want, n, "icmp", quiet))
+         return false;
+   }
+   /* [8] qcheck cndst 0, false, 1 */
+   {
+      if (!agx3_cf_cndst(ENC, 0, false, 1, want, &n) ||
+          !instr_bytes_match(name, slots[8].label, code, fi, slots[8].k, want, n, "cndst", quiet))
+         return false;
+   }
+   /* [9] qcheck skip bn -> op 450 */
+   {
+      const int64_t disp = (int64_t)fi->start[k450] - (int64_t)fi->start[slots[9].k];
+      if (!bn[slots[9].k] || target[slots[9].k] != k450 ||
+          !make_branch(true, disp, want) ||
+          !instr_bytes_match(name, slots[9].label, code, fi, slots[9].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "bn", quiet))
+         return quiet ? false : fail(name, "candidate-queue guard bn should land on op 450");
+   }
+   /* [10] qcheck close cndend 1 after op 449 */
+   {
+      if (!agx3_cf_cndend(ENC, 1, want, &n) ||
+          !instr_bytes_match(name, slots[10].label, code, fi, slots[10].k, want, n, "cndend", quiet))
+         return false;
+   }
+   /* [11] hitword skip bn -> op 459 after op 454 */
+   {
+      const int64_t disp = (int64_t)fi->start[k459] - (int64_t)fi->start[slots[11].k];
+      if (!bn[slots[11].k] || target[slots[11].k] != k459 ||
+          !make_branch(true, disp, want) ||
+          !instr_bytes_match(name, slots[11].label, code, fi, slots[11].k, want,
+                             AGX3_CF_BRANCH_LENGTH, "bn", quiet))
+         return quiet ? false : fail(name, "hitword skip bn should land on op 459");
+   }
+
+   /* Verify existing branch fixups around the injected guard ops. */
+   if (target[k260] != (int)slots[4].k)
+      return quiet ? false : fail(name, "op 260 should land on opaque cndend pad");
+   if (target[k425] != k297)
+      return quiet ? false : fail(name, "op 425 loop branch should land on op 297");
+
+   return true;
+}
+
+static bool
+check_triangle_guard_mutations(void)
+{
+   static uint8_t full[BODY_MAX], mutated[BODY_MAX];
+   static struct instrs fi;
+   static int target[INSTR_MAX], k_of_op[1024];
+   static bool bn[INSTR_MAX];
+   size_t full_length = 0;
+
+   if (!agx3_rt_gen1_triangle_body_generate(full, sizeof(full), &full_length))
+      return fail("triangle-guard-mut", "full body does not generate");
+   const uint8_t *code = full + HEADER;
+   const size_t code_len = full_length - HEADER;
+   if (!split("triangle-guard-mut", code, code_len, &fi))
+      return false;
+   for (unsigned k = 0; k < fi.count; ++k) {
+      target[k] = branch_target(code, &fi, k, true);
+      bn[k] = target[k] >= 0;
+      if (!bn[k])
+         target[k] = branch_target(code, &fi, k, false);
+   }
+   const unsigned count = ARRAY_SIZE(agx3_rt_gen1_triangle_ops);
+   for (unsigned j = 0; j < count; ++j)
+      k_of_op[j] = -1;
+   unsigned k = 0;
+   for (unsigned j = 0; j < count; ++j) {
+      if ((j >= 65 && j < 101) || (j >= 120 && j < 156))
+         continue;
+      if (j == 443)
+         k += 4;
+      k_of_op[j] = (int)k++;
+      if (j == 156 || j == 415 || j == 449 || j == 454)
+         k++;
+      else if (j == 428)
+         k += 4;
+   }
+
+   struct triangle_injected_slot slots[12];
+   if (!verify_triangle_injected_ops("triangle-guard-mut", code, &fi, target,
+                                     bn, k_of_op, false, slots))
+      return false;
+
+   /* Negative test 1: mutating any byte of each of the 12 injected instructions
+    * must be rejected by verify_triangle_injected_ops(). */
+   for (unsigned s = 0; s < ARRAY_SIZE(slots); ++s) {
+      memcpy(mutated, code, code_len);
+      const unsigned off = fi.start[slots[s].k];
+      const unsigned len = instr_size(&fi, slots[s].k);
+      mutated[off + len - 1] ^= 0x01u;
+      if (verify_triangle_injected_ops("triangle-guard-mut", mutated, &fi,
+                                       target, bn, k_of_op, true, NULL))
+         return fail("triangle-guard-mut",
+                     "failed to reject byte mutation of %s", slots[s].label);
+   }
+
+   /* Negative test 2: semantic encoding mutations that keep valid AGX3B
+    * instructions (wrong register, wrong immediate, discarding live r4, wrong
+    * cndend depth, wrong branch target/kind) must all be rejected. */
+   struct {
+      unsigned slot_idx;
+      const char *desc;
+      uint8_t bad[16];
+      uint8_t len;
+   } sem[7] = {
+      {.slot_idx = 0, .desc = "clr16 wrong reg r97"},
+      {.slot_idx = 1, .desc = "ldimm16 wrong imm 0"},
+      {.slot_idx = 2, .desc = "simdiballot wrong src r97"},
+      {.slot_idx = 4, .desc = "opaque pad cndend depth 2"},
+      {.slot_idx = 6, .desc = "qcheck band discards live r4"},
+      {.slot_idx = 8, .desc = "qcheck cndst depth 2"},
+      {.slot_idx = 10, .desc = "qcheck close cndend depth 2"},
+   };
+   {
+      const struct agx3_field_kv f0[] = {{2, 97}, {9, 2}, {10, 1}};
+      const struct agx3_field_kv f1[] = {{2, 96}, {9, 2}, {10, 1}, {14, 0}};
+      const struct agx3_field_kv f2[] = {
+         {2, 98}, {9, 2}, {10, 2}, {16, 97}, {23, 2}, {24, 1},
+         {27, 1}, {30, 1}, {38, 1}, {39, 1},
+      };
+      const uint16_t src6[2] = {98, 4};
+      const enum agx3_alu_hint bad_hints6[2] = {AGX3_ALU_HINT_DISCARD,
+                                                AGX3_ALU_HINT_DISCARD};
+      if (!agx3_bind_compose(ENC, AGX3_MN_clr, 0, f0, ARRAY_SIZE(f0), NULL, 0, sem[0].bad, &sem[0].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_ldimm, 1, f1, ARRAY_SIZE(f1), NULL, 0, sem[1].bad, &sem[1].len) ||
+          !agx3_bind_compose(ENC, AGX3_MN_simdiballot, 0, f2, ARRAY_SIZE(f2), NULL, 0, sem[2].bad, &sem[2].len) ||
+          !agx3_cf_cndend(ENC, 2, sem[3].bad, &sem[3].len) ||
+          !agx3_alu_bit_reg(ENC, AGX3_ALU_BAND, 98, src6, bad_hints6, 0, sem[4].bad, &sem[4].len) ||
+          !agx3_cf_cndst(ENC, 0, false, 2, sem[5].bad, &sem[5].len) ||
+          !agx3_cf_cndend(ENC, 2, sem[6].bad, &sem[6].len))
+         return fail("triangle-guard-mut", "failed to compose semantic mutation");
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(sem); ++i) {
+      const unsigned kslot = slots[sem[i].slot_idx].k;
+      if (sem[i].len != instr_size(&fi, kslot))
+         return fail("triangle-guard-mut", "length mismatch on semantic mutation %s", sem[i].desc);
+      memcpy(mutated, code, code_len);
+      memcpy(mutated + fi.start[kslot], sem[i].bad, sem[i].len);
+      if (verify_triangle_injected_ops("triangle-guard-mut", mutated, &fi,
+                                       target, bn, k_of_op, true, NULL))
+         return fail("triangle-guard-mut",
+                     "failed to reject semantic mutation: %s", sem[i].desc);
+   }
+
+   /* Negative test 3: swapping branch kind (b <-> bn) or target on the 3
+    * injected branches (slots 3, 9, 11) must be rejected. */
+   const unsigned branch_slots[3] = {3, 9, 11};
+   for (unsigned i = 0; i < ARRAY_SIZE(branch_slots); ++i) {
+      const unsigned kslot = slots[branch_slots[i]].k;
+      bool bad_bn[INSTR_MAX];
+      memcpy(bad_bn, bn, sizeof(bad_bn));
+      bad_bn[kslot] = !bad_bn[kslot];
+      if (verify_triangle_injected_ops("triangle-guard-mut", code, &fi,
+                                       target, bad_bn, k_of_op, true, NULL))
+         return fail("triangle-guard-mut",
+                     "failed to reject branch kind flip on %s",
+                     slots[branch_slots[i]].label);
+      int bad_target[INSTR_MAX];
+      memcpy(bad_target, target, sizeof(bad_target));
+      bad_target[kslot] = target[kslot] + 1;
+      if (verify_triangle_injected_ops("triangle-guard-mut", code, &fi,
+                                       bad_target, bn, k_of_op, true, NULL))
+         return fail("triangle-guard-mut",
+                     "failed to reject branch target shift on %s",
+                     slots[branch_slots[i]].label);
+   }
+
+   printf("triangle guard encodings + 25 negative mutations: OK\n");
+   return true;
+}
+
 static bool
 check_compact_body(const struct compact_spec *spec,
                    const struct agx3_rt_gen1_native_op *ops, unsigned count,
@@ -344,22 +637,13 @@ check_compact_body(const struct compact_spec *spec,
       if (k != hi)
          return fail(name, "triangle main path ended at %u, expected %u", k, hi);
 
-      /* Verify injected branch targets and re-aim op 260 to op 428 for
+      /* Verify exact per-instruction encodings and branch targets for all 12
+       * injected guard/skip instructions, then re-aim op 260 to op 428 for
        * compact body comparison (full body aims op 260 at the opaque pad). */
-      const int k260 = k_of_op[260], k297 = k_of_op[297], k425 = k_of_op[425];
-      const int k428 = k_of_op[428], k429 = k_of_op[429], k443 = k_of_op[443];
-      const int k450 = k_of_op[450], k454 = k_of_op[454], k459 = k_of_op[459];
-      if (target[k260] != k428 + 3)
-         return fail(name, "op 260 should land on opaque cndend pad");
-      if (target[k428 + 2] != k429)
-         return fail(name, "non-opaque join b should land on op 429");
-      if (target[k425] != k297)
-         return fail(name, "op 425 loop branch should land on op 297");
-      if (target[k443 - 1] != k450)
-         return fail(name, "candidate-queue guard bn should land on op 450");
-      if (target[k454 + 1] != k459)
-         return fail(name, "hitword skip bn should land on op 459");
-      target[k260] = k428;
+      if (!verify_triangle_injected_ops(name, code, &fi, target, bn, k_of_op,
+                                        false, NULL))
+         return false;
+      target[k_of_op[260]] = k_of_op[428];
 
       for (unsigned i = 0; i < fi.count; ++i) {
          keep[i] = force_omit[i] ? false
@@ -715,6 +999,8 @@ main(void)
                       agx3b_rt_gen1_compact_instance_push_body_generate))
       ok = false;
    if (!check_cliques())
+      ok = false;
+   if (!check_triangle_guard_mutations())
       ok = false;
 
    /* Verify the candidate early-suspend compares (count > 0) and 8-slot
