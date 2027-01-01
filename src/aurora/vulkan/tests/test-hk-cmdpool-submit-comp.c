@@ -236,6 +236,7 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
    pool->vk.base.device = &dev->vk;
    pool->vk.alloc = test_allocator;
    list_inithead(&pool->dirty_cmds);
+   list_inithead(&pool->completed);
    for (unsigned t = 0; t < HK_CMD_BO_TYPE_COUNT; ++t) {
       list_inithead(&pool->free_bos[t]);
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
@@ -2940,9 +2941,117 @@ test_fs2cs_multi_draw_deferral(void)
       abort();
 }
 
+static void
+test_one_time_recycle(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G16G, false);
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   struct vk_command_buffer *cmds[2];
+   for (unsigned i = 0; i < ARRAY_SIZE(cmds); ++i)
+      assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                      &cmds[i]) == VK_SUCCESS);
+   struct hk_cmd_buffer *once = (struct hk_cmd_buffer *)cmds[0];
+   struct hk_cmd_buffer *other = (struct hk_cmd_buffer *)cmds[1];
+   struct vk_queue_submit submit = {
+      .command_buffers = cmds,
+      .command_buffer_count = ARRAY_SIZE(cmds),
+   };
+   struct hk_queue queue = {0};
+   list_inithead(&queue.cmd_pending);
+   int32_t vm_ok = 0;
+   dev.vm_status_mirror.word = &vm_ok;
+   dev.cmd_syncobjs[0] = 0xcafe;
+   dev.cmd_syncobj_count = 1;
+   VkCommandBufferBeginInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(other), &info) ==
+          VK_SUCCESS);
+   other->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+   struct hk_cmd_bo a = {0}, b = {0};
+   list_addtail(&b.link, &other->uploader.main.bos);
+   struct list_head recordings;
+   assert(!hk_prepare_one_time(&recordings, &submit));
+   info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+   for (unsigned n = 1; n <= 5; n++) {
+      assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(once), &info) ==
+             VK_SUCCESS);
+      once->vk.state = MESA_VK_COMMAND_BUFFER_STATE_PENDING;
+      list_addtail(&a.link, &once->uploader.main.bos);
+      once->usage_flags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+      assert(!hk_prepare_one_time(&recordings, &submit));
+      once->usage_flags = info.flags;
+      assert(hk_prepare_one_time(&recordings, &submit));
+      struct hk_cmd_pending *p;
+      assert(hk_cmd_pending_begin(&dev, 1, NULL, 0, &queue, NULL, NULL,
+                                  false, &p) == VK_SUCCESS);
+      assert(hk_cmd_pending_signal(p) == 0xcafe);
+      queue.drm.timeline_value = n;
+      hk_cmd_pending_allow_retire(p, false);
+      hk_cmd_pending_end(&dev, p, &queue, VK_SUCCESS);
+      if (n == 4) {
+         /* Reaping overtook publication. No submission owns this link. */
+         hk_queue_note_signalled(&queue, n);
+         hk_cmd_pending_reap(&dev);
+      }
+      hk_finish_one_time(&dev, &queue, &recordings, n);
+      assert(once->retire_tracked == (n != 4) && !other->retire_tracked);
+      hk_cmd_pending_reap(&dev);
+      hk_recycle_completed(&pool);
+      assert(pool.num_free_bos[HK_CMD_BO_MAIN] == 0);
+      assert(!list_is_empty(&once->uploader.main.bos));
+      if (n == 2)
+         hk_cmd_buffer_ops.reset(&once->vk, 0);
+      hk_queue_note_signalled(&queue, n);
+      hk_cmd_pending_reap(&dev);
+      assert(pool.num_completed == (n != 2 && n != 4));
+      if (n == 3 || n == 4)
+         hk_cmd_buffer_ops.reset(&once->vk, 0);
+      if (n == 5)
+         vm_ok = 1;
+      assert(hk_BeginCommandBuffer(hk_cmd_buffer_to_handle(other), &info) ==
+             VK_SUCCESS);
+      assert(pool.num_completed == 0 && !once->retire_tracked);
+      if (n == 5) {
+         assert(!list_is_empty(&once->uploader.main.bos));
+         hk_cmd_buffer_ops.reset(&once->vk, 0);
+         assert(!pool.num_free_bos[HK_CMD_BO_MAIN]);
+         assert(dev.cmd_lost_bos.next == &b.link);
+         assert(dev.cmd_lost_bos.prev == &a.link);
+         list_del(&a.link);
+         list_del(&b.link);
+         assert(list_is_empty(&dev.cmd_lost_bos));
+         break;
+      }
+      assert(once->g17p_pristine);
+      assert(list_is_empty(&once->uploader.main.bos));
+      assert(pool.num_free_bos[HK_CMD_BO_MAIN] == 2);
+      struct hk_cmd_bo *x, *y;
+      assert(hk_cmd_pool_alloc_bo(&pool, HK_CMD_BO_MAIN, &x) == VK_SUCCESS);
+      assert(hk_cmd_pool_alloc_bo(&pool, HK_CMD_BO_MAIN, &y) == VK_SUCCESS);
+      assert((x == &a && y == &b) || (x == &b && y == &a));
+      assert(!pool.num_free_bos[HK_CMD_BO_MAIN]);
+      other->usage_flags = 0;
+      other->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
+      list_addtail(&b.link, &other->uploader.main.bos);
+   }
+   hk_cmd_buffer_ops.destroy(&once->vk);
+   hk_cmd_buffer_ops.destroy(&other->vk);
+   dev.cmd_syncobj_count = 0;
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
 int
 main(void)
 {
+   test_one_time_recycle();
    test_cmd_pool_lifo_and_caps();
    test_cmd_pool_multipool_sharing_and_bounds();
    test_hk_cs_warm_dynarrays();

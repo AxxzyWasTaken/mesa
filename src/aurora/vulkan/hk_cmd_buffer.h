@@ -7371,6 +7371,11 @@ struct hk_cmd_buffer {
    /* Intrusive link in hk_cmd_pool::dirty_cmds while non-pristine. Kept next
     * to `vk` so ResetCommandPool touches a single cacheline per dirty buffer. */
    struct list_head dirty_link;
+   /* Linked before submit, then pending or completed. Once submitted,
+    * cmd_pending_lock protects membership and retire_complete. */
+   struct list_head retire_link;
+   bool retire_tracked;
+   bool retire_complete;
    /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
    bool g17p_pristine;
    /* Recording began after the device was already lost or its VM errored, so

@@ -346,6 +346,8 @@ struct hk_cmd_pool {
    /** Intrusive list of non-pristine command buffers (linked on Begin,
     * unlinked on reset or destroy) so ResetCommandPool(..., 0) is O(dirty). */
    struct list_head dirty_cmds;
+   struct list_head completed;
+   uint32_t num_completed;
 
    /** Recyclable hk_cmd_bo lists, kept separate by mapping and VA policy. */
    struct list_head free_bos[HK_CMD_BO_TYPE_COUNT];
@@ -462,7 +464,9 @@ void hk_device_finish_cmd_bos(struct hk_device *dev);
  * - Driver-owned packed compute stream buffers (extra_bo) have no application
  *   handle to keep them alive, so submissions pin them until their completion
  *   syncobj retires.
- * - Application command recordings follow Vulkan lifetime rules while the
+ * - A completed one-time primary becomes invalid. Return its storage on
+ *   the next begin in the same pool, after both submit and GPU completion.
+ * - Other application recordings follow Vulkan lifetime rules while the
  *   device is healthy; when a device is lost (or its VM reports a kernel
  *   error), hk_cmd_pending_retain_lost() keeps their BOs and spans out of
  *   reuse lists and BO caches until device destruction, unless recording
@@ -471,6 +475,13 @@ struct agx_bo;
 struct hk_cmd_buffer;
 struct hk_cmd_pending;
 struct hk_queue;
+struct vk_queue_submit;
+bool hk_prepare_one_time(struct list_head *recordings,
+                         const struct vk_queue_submit *submit);
+void hk_finish_one_time(struct hk_device *dev, struct hk_queue *queue,
+                        struct list_head *recordings, uint64_t point);
+void hk_cmd_pending_allow_retire(struct hk_cmd_pending *p, bool target_async);
+void hk_recycle_completed(struct hk_cmd_pool *pool);
 void hk_cmd_pending_init(struct hk_device *dev);
 VkResult hk_cmd_pending_begin(struct hk_device *dev, unsigned chunks,
                               struct agx_bo *const *extra_bos,

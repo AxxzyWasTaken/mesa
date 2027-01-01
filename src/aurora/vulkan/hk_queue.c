@@ -11412,14 +11412,18 @@ check_ts_aliases:
     * or synchronization state, so a failed allocation leaves nothing to roll
     * back. */
    struct hk_cmd_pending *pending = NULL;
-   if (extra_bo_count && !dev->dev.is_virtio) {
+   const bool retire =
+      queue->retire_submit && original == queue->retire_submit &&
+      post_strip_command_count;
+   if ((extra_bo_count || retire) && !dev->dev.is_virtio) {
       unsigned chunks =
          1 + (post_strip_command_count - 1) / max_commands_per_submit(dev);
       VkResult pin_result = hk_cmd_pending_begin(
          dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
          &done_cache->point, done_cache->reaped, &pending);
       done_cache->reaped = true;
-      if (pin_result != VK_SUCCESS) {
+      /* Extra BO pins are required. Retirement alone is opportunistic. */
+      if (pin_result != VK_SUCCESS && extra_bo_count) {
          hk_queue_reset_submit_payload(queue);
          if (host_job)
             hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -13544,6 +13548,13 @@ check_ts_aliases:
                                   queue->drm.timeline_value);
       }
    }
+   /* A reaper on another thread may see the new point as soon as
+    * pending_end publishes it. The primary progress page cannot report
+    * completion of work submitted on a sibling. */
+   if (result == VK_SUCCESS && sib_target)
+      hk_queue_set_sib_used(queue, true);
+   if (result == VK_SUCCESS && retire)
+      hk_cmd_pending_allow_retire(pending, target_async);
    hk_cmd_pending_end(dev, pending, queue, result);
    if (result == VK_SUCCESS) {
       if (flush_sstt) {
@@ -13658,7 +13669,6 @@ check_ts_aliases:
       queue->sib.submitted[sib_target][HK_SYNC_VDM] += nr_vdm;
       queue->sib.submitted[sib_target][HK_SYNC_CDM] += nr_cdm;
       if (sib_target) {
-         hk_queue_set_sib_used(queue, true);
          queue->sib.last_point = queue->drm.timeline_value;
          queue->gpu_wait_generation++;
       } else if (packed_atomics) {
@@ -22398,6 +22408,13 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       prev_external_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
    }
+   struct list_head recordings;
+   /* Storage prep may splice in internal commands or substitute slices of
+    * an application recording. Track the original owners, never slices or
+    * prep slots. Only the whole effective submit can retire those owners. */
+   const bool retire = dev->cmd_pending_ready && !dev->dev.is_virtio &&
+                       hk_prepare_one_time(&recordings, submit);
+   queue->retire_submit = retire ? effective_submit : NULL;
    hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
@@ -22407,6 +22424,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
+   queue->retire_submit = NULL;
    queue->cover_wait_points.count = 0;
    const uint64_t cover_submit_point =
       result == VK_SUCCESS && queue->drm.timeline_value > prev_timeline
@@ -22506,6 +22524,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       }
    }
 
+   if (retire)
+      hk_finish_one_time(dev, queue, &recordings,
+                         result == VK_SUCCESS ? cover_submit_point : 0);
    return result;
 }
 

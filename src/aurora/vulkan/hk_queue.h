@@ -422,6 +422,8 @@ struct hk_queue {
    bool waits_classified_active;
    struct hk_cover_shadow *cover_pending;
    const struct vk_queue_submit *cover_submit;
+   /* Only the unsplit effective submission covers all original recordings. */
+   const struct vk_queue_submit *retire_submit;
    struct hk_cover_wait_points cover_wait_points;
    bool cover_inputs_ready; /* No pending host or external dependencies. */
    bool clear_bindings_ready; /* No late sparse bind can precede the clears. */
