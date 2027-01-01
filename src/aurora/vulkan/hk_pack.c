@@ -890,6 +890,9 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    assert(!cmd->sync_pass_records.size);
    hk_sync_reset(cmd);
+   /* Pack helpers populate packet->sync.last/req directly without maintaining
+    * last_mask/req_mask. */
+   cmd->sync.masks_tracked = false;
    cmd->qcopy_record_gen = 0;
    cmd->qcopy_xfer_mem_barrier_gen = 0;
    cmd->qcopy_xfer_exec_barrier_gen = 0;

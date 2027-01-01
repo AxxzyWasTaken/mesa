@@ -1307,6 +1307,12 @@ struct hk_sync_state {
    struct hk_sync_dep pass_req[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    struct hk_sync_dep pass_req_vtx_indirect[HK_SYNC_NUM_SQ];
    uint16_t pass_req_mask;
+   /* Superset bitmasks of non-empty rows in last[][sq] and req[][sq] when
+    * masks_tracked is true (set by hk_sync_reset()). Zero-initialized test
+    * fixtures leave masks_tracked false and fall back to scanning all kinds. */
+   uint16_t last_mask[HK_SYNC_NUM_SQ];
+   uint16_t req_mask[HK_SYNC_NUM_SQ];
+   bool masks_tracked;
    uint32_t pass_start_seq;
 
    /* Union of image-barrier blooms that raised req[HK_SYNC_GFX_IMG][CDM] (and

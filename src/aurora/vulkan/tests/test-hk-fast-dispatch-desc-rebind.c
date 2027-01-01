@@ -31,6 +31,8 @@
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/compiler/agx3_compute_program.h"
+#include "aurora/compiler/agx3_graphics_program.h"
+#include "aurora/compiler/agx3_transcode.h"
 #include "aurora/lib/agx3_compute_program_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -293,6 +295,47 @@ assert_ioto_matches_fresh(const struct test_fixture *f,
    CHECK(fresh->length == emitted_len);
    CHECK(memcmp(fresh->bytes, emitted, emitted_len) == 0);
    free(fresh);
+}
+
+static void
+assert_g18_ioto_matches_fresh(const struct test_fixture *f,
+                              const struct agx3_ioto_uniform_range *ranges,
+                              size_t range_count, uint64_t program_va,
+                              const uint8_t *emitted, uint16_t emitted_len)
+{
+   const struct hk_shader *s = &f->cs_api->variants[0];
+   struct agx3_g17p_graphics_program_desc desc = {
+      .program_va = program_va,
+      .shader_va = f->linked.b.bo->va->addr + f->linked.b.entry_offset,
+      .uniform_ranges = ranges,
+      .uniform_range_count = range_count,
+      .shader_binary_size = f->linked.b.size,
+      .scratch_size = 0,
+      .nr_gprs = f->linked.b.nr_gprs,
+      .compiler_d_valid = true,
+      .compiler_d = (uint32_t)s->b.info.agx3_staging_halfs * 2,
+      .usc_clusters = f->dev.dev.params.num_clusters_total,
+      .patchable = true,
+   };
+   struct agx3_g17p_graphics_program_template *tmpl = calloc(1, sizeof(*tmpl));
+   CHECK(tmpl != NULL);
+   CHECK(agx3_g18g_compute_program_template_generate(&desc, tmpl));
+
+   struct util_dynarray code;
+   util_dynarray_init(&code, NULL);
+   memcpy(util_dynarray_grow_bytes(&code, 1, tmpl->program.length),
+          tmpl->program.bytes, tmpl->program.length);
+   const struct agx3_transcode_ioto ioto = {
+      .api_program = true,
+      .shader_gprs = f->linked.b.nr_gprs,
+   };
+   const char *why = NULL;
+   unsigned at = 0;
+   CHECK(agx3_transcode_agx3d_ioto(&code, 0, &ioto, &why, &at));
+   CHECK(code.size == emitted_len);
+   CHECK(memcmp(code.data, emitted, emitted_len) == 0);
+   util_dynarray_fini(&code);
+   free(tmpl);
 }
 
 static void
@@ -1489,6 +1532,746 @@ test_g17p_cs_cache_history_safety(void)
    printf("PASS test_g17p_cs_cache_history_safety\n");
 }
 
+/* 6. G18G (AGX3D) steady-state direct-dispatch fast path:
+ *    - lazily arms cmd->g17p_cs_fast (g18_template_pending == true);
+ *    - push-only change uploads only the push slice into uploader.root,
+ *      allocates/patches the AGX3D Ioto program in uploader.usc, and overwrites
+ *      the elidable flags=5 tail barrier with the 44-byte launch + flags=5;
+ *    - unchanged push/descriptors reuses program_va with zero root/USC bumps;
+ *    - HK_AGX3D_BATCH_LAUNCHES - 1 declines fast path so hk_dispatch_g17g_native
+ *      seals the stream; alias_pin also declines cleanly. */
+static void
+test_g18_fast_direct_dispatch(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_shader *s = &f.cs_api->variants[0];
+
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.params.chip_id = 0x6060;
+   f.dev.dev.params.num_clusters_total = 1;
+
+   /* Wire uploader.usc inside the USC shader window using f.ioto_map. */
+   struct hk_cmd_bo usc_cmd_bo = {
+      .bo = &f.arena_bo,
+      .map = f.ioto_map,
+      .addr = f.arena_va.addr,
+      .size = f.arena_va.size_B,
+   };
+   list_addtail(&usc_cmd_bo.link, &cmd->uploader.usc.bos);
+   cmd->uploader.usc.current_bo = &usc_cmd_bo;
+   cmd->uploader.usc.map = f.ioto_map;
+   cmd->uploader.usc.base = f.arena_va.addr;
+   cmd->uploader.usc.capacity = f.arena_va.size_B;
+   cmd->uploader.usc.offset = 64;
+   cmd->uploader.usc.cpu_cached = true;
+
+   s->info.agx3_uses_root = true;
+   s->info.agx3_root_uniform = 0;
+   s->info.set_count = 1;
+   s->root_descriptor_size = hk_root_descriptor_offset(push) + 16;
+   s->b.info.agx3_root_uniform_usage_valid = true;
+   s->b.info.agx3_main_uses_root_uniform = false;
+   s->b.info.agx3_uniform_dma_count = 2;
+   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 24,
+      .halfs = 8, /* 16 B push slice */
+   };
+   s->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform + 4, /* set 0 */
+      .offset_B = 32,
+      .dest = 40,
+      .halfs = 8, /* 16 B set-0 DMA span */
+   };
+   desc->root.sets[0] = UINT64_C(0x98000000);
+   uint32_t push0[4] = {1, 2, 3, 4};
+   memcpy(desc->root.push, push0, sizeof(push0));
+
+   /* First single dispatch does not arm fast yet so barrier-separated
+    * single-dispatch chains pay zero arming/probe overhead. */
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(!cmd->g17p_cs_fast.valid);
+   CHECK(f.cs.stats.cmds == 1);
+   CHECK(f.cs.strong_flush_end == f.cs.current);
+   CHECK(f.cs.app_dispatch_end == f.cs.current);
+
+   /* Second consecutive unbarriered dispatch lazily arms fast. */
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(cmd->g17p_cs_fast.valid);
+   CHECK(cmd->g17p_cs_fast.is_g18);
+   CHECK(cmd->g17p_cs_fast.g18_template_pending);
+   CHECK(f.cs.stats.cmds == 2);
+   CHECK(f.cs.strong_flush_end == f.cs.current);
+   CHECK(f.cs.app_dispatch_end == f.cs.current);
+   const uint32_t root_after_arm = cmd->uploader.root.offset;
+   const uint32_t usc_after_arm = cmd->uploader.usc.offset;
+   const uint64_t prog0 = cmd->g17p_cs_fast.program_va;
+   const uint64_t arm_root_va = cmd->g17p_cs_fast.last_root_ptr;
+
+   /* Unchanged push + descriptors hits fast path with ZERO root & USC bumps. */
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(f.cs.stats.cmds == 3);
+   CHECK(cmd->uploader.root.offset == root_after_arm);
+   CHECK(cmd->uploader.usc.offset == usc_after_arm);
+   CHECK(cmd->g17p_cs_fast.program_va == prog0);
+   CHECK(cmd->g17p_cs_fast.g18_template_pending);
+
+   /* Push-only update triggers lazy prepare + 16 B push-slice bypass. */
+   uint32_t push1[4] = {5, 6, 7, 8};
+   memcpy(desc->root.push, push1, sizeof(push1));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(!cmd->g17p_cs_fast.g18_template_pending);
+   CHECK(cmd->g17p_cs_fast.push_bypass_ready);
+   CHECK(cmd->g17p_cs_fast.sets_slice_bypass);
+   CHECK(cmd->g17p_cs_fast.sets_slice_size_B == 16);
+   CHECK(cmd->g17p_cs_fast.push_size_B == 16);
+   CHECK(f.cs.stats.cmds == 4);
+   /* Root uploader grew by 16 B (aligned to 4), NOT a full ~232 B root. */
+   CHECK(cmd->uploader.root.offset - root_after_arm <= 20);
+   CHECK(cmd->uploader.usc.offset > usc_after_arm);
+   const uint64_t prog1 = cmd->g17p_cs_fast.program_va;
+   CHECK(prog1 != prog0);
+   const struct agx3_ioto_uniform_range expect_p1[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = arm_root_va},
+      {.start_halfs = 24, .size_halfs = 8, .address = cmd->g17p_cs_fast.last_push_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x98000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(&f, expect_p1, 3, prog1,
+                                 f.ioto_map + (prog1 - f.arena_va.addr),
+                                 cmd->g17p_cs_fast.ioto_length);
+
+   /* Second push-only update takes the inline G18G push-bypass hot path. */
+   const uint32_t root_before_push2 = cmd->uploader.root.offset;
+   const uint32_t usc_before_push2 = cmd->uploader.usc.offset;
+   uint32_t push2[4] = {9, 10, 11, 12};
+   memcpy(desc->root.push, push2, sizeof(push2));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(f.cs.stats.cmds == 5);
+   CHECK(cmd->uploader.root.offset - root_before_push2 == 16);
+   CHECK(cmd->uploader.usc.offset > usc_before_push2);
+   CHECK(cmd->g17p_cs_fast.program_va != prog1);
+   CHECK(memcmp(cmd->g17p_cs_fast.last_push_cpu, push2, sizeof(push2)) == 0);
+   const uint64_t push2_va = cmd->g17p_cs_fast.last_push_va;
+   const struct agx3_ioto_uniform_range expect_p2[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = arm_root_va},
+      {.start_halfs = 24, .size_halfs = 8, .address = push2_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x98000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_p2, 3, cmd->g17p_cs_fast.program_va,
+      f.ioto_map + (cmd->g17p_cs_fast.program_va - f.arena_va.addr),
+      cmd->g17p_cs_fast.ioto_length);
+
+   /* Descriptor-set rebind hits repatch_g18 with sets-slice bypass and
+    * preserves the inline push2 address in g18.addrs[] and emitted Ioto. */
+   const uint32_t root_before_set = cmd->uploader.root.offset;
+   desc->root.sets[0] = UINT64_C(0x99000000);
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(f.cs.stats.cmds == 6);
+   CHECK(cmd->uploader.root.offset - align(root_before_set, 8) == 16);
+   CHECK(cmd->g17p_cs_fast.last_push_va == push2_va);
+   u_foreach_bit64(r, cmd->g17p_cs_fast.g18.push_range_mask) {
+      CHECK(cmd->g17p_cs_fast.g18.addrs[r] ==
+            push2_va + cmd->g17p_cs_fast.g18.push_rel_B[r]);
+   }
+   uint64_t sets_slice[2];
+   memcpy(sets_slice, f.root_map + (cmd->g17p_cs_fast.last_root_ptr - f.root_va.addr),
+          sizeof(sets_slice));
+   CHECK(sets_slice[0] == cmd->g17p_cs_fast.last_root_ptr);
+   CHECK(sets_slice[1] == UINT64_C(0x99000000));
+   const struct agx3_ioto_uniform_range expect_set[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = cmd->g17p_cs_fast.last_root_ptr},
+      {.start_halfs = 24, .size_halfs = 8, .address = push2_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x99000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_set, 3, cmd->g17p_cs_fast.program_va,
+      f.ioto_map + (cmd->g17p_cs_fast.program_va - f.arena_va.addr),
+      cmd->g17p_cs_fast.ioto_length);
+
+   /* Simultaneous sets-slice + detached push update uploads one contiguous
+    * 32 B block (16 B sets slice + 16 B push slice). */
+   const uint32_t root_before_both = cmd->uploader.root.offset;
+   desc->root.sets[0] = UINT64_C(0x9a000000);
+   uint32_t push3[4] = {13, 14, 15, 16};
+   memcpy(desc->root.push, push3, sizeof(push3));
+   desc->generation += 2;
+   desc->non_push_generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(f.cs.stats.cmds == 7);
+   CHECK(cmd->uploader.root.offset - align(root_before_both, 8) == 32);
+   CHECK(cmd->g17p_cs_fast.last_push_va == cmd->g17p_cs_fast.last_root_ptr + 16);
+   CHECK(memcmp(cmd->g17p_cs_fast.last_push_cpu, push3, sizeof(push3)) == 0);
+   const struct agx3_ioto_uniform_range expect_both[3] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = cmd->g17p_cs_fast.last_root_ptr},
+      {.start_halfs = 24, .size_halfs = 8, .address = cmd->g17p_cs_fast.last_push_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x9a000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_both, 3, cmd->g17p_cs_fast.program_va,
+      f.ioto_map + (cmd->g17p_cs_fast.program_va - f.arena_va.addr),
+      cmd->g17p_cs_fast.ioto_length);
+
+   /* Misaligned set and hi32-mismatch declines must preserve all prior state. */
+   const uint32_t saved_root_off = cmd->uploader.root.offset;
+   const uint32_t saved_usc_off = cmd->uploader.usc.offset;
+   const uint8_t *saved_cs = f.cs.current;
+   const uint64_t saved_root_ptr = cmd->g17p_cs_fast.last_root_ptr;
+   const uint64_t saved_push_va = cmd->g17p_cs_fast.last_push_va;
+   const uint64_t saved_prog_va = cmd->g17p_cs_fast.program_va;
+   const uint64_t saved_gen = cmd->g17p_cs_fast.root_generation;
+   const uint64_t saved_np_gen = cmd->g17p_cs_fast.non_push_generation;
+   uint64_t saved_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+   memcpy(saved_addrs, cmd->g17p_cs_fast.g18.addrs, sizeof(saved_addrs));
+
+   desc->root.sets[0] = UINT64_C(0x9a000002);
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(cmd->uploader.root.offset == saved_root_off);
+   CHECK(cmd->uploader.usc.offset == saved_usc_off);
+   CHECK(f.cs.current == saved_cs);
+   CHECK(cmd->g17p_cs_fast.last_root_ptr == saved_root_ptr);
+   CHECK(cmd->g17p_cs_fast.last_push_va == saved_push_va);
+   CHECK(cmd->g17p_cs_fast.program_va == saved_prog_va);
+   CHECK(cmd->g17p_cs_fast.root_generation == saved_gen);
+   CHECK(cmd->g17p_cs_fast.non_push_generation == saved_np_gen);
+   CHECK(memcmp(cmd->g17p_cs_fast.g18.addrs, saved_addrs, sizeof(saved_addrs)) == 0);
+
+   desc->root.sets[0] = UINT64_C(0x19a000000);
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(cmd->uploader.root.offset == saved_root_off);
+   CHECK(cmd->uploader.usc.offset == saved_usc_off);
+   CHECK(f.cs.current == saved_cs);
+   CHECK(cmd->g17p_cs_fast.last_root_ptr == saved_root_ptr);
+   CHECK(cmd->g17p_cs_fast.last_push_va == saved_push_va);
+   CHECK(cmd->g17p_cs_fast.program_va == saved_prog_va);
+   CHECK(memcmp(cmd->g17p_cs_fast.g18.addrs, saved_addrs, sizeof(saved_addrs)) == 0);
+
+   /* Restore valid set address before testing alias_pin and batch seal cap. */
+   desc->root.sets[0] = UINT64_C(0x9a000000);
+   desc->generation = saved_gen;
+   desc->non_push_generation = saved_np_gen;
+
+   /* alias_pin == cs->current must decline cleanly. */
+   f.cs.alias_pin = f.cs.current;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(f.cs.current == saved_cs);
+   f.cs.alias_pin = NULL;
+
+   /* HK_AGX3D_BATCH_LAUNCHES - 1 must decline fast path so slow path seals. */
+   f.cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(f.cs.g18_dispatch_sealed);
+   CHECK(f.cs.stats.cmds == HK_AGX3D_BATCH_LAUNCHES);
+   CHECK(!cmd->g17p_cs_fast.valid);
+
+   list_del(&usc_cmd_bo.link);
+   fixture_fini(&f);
+   printf("PASS test_g18_fast_direct_dispatch\n");
+}
+
+/* 7. G18G no-set-slice full-root rebind after detached push updates:
+ *    When push_bypass_ready is true and sets_slice_bypass is false (e.g., an
+ *    extra non-push root DMA span such as dynamic_buffers), detached push
+ *    updates move g18.addrs[push] and last_push_va off last_root_ptr. A
+ *    subsequent combined non_push_changed + push_changed (push_from_full_root)
+ *    repatch must reanchor every push range directly to
+ *    full_root_va + offsetof(push) + push_min_B + push_rel_B[r] rather than
+ *    adding (full_root_va - last_root_ptr) to the stale detached push VA. */
+static void
+test_g18_no_set_slice_full_root_after_detached_push(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_shader *s = &f.cs_api->variants[0];
+
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.params.chip_id = 0x6060;
+   f.dev.dev.params.num_clusters_total = 1;
+
+   struct hk_cmd_bo usc_cmd_bo = {
+      .bo = &f.arena_bo,
+      .map = f.ioto_map,
+      .addr = f.arena_va.addr,
+      .size = f.arena_va.size_B,
+   };
+   list_addtail(&usc_cmd_bo.link, &cmd->uploader.usc.bos);
+   cmd->uploader.usc.current_bo = &usc_cmd_bo;
+   cmd->uploader.usc.map = f.ioto_map;
+   cmd->uploader.usc.base = f.arena_va.addr;
+   cmd->uploader.usc.capacity = f.arena_va.size_B;
+   cmd->uploader.usc.offset = 64;
+   cmd->uploader.usc.cpu_cached = true;
+
+   /* root_ptr_unused == true with two disjoint push ranges (non-zero
+    * push_min_B == 16, push_rel_B == {0, 32}, push_size_B == 48), one extra
+    * non-push root DMA span (dynamic_buffers[0] -> disables sets_slice_bypass
+    * while keeping push_bypass_ready), and one set-0 DMA span. */
+   s->info.agx3_uses_root = true;
+   s->info.agx3_root_uniform = 0;
+   s->info.set_count = 1;
+   s->root_descriptor_size = hk_root_descriptor_offset(dynamic_buffers) + 16;
+   s->b.info.agx3_root_uniform_usage_valid = true;
+   s->b.info.agx3_main_uses_root_uniform = false;
+   s->b.info.agx3_uniform_dma_count = 4;
+   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push) + 16,
+      .dest = 24,
+      .halfs = 8, /* push[16..31] */
+   };
+   s->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push) + 48,
+      .dest = 40,
+      .halfs = 8, /* push[48..63] */
+   };
+   s->b.info.agx3_uniform_dma[2] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(dynamic_buffers),
+      .dest = 56,
+      .halfs = 8, /* dynamic_buffers[0] (other_root_mask != 0) */
+   };
+   s->b.info.agx3_uniform_dma[3] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform + 4, /* set 0 */
+      .offset_B = 32,
+      .dest = 72,
+      .halfs = 8, /* set-0 DMA */
+   };
+
+   desc->root.sets[0] = UINT64_C(0x98000000);
+   desc->dynamic_buffer_end = 1;
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x90000000), .size = 256};
+   for (unsigned i = 0; i < 64; ++i)
+      desc->root.push[i] = (uint8_t)(0x10 + i);
+
+   /* Two consecutive unbarriered dispatches arm cmd->g17p_cs_fast lazily. */
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(!cmd->g17p_cs_fast.valid);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   CHECK(fast->valid && fast->is_g18 && fast->g18_template_pending);
+   const uint64_t arm_root_va = fast->last_root_ptr;
+
+   /* Detached push #1: exercises lazy prepare_g18 + repatch_g18 detached push,
+    * updating fast->g18.addrs[push] to the detached push upload VA. */
+   uint8_t push1[64];
+   for (unsigned i = 0; i < sizeof(push1); ++i)
+      push1[i] = (uint8_t)(0x40 + i);
+   memcpy(desc->root.push, push1, sizeof(push1));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(!fast->g18_template_pending);
+   CHECK(fast->push_bypass_ready);
+   CHECK(!fast->sets_slice_bypass);
+   CHECK(fast->desc_rebind_ready);
+   CHECK(fast->push_min_B == 16);
+   CHECK(fast->push_size_B == 48);
+   CHECK(fast->last_root_ptr == arm_root_va);
+   const uint64_t push1_va = fast->last_push_va;
+   CHECK(push1_va != arm_root_va + hk_root_descriptor_offset(push) + 16);
+   CHECK(fast->g18.addrs[1] == push1_va);
+   CHECK(fast->g18.addrs[2] == push1_va + 32);
+   CHECK(memcmp(fast->last_push_cpu, push1 + 16, 48) == 0);
+   const struct agx3_ioto_uniform_range expect_dp1[5] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = arm_root_va},
+      {.start_halfs = 24, .size_halfs = 8, .address = push1_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = push1_va + 32},
+      {.start_halfs = 56,
+       .size_halfs = 8,
+       .address = arm_root_va + hk_root_descriptor_offset(dynamic_buffers)},
+      {.start_halfs = 72, .size_halfs = 8, .address = UINT64_C(0x98000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_dp1, 5, fast->program_va,
+      f.ioto_map + (fast->program_va - f.arena_va.addr), fast->ioto_length);
+
+   /* Detached push #2: exercises the inline G18G push-bypass hot path. */
+   const uint32_t root_before_dp2 = cmd->uploader.root.offset;
+   uint8_t push2[64];
+   for (unsigned i = 0; i < sizeof(push2); ++i)
+      push2[i] = (uint8_t)(0x80 + i);
+   memcpy(desc->root.push, push2, sizeof(push2));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(cmd->uploader.root.offset - align(root_before_dp2, 4) == 48);
+   const uint64_t push2_va = fast->last_push_va;
+   CHECK(push2_va != push1_va);
+   CHECK(memcmp(fast->last_push_cpu, push2 + 16, 48) == 0);
+   const struct agx3_ioto_uniform_range expect_dp2[5] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = arm_root_va},
+      {.start_halfs = 24, .size_halfs = 8, .address = push2_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = push2_va + 32},
+      {.start_halfs = 56,
+       .size_halfs = 8,
+       .address = arm_root_va + hk_root_descriptor_offset(dynamic_buffers)},
+      {.start_halfs = 72, .size_halfs = 8, .address = UINT64_C(0x98000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_dp2, 5, fast->program_va,
+      f.ioto_map + (fast->program_va - f.arena_va.addr), fast->ioto_length);
+
+   /* Combined non_push_changed + push_changed (push_from_full_root):
+    * Must reanchor BOTH push ranges directly to
+    * full_root_va + offsetof(push) + push_min_B + push_rel_B[r]. */
+   desc->root.sets[0] = UINT64_C(0x99000000);
+   desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x90001000), .size = 512};
+   uint8_t push3[64];
+   for (unsigned i = 0; i < sizeof(push3); ++i)
+      push3[i] = (uint8_t)(0xc0 + i);
+   memcpy(desc->root.push, push3, sizeof(push3));
+   desc->generation += 2;
+   desc->non_push_generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+
+   const uint64_t full_root_va = desc->uploaded_root.gpu;
+   CHECK(full_root_va != 0 && full_root_va != arm_root_va);
+   CHECK(fast->last_root_ptr == full_root_va);
+   CHECK(fast->last_push_va ==
+         full_root_va + hk_root_descriptor_offset(push) + fast->push_min_B);
+   CHECK(fast->last_push_cpu == NULL);
+   u_foreach_bit64(r, fast->g18.push_range_mask) {
+      CHECK(fast->g18.addrs[r] ==
+            full_root_va + hk_root_descriptor_offset(push) + fast->push_min_B +
+               fast->g18.push_rel_B[r]);
+   }
+   CHECK(fast->g18.addrs[0] == full_root_va);
+   CHECK(fast->g18.addrs[1] ==
+         full_root_va + hk_root_descriptor_offset(push) + 16);
+   CHECK(fast->g18.addrs[2] ==
+         full_root_va + hk_root_descriptor_offset(push) + 48);
+   CHECK(fast->g18.addrs[3] ==
+         full_root_va + hk_root_descriptor_offset(dynamic_buffers));
+   CHECK(fast->g18.addrs[4] == UINT64_C(0x99000000) + 32);
+
+   /* Verify full root bytes match sets, push, and dynamic_buffers. */
+   const uint8_t *full_root_cpu = f.root_map + (full_root_va - f.root_va.addr);
+   uint64_t uploaded_root_self = 0, uploaded_set0 = 0;
+   struct hk_buffer_address uploaded_dyn = {0};
+   memcpy(&uploaded_root_self, full_root_cpu, sizeof(uploaded_root_self));
+   memcpy(&uploaded_set0, full_root_cpu + hk_root_descriptor_offset(sets),
+          sizeof(uploaded_set0));
+   memcpy(&uploaded_dyn,
+          full_root_cpu + hk_root_descriptor_offset(dynamic_buffers),
+          sizeof(uploaded_dyn));
+   CHECK(uploaded_root_self == full_root_va);
+   CHECK(uploaded_set0 == UINT64_C(0x99000000));
+   CHECK(uploaded_dyn.base_addr == UINT64_C(0x90001000) &&
+         uploaded_dyn.size == 512);
+   CHECK(memcmp(full_root_cpu + hk_root_descriptor_offset(push) + 16,
+                push3 + 16, 48) == 0);
+
+   const struct agx3_ioto_uniform_range expect_full[5] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = full_root_va},
+      {.start_halfs = 24,
+       .size_halfs = 8,
+       .address = full_root_va + hk_root_descriptor_offset(push) + 16},
+      {.start_halfs = 40,
+       .size_halfs = 8,
+       .address = full_root_va + hk_root_descriptor_offset(push) + 48},
+      {.start_halfs = 56,
+       .size_halfs = 8,
+       .address = full_root_va + hk_root_descriptor_offset(dynamic_buffers)},
+      {.start_halfs = 72, .size_halfs = 8, .address = UINT64_C(0x99000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_full, 5, fast->program_va,
+      f.ioto_map + (fast->program_va - f.arena_va.addr), fast->ioto_length);
+
+   /* Detached inline push #3 followed by non-push-only full-root rebind
+    * (need_full_root && !need_push): preserves detached push3 VA while moving
+    * non-push root ranges to the new full root. */
+   uint8_t push4[64];
+   for (unsigned i = 0; i < sizeof(push4); ++i)
+      push4[i] = (uint8_t)(0x21 + i);
+   memcpy(desc->root.push, push4, sizeof(push4));
+   desc->generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   const uint64_t push4_va = fast->last_push_va;
+   CHECK(push4_va != full_root_va + hk_root_descriptor_offset(push) + 16);
+
+   desc->root.sets[0] = UINT64_C(0x9a000000);
+   desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x90002000);
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   const uint64_t full_root_va2 = desc->uploaded_root.gpu;
+   CHECK(full_root_va2 != full_root_va);
+   CHECK(fast->last_root_ptr == full_root_va2);
+   CHECK(fast->last_push_va == push4_va);
+   CHECK(fast->g18.addrs[1] == push4_va);
+   CHECK(fast->g18.addrs[2] == push4_va + 32);
+   const struct agx3_ioto_uniform_range expect_np_only[5] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = full_root_va2},
+      {.start_halfs = 24, .size_halfs = 8, .address = push4_va},
+      {.start_halfs = 40, .size_halfs = 8, .address = push4_va + 32},
+      {.start_halfs = 56,
+       .size_halfs = 8,
+       .address = full_root_va2 + hk_root_descriptor_offset(dynamic_buffers)},
+      {.start_halfs = 72, .size_halfs = 8, .address = UINT64_C(0x9a000000) + 32},
+   };
+   assert_g18_ioto_matches_fresh(
+      &f, expect_np_only, 5, fast->program_va,
+      f.ioto_map + (fast->program_va - f.arena_va.addr), fast->ioto_length);
+
+   /* Guard declines (misaligned set, uncached USC, hi32 root mismatch) must
+    * preserve prior fast state and command stream cleanly. */
+   const uint32_t saved_root_off = cmd->uploader.root.offset;
+   const uint32_t saved_usc_off = cmd->uploader.usc.offset;
+   const uint8_t *saved_cs = f.cs.current;
+   const uint64_t saved_root_ptr = fast->last_root_ptr;
+   const uint64_t saved_push_va = fast->last_push_va;
+   const uint64_t saved_prog_va = fast->program_va;
+   const uint64_t saved_gen = fast->root_generation;
+   const uint64_t saved_np_gen = fast->non_push_generation;
+   uint64_t saved_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+   memcpy(saved_addrs, fast->g18.addrs, sizeof(saved_addrs));
+
+   /* Misaligned set declines before uploading root or touching USC. */
+   desc->root.sets[0] = UINT64_C(0x9b000002);
+   desc->generation += 2;
+   desc->non_push_generation++;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(cmd->uploader.root.offset == saved_root_off);
+   CHECK(cmd->uploader.usc.offset == saved_usc_off);
+   CHECK(f.cs.current == saved_cs);
+   CHECK(fast->last_root_ptr == saved_root_ptr);
+   CHECK(fast->last_push_va == saved_push_va);
+   CHECK(fast->program_va == saved_prog_va);
+   CHECK(fast->root_generation == saved_gen);
+   CHECK(fast->non_push_generation == saved_np_gen);
+   CHECK(memcmp(fast->g18.addrs, saved_addrs, sizeof(saved_addrs)) == 0);
+
+   /* Uncached USC declines before uploading root or touching USC. */
+   desc->root.sets[0] = UINT64_C(0x9b000000);
+   cmd->uploader.usc.cpu_cached = false;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   cmd->uploader.usc.cpu_cached = true;
+   CHECK(cmd->uploader.root.offset == saved_root_off);
+   CHECK(cmd->uploader.usc.offset == saved_usc_off);
+   CHECK(f.cs.current == saved_cs);
+   CHECK(fast->last_root_ptr == saved_root_ptr);
+   CHECK(fast->last_push_va == saved_push_va);
+   CHECK(fast->program_va == saved_prog_va);
+   CHECK(fast->root_generation == saved_gen);
+   CHECK(fast->non_push_generation == saved_np_gen);
+   CHECK(memcmp(fast->g18.addrs, saved_addrs, sizeof(saved_addrs)) == 0);
+
+   /* High-32-bit mismatch on uploaded full root preserves fast state & USC. */
+   const uint64_t saved_root_base = cmd->uploader.root.base;
+   cmd->uploader.root.base += UINT64_C(0x100000000);
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   cmd->uploader.root.base = saved_root_base;
+   CHECK(cmd->uploader.usc.offset == saved_usc_off);
+   CHECK(f.cs.current == saved_cs);
+   CHECK(fast->last_root_ptr == saved_root_ptr);
+   CHECK(fast->last_push_va == saved_push_va);
+   CHECK(fast->program_va == saved_prog_va);
+   CHECK(fast->root_generation == saved_gen);
+   CHECK(fast->non_push_generation == saved_np_gen);
+   CHECK(memcmp(fast->g18.addrs, saved_addrs, sizeof(saved_addrs)) == 0);
+
+   list_del(&usc_cmd_bo.link);
+   fixture_fini(&f);
+   printf("PASS test_g18_no_set_slice_full_root_after_detached_push\n");
+}
+
+static void
+test_g18_late_lazy_desc_rebind(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_shader *s = &f.cs_api->variants[0];
+
+   f.dev.dev.chip = AGX_CHIP_G18G;
+   f.dev.dev.params.chip_id = 0x6060;
+   f.dev.dev.params.num_clusters_total = 1;
+
+   struct hk_cmd_bo usc_cmd_bo = {
+      .bo = &f.arena_bo,
+      .map = f.ioto_map,
+      .addr = f.arena_va.addr,
+      .size = f.arena_va.size_B,
+   };
+   list_addtail(&usc_cmd_bo.link, &cmd->uploader.usc.bos);
+   cmd->uploader.usc.current_bo = &usc_cmd_bo;
+   cmd->uploader.usc.map = f.ioto_map;
+   cmd->uploader.usc.base = f.arena_va.addr;
+   cmd->uploader.usc.capacity = f.arena_va.size_B;
+   cmd->uploader.usc.offset = 64;
+   cmd->uploader.usc.cpu_cached = true;
+
+   /* Shader with late_desc_lazy_twin + border_source that would otherwise be
+    * eligible for sets-slice bypass and set-DMA repatching when armed with an
+    * ordinary descriptor set A. */
+   uint8_t border_src_sentinel = 0;
+   struct hk_lazy_twin_ref *twin_ref = hk_lazy_twin_ref_create(f.cs_api);
+   CHECK(twin_ref != NULL);
+   f.cs_api->late_desc_lazy_twin = true;
+   f.cs_api->border_source =
+      (struct hk_border_source *)&border_src_sentinel;
+   f.cs_api->border_set_mask = BITFIELD_BIT(0);
+   f.cs_api->lazy_twin_ref = twin_ref;
+
+   s->info.agx3_uses_root = true;
+   s->info.agx3_root_uniform = 0;
+   s->info.set_count = 1;
+   s->root_descriptor_size = hk_root_descriptor_offset(push) + 32;
+   s->b.info.agx3_root_uniform_usage_valid = true;
+   s->b.info.agx3_main_uses_root_uniform = false;
+   s->b.info.agx3_uniform_dma_count = 2;
+   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform,
+      .offset_B = hk_root_descriptor_offset(push),
+      .dest = 24,
+      .halfs = 8,
+   };
+   s->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = s->info.agx3_root_uniform + 4, /* set 0 */
+      .offset_B = 32,
+      .dest = 40,
+      .halfs = 8,
+   };
+
+   /* Arm with ordinary set A (late_lazy == false at arm time). */
+   desc->root.sets[0] = UINT64_C(0x98000000);
+   desc->uab_sets_mask = 0;
+   desc->deferred_rgba4_sets_mask = 0;
+   desc->buffer_active = 0;
+   const uint32_t pc0[4] = {1, 2, 3, 4};
+   memcpy(desc->root.push, pc0, sizeof(pc0));
+
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(!cmd->g17p_cs_fast.valid);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   CHECK(fast->valid && fast->is_g18 && fast->g18_template_pending);
+   CHECK(!fast->desc_rebind_ready);
+
+   const uint64_t arm_root_va = fast->last_root_ptr;
+   const uint8_t *arm_root_cpu = fast->last_root_cpu;
+   const uint32_t arm_root_size = fast->last_root_size;
+   CHECK(arm_root_va != 0 && arm_root_cpu != NULL &&
+         arm_root_size >= hk_shader_root_size(s));
+
+   /* 1. While template is still pending, rebinding a deferred-RGBA4 or
+    *    descriptor-buffer set B must immediately decline fast dispatch. */
+   desc->root.sets[0] = UINT64_C(0x99000000);
+   desc->deferred_rgba4_sets_mask = BITFIELD_BIT(0);
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(fast->last_root_ptr == arm_root_va);
+   CHECK(fast->last_root_cpu == arm_root_cpu);
+   CHECK(fast->last_root_size == arm_root_size);
+
+   desc->deferred_rgba4_sets_mask = 0;
+   desc->buffer_active = BITFIELD_BIT(0);
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(fast->last_root_ptr == arm_root_va);
+   CHECK(fast->last_root_cpu == arm_root_cpu);
+
+   /* Restore ordinary set A and trigger prepare_g18 via a push-only update:
+    * push bypass stays active, while sets_slice_bypass and desc_rebind_ready
+    * remain false because api->late_desc_lazy_twin is true. */
+   desc->root.sets[0] = UINT64_C(0x98000000);
+   desc->buffer_active = 0;
+   desc->non_push_generation = fast->non_push_generation;
+   const uint32_t pc1[4] = {11, 22, 33, 44};
+   memcpy(desc->root.push, pc1, sizeof(pc1));
+   desc->generation = fast->root_generation + 1;
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(!fast->g18_template_pending);
+   CHECK(fast->push_bypass_ready);
+   CHECK(!fast->sets_slice_bypass);
+   CHECK(!fast->desc_rebind_ready);
+   CHECK(fast->last_root_ptr == arm_root_va);
+   CHECK(fast->last_root_cpu == arm_root_cpu);
+   CHECK(fast->last_root_size == arm_root_size);
+
+   /* 2. After prepare_g18 has run, rebinding a UAB set B must decline fast
+    *    dispatch so slow-path dispatch_grid_shader_impl() uploads a full root
+    *    and records a consistent lazy-twin site for set B (never stale
+    *    last_root_cpu or truncated last_root_ptr). */
+   struct hk_descriptor_set uab_set = {0};
+   desc->root.sets[0] = UINT64_C(0x9a000000);
+   desc->sets[0] = &uab_set;
+   desc->uab_sets_mask = BITFIELD_BIT(0);
+   desc->generation++;
+   desc->non_push_generation++;
+   CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 4, 1, 1));
+   CHECK(fast->last_root_ptr == arm_root_va);
+   CHECK(fast->last_root_cpu == arm_root_cpu);
+   CHECK(fast->last_root_size == arm_root_size);
+
+   hk_CmdDispatchBase(cb, 0, 0, 0, 4, 1, 1);
+   CHECK(fast->last_root_ptr == desc->uploaded_root.gpu);
+   CHECK(fast->last_root_ptr != arm_root_va);
+   CHECK(fast->last_root_cpu == desc->uploaded_root.cpu);
+   CHECK(fast->last_root_size == desc->uploaded_root_size);
+   CHECK(fast->last_root_size >= hk_shader_root_size(s));
+   uint64_t uploaded_set0 = 0;
+   memcpy(&uploaded_set0,
+          (const uint8_t *)fast->last_root_cpu + hk_root_descriptor_offset(sets),
+          sizeof(uploaded_set0));
+   CHECK(uploaded_set0 == UINT64_C(0x9a000000));
+
+   CHECK(cmd->lazy_twin_sites.count > 0);
+   const struct hk_lazy_twin_site *site =
+      hk_lazy_twin_site_at(&cmd->lazy_twin_sites,
+                           cmd->lazy_twin_sites.count - 1);
+   CHECK(site != NULL);
+   CHECK(site->needs_border);
+   CHECK(site->border_uab_count == 1);
+   CHECK(site->root_gpu == desc->uploaded_root.gpu);
+   CHECK(site->root_cpu == desc->uploaded_root.cpu);
+   CHECK(site->root_size == desc->uploaded_root_size);
+
+   struct vk_command_pool *saved_pool = cmd->vk.pool;
+   cmd->vk.pool = NULL;
+   hk_cmd_buffer_reset_lazy_twin_sites(cmd);
+   cmd->vk.pool = saved_pool;
+   free(cmd->lazy_twin_sites.chunks);
+   cmd->lazy_twin_sites.chunks = NULL;
+   util_dynarray_fini(&cmd->lazy_twin_refs);
+   util_dynarray_fini(&cmd->lazy_twin_border_uab_sets);
+   util_dynarray_fini(&cmd->lazy_twin_minmax_uab_sets);
+   util_dynarray_fini(&cmd->lazy_twin_bos);
+   f.cs_api->lazy_twin_ref = NULL;
+   hk_lazy_twin_ref_unref(twin_ref);
+
+   list_del(&usc_cmd_bo.link);
+   fixture_fini(&f);
+   printf("PASS test_g18_late_lazy_desc_rebind\n");
+}
+
 int
 main(void)
 {
@@ -1498,5 +2281,8 @@ main(void)
    test_declines_rollback_and_zero_range();
    test_empty_dispatch_roots();
    test_g17p_cs_cache_history_safety();
+   test_g18_fast_direct_dispatch();
+   test_g18_no_set_slice_full_root_after_detached_push();
+   test_g18_late_lazy_desc_rebind();
    return 0;
 }

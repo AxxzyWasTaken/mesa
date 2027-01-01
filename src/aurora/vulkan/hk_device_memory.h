@@ -283,6 +283,11 @@ struct hk_device_memory {
    /* Counts the changes to the union of cover_writes (same lock). The union
     * only grows, by at least one byte each time. */
    uint32_t cover_writes_gen;
+   /* Lockless seqlock snapshot of the last coalesced range written into
+    * cover_writes under shader_reach.lock when !cover_notes. */
+   uint64_t cover_fast_seq;
+   uint64_t cover_fast_lo;
+   uint64_t cover_fast_hi;
    /* Coalesced sorted byte intervals of hardware-retired shadows reclaimed
     * from cover_shadows (same lock). Prevents host-visible allocations from
     * falling through to a stale CPU mapping and preserves rewritten tracking
@@ -487,8 +492,33 @@ struct hk_cover_copy_note hk_cover_copy_detail(struct hk_device_memory *mem,
 void hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
                             uint64_t size, enum hk_cover_write_cause cause,
                             struct hk_cover_copy_note copy);
-void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
-                         uint64_t size, enum hk_cover_write_cause cause);
+ATTRIBUTE_NOINLINE void hk_cover_note_range(struct hk_device_memory *mem,
+                                            uint64_t offset, uint64_t size,
+                                            enum hk_cover_write_cause cause);
+
+static inline bool
+hk_cover_range_fast_skip(const struct hk_device_memory *mem, uint64_t offset,
+                         uint64_t size, enum hk_cover_write_cause cause)
+{
+   if (p_atomic_read(&mem->cover_gpu_written))
+      return true;
+   if (unlikely(cause == HK_COVER_WRITE_USAGE ||
+                cause == HK_COVER_WRITE_IMAGE || mem->cover_notes ||
+                __atomic_load_n(&mem->cover_has_shadows, __ATOMIC_ACQUIRE)))
+      return false;
+   if (unlikely(!size || offset > UINT64_MAX - size))
+      return false;
+   const uint64_t s1 =
+      __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_ACQUIRE);
+   if (unlikely(s1 == 0 || (s1 & UINT64_C(1)) != 0))
+      return false;
+   const uint64_t flo = __atomic_load_n(&mem->cover_fast_lo, __ATOMIC_RELAXED);
+   const uint64_t fhi = __atomic_load_n(&mem->cover_fast_hi, __ATOMIC_RELAXED);
+   __atomic_thread_fence(__ATOMIC_ACQUIRE);
+   const uint64_t s2 =
+      __atomic_load_n(&mem->cover_fast_seq, __ATOMIC_RELAXED);
+   return likely(s1 == s2 && flo <= offset && offset + size <= fhi);
+}
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
 bool hk_cover_range_fully_written_locked(const struct hk_device_memory *mem,
@@ -640,7 +670,7 @@ hk_cover_shadow_link_locked(struct hk_device_memory *mem,
    mem->cover_tier_bytes[tier] += s->marker ? 0 : s->size;
    hk_cover_shadow_update_quad_locked(mem, s);
    hk_cover_shadow_update_reclaim_locked(mem, s);
-   p_atomic_set(&mem->cover_has_shadows, true);
+   __atomic_store_n(&mem->cover_has_shadows, true, __ATOMIC_RELEASE);
 }
 
 /* Make a linked shadow the most recently used one. */
@@ -673,7 +703,7 @@ hk_cover_shadow_unlink_locked(struct hk_device_memory *mem,
    uinterval_tree_remove(&mem->cover_shadow_tree, &s->index.node);
    hk_cover_shadow_unlink_list_locked(s);
    if (!mem->cover_shadows)
-      p_atomic_set(&mem->cover_has_shadows, false);
+      __atomic_store_n(&mem->cover_has_shadows, false, __ATOMIC_RELEASE);
    hk_cover_shadow_unref(s);
 }
 

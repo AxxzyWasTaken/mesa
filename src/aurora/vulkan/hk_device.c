@@ -1770,6 +1770,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dispatch_table.CmdPushConstants2 = hk_primary_CmdPushConstants2KHR;
    dispatch_table.CmdDispatch = hk_primary_CmdDispatch;
    dispatch_table.CmdDispatchBase = hk_primary_CmdDispatchBase;
+   dispatch_table.CmdPipelineBarrier2 = hk_primary_CmdPipelineBarrier2;
+   dispatch_table.CmdBeginRendering = hk_primary_CmdBeginRendering;
+   dispatch_table.CmdEndRendering = hk_primary_CmdEndRendering;
+   dispatch_table.CmdEndRendering2KHR = hk_primary_CmdEndRendering2KHR;
+   dispatch_table.CmdBindPipeline = hk_primary_CmdBindPipeline;
+   dispatch_table.CmdSetViewport = hk_primary_CmdSetViewport;
+   dispatch_table.CmdSetScissor = hk_primary_CmdSetScissor;
+   dispatch_table.CmdSetViewportWithCount = hk_primary_CmdSetViewportWithCount;
+   dispatch_table.CmdSetScissorWithCount = hk_primary_CmdSetScissorWithCount;
 
    const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
    hk_code_heap_init(&dev->code_heap, heap_capacity);

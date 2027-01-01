@@ -450,6 +450,7 @@ hk_fold_oq_into_compute(struct hk_cmd_buffer *cmd, struct hk_cs *post)
    const unsigned stamp_k = util_logbase2(HK_SYNC_STAMP);
    cmd->sync.last[stamp_k][HK_SYNC_CDM] =
       hk_sync_later(cmd->sync.last[stamp_k][HK_SYNC_CDM], target);
+   cmd->sync.last_mask[HK_SYNC_CDM] |= HK_SYNC_STAMP;
    hk_dispatch_imm_writes(cmd, target);
    return true;
 }

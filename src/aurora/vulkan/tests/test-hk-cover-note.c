@@ -889,6 +889,59 @@ bench(void)
    fixture_destroy(f);
 }
 
+/* Verify hk_cover_range_fast_skip() seqlock snapshot:
+ *  - skips without taking shader_reach.lock when range is covered, no shadows
+ *    are linked, cover_notes is off, and cause is not USAGE/IMAGE;
+ *  - never skips when cover_has_shadows is set (so shadow eviction still runs),
+ *    when cover_notes is set, for USAGE/IMAGE causes, or outside the snapshot. */
+static void
+test_fast_skip_seqlock(void)
+{
+   struct fixture *f = fixture_create(1, MEM_SIZE);
+   struct hk_device_memory *mem = &f->mem[0];
+   mem->cover_bda = false;
+   mem->cover_notes = false;
+
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+   hk_cover_note_range(mem, 1024, 512, HK_COVER_WRITE_STORAGE);
+   CHECK(hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+   CHECK(hk_cover_range_fast_skip(mem, 1280, 256, HK_COVER_WRITE_COPY));
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 600, HK_COVER_WRITE_STORAGE));
+   CHECK(!hk_cover_range_fast_skip(mem, 512, 256, HK_COVER_WRITE_STORAGE));
+
+   /* Hold shader_reach.lock to prove fast-skip does not lock. */
+   simple_mtx_lock(&mem->shader_reach.lock);
+   CHECK(hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+   simple_mtx_unlock(&mem->shader_reach.lock);
+
+   /* USAGE and IMAGE causes must bypass fast-skip. */
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_USAGE));
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_IMAGE));
+
+   /* cover_notes enabled must bypass fast-skip so per-cause notes are recorded. */
+   mem->cover_notes = true;
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+   mem->cover_notes = false;
+   CHECK(hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+
+   /* Linked shadow must disable fast-skip so overlapping shadows get evicted. */
+   struct hk_cover_shadow sh = {.offset = 1024, .size = 256, .refs = 2};
+   simple_mtx_lock(&mem->shader_reach.lock);
+   hk_cover_shadow_link_locked(mem, &sh);
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   CHECK(!hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+   simple_mtx_lock(&mem->shader_reach.lock);
+   hk_cover_shadow_unlink_locked(mem, &sh);
+   simple_mtx_unlock(&mem->shader_reach.lock);
+   CHECK(hk_cover_range_fast_skip(mem, 1024, 256, HK_COVER_WRITE_STORAGE));
+
+   /* Coalescing an adjacent range expands the fast-skip snapshot. */
+   hk_cover_note_range(mem, 1536, 512, HK_COVER_WRITE_STORAGE);
+   CHECK(hk_cover_range_fast_skip(mem, 1024, 1024, HK_COVER_WRITE_STORAGE));
+
+   fixture_destroy(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -905,6 +958,7 @@ main(int argc, char **argv)
    test_narrow_address_write();
    test_overwritten_shadows();
    test_shadow_index_equivalence();
+   test_fast_skip_seqlock();
    puts("PASS");
    return 0;
 }
