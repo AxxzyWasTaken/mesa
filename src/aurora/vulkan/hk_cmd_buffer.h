@@ -1746,6 +1746,62 @@ hk_root_span_overlaps_bypassable(uint64_t start, uint64_t end)
           (start < vb_clamp_hi && end > vb_clamp_lo);
 }
 
+/* Exact HK_ROOT_DIRTY_* categories overlapped by a direct root byte span
+ * [start, end). Any byte outside the five named mutable regions (such as
+ * root_desc_addr, sets[], draw.attrib_strides[], draw.uvs_index[], or
+ * shared_atomic64_locks) sets HK_ROOT_DIRTY_OTHER. */
+static inline uint8_t
+hk_root_span_dirty_deps(uint64_t start, uint64_t end)
+{
+   if (end <= start)
+      return 0;
+   const uint64_t push_lo = hk_root_descriptor_offset(push);
+   const uint64_t push_hi = push_lo + HK_MAX_PUSH_SIZE;
+   const uint64_t dyn_lo = hk_root_descriptor_offset(dynamic_buffers);
+   const uint64_t dyn_hi =
+      dyn_lo + sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffers);
+   const uint64_t dyn_sz_lo = hk_root_descriptor_offset(dynamic_buffer_sizes);
+   const uint64_t dyn_sz_hi =
+      dyn_sz_lo +
+      sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffer_sizes);
+   const uint64_t vb_base_lo = hk_root_descriptor_offset(draw.attrib_base);
+   const uint64_t vb_base_hi =
+      vb_base_lo +
+      sizeof(((struct hk_root_descriptor_table *)0)->draw.attrib_base);
+   const uint64_t vb_clamp_lo = hk_root_descriptor_offset(draw.attrib_clamps);
+   const uint64_t vb_clamp_hi =
+      vb_clamp_lo +
+      sizeof(((struct hk_root_descriptor_table *)0)->draw.attrib_clamps);
+   const uint64_t blend_lo = hk_root_descriptor_offset(draw.blend_constant);
+   const uint64_t blend_hi =
+      blend_lo +
+      sizeof(((struct hk_root_descriptor_table *)0)->draw.blend_constant);
+
+   uint8_t deps = 0;
+   if (start < push_hi && end > push_lo)
+      deps |= HK_ROOT_DIRTY_PUSH;
+   if ((start < dyn_hi && end > dyn_lo) ||
+       (start < dyn_sz_hi && end > dyn_sz_lo))
+      deps |= HK_ROOT_DIRTY_DYNBUF;
+   if (start < vb_base_hi && end > vb_base_lo)
+      deps |= HK_ROOT_DIRTY_VB_BASE;
+   if (start < vb_clamp_hi && end > vb_clamp_lo)
+      deps |= HK_ROOT_DIRTY_VB_CLAMP;
+   if (start < blend_hi && end > blend_lo)
+      deps |= HK_ROOT_DIRTY_BLEND_CONST;
+
+   const bool wholly_named =
+      (start >= push_lo && end <= push_hi) ||
+      (start >= dyn_lo && end <= dyn_hi) ||
+      (start >= dyn_sz_lo && end <= dyn_sz_hi) ||
+      (start >= vb_base_lo && end <= vb_base_hi) ||
+      (start >= vb_clamp_lo && end <= vb_clamp_hi) ||
+      (start >= blend_lo && end <= blend_hi);
+   if (!wholly_named)
+      deps |= HK_ROOT_DIRTY_OTHER;
+   return deps;
+}
+
 /* Whether a shader reading root_reads / dynbuf_reads / push_reads cannot
  * observe any of the root bytes currently dirty in desc. */
 static ALWAYS_INLINE bool

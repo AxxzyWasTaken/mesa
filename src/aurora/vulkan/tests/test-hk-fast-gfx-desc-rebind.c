@@ -2472,9 +2472,11 @@ static void
 test_vs_image_reads_desc_rebind_and_sync(void)
 {
    /* 1. Sodium-shaped terrain draw: VS reads images and its preamble reads
-    * root uniforms (forcing root_bypass_ok == false), while FS reads only set
-    * 1. Push-constant + VB region switches must stay on fast direct-draw via
-    * desc_rebind without re-emitting FS PPP state. */
+    * push constants through root_desc_addr (root_bypass_ok stays true for
+    * non-push categories, while push-constant updates conflict with VS root
+    * reads), while FS reads only set 1. Push-constant + VB region switches
+    * must stay on fast direct-draw via desc_rebind without re-emitting FS PPP
+    * state. */
    {
       struct test_fixture f;
       fixture_init(&f, true);
@@ -2489,6 +2491,8 @@ test_vs_image_reads_desc_rebind_and_sync(void)
       hw_vs->b.info.has_preamble = true;
       hw_vs->b.info.agx3_root_uniform_usage_valid = true;
       hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      hw_vs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+      hw_vs->info.agx3_push_read_dwords = BITFIELD64_MASK(5);
 
       const uint64_t bloom_a = UINT64_C(1) << 5;
       const uint64_t bloom_b = UINT64_C(1) << 19;
@@ -2496,7 +2500,7 @@ test_vs_image_reads_desc_rebind_and_sync(void)
       f.set0_b->vs_img_bloom = bloom_b;
 
       bind_initial_and_arm(&f, false);
-      CHECK(fast->valid && !fast->root_bypass_ok && fast->desc_rebind_ready);
+      CHECK(fast->valid && fast->root_bypass_ok && fast->desc_rebind_ready);
 
       hk_note_pre_raster_images_ex(cmd, &f.cs, true);
       CHECK(f.cs.sync.vtx_images && !f.cs.sync.vtx_img_unsafe);
@@ -3906,6 +3910,439 @@ test_bind_descriptor_sets2_fast_and_primary_dispatch(void)
    printf("PASS test_bind_descriptor_sets2_fast_and_primary_dispatch\n");
 }
 
+static void
+test_preamble_root_dirty_deps_and_per_category_vs_bypass(void)
+{
+   /* 0. Direct span-to-dirty-bit classification checks. */
+   CHECK(hk_root_span_dirty_deps(0, 0) == 0);
+   CHECK(hk_root_span_dirty_deps(0, 8) == HK_ROOT_DIRTY_OTHER);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(push),
+                                 hk_root_descriptor_offset(push) + 20) ==
+         HK_ROOT_DIRTY_PUSH);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(dynamic_buffers),
+                                 hk_root_descriptor_offset(dynamic_buffers) +
+                                    16) == HK_ROOT_DIRTY_DYNBUF);
+   CHECK(hk_root_span_dirty_deps(
+            hk_root_descriptor_offset(dynamic_buffer_sizes),
+            hk_root_descriptor_offset(dynamic_buffer_sizes) + 8) ==
+         HK_ROOT_DIRTY_DYNBUF);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(draw.attrib_base),
+                                 hk_root_descriptor_offset(draw.attrib_base) +
+                                    8) == HK_ROOT_DIRTY_VB_BASE);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(draw.attrib_clamps),
+                                 hk_root_descriptor_offset(draw.attrib_clamps) +
+                                    4) == HK_ROOT_DIRTY_VB_CLAMP);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(draw.blend_constant),
+                                 hk_root_descriptor_offset(draw.blend_constant) +
+                                    16) == HK_ROOT_DIRTY_BLEND_CONST);
+   CHECK(hk_root_span_dirty_deps(hk_root_descriptor_offset(draw.attrib_strides),
+                                 hk_root_descriptor_offset(draw.attrib_strides) +
+                                    16) == HK_ROOT_DIRTY_OTHER);
+   CHECK(hk_root_span_dirty_deps(0, hk_root_descriptor_offset(push) + 16) ==
+         (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST |
+          HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP | HK_ROOT_DIRTY_PUSH));
+
+   /* 1. VS preamble reads root_desc_addr for set-0 UBO only (agx3_root_reads ==
+    * 0) with DMA push constants + VB; FS also has a preamble reading
+    * root_desc_addr without push/VB/dynbuf (agx3_root_uniform_usage_valid ==
+    * false, agx3_uses_root == true). Push + VB changes must take narrow VS
+    * bypass with zero root upload and zero FS replay/PPP. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      hw_vs->info.agx3_root_reads = 0;
+
+      /* FS with preamble reading root_desc_addr (no push/VB/dynbuf). */
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_reads = 0;
+      fs->b.info.agx3_root_uniform_usage_valid = false;
+
+      bind_initial_and_arm(&f, false);
+      const unsigned vs_slot =
+         hk_ioto_launch_find_slot(gfx, 0, &f.linked_vs, NULL);
+      const unsigned fs_slot =
+         hk_ioto_launch_find_slot(gfx, 1, &f.linked_fs, hw_vs);
+      const struct hk_ioto_launch *vs_launch = &gfx->g17p_launch[0][vs_slot];
+      const struct hk_ioto_launch *fs_launch = &gfx->g17p_launch[1][fs_slot];
+
+      CHECK(vs_launch->has_general_root && vs_launch->root_bypass_ok);
+      CHECK(vs_launch->root_dirty_deps ==
+            (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_VB_BASE |
+             HK_ROOT_DIRTY_VB_CLAMP));
+      CHECK(fs_launch->has_general_root);
+      CHECK(fs_launch->root_dirty_deps ==
+            (HK_ROOT_DIRTY_OTHER | HK_ROOT_DIRTY_BLEND_CONST));
+      CHECK(fast->valid && fast->root_bypass_ok && fast->desc_rebind_ready);
+
+      const uint64_t root0 = gfx->root;
+      const uint64_t fs_prog0 = f.cs.g17p_bind_tail.fs_program;
+      const uint64_t vs_prog0 = fast->last_vs_program;
+
+      const uint32_t pc1[5] = {11, 22, 33, 44, 55};
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc1), pc1);
+      const struct hk_addr_range vb1 = {
+         .addr = UINT64_C(0x72000000),
+         .range = 8192,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb1);
+
+      uint8_t *vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK((uint8_t *)f.cs.current - vdm_before ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28);
+      CHECK(gfx->root == root0);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK(fast->last_vs_program != vs_prog0);
+      CHECK(fast->push_bypass_ready && fast->vb_base_bypass_ready &&
+            fast->vb_clamp_bypass_ready);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+
+      fixture_fini(&f);
+   }
+
+   /* 2. Adversarial contrasting workload (0 -> 1 -> 0):
+    * VS preamble reads push dwords 0..4 through root_desc_addr
+    * (HK_ROOT_READS_PUSH, push_read_dwords = 0x1f), NOT VB; FS has a preamble
+    * reading root_desc_addr (no push/VB/dynbuf).
+    * - VB-only change: takes zero-root-upload VB bypass, zero FS replay.
+    * - Read push dwords 0..4 change: declines bypass (no stale preamble data),
+    *   uploads fresh root, replays VS, does NOT replay FS, and keeps
+    *   bypass_fail_streak == 0.
+    * - Alternating back to VB-only change: immediately takes zero-root-upload
+    *   VB bypass again.
+    * - Disjoint push dword 8 change: takes zero-root-upload bypass.
+    * - Set-0 rebind (sets_only_other): BOTH general-root VS and FS must upload
+    *   fresh root and replay (sets_only_other must NOT be masked when
+    *   !root_sets_only). */
+   {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      hw_vs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+      hw_vs->info.agx3_push_read_dwords = BITFIELD64_MASK(5);
+
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_reads = 0;
+      fs->b.info.agx3_root_uniform_usage_valid = false;
+
+      bind_initial_and_arm(&f, false);
+      CHECK(fast->valid && fast->root_bypass_ok && fast->desc_rebind_ready);
+
+      const uint64_t root0 = gfx->root;
+      const uint64_t fs_prog0 = f.cs.g17p_bind_tail.fs_program;
+      uint64_t vs_prog = fast->last_vs_program;
+
+      /* (a) VB-only change -> narrow VB bypass, zero root upload, zero FS PPP. */
+      const struct hk_addr_range vb1 = {
+         .addr = UINT64_C(0x73000000),
+         .range = 4096,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb1);
+      uint8_t *vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK((uint8_t *)f.cs.current - vdm_before ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28);
+      CHECK(gfx->root == root0);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK(fast->last_vs_program != vs_prog);
+      vs_prog = fast->last_vs_program;
+
+      /* (b) Read push dwords 0..4 change -> must upload root & re-run VS
+       * preamble, must NOT replay FS, must NOT pollute bypass_fail_streak. */
+      const uint32_t pc_read[5] = {101, 102, 103, 104, 105};
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc_read),
+                          pc_read);
+      vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK((uint8_t *)f.cs.current - vdm_before ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28);
+      CHECK(gfx->root != root0 && fast->root == gfx->root);
+      CHECK(!hk_root_dirty(desc));
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK(fast->last_vs_program != vs_prog);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+      const uint64_t root1 = gfx->root;
+      vs_prog = fast->last_vs_program;
+
+      /* Verify the uploaded root actually carries the new push constants. */
+      CHECK(memcmp((const uint8_t *)gfx->root_cpu +
+                      hk_root_descriptor_offset(push),
+                   pc_read, sizeof(pc_read)) == 0);
+
+      /* (c) Alternate back to VB-only change -> narrow VB bypass again! */
+      const struct hk_addr_range vb2 = {
+         .addr = UINT64_C(0x74000000),
+         .range = 6144,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb2);
+      vdm_before = f.cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK((uint8_t *)f.cs.current - vdm_before ==
+            AGX_VDM_STATE_UPDATE_LENGTH + 28);
+      CHECK(gfx->root == root1);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+      CHECK(fast->last_vs_program != vs_prog);
+      vs_prog = fast->last_vs_program;
+
+      /* (d) Disjoint push dword 8 (outside VS read mask 0x1f) -> bypass ok. */
+      const uint32_t pc_disjoint = 0xdeadbeefu;
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_FRAGMENT_BIT, 8 * sizeof(uint32_t),
+                          sizeof(pc_disjoint), &pc_disjoint);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == root1);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+
+      /* (e) Set-0 rebind (sets_only_other) -> general-root VS and FS must BOTH
+       * upload a fresh root and replay FS (no stale sets[] pointer). */
+      VkDescriptorSet s0b = hk_descriptor_set_to_handle(f.set0_b);
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0b,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != root1 && fast->root == gfx->root);
+      CHECK(!hk_root_dirty(desc));
+      CHECK(f.cs.g17p_bind_tail.fs_program != fs_prog0);
+
+      fixture_fini(&f);
+   }
+
+   /* 3. Fail-closed checks: HK_ROOT_READS_ADDRESS or g17p_prolog_uses_root /
+    * g17p_unrecorded_reads keeps root_dirty_deps == 0xff and
+    * root_bypass_ok == false. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      struct hk_graphics_state *gfx = &f.cmd.state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      if (mode == 0)
+         hw_vs->info.agx3_root_reads = HK_ROOT_READS_ADDRESS;
+      else
+         f.linked_vs.g17p_unrecorded_reads = true;
+
+      fs->info.agx3_uses_root = true;
+      if (mode == 0)
+         fs->info.agx3_root_reads = HK_ROOT_READS_ADDRESS;
+      else
+         f.linked_fs.g17p_prolog_uses_root = true;
+      fs->b.info.agx3_root_uniform_usage_valid = false;
+
+      bind_initial_and_arm(&f, false);
+      const unsigned vs_slot =
+         hk_ioto_launch_find_slot(gfx, 0, &f.linked_vs, NULL);
+      const unsigned fs_slot =
+         hk_ioto_launch_find_slot(gfx, 1, &f.linked_fs, hw_vs);
+      CHECK(gfx->g17p_launch[0][vs_slot].root_dirty_deps == 0xff);
+      CHECK(!gfx->g17p_launch[0][vs_slot].root_bypass_ok);
+      CHECK(gfx->g17p_launch[1][fs_slot].root_dirty_deps == 0xff);
+      CHECK(fast->valid && !fast->root_bypass_ok);
+
+      fixture_fini(&f);
+   }
+
+   /* 4. Direct ROOT uniform-DMA spans over dynamic_buffers[] and
+    * dynamic_buffer_sizes[] (without OTHER in root_dirty_deps) must still
+    * upload root and replay on sets_only_other (hk_root_mark_sets_dirty()),
+    * and hk_root_mark_dirty() (other_non_sets_dirty) must replay named-only
+    * launches (PUSH-only). */
+   for (unsigned test_case = 0; test_case < 3; ++test_case) {
+      struct test_fixture f;
+      fixture_init(&f, false);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      if (test_case == 0 || test_case == 1) {
+         /* Direct ROOT DMA span wholly inside dynamic_buffers[] (case 0) or
+          * dynamic_buffer_sizes[] (case 1) on FS (no uses_root_ptr). */
+         const uint32_t off_B =
+            test_case == 0 ? hk_root_descriptor_offset(dynamic_buffers)
+                           : hk_root_descriptor_offset(dynamic_buffer_sizes);
+         fs->info.agx3_uses_root = false;
+         if (test_case == 0)
+            fs->info.agx3_root_reads = HK_ROOT_READS_DYNAMIC_BUFFERS;
+         else
+            fs->info.agx3_dynbuf_reads = BITFIELD64_BIT(0);
+         fs->b.info.agx3_root_uniform_usage_valid = true;
+         fs->b.info.agx3_main_uses_root_uniform = false;
+         fs->b.info.agx3_uniform_halfs_valid = true;
+         fs->b.info.agx3_uniform_halfs[0] = 0;
+         fs->b.info.agx3_uniform_dma_count = 1;
+         fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_POINTER,
+            .pointer = AGX_ABI_FUNI_ROOT,
+            .offset_B = off_B,
+            .dest = 40,
+            .halfs = 4,
+         };
+      } else {
+         /* Case 2: PUSH-only FS launch (root_dirty_deps == HK_ROOT_DIRTY_PUSH)
+          * followed by hk_root_mark_dirty() (other_non_sets_dirty == true). */
+         fs->info.agx3_uses_root = false;
+         fs->info.agx3_root_reads = HK_ROOT_READS_PUSH;
+         fs->info.agx3_push_read_dwords = BITFIELD64_BIT(0);
+         fs->b.info.agx3_root_uniform_usage_valid = true;
+         fs->b.info.agx3_main_uses_root_uniform = false;
+         fs->b.info.agx3_uniform_halfs_valid = true;
+         fs->b.info.agx3_uniform_halfs[0] = 0;
+         fs->b.info.agx3_uniform_dma_count = 1;
+         fs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+            .source = AGX3_UNIFORM_DMA_POINTER,
+            .pointer = AGX_ABI_FUNI_ROOT,
+            .offset_B = hk_root_descriptor_offset(push),
+            .dest = 40,
+            .halfs = 4,
+         };
+      }
+
+      bind_initial_and_arm(&f, false);
+      const unsigned fs_slot =
+         hk_ioto_launch_find_slot(gfx, 1, &f.linked_fs, hw_vs);
+      const struct hk_ioto_launch *fs_launch = &gfx->g17p_launch[1][fs_slot];
+      if (test_case < 2) {
+         CHECK(fs_launch->root_dirty_deps == HK_ROOT_DIRTY_DYNBUF);
+         CHECK(!fs_launch->root_sets_only && !fs_launch->reads_dynbuf);
+      } else {
+         CHECK(fs_launch->root_dirty_deps == HK_ROOT_DIRTY_PUSH);
+      }
+
+      const uint64_t root0 = gfx->root;
+      const uint64_t fs_prog0 = f.cs.g17p_bind_tail.fs_program;
+
+      if (test_case == 0) {
+         desc->root.dynamic_buffers[0].base_addr = UINT64_C(0x88000000);
+         desc->root.dynamic_buffers[0].size = 256;
+         hk_root_mark_sets_dirty(desc);
+         desc->non_dynbuf_generation++;
+      } else if (test_case == 1) {
+         desc->root.dynamic_buffer_sizes[0] = 512;
+         hk_root_mark_sets_dirty(desc);
+         desc->non_dynbuf_generation++;
+      } else {
+         desc->root.push[0] ^= 0x55;
+         hk_root_mark_dirty(desc);
+         desc->non_dynbuf_generation++;
+      }
+
+      uint64_t vs_prog = 0;
+      uint64_t fs_prog = 0;
+      bool uploaded_root = false;
+      CHECK(hk_agx3_fast_desc_rebind_programs(cmd, fast, false, false, false,
+                                              fs_prog0, &vs_prog, &fs_prog,
+                                              &uploaded_root));
+      CHECK(uploaded_root && gfx->root != root0);
+      CHECK(fs_prog != fs_prog0);
+
+      fixture_fini(&f);
+   }
+
+   /* 5. Adversarial contrasting workload (F3 + F4):
+    * General-root preamble VS reading VERTEX_INPUT (not PUSH), alternating
+    * VB-only draws and push-only draws.
+    * - First VB-only draw must short-circuit to desc_rebind without building
+    *   the VS bypass template and without incrementing bypass_fail_streak.
+    * - Next push-only draw must take zero-root-upload narrow push bypass with
+    *   bypass_fail_streak == 0 and zero FS replay.
+    * - lazy_vs_bypass.active must be cleared by a subsequent desc_rebind VS
+    *   replay so it does not keep forcing replays on later root uploads. */
+   {
+      struct test_fixture f;
+      fixture_init(&f, true);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_descriptor_state *desc = &gfx->descriptors;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+      struct hk_shader *fs = &f.fs_api->variants[0];
+
+      hw_vs->b.info.has_preamble = true;
+      hw_vs->b.info.agx3_root_uniform_usage_valid = true;
+      hw_vs->b.info.agx3_preamble_uses_root_uniform = true;
+      hw_vs->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
+
+      fs->info.agx3_uses_root = true;
+      fs->info.agx3_root_reads = 0;
+      fs->b.info.agx3_root_uniform_usage_valid = false;
+
+      bind_initial_and_arm(&f, false);
+      CHECK(fast->valid && fast->root_bypass_ok && fast->vs_template_pending);
+
+      const uint64_t root0 = gfx->root;
+      const uint64_t fs_prog0 = f.cs.g17p_bind_tail.fs_program;
+
+      /* (a) VB-only draw: skips bypass straight to desc_rebind, template
+       * stays unbuilt, bypass_fail_streak stays 0, FS not replayed. */
+      const struct hk_addr_range vb1 = {
+         .addr = UINT64_C(0x75000000),
+         .range = 4096,
+      };
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb1);
+      gfx->lazy_vs_bypass.active = true;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root != root0 && fast->root == gfx->root);
+      CHECK(fast->vs_template_pending);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+      CHECK(!gfx->lazy_vs_bypass.active);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+
+      /* (b) Push-only draw right after: takes zero-root-upload narrow push
+       * bypass with bypass_fail_streak == 0 and zero FS replay. */
+      const uint64_t root1 = gfx->root;
+      const uint32_t pc_only[5] = {7, 8, 9, 10, 11};
+      hk_CmdPushConstants(hk_cmd_buffer_to_handle(cmd),
+                          vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc_only),
+                          pc_only);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(gfx->root == root1);
+      CHECK(desc->root_change.bypass_launched);
+      CHECK(fast->bypass_fail_streak == 0 && fast->bypass_fail_streak2 == 0);
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog0);
+
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_preamble_root_dirty_deps_and_per_category_vs_bypass\n");
+}
+
 int
 main(void)
 {
@@ -3924,6 +4361,7 @@ main(void)
    test_descbuf_noop_does_not_split_m5_pass_merge();
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
+   test_preamble_root_dirty_deps_and_per_category_vs_bypass();
    test_sets_slice_dedup_cache_and_header_bypass_loader();
    test_multi_material_sets_slice_and_fs_ioto_cache();
    test_ioto_base_groups_prevent_shape_blowout();
