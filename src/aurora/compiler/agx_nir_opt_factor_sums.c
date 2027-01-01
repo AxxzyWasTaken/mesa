@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
+#include <string.h>
 #include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
+#include "util/u_dynarray.h"
 #include "agx_nir.h"
 
 /*
@@ -598,6 +601,451 @@ get_loop(nir_block *block)
    return NULL;
 }
 
+#define MAX_CSCALE_TERMS 32u
+
+struct cscale_term {
+   nir_alu_instr *prod;
+   uint8_t slot;
+   nir_alu_instr *w_mul;
+   nir_scalar v_src;
+};
+
+struct cscale_root {
+   nir_alu_instr *outer;
+   uint8_t scale_slot;
+   nir_scalar scale;
+   uint32_t cbits;
+   float cval;
+   unsigned nterms;
+   struct cscale_term terms[MAX_CSCALE_TERMS];
+};
+
+static bool
+match_const_fmul_in_block(nir_scalar s, nir_block *block,
+                          nir_alu_instr **mul_out, nir_scalar *var_out,
+                          uint32_t *cbits_out, float *cval_out)
+{
+   nir_alu_instr *mul = fast_alu(s.def, nir_op_fmul);
+   if (!mul || mul->instr.block != block || mul->def.bit_size != 32)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+   const bool c0 = nir_scalar_is_const(s0);
+   const bool c1 = nir_scalar_is_const(s1);
+   if (c0 == c1)
+      return false;
+
+   nir_scalar cs = c0 ? s0 : s1;
+   nir_scalar vs = c0 ? s1 : s0;
+   float c = (float)nir_scalar_as_float(cs);
+   if (!isnormal(c) || fabsf(c) < 0x1p-64f || fabsf(c) > 0x1p+64f ||
+       c == 1.0f || c == -1.0f)
+      return false;
+
+   uint32_t bits;
+   memcpy(&bits, &c, sizeof(bits));
+
+   *mul_out = mul;
+   *var_out = vs;
+   *cbits_out = bits;
+   *cval_out = c;
+   return true;
+}
+
+static bool
+record_cscale_product(nir_block *block, nir_alu_instr *prod,
+                      struct cscale_root *out, bool *has_const)
+{
+   if (out->nterms >= MAX_CSCALE_TERMS)
+      return false;
+
+   nir_scalar ps = nir_get_scalar(&prod->def, 0);
+   nir_scalar s0 = nir_scalar_chase_alu_src(ps, 0);
+   nir_scalar s1 = nir_scalar_chase_alu_src(ps, 1);
+   if (nir_scalar_equal(s0, s1))
+      return false;
+
+   for (unsigned slot = 0; slot < 2; ++slot) {
+      nir_scalar cand = slot == 0 ? s0 : s1;
+      nir_alu_instr *w_mul = NULL;
+      nir_scalar v_src = {0};
+      uint32_t bits = 0;
+      float cval = 0.0f;
+      if (!match_const_fmul_in_block(cand, block, &w_mul, &v_src, &bits, &cval))
+         continue;
+      if (prod->src[slot].src.ssa != &w_mul->def)
+         continue;
+      if (*has_const && bits != out->cbits)
+         continue;
+      *has_const = true;
+      out->cbits = bits;
+      out->cval = cval;
+      out->terms[out->nterms++] = (struct cscale_term){
+         .prod = prod,
+         .slot = (uint8_t)slot,
+         .w_mul = w_mul,
+         .v_src = v_src,
+      };
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+collect_cscale_chain(nir_block *block, nir_scalar s, struct cscale_root *out,
+                     bool *has_const, unsigned depth)
+{
+   if (depth > MAX_CSCALE_TERMS * 2)
+      return false;
+
+   nir_alu_instr *alu = fast_alu(s.def, nir_op_fneg);
+   while (alu && alu->instr.block == block && list_is_singular(&s.def->uses)) {
+      s = alu_src(alu, 0);
+      alu = fast_alu(s.def, nir_op_fneg);
+   }
+
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_float(s) == 0.0;
+
+   if (!list_is_singular(&s.def->uses) || nir_def_block(s.def) != block)
+      return false;
+
+   if ((alu = fast_alu(s.def, nir_op_fadd))) {
+      return collect_cscale_chain(block, alu_src(alu, 0), out, has_const,
+                                  depth + 1) &&
+             collect_cscale_chain(block, alu_src(alu, 1), out, has_const,
+                                  depth + 1);
+   }
+
+   if ((alu = fast_alu(s.def, nir_op_ffma))) {
+      return record_cscale_product(block, alu, out, has_const) &&
+             collect_cscale_chain(block, alu_src(alu, 2), out, has_const,
+                                  depth + 1);
+   }
+
+   if ((alu = fast_alu(s.def, nir_op_fmul)))
+      return record_cscale_product(block, alu, out, has_const);
+
+   return false;
+}
+
+static bool
+match_cscale_root(nir_block *block, nir_alu_instr *root,
+                  struct cscale_root *out)
+{
+   if (root->def.bit_size != 32 ||
+       (!fast_alu(&root->def, nir_op_fadd) &&
+        !fast_alu(&root->def, nir_op_ffma)))
+      return false;
+
+   if (!list_is_singular(&root->def.uses))
+      return false;
+
+   nir_src *use = list_first_entry(&root->def.uses, nir_src, use_link);
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *outer = nir_instr_as_alu(nir_src_use_instr(use));
+   if (outer->instr.block != block || outer->def.bit_size != 32 ||
+       (!fast_alu(&outer->def, nir_op_ffma) &&
+        !fast_alu(&outer->def, nir_op_fmul)))
+      return false;
+
+   unsigned root_slot;
+   if (use == &outer->src[0].src)
+      root_slot = 0;
+   else if (use == &outer->src[1].src)
+      root_slot = 1;
+   else
+      return false;
+
+   /* Reject root * root (quadratic in C). */
+   if (outer->src[0].src.ssa == outer->src[1].src.ssa)
+      return false;
+
+   const unsigned scale_slot = 1u - root_slot;
+   nir_scalar scale =
+      nir_scalar_chase_alu_src(nir_get_scalar(&outer->def, 0), scale_slot);
+
+   *out = (struct cscale_root){
+      .outer = outer,
+      .scale_slot = (uint8_t)scale_slot,
+      .scale = scale,
+   };
+
+   bool has_const = false;
+   bool ok;
+   if (root->op == nir_op_fadd) {
+      ok = collect_cscale_chain(block, alu_src(root, 0), out, &has_const, 0) &&
+           collect_cscale_chain(block, alu_src(root, 1), out, &has_const, 0);
+   } else {
+      ok = record_cscale_product(block, root, out, &has_const) &&
+           collect_cscale_chain(block, alu_src(root, 2), out, &has_const, 0);
+   }
+
+   if (!ok || !has_const || out->nterms < 2)
+      return false;
+
+   /* Ensure scale itself is not one of the constant-scaled weights. */
+   for (unsigned i = 0; i < out->nterms; ++i) {
+      if (&out->terms[i].w_mul->def == scale.def)
+         return false;
+   }
+
+   return true;
+}
+
+struct cscale_w_entry {
+   nir_alu_instr *w_mul;
+   nir_scalar v_src;
+   nir_def *v_def;
+   unsigned covered_uses;
+};
+
+struct cscale_s_entry {
+   nir_scalar scale;
+   nir_def *scaled_def;
+};
+
+/* Pull a shared finite non-zero float constant factor `C` out of one or more
+ * in-block fast-math 32-bit dot-product chains whose sole uses are outer
+ * fast-math `ffma(dot, scale, acc)` or `fmul(dot, scale)` multiplies. Rewrites
+ * in place to preserve existing FMA chains without introducing live sub-sums,
+ * and only fires when the killed `w_i = v_i * C` multiplies strictly exceed
+ * the distinct outer `scale * C` multiplies introduced. */
+static bool
+factor_shared_const_scales(nir_builder *b, nir_block *block)
+{
+   bool progress = false;
+   struct util_dynarray roots, w_entries, s_entries;
+   bool arrays_init = false;
+
+   while (true) {
+      unsigned const_fmuls = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_fmul && alu->def.num_components == 1 &&
+             alu->def.bit_size == 32 &&
+             alu->fp_math_ctrl == nir_fp_fast_math &&
+             !list_is_empty(&alu->def.uses) &&
+             (nir_src_is_const(alu->src[0].src) !=
+              nir_src_is_const(alu->src[1].src))) {
+            if (++const_fmuls >= 2)
+               break;
+         }
+      }
+      if (const_fmuls < 2)
+         break;
+
+      if (!arrays_init) {
+         util_dynarray_init(&roots, NULL);
+         util_dynarray_init(&w_entries, NULL);
+         util_dynarray_init(&s_entries, NULL);
+         arrays_init = true;
+      } else {
+         util_dynarray_clear(&roots);
+      }
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         struct cscale_root r;
+         if (match_cscale_root(block, nir_instr_as_alu(instr), &r))
+            util_dynarray_append(&roots, r);
+      }
+
+      const unsigned nroots =
+         util_dynarray_num_elements(&roots, struct cscale_root);
+      if (!nroots)
+         break;
+
+      bool mutated = false;
+      struct cscale_root *rarr = roots.data;
+
+      for (unsigned i = 0; i < nroots; ++i) {
+         const uint32_t cbits = rarr[i].cbits;
+         bool seen = false;
+         for (unsigned j = 0; j < i; ++j) {
+            if (rarr[j].cbits == cbits) {
+               seen = true;
+               break;
+            }
+         }
+         if (seen)
+            continue;
+
+         util_dynarray_clear(&w_entries);
+         util_dynarray_clear(&s_entries);
+
+         /* Tally covered uses of each w_mul and distinct outer scales for cbits. */
+         for (unsigned r = i; r < nroots; ++r) {
+            if (rarr[r].cbits != cbits)
+               continue;
+            for (unsigned t = 0; t < rarr[r].nterms; ++t) {
+               nir_alu_instr *wm = rarr[r].terms[t].w_mul;
+               bool found = false;
+               util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+                  if (we->w_mul == wm) {
+                     we->covered_uses++;
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found) {
+                  struct cscale_w_entry ne = {
+                     .w_mul = wm,
+                     .v_src = rarr[r].terms[t].v_src,
+                     .covered_uses = 1,
+                  };
+                  util_dynarray_append(&w_entries, ne);
+               }
+            }
+            bool sfound = false;
+            util_dynarray_foreach(&s_entries, struct cscale_s_entry, se) {
+               if (nir_scalar_equal(se->scale, rarr[r].scale)) {
+                  sfound = true;
+                  break;
+               }
+            }
+            if (!sfound) {
+               struct cscale_s_entry nse = {.scale = rarr[r].scale};
+               util_dynarray_append(&s_entries, nse);
+            }
+         }
+
+         /* Reject if any outer scale or outer instr conflicts with a w_mul or
+          * another root's outer instr in this group. */
+         bool scale_conflicts = false;
+         for (unsigned r = i; r < nroots && !scale_conflicts; ++r) {
+            if (rarr[r].cbits != cbits)
+               continue;
+            for (unsigned r2 = r + 1; r2 < nroots; ++r2) {
+               if (rarr[r2].cbits == cbits && rarr[r2].outer == rarr[r].outer) {
+                  scale_conflicts = true;
+                  break;
+               }
+            }
+            util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+               if (rarr[r].outer == we->w_mul) {
+                  scale_conflicts = true;
+                  break;
+               }
+            }
+         }
+         util_dynarray_foreach(&s_entries, struct cscale_s_entry, se) {
+            util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+               if (se->scale.def == &we->w_mul->def) {
+                  scale_conflicts = true;
+                  break;
+               }
+            }
+            if (scale_conflicts)
+               break;
+         }
+         if (scale_conflicts)
+            continue;
+
+         unsigned killed_muls = 0;
+         util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+            if (we->covered_uses == list_length(&we->w_mul->def.uses))
+               killed_muls++;
+         }
+
+         unsigned added_muls = 0;
+         util_dynarray_foreach(&s_entries, struct cscale_s_entry, se) {
+            if (!nir_scalar_is_const(se->scale))
+               added_muls++;
+         }
+
+         if (killed_muls <= added_muls)
+            continue;
+
+         /* Materialize scalar unscaled weights once at each w_mul site. */
+         util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+            b->cursor = nir_before_instr(&we->w_mul->instr);
+            we->v_def = nir_mov_scalar(b, we->v_src);
+            we->v_def->divergent = we->v_src.def->divergent;
+         }
+
+         /* Rewrite each root's terms and scale its outer multiplier by C. */
+         const float cval = rarr[i].cval;
+         for (unsigned r = i; r < nroots; ++r) {
+            if (rarr[r].cbits != cbits)
+               continue;
+            for (unsigned t = 0; t < rarr[r].nterms; ++t) {
+               nir_def *v_def = NULL;
+               util_dynarray_foreach(&w_entries, struct cscale_w_entry, we) {
+                  if (we->w_mul == rarr[r].terms[t].w_mul) {
+                     v_def = we->v_def;
+                     break;
+                  }
+               }
+               assert(v_def != NULL);
+               const unsigned slot = rarr[r].terms[t].slot;
+               nir_src_rewrite(&rarr[r].terms[t].prod->src[slot].src, v_def);
+               rarr[r].terms[t].prod->src[slot].swizzle[0] = 0;
+            }
+
+            nir_def *scaled = NULL;
+            util_dynarray_foreach(&s_entries, struct cscale_s_entry, se) {
+               if (nir_scalar_equal(se->scale, rarr[r].scale)) {
+                  if (!se->scaled_def) {
+                     if (nir_scalar_is_const(se->scale)) {
+                        b->cursor = nir_after_phis(block);
+                        se->scaled_def = nir_imm_float(
+                           b, (float)(nir_scalar_as_float(se->scale) *
+                                      (double)cval));
+                     } else {
+                        nir_instr *si = nir_def_instr(se->scale.def);
+                        if (si->block == block &&
+                            si->type != nir_instr_type_phi)
+                           b->cursor = nir_after_instr(si);
+                        else
+                           b->cursor = nir_after_phis(block);
+                        unsigned saved_fp_math = b->fp_math_ctrl;
+                        b->fp_math_ctrl = nir_fp_fast_math;
+                        nir_def *scale_scalar = nir_mov_scalar(b, se->scale);
+                        scale_scalar->divergent = se->scale.def->divergent;
+                        se->scaled_def =
+                           nir_fmul_imm(b, scale_scalar, cval);
+                        se->scaled_def->divergent = se->scale.def->divergent;
+                        b->fp_math_ctrl = saved_fp_math;
+                     }
+                  }
+                  scaled = se->scaled_def;
+                  break;
+               }
+            }
+            assert(scaled != NULL);
+            const unsigned sslot = rarr[r].scale_slot;
+            nir_src_rewrite(&rarr[r].outer->src[sslot].src, scaled);
+            rarr[r].outer->src[sslot].swizzle[0] = 0;
+         }
+
+         /* Recompute candidates after mutating so subsequent cbits groups never
+          * observe stale cached w_mul factors or outer sources. Each mutation
+          * strictly reduces the number of live const-scaled fmuls in block. */
+         progress = true;
+         mutated = true;
+         break;
+      }
+
+      if (!mutated)
+         break;
+   }
+
+   if (arrays_init) {
+      util_dynarray_fini(&s_entries);
+      util_dynarray_fini(&w_entries);
+      util_dynarray_fini(&roots);
+   }
+   return progress;
+}
+
 bool
 agx_nir_opt_factor_sums(nir_shader *shader)
 {
@@ -612,6 +1060,8 @@ agx_nir_opt_factor_sums(nir_shader *shader)
                                     nir_metadata_divergence);
 
       nir_foreach_block(block, impl) {
+         if (factor_shared_const_scales(&ctx.b, block))
+            impl_progress = true;
          ctx.block = block;
          ctx.loop = get_loop(block);
 

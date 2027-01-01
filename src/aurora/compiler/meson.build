@@ -1199,6 +1199,7 @@ if with_tests
          'test/test-run-length-threshold.cpp',
          'test/test-factor-blends.cpp',
          'test/test-factor-sums.cpp',
+         'test/test-agx3-compute-hoist-mlp.cpp',
          'test/test-packed-sbfe.cpp',
          'test/test-nonneg-idiv.cpp',
          'test/test-narrow-barriers.cpp',
