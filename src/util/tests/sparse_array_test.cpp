@@ -43,6 +43,39 @@ test_thread(void *_state)
    return 0;
 }
 
+TEST(SparseArrayTest, LookupDoesNotAllocate)
+{
+   struct util_sparse_array arr;
+   util_sparse_array_init(&arr, sizeof(uint64_t), 8);
+
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 0), nullptr);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, UINT64_MAX), nullptr);
+   EXPECT_EQ(arr.root, 0u);
+
+   uint64_t *first = (uint64_t *)util_sparse_array_get(&arr, 0);
+   *first = 42;
+   uintptr_t root = arr.root;
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 0), first);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 7),
+             util_sparse_array_get(&arr, 7)); // Same allocated leaf, zero value.
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 8), nullptr);
+   EXPECT_EQ(arr.root, root);
+
+   uint64_t *second = (uint64_t *)util_sparse_array_get(&arr, 64);
+   *second = 17;
+   root = arr.root;
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 0), first);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 64), second);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 8), nullptr);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, 128), nullptr);
+   EXPECT_EQ(util_sparse_array_lookup(&arr, UINT64_MAX), nullptr);
+   EXPECT_EQ(arr.root, root);
+   EXPECT_EQ(*first, 42u);
+   EXPECT_EQ(*second, 17u);
+
+   util_sparse_array_finish(&arr);
+}
+
 TEST(SparseArrayTest, Multithread)
 {
    const int num_runs = 16;

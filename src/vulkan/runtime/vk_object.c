@@ -193,9 +193,14 @@ static VkResult
 get_swapchain_private_data_locked(struct vk_device *device,
                                   uint64_t objectHandle,
                                   struct vk_private_data_slot *slot,
+                                  bool create,
                                   uint64_t **private_data)
 {
    if (unlikely(device->swapchain_private == NULL)) {
+      if (!create) {
+         *private_data = NULL;
+         return VK_SUCCESS;
+      }
       /* Even though VkSwapchain/Surface are non-dispatchable objects, we know
        * a priori that these are actually pointers so we can use
        * the pointer hash table for them.
@@ -209,6 +214,11 @@ get_swapchain_private_data_locked(struct vk_device *device,
       _mesa_hash_table_search(device->swapchain_private,
                               (void *)(uintptr_t)objectHandle);
    if (unlikely(entry == NULL)) {
+      if (!create) {
+         *private_data = NULL;
+         return VK_SUCCESS;
+      }
+
       struct util_sparse_array *swapchain_private =
          ralloc(device->swapchain_private, struct util_sparse_array);
       util_sparse_array_init(swapchain_private, sizeof(uint64_t), 8);
@@ -221,7 +231,8 @@ get_swapchain_private_data_locked(struct vk_device *device,
    }
 
    struct util_sparse_array *swapchain_private = entry->data;
-   *private_data = util_sparse_array_get(swapchain_private, slot->index);
+   *private_data = create ? util_sparse_array_get(swapchain_private, slot->index)
+                          : util_sparse_array_lookup(swapchain_private, slot->index);
 
    return VK_SUCCESS;
 }
@@ -231,6 +242,7 @@ vk_object_base_private_data(struct vk_device *device,
                             VkObjectType objectType,
                             uint64_t objectHandle,
                             VkPrivateDataSlot privateDataSlot,
+                            bool create,
                             uint64_t **private_data)
 {
    VK_FROM_HANDLE(vk_private_data_slot, slot, privateDataSlot);
@@ -250,14 +262,16 @@ vk_object_base_private_data(struct vk_device *device,
        objectType == VK_OBJECT_TYPE_SURFACE_KHR) {
       mtx_lock(&device->swapchain_private_mtx);
       VkResult result = get_swapchain_private_data_locked(device, objectHandle,
-                                                          slot, private_data);
+                                                          slot, create,
+                                                          private_data);
       mtx_unlock(&device->swapchain_private_mtx);
       return result;
    }
 
    struct vk_object_base *obj =
       vk_object_base_from_u64_handle(objectHandle, objectType);
-   *private_data = util_sparse_array_get(&obj->private_data, slot->index);
+   *private_data = create ? util_sparse_array_get(&obj->private_data, slot->index)
+                          : util_sparse_array_lookup(&obj->private_data, slot->index);
 
    return VK_SUCCESS;
 }
@@ -272,7 +286,7 @@ vk_object_base_set_private_data(struct vk_device *device,
    uint64_t *private_data;
    VkResult result = vk_object_base_private_data(device,
                                                  objectType, objectHandle,
-                                                 privateDataSlot,
+                                                 privateDataSlot, true,
                                                  &private_data);
    if (unlikely(result != VK_SUCCESS))
       return result;
@@ -291,9 +305,9 @@ vk_object_base_get_private_data(struct vk_device *device,
    uint64_t *private_data;
    VkResult result = vk_object_base_private_data(device,
                                                  objectType, objectHandle,
-                                                 privateDataSlot,
+                                                 privateDataSlot, false,
                                                  &private_data);
-   if (likely(result == VK_SUCCESS)) {
+   if (likely(result == VK_SUCCESS && private_data != NULL)) {
       *pData = *private_data;
    } else {
       *pData = 0;

@@ -141,6 +141,39 @@ util_sparse_array_get(struct util_sparse_array *arr, uint64_t idx)
           (idx & node_mask) * arr->elem_size;
 }
 
+/* Look up an existing element without allocating any missing nodes.  A
+ * concurrent insertion may be observed as absent; existing elements stay at
+ * their original addresses.
+ */
+static inline void *
+util_sparse_array_lookup(struct util_sparse_array *arr, uint64_t idx)
+{
+   const unsigned node_size_log2 = arr->node_size_log2;
+   const uint64_t node_mask = (1ull << node_size_log2) - 1;
+   uintptr_t node = p_atomic_read(&arr->root);
+
+   if (!node)
+      return NULL;
+
+   unsigned level = _util_sparse_array_node_level(node);
+   if ((idx >> (level * node_size_log2)) > node_mask)
+      return NULL;
+
+   while (level > 0) {
+      uintptr_t *children = (uintptr_t *)_util_sparse_array_node_data(node);
+      const uint64_t child_idx = (idx >> (level * node_size_log2)) & node_mask;
+
+      node = p_atomic_read(&children[child_idx]);
+      if (!node)
+         return NULL;
+
+      level = _util_sparse_array_node_level(node);
+   }
+
+   return (char *)_util_sparse_array_node_data(node) +
+          (idx & node_mask) * arr->elem_size;
+}
+
 void util_sparse_array_validate(struct util_sparse_array *arr);
 
 /** A thread-safe free list for use with struct util_sparse_array
