@@ -48,6 +48,10 @@ struct hk_g17p_storage_dirty_entry {
     * layout (hk_g17p_storage_cmd_note_barrier()). Only trusted while nothing
     * else shares the memory. */
    bool layout_hidden;
+   /* Set on a CB-local reset_only entry that superseded an earlier compressed
+    * write or deferred clear in the same CB, so submit-time skip_reset cannot
+    * trust pre-CB uncomp_mips. Cleared when merged into device state. */
+   bool dirty_in_cb;
 };
 
 /* What a command buffer does with a demoted image, for the policy that demotes
@@ -180,6 +184,9 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray decompresses;             /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean;                    /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_before_storage;     /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray discard_before_storage;   /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray discard_trimmed_before_storage; /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray deferred_undef_trimmed;   /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_after;              /* hk_g17p_storage_dirty_entry */
    /* Ranges that barriers moved to a layout that storage shaders can reach.
     * They start out in `exposing`, which a decompress at the barrier removes
@@ -379,6 +386,10 @@ void hk_g17p_storage_cmd_note_alias_write(struct hk_cmd_buffer *cmd,
                                           const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
+void hk_g17p_storage_cmd_note_deferred_undef_reset(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, bool has_deferred_clear,
+   bool from_prepare);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
                                                  struct hk_image *image,
                                                  uint32_t base_mip,

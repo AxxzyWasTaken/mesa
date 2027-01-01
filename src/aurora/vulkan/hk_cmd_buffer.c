@@ -4820,6 +4820,9 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                if (skipped_guard) {
                   hk_g17p_storage_cmd_note_skipped_range(
                      cmd, image, &bar->subresourceRange, skipped_reset_only);
+               } else if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                  hk_g17p_storage_cmd_note_deferred_undef_reset(
+                     cmd, image, bar, has_deferred_clear, true);
                }
                continue;
             }
@@ -4837,14 +4840,23 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                ((uint8_t *)cmd->g17p_storage.barrier_ops.data)[i] = (uint8_t)op;
 
             VkImageMemoryBarrier2 b = *bar;
+            const VkImageLayout old_layout =
+               hk_image_barrier_old_layout(image, bar);
+            const bool deferred_reset =
+               op == HK_G17P_STORAGE_BAR_RESET &&
+               old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+               old_layout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT;
             /* In-place metadata reset / decompression rewrites tile/metadata
              * state for the whole subresource: order every later command after
-             * it (even readers outside the barrier's narrow dstStageMask), and
-             * if a decompress barrier carried srcStageMask == NONE (relying on
-             * an earlier barrier chain), order it after all prior work. */
+             * it (even readers outside the barrier's narrow dstStageMask).
+             * Order any materialised deferred reset (old_layout != UNDEFINED /
+             * ZERO_INITIALIZED_EXT) after all prior work since the earlier
+             * UNDEFINED barrier emitted no transition stream, and likewise
+             * widen a decompress barrier that carried srcStageMask == NONE. */
             b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            if (op == HK_G17P_STORAGE_BAR_DECOMPRESS &&
-                b.srcStageMask == VK_PIPELINE_STAGE_2_NONE)
+            if (deferred_reset ||
+                (op == HK_G17P_STORAGE_BAR_DECOMPRESS &&
+                 b.srcStageMask == VK_PIPELINE_STAGE_2_NONE))
                b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
             after_indirect |= brl_sync_transition_kinds(

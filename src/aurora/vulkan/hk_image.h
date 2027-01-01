@@ -229,6 +229,12 @@ struct hk_image {
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;
+   /* Atomic bitmask of mip levels (0..31) whose only pending device-dirty
+    * state is a whole-layer deferred UNDEFINED reset_only entry (no live
+    * compressed tiles). Advisory hint used to route cross-CB COLOR_ATT ->
+    * GENERAL(STORAGE) through a submit-time uncomp_writes guard instead of
+    * inline BAR_DECOMPRESS. */
+   uint32_t g17p_storage_reset_only_mips;
    /* Atomic bitmask of array layers (0..63) of mip 0 whose metadata is
     * guaranteed tile_uncompressed and not re-compressed since, enabling
     * per-layer tracking on layered 2D arrays / cubemaps (array_layers <= 64). */
