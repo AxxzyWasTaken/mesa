@@ -448,9 +448,9 @@ u_upload_alloc_clientptr(struct u_upload_mgr *upload,
    u_upload_alloc(upload, 0, size, alignment,
                   out_offset, outbuf, releasebuf,
                   (void**)&ptr);
-   assert(ptr == PIPE_TRANSFER_CLIENT_POINTER);
+   assert(!ptr || ptr == PIPE_TRANSFER_CLIENT_POINTER);
 
-   *transfer_clientptr = upload->transfer;
+   *transfer_clientptr = ptr ? upload->transfer : NULL;
 }
 
 void

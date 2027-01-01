@@ -7669,8 +7669,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    }
 
    uint32_t *blk_instrs_prefix = NULL;
+   uint32_t *blk_loop_hdrs_prefix = NULL;
    if (hdr_keep && ctx->num_blocks > 0) {
       blk_instrs_prefix =
+         rzalloc_array(memctx, uint32_t, ctx->num_blocks + 1);
+      blk_loop_hdrs_prefix =
          rzalloc_array(memctx, uint32_t, ctx->num_blocks + 1);
       if (blk_instrs_prefix) {
          agx_foreach_block(ctx, blk) {
@@ -7683,6 +7686,13 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          }
          for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
             blk_instrs_prefix[bi] += blk_instrs_prefix[bi - 1];
+      }
+      if (blk_loop_hdrs_prefix) {
+         agx_foreach_block(ctx, blk) {
+            blk_loop_hdrs_prefix[blk->index + 1] = blk->loop_header ? 1u : 0u;
+         }
+         for (unsigned bi = 1; bi <= ctx->num_blocks; ++bi)
+            blk_loop_hdrs_prefix[bi] += blk_loop_hdrs_prefix[bi - 1];
       }
    }
 
@@ -7753,14 +7763,20 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
           * repeating min_algorithm() over giant outer loops.
           */
          const unsigned loop_blocks = last - block->index + 1u;
+         /* Fail closed if prefix allocation failed so OOM never bypasses caps. */
          const unsigned loop_instrs =
             blk_instrs_prefix
                ? (blk_instrs_prefix[last + 1] - blk_instrs_prefix[block->index])
-               : 0u;
+               : UINT32_MAX;
+         const unsigned shader_blocks = ctx->num_blocks;
+         const unsigned shader_instrs =
+            blk_instrs_prefix ? blk_instrs_prefix[ctx->num_blocks] : UINT32_MAX;
+         const unsigned nested_loops = agx_spill_hdr_dry_run_nested_loops(
+            blk_loop_hdrs_prefix, block->index, last);
          if (has_backedge &&
-             agx_spill_hdr_dry_run_allowed(loop_blocks, loop_instrs,
-                                           hdr_dry_blocks_used,
-                                           hdr_dry_instrs_used)) {
+             agx_spill_hdr_dry_run_allowed_ex(
+                loop_blocks, loop_instrs, nested_loops, shader_blocks,
+                shader_instrs, hdr_dry_blocks_used, hdr_dry_instrs_used)) {
             hdr_dry_blocks_used += loop_blocks;
             hdr_dry_instrs_used += loop_instrs;
             memset(hdr_dry_evicted, 0, BITSET_BYTES(n));
@@ -7961,9 +7977,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
             }
 
             if (has_promote_cand &&
-                agx_spill_hdr_dry_run_allowed(loop_blocks, loop_instrs,
-                                              hdr_dry_blocks_used,
-                                              hdr_dry_instrs_used)) {
+                agx_spill_hdr_dry_run_allowed_ex(
+                   loop_blocks, loop_instrs, nested_loops, shader_blocks,
+                   shader_instrs, hdr_dry_blocks_used, hdr_dry_instrs_used)) {
                hdr_dry_blocks_used += loop_blocks;
                hdr_dry_instrs_used += loop_instrs;
                memcpy(hdr_orig_keep, hdr_keep, BITSET_BYTES(n));

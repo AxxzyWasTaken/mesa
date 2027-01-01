@@ -23792,6 +23792,179 @@ test_uab_set_mask_and_cdm_write_bloom_ta(void)
    }
 }
 
+static void
+test_forget_stream_cross_sq_masks(void)
+{
+   /* 1. dep_forget_stream() forgetting a VDM stream must populate
+    * req_mask[HK_SYNC_CDM] when a transitive CDM dependency is merged into
+    * st->req[k][HK_SYNC_CDM] under masks_tracked == true. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream VDM->CDM starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+
+      /* Render r1 waits on CDM stream x0 via pass_pre_gfx_wait, leaving
+       * st->req and req_mask[CDM] completely empty. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_note_pass_pre_gfx_wait(cmd, x0);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("VDM r1 records CDM cut on x0 with empty req_mask[CDM]",
+        r1->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           cmd->sync.req_mask[HK_SYNC_CDM] == 0);
+
+      hk_sync_after_stream(cmd, r1, HK_SYNC_COMPUTE);
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("pre-forget req[COMPUTE][VDM] points at r1 while req_mask[CDM] lacks COMPUTE",
+        cmd->sync.req[comp_k][HK_SYNC_VDM].cut == r1 &&
+           cmd->sync.req[comp_k][HK_SYNC_CDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) == 0);
+
+      hk_sync_forget_stream(cmd, r1);
+      list_del(&r1->node);
+
+      T("forget_stream VDM->CDM sets req_mask[CDM] for COMPUTE",
+        cmd->sync.req[comp_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) != 0);
+
+      /* Chaining barrier with last[COMPUTE][CDM] == NULL relies solely on
+       * barrier_source_dependencies_from_req() / req_mask[CDM]. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
+      T("chained barrier sees transitive CDM cut after VDM forget",
+        cmd->sync.req[frag_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_GFX_FRAG) != 0);
+
+      /* Direct consumers via req_collect_mask() also see x0. */
+      struct hk_cs *c2 = add(cmd, true);
+      struct hk_cs *r2 = add(cmd, false);
+      T("req_collect_mask sees transitive CDM cut on COMPUTE and FRAG",
+        c2->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           r2->sync.dep[HK_SYNC_CDM].cut == x0);
+   }
+
+   /* 2. dep_forget_stream() forgetting a CDM stream must populate
+    * req_mask[HK_SYNC_VDM] when a transitive VDM dependency is merged into
+    * st->req[k][HK_SYNC_VDM] under masks_tracked == true. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream CDM->VDM starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      /* Render r0 followed by a post_gfx CDM stream c1 waiting on r0 leaves
+       * req_mask[VDM] == 0. */
+      hk_sync_begin_rendering(cmd, false);
+      struct hk_cs *r0 = test_alloc(sizeof(*r0));
+      r0->type = HK_CS_VDM;
+      list_addtail(&r0->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, r0, &cmd->current_cs.gfx, false);
+      cmd->current_cs.gfx = r0;
+
+      cmd->sync.kind_override = HK_SYNC_STAMP;
+      struct hk_cs *c1 = test_alloc(sizeof(*c1));
+      c1->type = HK_CS_CDM;
+      list_addtail(&c1->node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, c1, &cmd->current_cs.post_gfx, true);
+      cmd->sync.kind_override = 0;
+      cmd->current_cs.post_gfx = NULL;
+      cmd->current_cs.gfx = NULL;
+      hk_sync_end_rendering(cmd, false);
+      T("post_gfx CDM c1 records VDM cut on r0 with empty req_mask[VDM]",
+        c1->sync.dep[HK_SYNC_VDM].cut == r0 &&
+           cmd->sync.req_mask[HK_SYNC_VDM] == 0);
+
+      hk_sync_after_stream(cmd, c1, HK_SYNC_XFER);
+      const unsigned xfer_k = util_logbase2(HK_SYNC_XFER);
+      T("pre-forget req[XFER][CDM] points at c1 while req_mask[VDM] lacks XFER",
+        cmd->sync.req[xfer_k][HK_SYNC_CDM].cut == c1 &&
+           cmd->sync.req[xfer_k][HK_SYNC_VDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_XFER) == 0);
+
+      hk_sync_forget_stream(cmd, c1);
+      list_del(&c1->node);
+
+      T("forget_stream CDM->VDM sets req_mask[VDM] for XFER",
+        cmd->sync.req[xfer_k][HK_SYNC_VDM].cut == r0 &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_XFER) != 0);
+
+      /* Chaining barrier with last[XFER][VDM] == NULL relies on req_mask[VDM]. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("chained barrier sees transitive VDM cut after CDM forget",
+        cmd->sync.req[comp_k][HK_SYNC_VDM].cut == r0 &&
+           (cmd->sync.req_mask[HK_SYNC_VDM] & HK_SYNC_COMPUTE) != 0);
+
+      struct hk_cs *c2 = add(cmd, true);
+      T("req_collect_mask sees transitive VDM cut after CDM forget",
+        c2->sync.dep[HK_SYNC_VDM].cut == r0);
+   }
+
+   /* 3. dep_vdm_ta_forget_stream() (sq == HK_SYNC_VDM) must set
+    * req_mask[HK_SYNC_CDM] |= HK_SYNC_COMPUTE when forgetting the VDM stream
+    * named by req_cdm_vdm_ta merges a transitive CDM cut into
+    * st->req[COMPUTE][HK_SYNC_CDM]. */
+   {
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_reset(cmd);
+      T("forget_stream req_cdm_vdm_ta starts with masks_tracked",
+        cmd->sync.masks_tracked);
+
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *x0 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_note_pass_pre_gfx_wait(cmd, x0);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_end_rendering(cmd, false);
+      T("TA render r1 records CDM cut on x0 with empty req_mask[CDM]",
+        r1->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           cmd->sync.req_mask[HK_SYNC_CDM] == 0);
+
+      cmd->sync.req_cdm_vdm_ta.cut = r1;
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      T("pre-forget req_cdm_vdm_ta points at r1 while req_mask[CDM] lacks COMPUTE",
+        cmd->sync.req_cdm_vdm_ta.cut == r1 &&
+           cmd->sync.req[comp_k][HK_SYNC_CDM].cut == NULL &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) == 0);
+
+      hk_sync_forget_stream(cmd, r1);
+      list_del(&r1->node);
+
+      T("dep_vdm_ta_forget_stream populates req[COMPUTE][CDM] and req_mask[CDM]",
+        cmd->sync.req[comp_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_COMPUTE) != 0);
+
+      /* Chaining barrier with last[COMPUTE][CDM] == NULL must observe x0. */
+      mem_bar_ta(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_READ_BIT);
+      const unsigned frag_k = util_logbase2(HK_SYNC_GFX_FRAG);
+      T("chained barrier sees transitive CDM cut from req_cdm_vdm_ta forget",
+        cmd->sync.req[frag_k][HK_SYNC_CDM].cut == x0 &&
+           (cmd->sync.req_mask[HK_SYNC_CDM] & HK_SYNC_GFX_FRAG) != 0);
+
+      struct hk_cs *c2 = add(cmd, true);
+      struct hk_cs *r2 = add(cmd, false);
+      T("req_collect_mask sees transitive CDM cut from req_cdm_vdm_ta forget",
+        c2->sync.dep[HK_SYNC_CDM].cut == x0 &&
+           r2->sync.dep[HK_SYNC_CDM].cut == x0);
+   }
+}
+
 int
 main(void)
 {
@@ -25890,6 +26063,7 @@ main(void)
    run_test(test_general_cdm_ro_and_att_vdm_narrowing);
    run_test(test_compute_ta_barriers);
    run_test(test_uab_set_mask_and_cdm_write_bloom_ta);
+   run_test(test_forget_stream_cross_sq_masks);
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

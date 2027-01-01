@@ -54,6 +54,9 @@ void
 zink_batch_state_destroy(struct zink_screen *screen, struct zink_batch_state *bs);
 
 void
+zink_batch_destroy_all(struct zink_screen *screen);
+
+void
 zink_batch_state_clear_resources(struct zink_screen *screen, struct zink_batch_state *bs);
 
 void

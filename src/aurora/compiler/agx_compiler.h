@@ -117,6 +117,16 @@ extern "C" {
 #define AGX_HUGE_SHADER_INNER_TRIALS         6u
 #define AGX_HUGE_SHADER_OUTER_RETRIES        2u
 
+/* Separate bounded inner-trial budget for moderate ray-traversal compute
+ * shaders (<= AGX_TRIAL_BUDGET_RT_RESCUE_MAX_INSTRS, e.g. 5k-9.5k ray-tracing
+ * kernels). Keeping RT rescue trials on their own counter prevents pre-NIR
+ * hoist/window retries from starving NIR_PRESSURE_* and post-NIR 104-reg RT
+ * occupancy recovery, while leaving all non-RT shaders and oversized (>12k)
+ * RT compile bombs strictly on the tighter general Tier-1 caps. */
+#define AGX_TRIAL_BUDGET_RT_RESCUE_MAX_INSTRS   12288u
+#define AGX_TRIAL_BUDGET_RT_RESCUE_INNER_TRIALS 24u
+#define AGX_TRIAL_BUDGET_RT_RESCUE_TOTAL_TRIALS 32u
+
 static inline bool
 agx_trial_budget_limits(unsigned instrs, unsigned *total_cap,
                         unsigned *inner_cap, unsigned *outer_cap)
@@ -152,24 +162,112 @@ agx_trial_budget_limits(unsigned instrs, unsigned *total_cap,
    return true;
 }
 
-/* Visit budget for agx_spill()'s loop-header dry-run analysis so deeply nested
- * multi-loop shaders cannot spend hundreds of milliseconds repeating
- * min_algorithm() dry-runs over large outer loops. */
-#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS 128u
-#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS 4096u
-#define AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS      512u
-#define AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS      16384u
+static inline bool
+agx_trial_budget_rt_rescue_eligible(unsigned fn_instrs, unsigned shader_instrs)
+{
+   const unsigned max_instrs = MAX2(shader_instrs, fn_instrs);
+   return fn_instrs <= AGX_TRIAL_BUDGET_RT_RESCUE_MAX_INSTRS &&
+          max_instrs <= AGX_TRIAL_BUDGET_RT_RESCUE_MAX_INSTRS;
+}
+
+static inline bool
+agx_trial_budget_inner_allowed(unsigned fn_instrs, unsigned shader_instrs,
+                               unsigned fn_general_trials,
+                               unsigned fn_rt_rescue_trials,
+                               unsigned total_general_trials,
+                               unsigned total_rt_rescue_trials, bool rt_rescue)
+{
+   const unsigned max_instrs = MAX2(shader_instrs, fn_instrs);
+
+   if (rt_rescue && agx_trial_budget_rt_rescue_eligible(fn_instrs, max_instrs)) {
+      if (max_instrs <= AGX_TRIAL_BUDGET_LARGE_INSTRS)
+         return true;
+      return fn_rt_rescue_trials < AGX_TRIAL_BUDGET_RT_RESCUE_INNER_TRIALS &&
+             total_rt_rescue_trials < AGX_TRIAL_BUDGET_RT_RESCUE_TOTAL_TRIALS;
+   }
+
+   unsigned inner_cap = 0u;
+   if (agx_trial_budget_limits(fn_instrs, NULL, &inner_cap, NULL) &&
+       fn_general_trials >= inner_cap)
+      return false;
+
+   unsigned total_cap = 0u;
+   if (agx_trial_budget_limits(max_instrs, &total_cap, NULL, NULL) &&
+       total_general_trials >= total_cap)
+      return false;
+
+   return true;
+}
+
+/* Visit budget for agx_spill()'s loop-header dry-run analysis. Deeply nested
+ * loops (>= AGX_SPILL_HDR_DRY_RUN_NESTED_THRESHOLD enclosed loop headers) and
+ * oversized shaders (> AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_BLOCKS blocks or >
+ * AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_INSTRS instructions) keep the tight caps so
+ * compile bombs cannot spend hundreds of milliseconds repeating min_algorithm()
+ * dry-runs. Moderate shaders with shallow/sibling sub-loops (e.g. primary RT
+ * loops enclosing a handful of traversal/material loops) get a wider, strictly
+ * bounded dry-run budget so loop-header spill pruning and promotion still run. */
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_THRESHOLD        8u
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_UNKNOWN          UINT32_MAX
+#define AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_BLOCKS       1280u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_INSTRS       28672u
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_LOOP_BLOCKS  128u
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_LOOP_INSTRS  4096u
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_BLOCKS       512u
+#define AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_INSTRS       16384u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS         512u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS         16384u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS              1280u
+#define AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS              32768u
+
+static inline unsigned
+agx_spill_hdr_dry_run_nested_loops(const uint32_t *loop_hdrs_prefix,
+                                   unsigned hdr_idx, unsigned last_idx)
+{
+   /* Fail closed when the prefix array is unavailable (OOM) or invalid. */
+   if (!loop_hdrs_prefix || last_idx < hdr_idx)
+      return AGX_SPILL_HDR_DRY_RUN_NESTED_UNKNOWN;
+
+   const uint32_t start = loop_hdrs_prefix[hdr_idx + 1u];
+   const uint32_t end = loop_hdrs_prefix[last_idx + 1u];
+   if (end < start)
+      return AGX_SPILL_HDR_DRY_RUN_NESTED_UNKNOWN;
+   return end - start;
+}
+
+static inline bool
+agx_spill_hdr_dry_run_allowed_ex(unsigned loop_blocks, unsigned loop_instrs,
+                                 unsigned nested_loops, unsigned shader_blocks,
+                                 unsigned shader_instrs, unsigned blocks_used,
+                                 unsigned instrs_used)
+{
+   const bool restricted =
+      nested_loops >= AGX_SPILL_HDR_DRY_RUN_NESTED_THRESHOLD ||
+      shader_blocks > AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_BLOCKS ||
+      shader_instrs > AGX_SPILL_HDR_DRY_RUN_MAX_SHADER_INSTRS;
+   const unsigned max_loop_blocks =
+      restricted ? AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_LOOP_BLOCKS
+                 : AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS;
+   const unsigned max_loop_instrs =
+      restricted ? AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_LOOP_INSTRS
+                 : AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS;
+   const unsigned max_blocks = restricted ? AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_BLOCKS
+                                          : AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS;
+   const unsigned max_instrs = restricted ? AGX_SPILL_HDR_DRY_RUN_NESTED_MAX_INSTRS
+                                          : AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS;
+
+   return loop_blocks <= max_loop_blocks && loop_instrs <= max_loop_instrs &&
+          blocks_used <= max_blocks &&
+          loop_blocks <= max_blocks - blocks_used &&
+          instrs_used <= max_instrs && loop_instrs <= max_instrs - instrs_used;
+}
 
 static inline bool
 agx_spill_hdr_dry_run_allowed(unsigned loop_blocks, unsigned loop_instrs,
                               unsigned blocks_used, unsigned instrs_used)
 {
-   return loop_blocks <= AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_BLOCKS &&
-          loop_instrs <= AGX_SPILL_HDR_DRY_RUN_MAX_LOOP_INSTRS &&
-          blocks_used <= AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS &&
-          loop_blocks <= AGX_SPILL_HDR_DRY_RUN_MAX_BLOCKS - blocks_used &&
-          instrs_used <= AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS &&
-          loop_instrs <= AGX_SPILL_HDR_DRY_RUN_MAX_INSTRS - instrs_used;
+   return agx_spill_hdr_dry_run_allowed_ex(loop_blocks, loop_instrs, 0u, 0u, 0u,
+                                           blocks_used, instrs_used);
 }
 
 struct agx_shader_info;
@@ -2277,6 +2375,7 @@ struct agx_outer_retry_counts {
    unsigned preamble_480;
    unsigned outer_retries;
    unsigned speculative_trials;
+   unsigned rt_rescue_trials;
 };
 void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 

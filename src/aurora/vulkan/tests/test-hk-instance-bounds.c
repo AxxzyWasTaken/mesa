@@ -155,6 +155,9 @@ struct context {
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkPipelineLayout layout;
+   VkPipeline pipeline;
+   enum pipe pipeline_pipe;
+   uint32_t pipeline_flags;
    uint32_t lanes;
    uint8_t *map;
    uint64_t address;
@@ -338,6 +341,7 @@ init(struct context *ctx)
 static void
 fini(struct context *ctx)
 {
+   vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
    vkFreeMemory(ctx->device, ctx->memory, NULL);
@@ -357,11 +361,17 @@ alloc_arena(struct context *ctx, size_t bytes, size_t align, uint64_t *gpu)
    return memset(ctx->map + offset, 0, bytes);
 }
 
-/* One dispatch of a shader, specialized as vk_get_bvh_build_pipeline_spv(). */
-static void
-run(struct context *ctx, enum pipe pipe, uint32_t build_flags, const void *push,
-    size_t push_size, uint32_t groups)
+/* Keep the last specialization for the many independent bounds cases.
+ * The context's device, layout and subgroup size are fixed. run() waits for
+ * each dispatch, so replacing the pipeline cannot race submitted work. */
+static VkPipeline
+get_pipeline(struct context *ctx, enum pipe pipe, uint32_t build_flags)
 {
+   if (ctx->pipeline && ctx->pipeline_pipe == pipe &&
+       ctx->pipeline_flags == build_flags)
+      return ctx->pipeline;
+
+   vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
    const VkShaderModuleCreateInfo module_info = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = shaders[pipe].size, .pCode = shaders[pipe].code,
@@ -386,9 +396,20 @@ run(struct context *ctx, enum pipe pipe, uint32_t build_flags, const void *push,
       },
       .layout = ctx->layout,
    };
-   VkPipeline pipeline;
-   VK_OK(vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL, &pipeline));
+   VK_OK(vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &info, NULL,
+                                  &ctx->pipeline));
+   vkDestroyShaderModule(ctx->device, module, NULL);
+   ctx->pipeline_pipe = pipe;
+   ctx->pipeline_flags = build_flags;
+   return ctx->pipeline;
+}
 
+/* One dispatch of a shader, specialized as vk_get_bvh_build_pipeline_spv(). */
+static void
+run(struct context *ctx, enum pipe pipe, uint32_t build_flags, const void *push,
+    size_t push_size, uint32_t groups)
+{
+   VkPipeline pipeline = get_pipeline(ctx, pipe, build_flags);
    const VkCommandBufferBeginInfo begin = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -404,9 +425,6 @@ run(struct context *ctx, enum pipe pipe, uint32_t build_flags, const void *push,
    };
    VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
    VK_OK(vkQueueWaitIdle(ctx->queue));
-
-   vkDestroyPipeline(ctx->device, pipeline, NULL);
-   vkDestroyShaderModule(ctx->device, module, NULL);
 }
 
 /* Generate the leaves of one geometry. */

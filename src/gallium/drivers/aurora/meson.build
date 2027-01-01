@@ -738,6 +738,7 @@ if with_tests and with_tools.contains('drm-shim')
       ],
       env : ['ASAHI_SHIM_CHIP=g17s', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
              'MESA_SHADER_CACHE_DISABLE=true'],
+      priority : 10,
       timeout : 300,
       suite : ['asahi'],
     )

@@ -86,6 +86,8 @@ create_fbfetch_fs(struct pipe_context *pipe, unsigned fetch_rt,
       tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
+      /* Frontends set this. Without it the driver binds no texture. */
+      BITSET_SET(b.shader->info.textures_used, 0);
       fetched = nir_fadd(&b, fetched, &tex->def);
    }
 
