@@ -713,6 +713,8 @@ bool agx_nir_fold_w8_byte_sum(struct nir_shader *nir);
 bool agx_nir_narrow_single_subgroup_barriers(struct nir_shader *shader);
 bool agx_nir_narrow_subgroup0_barriers(struct nir_shader *shader);
 bool agx_nir_opt_uniform_stride(struct nir_shader *shader);
+bool agx_nir_opt_uniform_stride_ex(struct nir_shader *shader,
+                                   bool has_preamble);
 bool agx_nir_fold_m5_offsets(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_fold_m5_offsets_ex(struct nir_shader *shader, bool soft_fault,
                                 bool full_u32_range);

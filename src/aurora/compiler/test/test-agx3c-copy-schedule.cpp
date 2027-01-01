@@ -7245,3 +7245,143 @@ TEST(M5CopySchedule, G18gCompute384ThreadTierSubgroupSharedBarrierBatchRescue)
       ralloc_free(s.mem);
    }
 }
+
+/* On G18G compute, high-occupancy pure device-load loops sitting near an
+ * occupancy ceiling get load_cap == 0 and serialize every load one-by-one.
+ * When the loop's device loads are genuinely serialized (< 1/4 overlapping
+ * before first use), allow ILP load scheduling up to 120 halves (128-half /
+ * 832-thread tier) so independent load waves overlap. Loops that already pair
+ * loads at 1024 threads, or explicit occupancy_remat_cap retries, must stay
+ * untouched. */
+TEST(M5CopySchedule, G18gComputeSerializedDevLoadLoopRescue)
+{
+   enum case_kind {
+      CASE_POS_SERIALIZED,
+      CASE_NEG_ALREADY_PAIRED,
+      CASE_NEG_REMAT_CAP,
+      CASE_NEG_WIDE_WG,
+   };
+
+   for (case_kind kind : {CASE_POS_SERIALIZED, CASE_NEG_ALREADY_PAIRED,
+                          CASE_NEG_REMAT_CAP, CASE_NEG_WIDE_WG}) {
+      SCOPED_TRACE(testing::Message() << "kind=" << kind);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      s.key.dev.emit_agx3d = true;
+      s.key.has_scratch = true;
+
+      agx_builder *b = s.b;
+      agx_context *ctx = b->shader;
+      ctx->nir->info.workgroup_size[0] = kind == CASE_NEG_WIDE_WG ? 1024 : 64;
+      ctx->nir->info.workgroup_size[1] = 1;
+      ctx->nir->info.workgroup_size[2] = 1;
+      ctx->nir->info.workgroup_size_variable = false;
+      if (kind == CASE_NEG_REMAT_CAP)
+         ctx->occupancy_remat_cap = 104;
+
+      agx_block *entry = s.body;
+      agx_block *loop = agx_test_block(ctx);
+      agx_block *exit = agx_test_block(ctx);
+      loop->loop_header = true;
+      agx_block_add_successor(entry, loop);
+      agx_block_add_successor(loop, loop);
+      agx_block_add_successor(loop, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index iv = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+      /* Live-across values place loop RA demand at ~96 halves (within 16
+       * halves of the 104-half tier ceiling so load_cap == 0, yet leaving >= 16
+       * halves of headroom below 120 halves). */
+      constexpr unsigned LIVE_PAD = 34;
+      std::vector<agx_index> live_vals;
+      live_vals.reserve(LIVE_PAD);
+      for (unsigned i = 0; i < LIVE_PAD; ++i) {
+         agx_index off = agx_iadd(b, iv, agx_immediate(i + 1), 0);
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, off, AGX_FORMAT_I32, 0x1, 2, false);
+         live_vals.push_back(v);
+      }
+
+      b->cursor = agx_after_block(loop);
+      constexpr unsigned NR_LOADS = 10;
+      agx_index acc[NR_LOADS];
+      if (kind == CASE_NEG_ALREADY_PAIRED) {
+         /* Already paired loads (5 pairs of back-to-back vec4 loads): >= 50%
+          * overlap before first use, so do not sacrifice 1024-thread tier. */
+         for (unsigned i = 0; i < NR_LOADS; i += 2) {
+            agx_index o0 = agx_iadd(b, iv, agx_immediate(i * 16), 0);
+            agx_index o1 = agx_iadd(b, iv, agx_immediate((i + 1) * 16), 0);
+            agx_index v0 = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_index v1 = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_instr *l0 = agx_device_load_to(b, v0, base, o0, AGX_FORMAT_I32,
+                                               0xf, 2, false);
+            agx_instr *l1 = agx_device_load_to(b, v1, base, o1, AGX_FORMAT_I32,
+                                               0xf, 2, false);
+            l0->memory_can_reorder = true;
+            l1->memory_can_reorder = true;
+            agx_instr *sp0 = agx_split(b, 4, v0);
+            agx_instr *sp1 = agx_split(b, 4, v1);
+            agx_index s0 = live_vals[i];
+            agx_index s1 = live_vals[i + 1];
+            for (unsigned k = 0; k < 4; ++k) {
+               sp0->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               sp1->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               s0 = agx_ffma(b, sp0->dest[k], live_vals[16 + k], s0);
+               s1 = agx_ffma(b, sp1->dest[k], live_vals[20 + k], s1);
+            }
+            acc[i] = s0;
+            acc[i + 1] = s1;
+         }
+      } else {
+         /* Serialized loads: each vec4 load is consumed immediately before the
+          * next load issues (0 overlaps before ILP scheduling). */
+         for (unsigned i = 0; i < NR_LOADS; ++i) {
+            agx_index o = agx_iadd(b, iv, agx_immediate(i * 16), 0);
+            agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+            agx_instr *l = agx_device_load_to(b, v, base, o, AGX_FORMAT_I32,
+                                              0xf, 2, false);
+            l->memory_can_reorder = true;
+            agx_instr *sp = agx_split(b, 4, v);
+            agx_index sum = live_vals[i];
+            for (unsigned k = 0; k < 4; ++k) {
+               sp->dest[k] = agx_temp(ctx, AGX_SIZE_32);
+               sum = agx_ffma(b, sp->dest[k], live_vals[16 + k], sum);
+            }
+            acc[i] = sum;
+         }
+      }
+
+      b->cursor = agx_after_block(exit);
+      agx_index out = acc[0];
+      for (unsigned i = 1; i < NR_LOADS; ++i)
+         out = agx_fadd(b, out, acc[i]);
+      for (unsigned i = 0; i < LIVE_PAD; ++i)
+         out = agx_fadd(b, out, live_vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "g18g serialized devload pre-ilp");
+      struct agx_sample_overlap_stats before = {};
+      agx_measure_sample_overlaps(ctx, &before);
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "g18g serialized devload post-ilp");
+      struct agx_sample_overlap_stats after = {};
+      agx_measure_sample_overlaps(ctx, &after);
+      agx_compute_liveness(ctx);
+      const unsigned peak = agx_calc_register_demand(ctx, false);
+
+      if (kind == CASE_POS_SERIALIZED) {
+         EXPECT_EQ(before.loop_mem_overlaps, 0u);
+         EXPECT_GT(after.loop_mem_overlaps, 0u);
+         EXPECT_LE(peak, 128u);
+      } else if (kind == CASE_NEG_ALREADY_PAIRED) {
+         EXPECT_GE(before.loop_mem_overlaps, 5u);
+         EXPECT_EQ(after.loop_mem_overlaps, before.loop_mem_overlaps);
+      } else {
+         EXPECT_EQ(after.loop_mem_overlaps, 0u);
+      }
+      ralloc_free(s.mem);
+   }
+}
