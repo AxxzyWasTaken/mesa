@@ -3252,9 +3252,9 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          for (unsigned plane = first_plane; plane < end_plane; plane++) {
             const struct hk_image_plane *p = &image->planes[plane];
             if (p->mem == mem && p->layout.size_B) {
-               hk_g17p_storage_note_image_bind(
+               hk_g17p_storage_note_image_bind_ex(
                   dev, mem, image, p->bo_offset_B,
-                  p->bo_offset_B + p->layout.size_B);
+                  p->bo_offset_B + p->layout.size_B, true);
             }
          }
       }
@@ -3388,6 +3388,7 @@ hk_CopyMemoryToImageEXT(VkDevice _device,
          return result;
    }
 
+   hk_g17p_storage_note_host_image_write(device, dst_image);
    return VK_SUCCESS;
 }
 
@@ -3746,6 +3747,7 @@ hk_CopyImageToImageEXT(VkDevice _device,
          return result;
    }
 
+   hk_g17p_storage_note_host_image_write(device, dst_image);
    return VK_SUCCESS;
 }
 

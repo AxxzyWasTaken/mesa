@@ -18,6 +18,7 @@
 #include "vk_queue.h"
 #include "vulkan/vulkan_core.h"
 
+struct hk_buffer;
 struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
@@ -39,6 +40,7 @@ struct hk_g17p_storage_dirty_entry {
    uint16_t base_layer;
    uint16_t layer_count;
    bool reset_only;
+   bool force_flush;
    bool covered_by_intra_cb;
    bool skip_restore;
    /* The range is in a layout that no storage descriptor can name, so no
@@ -75,12 +77,30 @@ struct hk_g17p_storage_va_range {
    uint64_t va_lo;
    uint64_t va_hi;
    const struct hk_image *keep_image;
+   struct hk_device_memory *mem;
+   uint64_t bo_lo;
+   uint64_t bo_hi;
+   uint16_t sub_base_mip;
+   uint16_t sub_mip_count;
+   uint16_t sub_base_layer;
+   uint16_t sub_layer_count;
+   bool only_if_aliased;
+   bool preserve_identical_dirty;
+   bool preserve_identical_uncomp;
 };
 
 struct hk_g17p_storage_mem_bind {
    struct uinterval_node node;
    struct hk_device_memory *mem;
    struct hk_image *image;
+   uint64_t lo;
+   uint64_t hi;
+};
+
+struct hk_g17p_storage_buf_bind {
+   struct uinterval_node node;
+   struct hk_device_memory *mem;
+   struct hk_buffer *buffer;
    uint64_t lo;
    uint64_t hi;
 };
@@ -97,6 +117,11 @@ struct hk_g17p_storage_stats {
    uint64_t submit_prepends;
    uint64_t alias_evicts;
    uint64_t submits;
+   uint64_t uncomp_bind_img_alias;
+   uint64_t uncomp_bind_buf_alias;
+   uint64_t uncomp_bind_host_vis;
+   uint64_t uncomp_bind_ext_alias;
+   uint64_t pinned_alias;
 };
 
 struct hk_g17p_storage_inflight {
@@ -134,10 +159,12 @@ struct hk_g17p_storage_dev_state {
    uint64_t next_submit_id;
    uint64_t next_queue_id;
    uint32_t dirty_count;           /* atomic count of dirty entries */
+   uint32_t force_flush_count;     /* atomic count of dirty entries with force_flush */
    uint32_t dormant_count;         /* atomic count of dormant entries */
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
+   uint64_t va_alias_gen;          /* atomic generation incremented on new VA image alias */
    uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
@@ -163,8 +190,16 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
+   uint32_t *evict_va_hash;                       /* open-addressed (idx + 1) table for evict_vas_after */
+   uint32_t evict_va_hash_cap;
+   uint32_t *evict_va_before_hash;                /* open-addressed (idx + 1) table for evict_vas_before_storage */
+   uint32_t evict_va_before_hash_cap;
    struct hk_cs *dormant_open_cs;
+   uint64_t alias_write_gen;
    uint32_t checked_view_gen;
+   bool alias_write_gen_valid;
+   bool has_active_alias_write;
+   bool has_active_before_alias_write;
    bool dormant_untracked;
    bool uses_storage_shader;
    bool writes_buffer_mem;
@@ -218,10 +253,24 @@ void hk_g17p_storage_stats_log(const struct hk_device *dev, const char *reason);
 
 void hk_g17p_storage_note_storage_view(struct hk_device *dev,
                                        struct hk_image *image);
+void hk_g17p_storage_note_image_bind_ex(struct hk_device *dev,
+                                        struct hk_device_memory *mem,
+                                        struct hk_image *image,
+                                        uint64_t lo, uint64_t hi,
+                                        bool allow_uncompress_on_bind);
 void hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                      struct hk_device_memory *mem,
                                      struct hk_image *image,
                                      uint64_t lo, uint64_t hi);
+void hk_g17p_storage_note_buffer_bind(struct hk_device *dev,
+                                      struct hk_device_memory *mem,
+                                      struct hk_buffer *buffer,
+                                      uint64_t offset, uint64_t size);
+void hk_g17p_storage_note_memory_sparse_alias(struct hk_device *dev,
+                                              struct hk_device_memory *mem,
+                                              bool is_buffer);
+void hk_g17p_storage_note_host_image_write(struct hk_device *dev,
+                                           const struct hk_image *image);
 void hk_g17p_storage_note_decompress(struct hk_device *dev,
                                      struct hk_image *image,
                                      uint32_t base_mip, uint32_t mip_count,
@@ -242,6 +291,8 @@ bool hk_g17p_storage_cmd_needs_flush(const struct hk_g17p_storage_cmd_state *st)
 
 void hk_g17p_storage_dev_forget_image(struct hk_device *dev,
                                       struct hk_image *image);
+void hk_g17p_storage_dev_forget_buffer(struct hk_device *dev,
+                                       struct hk_buffer *buffer);
 void hk_g17p_storage_dev_forget_memory(struct hk_device *dev,
                                        struct hk_device_memory *mem);
 
@@ -320,6 +371,12 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
+void hk_g17p_storage_cmd_note_alias_write_ex(struct hk_cmd_buffer *cmd,
+                                             const struct hk_image *image,
+                                             bool preserve_identical_dirty,
+                                             bool preserve_identical_uncomp);
+void hk_g17p_storage_cmd_note_alias_write(struct hk_cmd_buffer *cmd,
+                                          const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,

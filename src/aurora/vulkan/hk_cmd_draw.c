@@ -13689,6 +13689,10 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                      hk_pre_gfx_overlap_end(cmd, &overlap_scope);
                   }
                }
+               if (image->g17p_storage_decomp) {
+                  hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1, layer,
+                                                 layer_count);
+               }
             }
          }
       }

@@ -14,6 +14,7 @@
 #include "agx_device.h"
 #include "agx_device_aurora.h"
 #include "agx_va_runtime_hole.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_device.h"
 #include "hk_queue.h"
 #include "hk_device_memory.h"
@@ -923,6 +924,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       hk_frame_anatomy_forget_buffer(dev, buffer);
    hk_sparse_alias_unbind_direct(dev, &buffer->sparse_direct_bind);
    hk_sync_note_buffer_destroy(dev, buffer);
+   hk_g17p_storage_dev_forget_buffer(dev, buffer);
    hk_device_memory_note_buffer_destroy(dev, buffer);
 
    vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
@@ -1117,6 +1119,8 @@ hk_bind_buffer_memory(struct hk_device *dev, const VkBindBufferMemoryInfo *info)
       }
       hk_sync_note_buffer_bind(dev, mem, buffer->vk.usage);
       hk_sync_note_buffer_va_bind(dev, buffer, mem, info->memoryOffset);
+      hk_g17p_storage_note_buffer_bind(dev, mem, buffer, info->memoryOffset,
+                                       buffer->vk.size);
       hk_device_memory_note_buffer_bind_range(
          dev, mem, buffer, info->memoryOffset,
          buffer->va ? 0 : buffer->vk.size);

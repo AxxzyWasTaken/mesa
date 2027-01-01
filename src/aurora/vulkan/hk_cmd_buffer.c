@@ -20771,6 +20771,12 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       hk_zclear_write_image(cmd, image);
    }
    hk_undef_contents_note_write(cmd, image);
+   {
+      const bool comp_storage =
+         image->g17p_storage_decomp && image->planes[0].layout.compressed;
+      hk_g17p_storage_cmd_note_alias_write_ex(cmd, image, comp_storage,
+                                              comp_storage);
+   }
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;

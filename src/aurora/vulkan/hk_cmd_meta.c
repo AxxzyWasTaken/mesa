@@ -26,6 +26,7 @@
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
 #include "hk_agx3b_meta_copy_core.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_nir_sampler_bias.h"
@@ -16284,6 +16285,16 @@ hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
       if (vk_command_buffer_has_error(&cmd->vk))
          break;
       hk_meta_record_compute_attachment(cmd, img_base, layout->size_B);
+      if (image->g17p_storage_decomp &&
+          ail_is_level_logically_compressed(layout, level)) {
+         const uint32_t mip_w = u_minify(layout->width_px, level);
+         const uint32_t mip_h = u_minify(layout->height_px, level);
+         if (plan.base_x_el == 0 && plan.base_y_el == 0 &&
+             plan.width_el == mip_w && plan.height_el == mip_h) {
+            hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1,
+                                           plan.first_slice, plan.slice_count);
+         }
+      }
    }
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    return true;
@@ -16914,6 +16925,17 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
       if (vk_command_buffer_has_error(&cmd->vk))
          break;
+
+      if (dst->g17p_storage_decomp && dst_layout->compressed &&
+          ail_is_level_logically_compressed(dst_layout, dst_level)) {
+         const uint32_t mip_w = u_minify(dst_layout->width_px, dst_level);
+         const uint32_t mip_h = u_minify(dst_layout->height_px, dst_level);
+         if (region->dstOffset.x == 0 && region->dstOffset.y == 0 &&
+             region->extent.width == mip_w && region->extent.height == mip_h) {
+            hk_g17p_storage_cmd_mark_clean(cmd, dst, dst_level, 1, dst_first,
+                                           dst_slices);
+         }
+      }
    }
 
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -18895,6 +18917,12 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
    hk_cmd_note_alias_fd_image(cmd, dst);
    hk_cclear_note_image_non_att_use(cmd, src);
    hk_cclear_note_image_non_att_use(cmd, dst);
+   {
+      const bool dst_comp_storage =
+         dst->g17p_storage_decomp && dst->planes[0].layout.compressed;
+      hk_g17p_storage_cmd_note_alias_write_ex(cmd, dst, dst_comp_storage,
+                                              dst_comp_storage);
+   }
    const bool sparse_ro_dst = hk_image_is_sparse_ro_only(dst);
    const bool prev_sparse_ro_xfer = cmd->state.sparse_ro_xfer_write;
    if (unlikely(sparse_ro_dst))
@@ -18925,6 +18953,12 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    hk_cclear_note_image_non_att_use(cmd, dst);
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
+   {
+      const bool dst_comp_storage =
+         dst->g17p_storage_decomp && dst->planes[0].layout.compressed;
+      hk_g17p_storage_cmd_note_alias_write_ex(cmd, dst, dst_comp_storage,
+                                              dst_comp_storage);
+   }
 
    if (hk_try_fold_msaa_resolve(cmd, pResolveImageInfo))
       return;
@@ -19811,6 +19845,13 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    hk_cmd_note_alias_fd_buffer(cmd, src_buf);
    hk_cmd_note_alias_fd_image(cmd, dst_image);
    hk_cclear_note_image_non_att_use(cmd, dst_image);
+   {
+      const bool dst_comp_storage =
+         dst_image->g17p_storage_decomp &&
+         dst_image->planes[0].layout.compressed;
+      hk_g17p_storage_cmd_note_alias_write_ex(
+         cmd, dst_image, dst_comp_storage, dst_comp_storage);
+   }
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, src_buf));
 
@@ -19914,6 +19955,12 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_cclear_note_image_non_att_use(cmd, dst);
    hk_zclear_write_image(cmd, dst);
    hk_undef_contents_note_write(cmd, dst);
+   {
+      const bool dst_comp_storage =
+         dst->g17p_storage_decomp && dst->planes[0].layout.compressed;
+      hk_g17p_storage_cmd_note_alias_write_ex(cmd, dst, dst_comp_storage,
+                                              dst_comp_storage);
+   }
 
    if (hk_try_fold_image_copy(cmd, pCopyImageInfo))
       return;

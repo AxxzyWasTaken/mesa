@@ -554,6 +554,17 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
       return (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
    if (mem->alias_import || mem->alias_fd || mem->vk.export_handle_types != 0)
       return true;
+   if (__atomic_load_n(&image->g17p_storage_has_buf_alias, __ATOMIC_ACQUIRE) !=
+          0 ||
+       __atomic_load_n(&mem->g17p_storage_buf_binds_all_aliased,
+                       __ATOMIC_ACQUIRE))
+      return true;
+   /* On HOST_VISIBLE memory an ALIAS_BIT image may have an overlapping buffer
+    * bound and populated via CPU map after a compressed render without any
+    * GPU buffer write (writes_buffer_mem == false); drain immediately. */
+   if (mem->host_visible &&
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+      return true;
    /* Only narrow buffer aliasing on non-HOST_VISIBLE (device-local-only)
     * memory: on HOST_VISIBLE memory an application can bind an overlapping
     * buffer after a compressed render and populate it via CPU map without any

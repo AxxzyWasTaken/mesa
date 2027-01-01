@@ -15,6 +15,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bo.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
@@ -1368,6 +1369,9 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
       mesa_loge("Borealis vkCmdDecodeVideoKHR: missing or non-decode session");
       return;
    }
+   hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
+   if (setup_image && setup_image != dst_image)
+      hk_g17p_storage_cmd_note_alias_write(cmd, setup_image);
    const VkVideoCodecOperationFlagBitsKHR sess_op =
       (VkVideoCodecOperationFlagBitsKHR)cmd->video.session->vk.op;
 

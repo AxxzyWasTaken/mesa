@@ -8425,5 +8425,285 @@ main(void)
       free(pdev);
    }
 
+   /* Real end-to-end tests for hk_clear_image_ex() (libagx_fill_uint4 path)
+    * and hk_CmdCopyBufferToImage2() (bit-exact B10G11R11 path) on identical
+    * ALIAS_BIT compressed storage-RT siblings. */
+   {
+      struct hk_instance instance = {0};
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_pool *pool = calloc(1, sizeof(*pool));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      assert(pdev && dev && pool && cmd);
+
+      vk_object_base_init(NULL, &instance.vk.base, VK_OBJECT_TYPE_INSTANCE);
+      instance.vk.base.client_visible = true;
+      list_inithead(&instance.vk.debug_utils.callbacks);
+      list_inithead(&instance.vk.debug_report.callbacks);
+      vk_object_base_init(NULL, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+      pdev->vk.instance = &instance.vk;
+      pdev->dev.chip = AGX_CHIP_G17P;
+      pdev->queue_families[0].queue_flags =
+         VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      pdev->queue_families[0].queue_count = 1;
+      pdev->queue_family_count = 1;
+      pdev->vk.properties.maxComputeWorkGroupCount[0] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+      pdev->vk.properties.maxComputeWorkGroupCount[2] = 65535;
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.dispatch_table.CmdBindPipeline = stub_cmd_bind_pipeline;
+      dev->vk.dispatch_table.CmdPushDescriptorSet = stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushDescriptorSetKHR =
+         stub_cmd_push_descriptor_set;
+      dev->vk.dispatch_table.CmdPushConstants = stub_cmd_push_constants;
+      dev->vk.dispatch_table.CmdDispatch = stub_cmd_dispatch;
+      dev->dev = pdev->dev;
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      vk_object_base_init(&dev->vk, &pool->vk.base,
+                          VK_OBJECT_TYPE_COMMAND_POOL);
+      hk_g17p_storage_decomp_device_init(dev, AGX_CHIP_G17P);
+      assert(hk_device_init_meta(dev) == VK_SUCCESS);
+
+      struct hk_g17p_storage_dev_state *dev_st = &dev->g17p_storage_decomp;
+      struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+
+      /* 1. Real hk_clear_image_ex() uncompressed fill (libagx_fill_uint4) on
+       * pinned-demoted identical sibling J preserves I's uncomp_mips bit 0 and
+       * keeps I's disjoint dirty mip 1. */
+      {
+         struct hk_device_memory heap = {0};
+         struct hk_image img_i = {0}, img_j = {0};
+         for (unsigned k = 0; k < 2; ++k) {
+            struct hk_image *im = k ? &img_j : &img_i;
+            im->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+            im->vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+            im->vk.image_type = VK_IMAGE_TYPE_2D;
+            im->vk.extent = (VkExtent3D){ 128, 128, 1 };
+            im->vk.mip_levels = 2;
+            im->vk.array_layers = 1;
+            im->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+            im->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+            im->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+            im->vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+            im->vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            im->plane_count = 1;
+            im->g17p_storage_decomp = true;
+            im->planes[0].layout = (struct ail_layout){
+               .width_px = 128,
+               .height_px = 128,
+               .depth_px = 1,
+               .levels = 2,
+               .sample_count_sa = 1,
+               .tiling = AIL_TILING_GPU,
+               .compressed = true,
+               .renderable = true,
+               .policy = AIL_LAYOUT_POLICY_LEGACY,
+               .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            };
+            ail_make_miptree(&im->planes[0].layout);
+            im->planes[0].mem = &heap;
+            im->planes[0].bo_offset_B = 0;
+            im->planes[0].addr = UINT64_C(0x5000000000);
+            p_atomic_inc(&dev_st->stats.admitted);
+         }
+         const uint64_t sz = img_i.planes[0].layout.size_B;
+         hk_g17p_storage_note_image_bind_ex(dev, &heap, &img_i, 0, sz, true);
+         hk_g17p_storage_note_image_bind_ex(dev, &heap, &img_j, 0, sz, true);
+
+         init_cmd(cmd, pool, dev);
+         hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+         hk_g17p_storage_cmd_mark_clean(cmd, &img_i, 0, 2, 0, 1);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
+         hk_g17p_storage_cmd_mark_dirty_ex(cmd, &img_i, 1, 1, 0, 1, false);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+         assert(__atomic_load_n(&img_j.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+
+         reset_counters();
+         hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
+         const uint32_t clear_val[4] = { 0, 0, 0, 0 };
+         const VkImageSubresourceRange rng = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+         };
+         hk_clear_image_ex(cmd, &img_j, PIPE_FORMAT_NONE, clear_val, &rng,
+                           true, false);
+         assert(precomp_dispatches >= 1);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         assert(prep.size == 0);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+         {
+            ASSERTED struct hk_g17p_storage_dirty_entry *rem =
+               dev_st->dirty.data;
+            assert(rem->image == &img_i && rem->base_mip == 1 &&
+                   rem->mip_count == 1);
+         }
+         assert(__atomic_load_n(&img_i.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+         assert(__atomic_load_n(&img_j.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+
+         hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+         hk_g17p_storage_dev_forget_memory(dev, &heap);
+         vk_object_base_finish(&cmd->vk.base);
+      }
+
+      /* 2. Real hk_CmdCopyBufferToImage2() bit-exact B10G11R11 full-mip and
+       * partial-rect uploads on identical siblings I and J. */
+      {
+         struct hk_device_memory heap = {0};
+         struct hk_image img_i = {0}, img_j = {0};
+         for (unsigned k = 0; k < 2; ++k) {
+            struct hk_image *im = k ? &img_j : &img_i;
+            im->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+            im->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+            im->vk.image_type = VK_IMAGE_TYPE_2D;
+            im->vk.extent = (VkExtent3D){ 128, 128, 1 };
+            im->vk.mip_levels = 2;
+            im->vk.array_layers = 1;
+            im->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+            im->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+            im->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+            im->vk.create_flags = VK_IMAGE_CREATE_ALIAS_BIT;
+            im->vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_STORAGE_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            im->plane_count = 1;
+            im->g17p_storage_decomp = true;
+            im->planes[0].layout = (struct ail_layout){
+               .width_px = 128,
+               .height_px = 128,
+               .depth_px = 1,
+               .levels = 2,
+               .sample_count_sa = 1,
+               .tiling = AIL_TILING_GPU,
+               .compressed = true,
+               .renderable = true,
+               .policy = AIL_LAYOUT_POLICY_LEGACY,
+               .format = PIPE_FORMAT_R11G11B10_FLOAT,
+            };
+            ail_make_miptree(&im->planes[0].layout);
+            im->planes[0].mem = &heap;
+            im->planes[0].bo_offset_B = 0;
+            im->planes[0].addr = UINT64_C(0x5100000000);
+            p_atomic_inc(&dev_st->stats.admitted);
+         }
+         const uint64_t sz = img_i.planes[0].layout.size_B;
+         hk_g17p_storage_note_image_bind_ex(dev, &heap, &img_i, 0, sz, true);
+         hk_g17p_storage_note_image_bind_ex(dev, &heap, &img_j, 0, sz, true);
+
+         struct hk_buffer src_buf = {0};
+         vk_object_base_init(&dev->vk, &src_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+         src_buf.vk.size = 128 * 128 * 4;
+         src_buf.vk.device_address = UINT64_C(0x5200000000);
+
+         init_cmd(cmd, pool, dev);
+         hk_g17p_storage_cmd_init(&cmd->g17p_storage);
+         vk_meta_object_list_init(&cmd->vk.meta_objects);
+
+         /* I dirty on mips 0..1 -> full-mip R11 upload on J mip 0 cleans I mip
+          * 0, keeps I mip 1 dirty, and sets uncomp_mips bit 0 on both. */
+         hk_g17p_storage_cmd_mark_dirty_ex(cmd, &img_i, 0, 2, 0, 1, false);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+         reset_counters();
+         hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
+         const VkBufferImageCopy2 full_reg = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 0,
+            .bufferRowLength = 128,
+            .bufferImageHeight = 128,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { 128, 128, 1 },
+         };
+         const VkCopyBufferToImageInfo2 b2i = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            .srcBuffer = hk_buffer_to_handle(&src_buf),
+            .dstImage = hk_image_to_handle(&img_j),
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &full_reg,
+         };
+         hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         assert(prep.size == 0);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+         {
+            ASSERTED struct hk_g17p_storage_dirty_entry *rem =
+               dev_st->dirty.data;
+            assert(rem->image == &img_i && rem->base_mip == 1 &&
+                   rem->mip_count == 1);
+         }
+         assert(__atomic_load_n(&img_i.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+         assert(__atomic_load_n(&img_j.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+
+         /* Partial-rect R11 upload on mip 1 (still dirty) must keep mip 1
+          * dirty on I and preserve uncomp_mips bit 0 on both! */
+         hk_g17p_storage_cmd_reset(&cmd->g17p_storage);
+         const VkBufferImageCopy2 part_reg = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+            .bufferOffset = 0,
+            .bufferRowLength = 32,
+            .bufferImageHeight = 32,
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 },
+            .imageOffset = { 0, 0, 0 },
+            .imageExtent = { 32, 32, 1 },
+         };
+         const VkCopyBufferToImageInfo2 b2i_part = {
+            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+            .srcBuffer = hk_buffer_to_handle(&src_buf),
+            .dstImage = hk_image_to_handle(&img_j),
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &part_reg,
+         };
+         hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &b2i_part);
+         assert(cmd->vk.record_result == VK_SUCCESS);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cmd->g17p_storage, &prep);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+         {
+            ASSERTED struct hk_g17p_storage_dirty_entry *rem =
+               dev_st->dirty.data;
+            assert(rem->image == &img_i && rem->base_mip == 1 &&
+                   rem->mip_count == 1);
+         }
+         assert(__atomic_load_n(&img_i.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+         assert(__atomic_load_n(&img_j.g17p_storage_uncomp_mips,
+                                __ATOMIC_ACQUIRE) == 1u);
+
+         vk_meta_object_list_finish(&dev->vk, &cmd->vk.meta_objects);
+         hk_g17p_storage_cmd_fini(&cmd->g17p_storage);
+         hk_g17p_storage_dev_forget_memory(dev, &heap);
+         vk_object_base_finish(&src_buf.vk.base);
+         vk_object_base_finish(&cmd->vk.base);
+      }
+
+      util_dynarray_fini(&prep);
+      hk_g17p_storage_decomp_device_finish(dev);
+      vk_meta_device_finish(&dev->vk, &dev->meta);
+      vk_object_base_finish(&pool->vk.base);
+      vk_object_base_finish(&dev->vk.base);
+      vk_object_base_finish(&pdev->vk.base);
+      vk_object_base_finish(&instance.vk.base);
+      free(cmd);
+      free(pool);
+      free(dev);
+      free(pdev);
+   }
+
    return 0;
 }

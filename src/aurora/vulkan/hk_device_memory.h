@@ -400,11 +400,14 @@ struct hk_device_memory {
    struct rb_tree linear_alias_buf_tree;
    struct rb_tree linear_alias_img_tree;
 
-   /* Live G17P storage-decomp image memory binds (hk_g17p_storage_mem_bind::node)
-    * on this memory object, guarded by dev->g17p_storage_decomp.lock. */
+   /* Live G17P storage-decomp image and buffer memory binds on this memory
+    * object, guarded by dev->g17p_storage_decomp.lock. */
    struct rb_tree g17p_storage_mem_binds;
    uint32_t g17p_storage_mem_bind_count;
    bool g17p_storage_mem_binds_all_aliased;
+   struct rb_tree g17p_storage_buf_binds;
+   uint32_t g17p_storage_buf_bind_count;
+   bool g17p_storage_buf_binds_all_aliased;
 
    struct hk_memory_shader_reach shader_reach;
 

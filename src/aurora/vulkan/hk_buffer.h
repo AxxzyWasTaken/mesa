@@ -109,6 +109,12 @@ struct hk_buffer {
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
 
+   /* Live G17P storage-decomp buffer memory bind on
+    * g17p_storage_buf_bind.mem->g17p_storage_buf_binds, guarded by
+    * dev->g17p_storage_decomp.lock. */
+   struct hk_g17p_storage_buf_bind g17p_storage_buf_bind;
+   uint32_t g17p_storage_buf_bind_tracked;
+
    /* Live binding link and 128B-quantized byte-range node on
     * linear_alias_mem->linear_alias_buffers / linear_alias_buf_tree for
     * linear-shader-image / buffer memory-alias tracking, guarded by

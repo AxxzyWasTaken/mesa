@@ -527,18 +527,18 @@ hk_g17p_storage_rt_compression_eligible_ex(enum agx_chip chip, unsigned plane,
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* VK_IMAGE_CREATE_ALIAS_BIT is excluded on Gen9: transient RT+UAV resource
-    * pools (e.g. Blender EEVEE TextureFromPool and D3D12 placed RT+UAV heaps)
-    * bind overlapping images to the same VkDeviceMemory, setting
-    * g17p_storage_has_va_alias and disabling layout hiding, adaptive demotion,
-    * and clean-barrier elision, which causes severe decompress/recompress
-    * thrashing. Committed non-aliased COLOR_ATTACHMENT | STORAGE targets stay
-    * compressed, and hk_g17p_storage_note_image_bind() keeps VA-alias tracking
-    * intact for imported/exported or disjoint-reused memory.
+   /* VK_IMAGE_CREATE_ALIAS_BIT is admitted on Gen9: disjoint placed
+    * COLOR_ATTACHMENT | STORAGE targets (e.g. D3D12 placed GBuffer / SceneColor
+    * resources) keep the full compressed-RT + lazy-decompress + layout-hiding
+    * fast path while per-VkDeviceMemory interval trees
+    * (hk_g17p_storage_note_image_bind_ex() / hk_g17p_storage_note_buffer_bind())
+    * detect true byte-range overlaps, uncompress incompatible newly-bound
+    * aliases at bind time, and pin overlapping images permanently demoted to
+    * avoid decompress/recompress thrashing on transient RT+UAV heaps.
     * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;

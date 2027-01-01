@@ -26,6 +26,7 @@
 #include "agx_vdm_hal200_bind_tail_core.h"
 #include "libagx_shaders.h"
 #include "decode.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
 #include "hk_draw_coverage.h"
@@ -4408,6 +4409,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all_ex(dev, mem, !is_image);
+   hk_g17p_storage_note_memory_sparse_alias(dev, mem, !is_image);
 
    /* Clear tracking needs the second-address veto even without host query
     * copies. Mark the allocation before VM_BIND, including on partial failure.

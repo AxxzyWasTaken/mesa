@@ -247,6 +247,15 @@ struct hk_image {
    uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: an overlapping VkBuffer or memory-wide buffer alias shares
+    * this image's backing VkDeviceMemory range. */
+   uint32_t g17p_storage_has_buf_alias;
+   /* Atomic 0/1: an external/imported/exported/sparse/untracked alias shares
+    * this image's backing memory (cross-CB uncomp_mips cannot be trusted). */
+   uint32_t g17p_storage_has_external_alias;
+   /* Atomic 0/1: permanently pinned demoted after overlapping bind so
+    * overlapping transient RT+UAV pools never oscillate 1 -> 0 -> 1. */
+   uint32_t g17p_storage_demote_pinned;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;

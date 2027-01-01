@@ -8,6 +8,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
+#include "hk_agx3b_storage_decomp.h"
 #include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
@@ -295,6 +296,8 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                hk_g17p_storage_cmd_mark_dirty_ex(cmd, image, level, 1,
                                                  base_array_layer, layer_count,
                                                  layout_hidden);
+            } else {
+               hk_g17p_storage_cmd_note_alias_write(cmd, image);
             }
             if ((depth_fill || stencil_fill) && level == 0 &&
                 !cmd->state.deferred_clear_flushing &&
@@ -314,6 +317,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                cmd, agx_2d(agx_fill_uint4_threads_x(count_uint4), layer_count),
                barrier, address, layer_stride_uint4, count_uint4, c[0], c[1],
                c[2], c[3]);
+            if (image->g17p_storage_decomp) {
+               hk_g17p_storage_cmd_note_alias_write_ex(cmd, image, true, true);
+               hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1,
+                                              base_array_layer, layer_count);
+            } else {
+               hk_g17p_storage_cmd_note_alias_write(cmd, image);
+            }
             if ((depth_fill || stencil_fill) && level == 0 &&
                 !cmd->state.deferred_clear_flushing &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
@@ -334,6 +344,13 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
                }
+            }
+            if (image->g17p_storage_decomp) {
+               hk_g17p_storage_cmd_note_alias_write_ex(cmd, image, true, true);
+               hk_g17p_storage_cmd_mark_clean(cmd, image, level, 1,
+                                              base_array_layer, layer_count);
+            } else {
+               hk_g17p_storage_cmd_note_alias_write(cmd, image);
             }
             if ((depth_fill || stencil_fill) && level == 0 &&
                 !cmd->state.deferred_clear_flushing &&
@@ -472,6 +489,7 @@ hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
          : AGX_BARRIER_ALL;
 
    hk_cclear_note_image_non_att_use(cmd, image);
+   hk_g17p_storage_cmd_note_alias_write(cmd, image);
    hk_zclear_internal_begin(cmd);
    hk_zclear_write_layers(cmd, image, 0, layer, 1);
 
