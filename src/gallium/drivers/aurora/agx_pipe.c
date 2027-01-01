@@ -4479,6 +4479,7 @@ agx_flush_batch(struct agx_context *ctx, struct agx_batch *batch)
    }
 
    agx_try_fast_clear_batch(ctx, batch);
+   agx_m5_flush_tess(batch);
 
    if (unlikely(agx_batch_alloc_failed(batch))) {
       agx_batch_drop_alloc_failed(ctx, batch);

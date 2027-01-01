@@ -640,6 +640,10 @@ agx_batch_init(struct agx_context *ctx,
    }
 
    util_dynarray_init(&batch->cdm_dispatch, ctx);
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
+   util_dynarray_init(&batch->m5_tess.params, ctx);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_init(&batch->m5_tess.launches[i], ctx);
    util_dynarray_init(&batch->scissor, ctx);
    util_dynarray_init(&batch->depth_bias, ctx);
    util_dynarray_init(&batch->timestamps, ctx);
@@ -680,6 +684,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->draws = 0;
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
+   memset(&batch->tess_heap, 0, sizeof(batch->tess_heap));
    batch->incoherent_writes = false;
    batch->cdm_barrier_end = NULL;
    batch->cdm_strong_barrier_end = NULL;
@@ -769,6 +774,39 @@ agx_batch_print_stats(struct agx_device *dev, struct agx_batch *batch)
    }
 }
 
+/* M5 sets heap memory aside for a patch before it knows the levels
+ * (agx_tess_heap_per_patch_B()). Expect of the next batches what this one used.
+ *
+ * Four times as much leaves room for levels that double until the next batch
+ * completes, and no patch counts for less than one at level 4 or so. Another
+ * batch may have had finer patches: forget what it used only slowly. A heap
+ * that was too small for one render and is in fact being used may grow, as it
+ * does when it overflows.
+ */
+static void
+agx_batch_learn_tess_heap(struct agx_context *ctx,
+                          const struct agx_batch *batch, uint32_t used_B,
+                          uint32_t size_B, uint32_t max_B, bool overflowed)
+{
+   if (!batch->tess_heap.patches ||
+       batch->tess_heap.epoch != ctx->tess_heap.epoch)
+      return;
+
+   if (overflowed) {
+      ctx->tess_heap.patch_B = 0;
+      return;
+   }
+
+   const uint64_t patch_B =
+      DIV_ROUND_UP((uint64_t)used_B * 4, batch->tess_heap.patches);
+   const uint32_t last_B = ctx->tess_heap.patch_B;
+   ctx->tess_heap.patch_B =
+      MAX3(MIN2(patch_B, UINT32_MAX), last_B - last_B / 8, 512);
+
+   if (batch->tess_heap.full && used_B >= size_B / 8 && size_B < max_B)
+      ctx->heap_size_B = MAX2(ctx->heap_size_B, MIN2(size_B * 2u, max_B));
+}
+
 static void
 agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
                               bool reset)
@@ -788,6 +826,10 @@ agx_batch_check_geometry_heap(struct agx_context *ctx, struct agx_batch *batch,
       const bool overflowed =
          h.bottom > capacity || h.large_demand > max_large ||
          (h.refused & POLY_HEAP_REFUSED_ROOM) != 0;
+
+      agx_batch_learn_tess_heap(ctx, batch,
+                                MIN2(h.bottom, capacity) * POLY_HEAP_UNIT_B,
+                                size_B, max_B, overflowed);
 
       if (overflowed) {
          const uint32_t cur_B = MAX2(ctx->heap_size_B, size_B);
@@ -992,6 +1034,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    batch->waited_flush_seqid = 0;
    batch->waited_flush_gen = 0;
    util_dynarray_fini(&batch->cdm_dispatch);
+   util_dynarray_fini(&batch->m5_tess.params);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_fini(&batch->m5_tess.launches[i]);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
    agx_batch_clear_timestamps(dev, batch);
@@ -3881,7 +3926,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (compute && !split_compute && m5_compute_commands) {
       /* The G17 runtime (M5 Pro, M5 Max, and M5 on it) takes a mixed
        * command array. Recording has put the dispatches into as few compute
-       * commands as it may (agx_m5_begin_dispatch()). Command i waits on the
+       * commands as it may (agx_m5_append_dispatch()). Command i waits on the
        * i before it and on all earlier work; the storage list precedes them
        * all.
        *

@@ -638,6 +638,10 @@ struct agx_uncompiled_shader {
       uint8_t nr_patch_outputs;
       bool ccw;
       bool point_mode;
+
+      /* M5: set by the first draw that tessellates on the GPU for this
+       * evaluation shader (agx_context::tess_heap). */
+      bool heap_seen;
    } tess;
 };
 
@@ -710,10 +714,36 @@ uint16_t agx_sampler_heap_add(struct agx_device *dev,
                               struct agx_sampler_heap *heap,
                               struct agx_sampler_packed *sampler);
 
+/* M5: the stages that run as compute ahead of a tessellated draw, in this order
+ * (agx_draw_patches()) */
+enum agx_tess_stage {
+   AGX_TESS_STAGE_NONE,
+   AGX_TESS_STAGE_VS,
+   AGX_TESS_STAGE_TCS,
+   AGX_TESS_STAGE_COUNT,
+   AGX_TESS_STAGE_PREFIX_SUM,
+   AGX_TESS_STAGE_TESSELLATE,
+   AGX_TESS_STAGES,
+};
+
+/* M5: the launch of a dispatch with the barrier after it. */
+struct agx_m5_launch {
+   uint8_t bytes[48];
+   uint32_t size_B;
+
+   /* May run beside the launches next to it that may too, and is the last of
+    * those. */
+   bool overlap, overlap_end;
+
+   /* For the limits of a command (agx_m5_append_dispatch()) */
+   bool loops;
+   uint64_t work;
+};
+
 struct agx_cdm_dispatch {
    uint32_t start, end;
    /* M5: runs in the command of the dispatch before it, whose stream
-    * continues here (agx_m5_begin_dispatch()). Not set on the first dispatch
+    * continues here (agx_m5_append_dispatch()). Not set on the first dispatch
     * of a command. */
    bool joined;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
@@ -737,10 +767,8 @@ struct agx_encoder {
    uint8_t *end;
 };
 
-/* Primitives per G17G render; see agx_draw_vbo(). 128K tessellated
- * primitives in one render timed out the submission (GLES31
- * primitive_bounding_box.depth.user_defined_depth.per_primitive_bbox_equal,
- * two 64K-primitive draws); 64K passed. Keep a margin below that. */
+/* Primitives per G17G render drawn from the output of a tessellation or
+ * geometry stage on the CPU (agx_swtnl.c); see agx_draw_vbo(). */
 #define AGX_G17G_RENDER_PRIMS (32 * 1024)
 
 /* Primitives per G17G render of draws without a tessellation stage.
@@ -751,6 +779,13 @@ struct agx_encoder {
  * render and 4.1 ms split. 512K is the largest tried, not a measured
  * limit. */
 #define AGX_G17G_RENDER_PRIMS_PLAIN (512 * 1024)
+
+/* M5: most bytes that the vertex or the control shader of one draw with
+ * tessellation outputs; a larger draw is drawn in parts. */
+#define AGX_M5_TESS_MAX_OUTPUT_B (256ull << 20)
+
+/* Draws whose patches one launch counts (libagx_prefix_sum_tess_batch) */
+#define AGX_M5_TESS_PREFIX_SUMS 4096u
 
 struct agx_g17p_graphics_template;
 
@@ -838,6 +873,16 @@ struct agx_batch {
    /* G17G: this render holds the output of a tessellation stage and keeps
     * to AGX_G17G_RENDER_PRIMS. */
    bool g17g_small_budget;
+
+   /* M5: patches tessellated on the GPU in this batch, the bytes of the
+    * geometry heap set aside for them, whether the next draw had to go to
+    * another batch for lack of them, and agx_context::tess_heap.epoch. */
+   struct {
+      uint64_t patches;
+      uint64_t reserved_B;
+      uint32_t epoch;
+      bool full;
+   } tess_heap;
 
    struct agx_tilebuffer_layout tilebuffer_layout;
 
@@ -1062,7 +1107,7 @@ struct agx_batch {
     * record of its byte offsets in cdm.bo. On G18G every one is submitted as
     * its own command, in order. On the M5 parts a dispatch continues the
     * stream of the one before it, in place of that one's terminator, until
-    * the command holds enough (agx_m5_begin_dispatch()). Empty on every other
+    * the command holds enough (agx_m5_append_dispatch()). Empty on every other
     * part, where the whole stream is submitted once. */
    struct util_dynarray cdm_dispatch; /* struct agx_cdm_dispatch */
 
@@ -1072,6 +1117,16 @@ struct agx_batch {
       uint64_t work;
       bool loops;
    } m5_command;
+
+   /* M5: launches of tessellated draws that are not in the stream yet, so that
+    * the draws go through each stage together (agx_m5_flush_tess()): struct
+    * agx_m5_launch for each stage, and the poly_tess_params address of each
+    * draw. stage is the one that launches now belong to. */
+   struct {
+      enum agx_tess_stage stage;
+      struct util_dynarray launches[AGX_TESS_STAGES];
+      struct util_dynarray params;
+   } m5_tess;
 
    /* Scissor and depth-bias descriptors, uploaded at GPU time */
    struct util_dynarray scissor, depth_bias;
@@ -1584,13 +1639,23 @@ struct agx_context {
    bool in_tess;
    bool in_texture_subdata;
 
-   /* M5: the part of a patch draw being drawn, when one render cannot hold
+   /* M5: the part of a patch draw being drawn, when one batch cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
     */
    struct {
+      bool active;
       unsigned first_patch;
       unsigned first_instance;
    } tess_split;
+
+   /* M5: what a patch is expected to take from the geometry heap, from the
+    * batches that completed. Zero if unknown. The epoch counts the programs
+    * that tessellated first in this context: a batch from before the last one
+    * says nothing about it. */
+   struct {
+      uint32_t patch_B;
+      uint32_t epoch;
+   } tess_heap;
 
    struct blitter_context *blitter;
    void *clear_ds_rast;
@@ -2722,6 +2787,8 @@ agx_cdm_dispatch_upper_bound(void)
    return MAX2(per_dispatch, (size_t)64) *
           (1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES);
 }
+
+void agx_m5_flush_tess(struct agx_batch *batch);
 
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);

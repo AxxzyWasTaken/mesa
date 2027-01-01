@@ -5,15 +5,15 @@
  * Geometry and tessellation stages on the CPU, for G17G.
  *
  * G17G cannot encode the geometry-assisted draw that poly builds (the
- * rasterization program and its draw), and it has no precompiled
- * tessellation kernels, so draws with either stage were dropped. Run every
+ * rasterization program and its draw), so those draws were dropped. Run every
  * stage before rasterization on the CPU with Gallium's draw module, and draw
  * its output vertices on the GPU through a vertex shader that passes them on
  * to the fragment shader. Transform feedback from the last stage is written
  * by the draw module's stream-output stage on the way.
  *
- * Tessellation runs here when the draw module can tessellate (an LLVM
- * build), otherwise on the GPU (agx_draw_patches, agx_m5_gpu_tess()).
+ * Tessellation runs on the GPU (agx_draw_patches), and here only if a geometry
+ * shader has to follow it and the draw module can tessellate, which takes LLVM
+ * (agx_m5_gpu_tess()).
  */
 
 #include <math.h>
@@ -2410,7 +2410,7 @@ agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *s
 
 /*
  * Does this draw take the CPU path? G17G, a geometry stage (or tessellation
- * the draw module can do, see agx_m5_gpu_tess()), and nothing the CPU copy
+ * that the GPU does not do, see agx_m5_gpu_tess()), and nothing the CPU copy
  * does not see: no textures, images or storage buffers before rasterization.
  *
  * A layered framebuffer is drawn a layer at a time (agx_g17g_layered_draw),
@@ -2447,8 +2447,7 @@ agx_swtnl_applies(struct agx_context *ctx)
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
 
-   /* The draw module tessellates only with LLVM: without it, tessellation
-    * runs on the GPU (agx_m5_gpu_tess()). */
+   /* Most tessellation runs on the GPU */
    if (ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
        agx_m5_gpu_tess(ctx))
       return false;
