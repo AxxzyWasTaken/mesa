@@ -987,3 +987,431 @@ TEST(Agx3Tex16BitReturns, G18GTexW16EvenAndOddDestTranscode)
       check_transcode(bytes, len, 8, 0, 5);
    }
 }
+
+static unsigned
+count_nir_op(nir_shader *s, nir_op op)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static nir_tex_instr *
+build_txd_2d(nir_builder *b, nir_def *coord, nir_def *ddx, nir_def *ddy,
+             unsigned texture_index, unsigned sampler_index)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = nir_texop_txd;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_index = texture_index;
+   tex->sampler_index = sampler_index;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx, ddx);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, ddy);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+static nir_tex_instr *
+build_tex_coord_2d(nir_builder *b, nir_def *coord, unsigned texture_index,
+                   unsigned sampler_index)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_index = texture_index;
+   tex->sampler_index = sampler_index;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return tex;
+}
+
+/*
+ * Positive test: if/else merging txd and tex via nir_phi (both vector phi and
+ * scalarized mov -> phi -> vec -> f2f16) narrows both textures and the phi web
+ * to 16-bit (AGX3_TEX_W16) with zero trailing f2f16 conversions.
+ */
+TEST(Agx3Tex16BitReturns, PositiveAcyclicPhiWebNarrowsTxdAndTex)
+{
+   /* 1. Direct vector phi: if (cond) { txd } else { tex } -> phi -> f2f16. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_vec_txd_tex");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *ddx = nir_imm_vec2(&b, 0.01f, 0.0f);
+      nir_def *ddy = nir_imm_vec2(&b, 0.0f, 0.01f);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t_txd = build_txd_2d(&b, coord, ddx, ddy, 0, 0);
+      nir_push_else(&b, nif);
+      nir_tex_instr *t_tex = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t_txd->def, &t_tex->def);
+      nir_def *narrow = nir_f2f16(&b, phi);
+
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      ASSERT_TRUE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      nir_validate_shader(b.shader, "after vector phi web 16bit tex");
+
+      EXPECT_EQ(t_txd->def.bit_size, 16u);
+      EXPECT_EQ(t_txd->dest_type, nir_type_float16);
+      EXPECT_EQ(t_tex->def.bit_size, 16u);
+      EXPECT_EQ(t_tex->dest_type, nir_type_float16);
+      EXPECT_EQ(phi->bit_size, 16u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Scalarized phi web: per-channel mov -> phi -> vec4 -> f2f16, plus
+    *    end-to-end compile checks across AGX3B (G17P), AGX3C (G17S), and
+    *    AGX3D (G18G) verifying AGX3_TEX_W16 on both samples and zero f2f16. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "phi_web_scalar_e2e");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *idx = nir_channel(&b, gid, 0);
+      nir_def *ptr =
+         nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, idx, 4)));
+      nir_def *u =
+         nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 0)), 0.015625);
+      nir_def *v =
+         nir_fmul_imm(&b, nir_u2f32(&b, nir_channel(&b, gid, 1)), 0.015625);
+      nir_def *coord = nir_vec2(&b, u, v);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t0 =
+         build_tex_2d(&b, nir_texop_txl, nir_type_float32, coord,
+                      nir_imm_float16(&b, 0.0), NULL, NULL, 0, 0);
+      nir_def *t0_c[4];
+      for (unsigned c = 0; c < 4; ++c)
+         t0_c[c] = nir_channel(&b, &t0->def, c);
+      nir_push_else(&b, nif);
+      nir_tex_instr *t1 =
+         build_tex_2d(&b, nir_texop_txl, nir_type_float32, coord,
+                      nir_imm_float16(&b, 1.0), NULL, NULL, 1, 0);
+      nir_def *t1_c[4];
+      for (unsigned c = 0; c < 4; ++c)
+         t1_c[c] = nir_channel(&b, &t1->def, c);
+      nir_pop_if(&b, nif);
+
+      nir_def *phis[4];
+      for (unsigned c = 0; c < 4; ++c)
+         phis[c] = nir_if_phi(&b, t0_c[c], t1_c[c]);
+      nir_def *merged[4];
+      for (unsigned c = 0; c < 4; ++c)
+         merged[c] = nir_f2f16(&b, phis[c]);
+      nir_store_global(&b, nir_vec(&b, merged, 4), ptr);
+
+      struct agx_shader_info info = {};
+      decoded_tex_stats decoded = {};
+      ASSERT_TRUE(compile_and_decode(b.shader, chip, &info, &decoded));
+      EXPECT_EQ(decoded.smp_w16, 2u);
+      EXPECT_EQ(decoded.smp_w32, 0u);
+      EXPECT_EQ(decoded.narrow_f2f16, 0u);
+      EXPECT_LE(info.nr_gprs, 104u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. External narrowable sources: finite normal load_const, undef, and
+    *    swizzled f2f32 from fp16 all narrow cleanly across phi webs. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_external_srcs");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *c0 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *c1 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+      nir_def *c2 = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+      nir_def *fp16_in = nir_load_preamble(&b, 4, 16, .base = 8);
+      /* Non-identity swizzled f2f32(fp16_in.wzyx) exercises mov16 creation. */
+      nir_alu_instr *widen = nir_alu_instr_create(b.shader, nir_op_f2f32);
+      nir_def_init(&widen->instr, &widen->def, 4, 32);
+      widen->src[0].src = nir_src_for_ssa(fp16_in);
+      widen->src[0].swizzle[0] = 3;
+      widen->src[0].swizzle[1] = 2;
+      widen->src[0].swizzle[2] = 1;
+      widen->src[0].swizzle[3] = 0;
+      nir_builder_instr_insert(&b, &widen->instr);
+
+      nir_if *if0 = nir_push_if(&b, c0);
+      nir_tex_instr *t0 = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_push_else(&b, if0);
+      nir_if *if1 = nir_push_if(&b, c1);
+      nir_def *k_ok = nir_imm_vec4(&b, 0.0f, 0.5f, -0.0f, 1.0f);
+      nir_push_else(&b, if1);
+      nir_if *if2 = nir_push_if(&b, c2);
+      nir_def *u_val = nir_undef(&b, 4, 32);
+      nir_push_else(&b, if2);
+      nir_def *f_val = &widen->def;
+      nir_pop_if(&b, if2);
+      nir_def *p2 = nir_if_phi(&b, u_val, f_val);
+      nir_pop_if(&b, if1);
+      nir_def *p1 = nir_if_phi(&b, k_ok, p2);
+      nir_pop_if(&b, if0);
+      nir_def *p0 = nir_if_phi(&b, &t0->def, p1);
+
+      nir_def *narrow = nir_f2f16(&b, p0);
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      ASSERT_TRUE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      nir_validate_shader(b.shader, "after external srcs phi web");
+      EXPECT_EQ(t0->def.bit_size, 16u);
+      EXPECT_EQ(p0->bit_size, 16u);
+      EXPECT_EQ(p1->bit_size, 16u);
+      EXPECT_EQ(p2->bit_size, 16u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/*
+ * Contrasting tests (agent-guidelines#27): reject loop-carried phi cycles,
+ * any 32-bit consumer anywhere on the web, and mixed branches with
+ * non-narrowable FP32 ALU (inserting zero extra f2f16 conversions).
+ */
+TEST(Agx3Tex16BitReturns, ContrastingRejectsCycles32BitUsesAndMixedAlu)
+{
+   /* 1. Loop-carried phi cycle -> rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_loop_cycle");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *lim = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_tex_instr *t_init = build_tex_coord_2d(&b, coord, 0, 0);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_block *pre_block = nir_cursor_current_block(b.cursor);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *hdr = nir_loop_first_block(loop);
+
+      nir_phi_instr *val_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&val_phi->instr, &val_phi->def, 4, 32);
+      nir_phi_instr_add_src(val_phi, pre_block, &t_init->def);
+
+      nir_phi_instr *iv_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv_phi->instr, &iv_phi->def, 1, 32);
+      nir_phi_instr_add_src(iv_phi, pre_block, zero);
+
+      nir_if *brk = nir_push_if(&b, nir_uge(&b, &iv_phi->def, lim));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, brk);
+
+      nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+      nir_def *val_next = nir_mov(&b, &val_phi->def);
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_phi_instr_add_src(val_phi, latch, val_next);
+      nir_phi_instr_add_src(iv_phi, latch, iv_next);
+      nir_instr_insert(nir_before_block(hdr), &val_phi->instr);
+      nir_instr_insert(nir_before_block(hdr), &iv_phi->instr);
+      nir_pop_loop(&b, loop);
+
+      nir_def *narrow = nir_f2f16(&b, &val_phi->def);
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      nir_validate_shader(b.shader, "before loop cycle test");
+      EXPECT_FALSE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      EXPECT_EQ(t_init->def.bit_size, 32u);
+      EXPECT_EQ(val_phi->def.bit_size, 32u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Phi web with a 32-bit consumer (FP32 alpha compare) -> rejected. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_fp32_alpha_cmp");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t0 = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_push_else(&b, nif);
+      nir_tex_instr *t1 = build_tex_coord_2d(&b, coord, 1, 0);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t0->def, &t1->def);
+      nir_def *kill =
+         nir_flt(&b, nir_channel(&b, phi, 3), nir_imm_float(&b, 0.5f));
+      nir_def *mask = nir_bcsel(&b, kill, nir_imm_intN_t(&b, 0, 16),
+                                nir_imm_intN_t(&b, 1, 16));
+      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), mask);
+
+      nir_def *narrow = nir_f2f16(&b, phi);
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      EXPECT_FALSE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      EXPECT_EQ(t0->def.bit_size, 32u);
+      EXPECT_EQ(t1->def.bit_size, 32u);
+      EXPECT_EQ(phi->bit_size, 32u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Mixed branch where one edge is non-narrowable FP32 ALU -> rejected,
+    *    with ZERO extra f2f16 conversions inserted inside branches. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_mixed_fp32_alu");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *u0 = nir_load_preamble(&b, 4, 32, .base = 4);
+      nir_def *u1 = nir_load_preamble(&b, 4, 32, .base = 12);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t0 = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_push_else(&b, nif);
+      nir_def *alu_edge = nir_fadd(&b, u0, u1);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t0->def, alu_edge);
+      nir_def *narrow = nir_f2f16(&b, phi);
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      EXPECT_FALSE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      EXPECT_EQ(t0->def.bit_size, 32u);
+      EXPECT_EQ(phi->bit_size, 32u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-representable FP16 constants (overflow to Inf or FP16 subnormal)
+    *    on a phi edge -> rejected. */
+   for (float bad_const : {1e30f, 1e-6f}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_bad_const");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t0 = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_push_else(&b, nif);
+      nir_def *c_bad = nir_imm_vec4(&b, bad_const, 0.0f, 0.0f, 1.0f);
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t0->def, c_bad);
+      nir_def *narrow = nir_f2f16(&b, phi);
+      nir_intrinsic_instr *exp =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp->num_components = 4;
+      exp->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp, 0);
+      nir_builder_instr_insert(&b, &exp->instr);
+
+      EXPECT_FALSE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      EXPECT_EQ(t0->def.bit_size, 32u);
+      EXPECT_EQ(phi->bit_size, 32u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. External f2f32(fp16) with an additional 32-bit consumer outside the
+    *    web -> rejected so we do not keep both the 16-bit and 32-bit copies
+    *    live simultaneously. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "phi_web_shared_f2f32");
+      b.shader->info.io_lowered = true;
+
+      nir_def *coord = nir_channels(&b, nir_load_frag_coord(&b), 0x3);
+      nir_def *cond =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+      nir_def *fp16_in = nir_load_preamble(&b, 4, 16, .base = 8);
+      nir_def *widened = nir_f2f32(&b, fp16_in);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_tex_instr *t0 = build_tex_coord_2d(&b, coord, 0, 0);
+      nir_push_else(&b, nif);
+      nir_def *else_val = widened;
+      nir_pop_if(&b, nif);
+
+      nir_def *phi = nir_if_phi(&b, &t0->def, else_val);
+      nir_def *narrow = nir_f2f16(&b, phi);
+
+      /* Outside 32-bit consumer keeps widened live. */
+      nir_def *out32 = nir_fadd(&b, widened, nir_imm_vec4(&b, 1, 2, 3, 4));
+      nir_intrinsic_instr *exp0 =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp0->num_components = 4;
+      exp0->src[0] = nir_src_for_ssa(narrow);
+      nir_intrinsic_set_base(exp0, 0);
+      nir_builder_instr_insert(&b, &exp0->instr);
+
+      nir_intrinsic_instr *exp1 =
+         nir_intrinsic_instr_create(b.shader, nir_intrinsic_export_agx);
+      exp1->num_components = 4;
+      exp1->src[0] = nir_src_for_ssa(out32);
+      nir_intrinsic_set_base(exp1, 1);
+      nir_builder_instr_insert(&b, &exp1->instr);
+
+      EXPECT_FALSE(agx_nir_opt_16bit_tex_returns(b.shader, true, false));
+      EXPECT_EQ(t0->def.bit_size, 32u);
+      EXPECT_EQ(phi->bit_size, 32u);
+      EXPECT_EQ(count_nir_op(b.shader, nir_op_f2f16), 1u);
+      ralloc_free(b.shader);
+   }
+}
