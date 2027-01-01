@@ -1985,6 +1985,11 @@ main(void)
       CHECK(p_atomic_read(&hq->host_qcopy.stats_demoted_mems) == demoted_before + 1);
       CHECK(p_atomic_read(&hk_copy_mem->qcopy_gpu_conflict_demoted));
 
+      /* The worker signals submit 1 as complete before it unlinks the job. A
+       * submit in between counts a conflict wait against that finished job, so
+       * let the worker go idle first. */
+      hk_host_qcopy_worker_wait_idle(dev, hq);
+
       /* Submit 3 + 4: copy_mem is demoted, so copy runs on GPU with zero
        * host_qcopy offload and zero conflict waits! */
       const uint64_t ops_after_demote = hq->host_qcopy.stats_offloaded_ops;
