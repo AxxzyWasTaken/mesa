@@ -23,6 +23,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "draw/draw_context.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
@@ -76,8 +77,10 @@ create_vs(struct pipe_context *pctx)
    return pctx->create_vs_state(pctx, finish(&b, &state));
 }
 
+/* A triangle for each patch, with one more output if the slot is not that of
+ * the position */
 static void *
-create_tes(struct pipe_context *pctx)
+create_tes(struct pipe_context *pctx, unsigned slot)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL,
                                                   &agx_nir_options, "tes");
@@ -89,6 +92,17 @@ create_tes(struct pipe_context *pctx)
       nir_vec4(&b, nir_channel(&b, coord, 0), nir_channel(&b, coord, 1),
                nir_imm_float(&b, 0), nir_imm_float(&b, 1)),
       0xf);
+   if (slot == VARYING_SLOT_PSIZ) {
+      nir_store_var(&b,
+                    nir_create_variable_with_location(
+                       b.shader, nir_var_shader_out, slot, glsl_float_type()),
+                    nir_imm_float(&b, 2), 0x1);
+   } else if (slot != VARYING_SLOT_POS) {
+      nir_store_var(&b,
+                    nir_create_variable_with_location(
+                       b.shader, nir_var_shader_out, slot, glsl_int_type()),
+                    nir_imm_int(&b, 1), 0x1);
+   }
    struct pipe_shader_state state;
    return pctx->create_tes_state(pctx, finish(&b, &state));
 }
@@ -336,6 +350,13 @@ held_launches(const struct agx_batch *batch)
    return n;
 }
 
+static unsigned
+num_dispatches(const struct agx_batch *batch)
+{
+   return util_dynarray_num_elements(&batch->cdm_dispatch,
+                                     struct agx_cdm_dispatch);
+}
+
 /* Whether the dispatches from the first one on are those of draws that went
  * through the stages together: the vertex shaders, the control shaders and the
  * counts of all the draws, one sum, and the tessellation. Those of a stage run
@@ -344,9 +365,7 @@ static bool
 stages_together(const struct agx_batch *batch, unsigned first, unsigned draws)
 {
    const struct agx_cdm_dispatch *d = batch->cdm_dispatch.data;
-   const unsigned count = util_dynarray_num_elements(&batch->cdm_dispatch,
-                                                     struct agx_cdm_dispatch);
-   if (count != first + 4 * draws + 1)
+   if (num_dispatches(batch) != first + 4 * draws + 1)
       return false;
 
    for (unsigned i = first, stage = 0; stage < 5; ++stage) {
@@ -406,17 +425,87 @@ test_stages(struct pipe_context *pctx, void *tes)
 
    const unsigned first = 4 * 5 + 1 + 5;
    const struct agx_cdm_dispatch *d = batch->cdm_dispatch.data;
-   ok &= expect("dispatches",
-                util_dynarray_num_elements(&batch->cdm_dispatch,
-                                           struct agx_cdm_dispatch),
-                first + 5 + 5);
+   ok &= expect("dispatches", num_dispatches(batch), first + 5 + 5);
    for (unsigned i = 0; i < 5; ++i)
       ok &= expect("in order", d[first + 5 + i].overlap, false);
 
    agx_sync_all(ctx, "test");
    ok &= expect("renders", num_renders, 1);
    pctx->destroy_query(pctx, q);
+
+   /* One launch sums a limited number of draws. */
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   batch = ctx->batch;
+   const uint64_t params =
+      *util_dynarray_element(&batch->m5_tess.params, uint64_t, 0);
+   for (unsigned i = 0; i < AGX_M5_TESS_PREFIX_SUMS; ++i)
+      util_dynarray_append(&batch->m5_tess.params, params);
+   agx_m5_flush_tess(batch);
+   ok &= expect("dispatches with two sums", num_dispatches(batch), 4 + 2);
+   agx_sync_all(ctx, "test");
+
+   /* Nothing of a dropped batch is launched. */
+   for (unsigned i = 0; i < 2; ++i)
+      pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   batch = ctx->batch;
+   ok &= expect("launches kept back", held_launches(batch), 4 * 2);
+   batch->native_rejected = true;
+   agx_m5_flush_tess(batch);
+   ok &= expect("launches kept back", held_launches(batch), 0);
+   ok &= expect("dispatches", num_dispatches(batch), 0);
+   agx_sync_all(ctx, "test");
+
    pctx->bind_tes_state(pctx, NULL);
+   return ok;
+}
+
+/* The draws that the GPU does not tessellate yet stay with the CPU. */
+static bool
+test_cpu_draws(struct pipe_context *pctx, void *tes,
+               const struct pipe_framebuffer_state *single,
+               const struct pipe_framebuffer_state *layered)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   const bool no_cpu = !draw_get_option_use_llvm();
+   void *tes_layer = create_tes(pctx, VARYING_SLOT_LAYER);
+   void *tes_viewport = create_tes(pctx, VARYING_SLOT_VIEWPORT);
+   void *tes_size = create_tes(pctx, VARYING_SLOT_PSIZ);
+   CHECK(tes_layer && tes_viewport && tes_size);
+
+   pctx->set_framebuffer_state(pctx, layered);
+   pctx->bind_tes_state(pctx, tes);
+   bool ok = expect("layered framebuffer", agx_m5_gpu_tess(ctx), true);
+   pctx->bind_tes_state(pctx, tes_layer);
+   ok &= expect("selected layer", agx_m5_gpu_tess(ctx), no_cpu);
+   pctx->set_framebuffer_state(pctx, single);
+   ok &= expect("only one layer", agx_m5_gpu_tess(ctx), true);
+   pctx->bind_tes_state(pctx, tes_viewport);
+   ok &= expect("selected viewport", agx_m5_gpu_tess(ctx), no_cpu);
+
+   struct pipe_rasterizer_state rast = ctx->rast->base;
+   void *old = ctx->rast;
+   rast.fill_front = rast.fill_back = PIPE_POLYGON_MODE_POINT;
+   rast.point_size_per_vertex = true;
+   void *corners = pctx->create_rasterizer_state(pctx, &rast);
+   rast.rasterizer_discard = true;
+   void *discard = pctx->create_rasterizer_state(pctx, &rast);
+   CHECK(corners && discard);
+
+   pctx->bind_rasterizer_state(pctx, corners);
+   pctx->bind_tes_state(pctx, tes);
+   ok &= expect("corners of one size", agx_m5_gpu_tess(ctx), true);
+   pctx->bind_tes_state(pctx, tes_size);
+   ok &= expect("corners of their own sizes", agx_m5_gpu_tess(ctx), no_cpu);
+   pctx->bind_rasterizer_state(pctx, discard);
+   ok &= expect("discarded", agx_m5_gpu_tess(ctx), true);
+
+   pctx->bind_rasterizer_state(pctx, old);
+   pctx->bind_tes_state(pctx, NULL);
+   pctx->delete_rasterizer_state(pctx, corners);
+   pctx->delete_rasterizer_state(pctx, discard);
+   pctx->delete_tes_state(pctx, tes_layer);
+   pctx->delete_tes_state(pctx, tes_viewport);
+   pctx->delete_tes_state(pctx, tes_size);
    return ok;
 }
 
@@ -515,7 +604,8 @@ main(void)
    pctx->set_tess_state(pctx, (float[]){1, 1, 1, 1}, (float[]){1, 1});
 
    void *vs = create_vs(pctx), *gs = create_gs(pctx), *fs = create_fs(pctx);
-   void *tes[2] = {create_tes(pctx), create_tes(pctx)};
+   void *tes[2] = {create_tes(pctx, VARYING_SLOT_POS),
+                   create_tes(pctx, VARYING_SLOT_POS)};
    CHECK(vs && gs && fs && tes[0] && tes[1]);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
@@ -546,6 +636,7 @@ main(void)
    /* The driver adds the control shader. */
    ok &= test_tessellation(pctx, screen, tes);
    ok &= test_stages(pctx, tes[0]);
+   ok &= test_cpu_draws(pctx, tes[0], &single[0], &layered);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);

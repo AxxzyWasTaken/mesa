@@ -784,6 +784,9 @@ struct agx_encoder {
  * tessellation outputs; a larger draw is drawn in parts. */
 #define AGX_M5_TESS_MAX_OUTPUT_B (256ull << 20)
 
+/* Draws whose patches one launch counts (libagx_prefix_sum_tess_batch) */
+#define AGX_M5_TESS_PREFIX_SUMS 4096u
+
 struct agx_g17p_graphics_template;
 
 struct agx_barrier_state {

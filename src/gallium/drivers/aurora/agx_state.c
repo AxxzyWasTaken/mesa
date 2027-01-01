@@ -1082,14 +1082,19 @@ agx_swtnl_can_tessellate(void)
    return value;
 }
 
-/* M5 tessellates on the GPU (agx_draw_patches), as hk does.
+static enum mesa_prim agx_tess_output_prim(struct agx_uncompiled_shader *tcs,
+                                           struct agx_uncompiled_shader *tes);
+
+/* M5 tessellates on the GPU (agx_draw_patches), as Borealis does.
  *
  * The CPU path (agx_swtnl.c) keeps the draws that need a geometry shader after
  * the tessellation, which M5 does not rasterize natively yet: the one of the
  * application, or the driver's own, for transform feedback and for corners
- * that are points of their own sizes (agx_corners_as_points()). In a build
- * without LLVM the draw module drops every patch, so there the GPU gets those
- * draws too, and some are lost.
+ * that are points of their own sizes (agx_corners_as_points()). It also keeps
+ * those whose evaluation shader selects the layer or the viewport, which the
+ * hardware vertex shader of an M5 draw does not export. In a build without LLVM
+ * the draw module drops every patch, so there the GPU gets those draws too, and
+ * some are lost.
  */
 bool
 agx_m5_gpu_tess(struct agx_context *ctx)
@@ -1103,14 +1108,43 @@ agx_m5_gpu_tess(struct agx_context *ctx)
    if (ctx->stage[MESA_SHADER_GEOMETRY].shader)
       return false;
 
-   const struct agx_uncompiled_shader *tes =
-      ctx->stage[MESA_SHADER_TESS_EVAL].shader;
-   if (tes && tes->has_xfb_info && ctx->streamout.num_targets)
+   struct agx_uncompiled_shader *tes = ctx->stage[MESA_SHADER_TESS_EVAL].shader;
+   if (!tes)
+      return true;
+
+   agx_shader_wait_ready(tes);
+   if (tes->has_xfb_info && ctx->streamout.num_targets)
       return false;
 
+   if (tes->info.writes_viewport ||
+       (tes->info.writes_layer &&
+        util_framebuffer_get_num_layers(&ctx->framebuffer) > 1))
+      return false;
+
+   /* agx_corners_as_points() may take the draw */
    const struct pipe_rasterizer_state *rs = ctx->rast ? &ctx->rast->base : NULL;
-   return !rs || rs->fill_front != PIPE_POLYGON_MODE_POINT ||
-          !rs->point_size_per_vertex;
+   if (likely(!rs || rs->fill_front != PIPE_POLYGON_MODE_POINT ||
+              !rs->point_size_per_vertex || rs->rasterizer_discard ||
+              !tes->info.writes_point_size))
+      return true;
+
+   struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
+   if (tcs)
+      agx_shader_wait_ready(tcs);
+   if (agx_tess_output_prim(tcs, tes) != MESA_PRIM_TRIANGLES)
+      return true;
+
+   /* The CPU path has no images. */
+   for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
+      struct agx_uncompiled_shader *so = ctx->stage[s].shader;
+      if (so) {
+         agx_shader_wait_ready(so);
+         if (so->info.nr_bindful_images)
+            return true;
+      }
+   }
+
+   return false;
 }
 
 /* Whether the M5 generators' programs are re-encoded as agx3d for dev. The
@@ -12513,16 +12547,25 @@ agx_m5_flush_tess(struct agx_batch *batch)
    if (!draws)
       return;
 
+   /* Nothing of a batch that is dropped has to be launched. */
+   bool ok = !batch->native_rejected && !agx_batch_alloc_failed(batch);
+
    const uint64_t *params = batch->m5_tess.params.data;
    batch->m5_tess.stage = AGX_TESS_STAGE_PREFIX_SUM;
-   if (draws == 1) {
-      libagx_prefix_sum_tess(batch, agx_1d(1024), AGX_BARRIER_ALL, *params, 0,
-                             0, 0, false);
-   } else {
-      const uint64_t list = agx_pool_upload_aligned(
-         &batch->pool, params, draws * sizeof(*params), sizeof(*params));
-      libagx_prefix_sum_tess_batch(batch, agx_1d(draws * 1024), AGX_BARRIER_ALL,
-                                   list, draws);
+   for (unsigned i = 0; ok && i < draws; i += AGX_M5_TESS_PREFIX_SUMS) {
+      const unsigned count = MIN2(draws - i, AGX_M5_TESS_PREFIX_SUMS);
+      if (count == 1) {
+         libagx_prefix_sum_tess(batch, agx_1d(1024), AGX_BARRIER_ALL, params[i],
+                                0, 0, 0, false);
+      } else {
+         const uint64_t list = agx_pool_upload_aligned(
+            &batch->pool, params + i, count * sizeof(*params), sizeof(*params));
+         if (list) {
+            libagx_prefix_sum_tess_batch(batch, agx_1d(count * 1024),
+                                         AGX_BARRIER_ALL, list, count);
+         }
+      }
+      ok = !batch->native_rejected && !agx_batch_alloc_failed(batch);
    }
    batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
    util_dynarray_clear(&batch->m5_tess.params);
@@ -12532,11 +12575,13 @@ agx_m5_flush_tess(struct agx_batch *batch)
       struct agx_m5_launch *end = util_dynarray_end(launches);
 
       util_dynarray_foreach(launches, struct agx_m5_launch, launch) {
-         launch->overlap_end = launch + 1 == end;
-         if (!agx_m5_append_dispatch(batch, launch, agx_1d(1))) {
-            agx_native_descriptor_reject_batch(batch, "tessellation stages");
+         if (!ok)
             break;
-         }
+
+         launch->overlap_end = launch + 1 == end;
+         ok = agx_m5_append_dispatch(batch, launch, agx_1d(1));
+         if (!ok)
+            agx_native_descriptor_reject_batch(batch, "tessellation stages");
       }
       util_dynarray_clear(launches);
    }
@@ -14231,6 +14276,7 @@ agx_m5_precomp_admitted(enum libagx_program program, bool in_tess)
    case LIBAGX_TESS_QUAD_1:
    case LIBAGX_PREFIX_SUM_TESS_0:
    case LIBAGX_PREFIX_SUM_TESS_1:
+   case LIBAGX_PREFIX_SUM_TESS_BATCH:
       return true;
    case LIBAGX_GS_SETUP_INDIRECT:
    case LIBAGX_PREFIX_SUM_GEOM:
@@ -14315,7 +14361,9 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
       /* The loops of these kernels end soon: they go over a patch or a block. */
       .loops = agx_is_indirect(grid),
       .work = agx_m5_dispatch_work(grid, cs->info.main_size),
-      .overlap = overlap || batch->m5_tess.stage != AGX_TESS_STAGE_NONE,
+      .overlap =
+         overlap || (batch->m5_tess.stage != AGX_TESS_STAGE_NONE &&
+                     cs->info.agx3_tps_size <= AGX_M5_OVERLAP_MAX_SCRATCH_B),
       .overlap_end = overlap && (barrier & AGX_BARRIER_ALL),
    };
    struct agx3_compute_dispatch_sink sink = {
@@ -20789,7 +20837,8 @@ agx_tess_max_patches(const struct agx_context *ctx)
 
    /* The outputs of the vertex and the control shader are allocated whole. The
     * driver's own control shader passes the vertices on. */
-   const uint64_t in_B = poly_tcs_in_size(MAX2(ctx->patch_vertices, 1), ~0u);
+   const uint64_t in_B =
+      poly_tcs_in_size(MAX2(ctx->patch_vertices, 1), ~UINT64_C(0));
    const uint64_t out_B = tcs ? tcs->tess.output_stride : 2 * in_B;
    patches = MIN2(patches, AGX_M5_TESS_MAX_OUTPUT_B / MAX2(in_B, out_B));
 
@@ -20920,12 +20969,6 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
          goto out;
    }
 
-   if (m5) {
-      batch->tess_heap.patches += agx_tess_patches(ctx, info, draws);
-      batch->tess_heap.reserved_B += reserve_B;
-      batch->tess_heap.epoch = ctx->tess_heap.epoch;
-   }
-
    agx_batch_init_state(batch);
 
    if (!batch->cdm.bo) {
@@ -20977,6 +21020,12 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* Out of memory, there may be no heap to point at. The batch is dropped. */
    if (unlikely(!heap || !batch->heap_rsrc || agx_batch_alloc_failed(batch)))
       goto out;
+
+   if (m5) {
+      batch->tess_heap.patches += agx_tess_patches(ctx, info, draws);
+      batch->tess_heap.reserved_B += reserve_B;
+      batch->tess_heap.epoch = ctx->tess_heap.epoch;
+   }
 
    struct poly_tess_params params = {
       .heap = heap,
@@ -25573,7 +25622,14 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
       batch->incoherent_writes = true;
    }
 
+   /* A texture may have to be decompressed or decoded first. That goes before
+    * the stage of tessellated draws that is being recorded, not beside its
+    * launches.
+    */
+   const enum agx_tess_stage tess_stage = batch->m5_tess.stage;
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
    agx_update_descriptors(batch, cs);
+   batch->m5_tess.stage = tess_stage;
    if (batch->native_rejected)
       return;
    agx_upload_uniforms(batch, NULL);
