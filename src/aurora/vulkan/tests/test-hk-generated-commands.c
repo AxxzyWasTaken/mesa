@@ -710,11 +710,145 @@ check_direct_index_binding(void)
    }
 }
 
+static unsigned layout_allocs, layout_frees, layout_creates, layout_destroys;
+static bool fail_outer, fail_pipeline;
+
+static VKAPI_ATTR void *VKAPI_CALL
+count_layout_alloc(void *data, size_t size, size_t alignment,
+                   VkSystemAllocationScope scope)
+{
+   if (fail_outer)
+      return NULL;
+   const VkAllocationCallbacks *alloc = vk_default_allocator();
+   void *ptr = alloc->pfnAllocation(alloc->pUserData, size, alignment, scope);
+   if (ptr)
+      layout_allocs++;
+   return ptr;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+count_layout_free(void *data, void *ptr)
+{
+   const VkAllocationCallbacks *alloc = vk_default_allocator();
+   if (ptr)
+      layout_frees++;
+   alloc->pfnFree(alloc->pUserData, ptr);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+create_test_pipeline_layout(VkDevice dev,
+                            const VkPipelineLayoutCreateInfo *info,
+                            const VkAllocationCallbacks *alloc,
+                            VkPipelineLayout *out)
+{
+   layout_creates++;
+   CHECK(info->pushConstantRangeCount == 1);
+   CHECK(alloc == NULL);
+   if (fail_pipeline)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   *out = (VkPipelineLayout)(uintptr_t)1;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+destroy_test_pipeline_layout(VkDevice dev, VkPipelineLayout layout,
+                             const VkAllocationCallbacks *alloc)
+{
+   CHECK(layout == (VkPipelineLayout)(uintptr_t)1);
+   CHECK(alloc == NULL);
+   layout_destroys++;
+}
+
+static void
+check_dynamic_layout_failure(void)
+{
+   VkAllocationCallbacks alloc = *vk_default_allocator();
+   alloc.pfnAllocation = count_layout_alloc;
+   alloc.pfnFree = count_layout_free;
+
+   const VkPushConstantRange range = {
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .size = 4,
+   };
+   const VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &range,
+   };
+   const VkIndirectCommandsPushConstantTokenEXT pc = {
+      .updateRange = range,
+   };
+   VkIndirectCommandsLayoutTokenEXT tokens[] = {
+      TOKEN(PUSH_CONSTANT, 0, .data.pPushConstant = &pc),
+      TOKEN(DRAW, 4),
+   };
+   VkIndirectCommandsLayoutCreateInfoEXT info = {
+      .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+      .pNext = &plci,
+      .shaderStages = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .indirectStride = 20,
+      .tokenCount = ARRAY_SIZE(tokens),
+      .pTokens = tokens,
+   };
+
+   device.enabled_features.dynamicGeneratedPipelineLayout = true;
+   device.dispatch_table.CreatePipelineLayout = create_test_pipeline_layout;
+   device.dispatch_table.DestroyPipelineLayout = destroy_test_pipeline_layout;
+
+   for (unsigned i = 0; i < 2; i++) {
+      tokens[0].type = i ? VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT :
+                          VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT;
+      fail_pipeline = true;
+      layout_allocs = layout_frees = layout_creates = layout_destroys = 0;
+      struct vk_indirect_command_layout *layout =
+         vk_indirect_command_layout_create(&device, &info, &alloc,
+                                           sizeof(*layout));
+      CHECK(layout == NULL);
+      CHECK(layout_allocs == 1 && layout_frees == 1);
+      CHECK(layout_creates == 1 && layout_destroys == 0);
+
+      fail_pipeline = false;
+      layout = vk_indirect_command_layout_create(&device, &info, &alloc,
+                                                  sizeof(*layout));
+      CHECK(layout && layout->delete_layout);
+      CHECK(layout->layout == (VkPipelineLayout)(uintptr_t)1);
+      vk_indirect_command_layout_destroy(&device, &alloc, layout);
+      CHECK(layout_allocs == 2 && layout_frees == 2);
+      CHECK(layout_creates == 2 && layout_destroys == 1);
+   }
+
+   /* Initial allocation failure must not create a nested layout. */
+   fail_outer = true;
+   CHECK(vk_indirect_command_layout_create(&device, &info, &alloc,
+            sizeof(struct vk_indirect_command_layout)) == NULL);
+   CHECK(layout_allocs == 2 && layout_frees == 2);
+   CHECK(layout_creates == 2 && layout_destroys == 1);
+   fail_outer = false;
+
+   /* An explicitly supplied layout is borrowed, not created or destroyed. */
+   info.pNext = NULL;
+   info.pipelineLayout = (VkPipelineLayout)(uintptr_t)2;
+   struct vk_indirect_command_layout *layout =
+      vk_indirect_command_layout_create(&device, &info, &alloc,
+                                        sizeof(*layout));
+   CHECK(layout && !layout->delete_layout);
+   CHECK(layout->layout == info.pipelineLayout);
+   vk_indirect_command_layout_destroy(&device, &alloc, layout);
+   CHECK(layout_allocs == 3 && layout_frees == 3);
+   CHECK(layout_creates == 2 && layout_destroys == 1);
+
+   device.dispatch_table.CreatePipelineLayout = NULL;
+   device.dispatch_table.DestroyPipelineLayout = NULL;
+   device.enabled_features.dynamicGeneratedPipelineLayout = false;
+}
+
 int
 main(void)
 {
+   vk_object_base_init(NULL, &device.base, VK_OBJECT_TYPE_DEVICE);
    device.alloc = *vk_default_allocator();
 
+   check_dynamic_layout_failure();
    check_actions();
    check_unsupported();
    check_memory_requirements();
@@ -737,5 +871,6 @@ main(void)
    struct vk_indirect_command_layout *layout = create_layout(tokens, 2, 40);
    CHECK(layout->index_mode_is_dx && layout->index_src_offset_B == 4);
    destroy_layout(layout);
+   vk_object_base_finish(&device.base);
    return 0;
 }

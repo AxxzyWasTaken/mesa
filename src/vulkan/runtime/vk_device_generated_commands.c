@@ -166,13 +166,20 @@ vk_indirect_command_layout_create(struct vk_device *device,
          const struct vk_device_dispatch_table *disp = &device->dispatch_table;
 
          assert(device->enabled_features.dynamicGeneratedPipelineLayout);
-         disp->CreatePipelineLayout(vk_device_to_handle(device), plci, NULL, &elayout->layout);
+         VkResult result = disp->CreatePipelineLayout(vk_device_to_handle(device),
+                                                      plci, NULL, &elayout->layout);
+         if (result != VK_SUCCESS) {
+            vk_indirect_command_layout_destroy(device, pAllocator, elayout);
+            return NULL;
+         }
+
          elayout->delete_layout = true;
       }
    }
 
-   qsort(elayout->pc_layouts, elayout->n_pc_layouts,
-         sizeof(elayout->pc_layouts[0]), compare_pc_layout);
+   if (elayout->n_pc_layouts > 1)
+      qsort(elayout->pc_layouts, elayout->n_pc_layouts,
+            sizeof(elayout->pc_layouts[0]), compare_pc_layout);
 
    elayout->stages = pCreateInfo->shaderStages;
    elayout->usage = pCreateInfo->flags;
