@@ -12072,9 +12072,33 @@ hk_ioto_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
                set_mask |= (uint16_t)BITFIELD_MASK(nsets);
             }
          } else {
+            if (root_sets_only)
+               root_dirty_deps |= HK_ROOT_DIRTY_OTHER;
             root_sets_only = false;
             root_sets_only_bytes = 0;
-            root_dirty_deps = 0xff;
+            if (offset < sizeof(uint64_t) && uses_root_ptr) {
+               if (linked->g17p_prolog_uses_root ||
+                   linked->g17p_unrecorded_reads ||
+                   (s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS)) {
+                  root_dirty_deps = 0xff;
+               } else {
+                  root_dirty_deps |= hk_root_span_dirty_deps(offset, end) |
+                                     HK_ROOT_DIRTY_OTHER;
+                  if (s->info.stage == MESA_SHADER_FRAGMENT)
+                     root_dirty_deps |= HK_ROOT_DIRTY_BLEND_CONST;
+                  if (s->info.agx3_root_reads & HK_ROOT_READS_PUSH)
+                     root_dirty_deps |= HK_ROOT_DIRTY_PUSH;
+                  if (s->info.agx3_root_reads & HK_ROOT_READS_VERTEX_INPUT)
+                     root_dirty_deps |= HK_ROOT_DIRTY_VB_BASE |
+                                        HK_ROOT_DIRTY_VB_CLAMP;
+                  if ((s->info.agx3_root_reads &
+                       HK_ROOT_READS_DYNAMIC_BUFFERS) ||
+                      s->info.agx3_dynbuf_reads != 0)
+                     root_dirty_deps |= HK_ROOT_DIRTY_DYNBUF;
+               }
+            } else {
+               root_dirty_deps |= hk_root_span_dirty_deps(offset, end);
+            }
          }
          root_header_B =
             !has_root_range && offset == 0 && end <= 8u * (1u + HK_MAX_SETS)
@@ -12360,7 +12384,9 @@ hk_ioto_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
    launch->root_sets_only = root_sets_only;
    launch->root_bypass_ok =
       s->info.stage == MESA_SHADER_VERTEX &&
-      (!has_general_root || !(s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS));
+      (!has_general_root ||
+       (!linked->g17p_prolog_uses_root && !linked->g17p_unrecorded_reads &&
+        !(s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS)));
    launch->blend_const_bypass_ok =
       s->info.stage == MESA_SHADER_FRAGMENT && has_blend_const &&
       !has_root_blend_overlap;
@@ -17441,20 +17467,24 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
    const bool other_non_sets = desc->root_change.other_non_sets_dirty;
    const bool sets_only_other =
       (eff_dirty & HK_ROOT_DIRTY_OTHER) != 0 && !other_non_sets;
-   const uint8_t non_general_dirty =
-      eff_dirty & (other_non_sets ? 0xffu : (uint8_t)~HK_ROOT_DIRTY_OTHER);
+   /* hk_root_mark_dirty() signals unknown root mutations via OTHER plus
+    * other_non_sets_dirty, so any stage with non-zero root deps must replay.
+    * hk_root_mark_sets_dirty() can also mutate dynamic_buffers[] and
+    * dynamic_buffer_sizes[] without setting HK_ROOT_DIRTY_DYNBUF, so direct
+    * root spans over those fields must observe sets_only_other too. */
+   const uint8_t dep_dirty =
+      other_non_sets
+         ? 0xffu
+         : (sets_only_other ? (uint8_t)(eff_dirty | HK_ROOT_DIRTY_DYNBUF)
+                            : eff_dirty);
    bool need_root_upload;
    bool vs_need_update;
    bool fs_need_update;
    if (likely(launches_match)) {
       const bool vs_needs_root =
-         vs_launch->root_dirty_deps == 0xff
-            ? hk_root_dirty(desc)
-            : (non_general_dirty & vs_launch->root_dirty_deps) != 0;
+         (dep_dirty & vs_launch->root_dirty_deps) != 0;
       const bool fs_needs_root =
-         fs_launch->root_dirty_deps == 0xff
-            ? hk_root_dirty(desc)
-            : (non_general_dirty & fs_launch->root_dirty_deps) != 0;
+         (dep_dirty & fs_launch->root_dirty_deps) != 0;
       const struct hk_api_shader *vs_api =
          !cmd->in_meta && !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
          !gfx->shaders[MESA_SHADER_GEOMETRY] && !gfx->shaders[MESA_SHADER_MESH]
@@ -17476,17 +17506,26 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       const bool dynbuf_may_change =
          (eff_dirty & HK_ROOT_DIRTY_DYNBUF) != 0 || sets_only_other ||
          other_non_sets;
+      const bool vs_root_growth =
+         !fast->root_growth_ok && vs_launch->root_dirty_deps != 0;
+      const bool fs_root_growth =
+         !fast->root_growth_ok && fs_launch->root_dirty_deps != 0;
       vs_need_update =
-         vs_launch->recheck_ranges ||
-         (need_root_upload && vs_launch->root_dirty_deps != 0) ||
-         vs_needs_root || vb_base_changed || vb_clamp_changed ||
-         draw_params_changed ||
+         vs_launch->recheck_ranges || vs_needs_root || vs_root_growth ||
+         (vs_late_lazy && hk_root_dirty(desc) &&
+          vs_launch->root_dirty_deps != 0) ||
+         (need_root_upload && gfx->lazy_vs_bypass.active) ||
+         vb_base_changed || vb_clamp_changed || draw_params_changed ||
          (vs_launch->reads_dynbuf && dynbuf_may_change) ||
          (vs_launch->set_mask & dirty_sets) != 0;
       fs_need_update =
-         fs_launch->recheck_ranges ||
-         (need_root_upload && fs_launch->root_dirty_deps != 0) ||
-         fs_needs_root || (fs_launch->reads_dynbuf && dynbuf_may_change) ||
+         fs_launch->recheck_ranges || fs_needs_root || fs_root_growth ||
+         (fs_late_lazy && hk_root_dirty(desc) &&
+          fs_launch->root_dirty_deps != 0) ||
+         (need_root_upload &&
+          (gfx->fs_root_slice.launched || gfx->lazy_fs_blend_cpu != NULL ||
+           (fs_launch->root_dirty_deps != 0 && !gfx->fs_root))) ||
+         (fs_launch->reads_dynbuf && dynbuf_may_change) ||
          (fs_launch->set_mask & dirty_sets) != 0;
    } else {
       need_root_upload = hk_root_dirty(desc) || !fast->root_growth_ok;
@@ -17625,6 +17664,7 @@ hk_agx3_fast_desc_rebind_programs(struct hk_cmd_buffer *cmd,
       if (unlikely(!vs_prog || (vs_prog & UINT64_C(0x3f)) != 0 ||
                    vs_prog >= (UINT64_C(1) << 48)))
          return false;
+      gfx->lazy_vs_bypass.active = false;
    }
 
    uint64_t fs_prog = current_fs_program;

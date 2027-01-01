@@ -31856,18 +31856,25 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    *g17p_native_bind_tail_emitted_out = false;
 
    /* When only push constants, dynamic buffer offsets, and/or VB attrib
-    * bases/clamps changed since the root was uploaded, and the fragment
-    * program (which keeps following the uploaded root) cannot observe any of
+    * bases/clamps changed since the root was uploaded, and neither the
+    * fragment program nor any root-reading VS preamble can observe any of
     * those dirty bytes, the vertex program can be launched over narrow copies
     * or patched buffer VAs while keeping gfx->root and the HAL200 bind tail
     * intact (hk_agx3_try_push_only_vs_program()). Once it has been, a draw
     * that changes nothing keeps that launch as a clean root would keep its
     * own. */
+   const struct hk_shader *vs_src = hk_linked_shader_source(hw_vs, linked_vs);
+   const bool vs_preamble_uses_root =
+      hw_vs->b.info.has_preamble &&
+      (!hw_vs->b.info.agx3_root_uniform_usage_valid ||
+       hw_vs->b.info.agx3_preamble_uses_root_uniform);
    const bool vs_preamble_bypass_ok =
       !hw_vs->b.info.has_preamble ||
-      (hw_vs->b.info.agx3_root_uniform_usage_valid &&
-       !hw_vs->b.info.agx3_preamble_uses_root_uniform &&
-       !gfx->g17p_hoisted_preamble_va);
+      (!gfx->g17p_hoisted_preamble_va &&
+       (!vs_preamble_uses_root ||
+        (!linked_vs->g17p_prolog_uses_root &&
+         !linked_vs->g17p_unrecorded_reads &&
+         !(vs_src->info.agx3_root_reads & HK_ROOT_READS_ADDRESS))));
    const bool bypass_draw_ok = !agx_is_indirect(draw.b) &&
                                vs_preamble_bypass_ok &&
                                !root_needs_growth;
@@ -31875,7 +31882,11 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       bypass_draw_ok && hk_root_bypass_dirty(desc) &&
       hk_root_reads_ignore_dirty(fs->info.agx3_root_reads,
                                  fs->info.agx3_dynbuf_reads,
-                                 fs->info.agx3_push_read_dwords, desc);
+                                 fs->info.agx3_push_read_dwords, desc) &&
+      (!vs_preamble_uses_root ||
+       hk_root_reads_ignore_dirty(vs_src->info.agx3_root_reads,
+                                  vs_src->info.agx3_dynbuf_reads,
+                                  vs_src->info.agx3_push_read_dwords, desc));
 
    const bool blend_only_dirty =
       !root_needs_growth && hk_root_blend_const_only_dirty(desc);
@@ -32061,7 +32072,12 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          ? (bypass_draw_ok && hk_root_bypass_dirty(desc) &&
             hk_root_reads_ignore_dirty(fs->info.agx3_root_reads,
                                        fs->info.agx3_dynbuf_reads,
-                                       fs->info.agx3_push_read_dwords, desc))
+                                       fs->info.agx3_push_read_dwords, desc) &&
+            (!vs_preamble_uses_root ||
+             hk_root_reads_ignore_dirty(vs_src->info.agx3_root_reads,
+                                        vs_src->info.agx3_dynbuf_reads,
+                                        vs_src->info.agx3_push_read_dwords,
+                                        desc)))
          : fs_ignores_dirty;
    uint64_t pipeline_program = 0;
    if (try_bypass)
@@ -32385,11 +32401,19 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   cs->m5_ppp_emitted.depth_bias_enable;
          }
 
+         const struct hk_shader *vs_src =
+            hk_linked_shader_source(hw_vs, linked_vs);
+         const bool vs_preamble_uses_root =
+            hw_vs->b.info.has_preamble &&
+            (!hw_vs->b.info.agx3_root_uniform_usage_valid ||
+             hw_vs->b.info.agx3_preamble_uses_root_uniform);
          const bool vs_preamble_bypass_ok =
             !hw_vs->b.info.has_preamble ||
-            (hw_vs->b.info.agx3_root_uniform_usage_valid &&
-             !hw_vs->b.info.agx3_preamble_uses_root_uniform &&
-             !gfx->g17p_hoisted_preamble_va);
+            (!gfx->g17p_hoisted_preamble_va &&
+             (!vs_preamble_uses_root ||
+              (!linked_vs->g17p_prolog_uses_root &&
+               !linked_vs->g17p_unrecorded_reads &&
+               !(vs_src->info.agx3_root_reads & HK_ROOT_READS_ADDRESS))));
          const bool bypass_launch_fits =
             hk_root_bypass_dirty(desc) && !agx_is_indirect(draw.b) &&
             vs_preamble_bypass_ok &&
@@ -32397,6 +32421,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                        fs_src->info.agx3_dynbuf_reads,
                                        fs_src->info.agx3_push_read_dwords,
                                        desc) &&
+            (!vs_preamble_uses_root ||
+             hk_root_reads_ignore_dirty(vs_src->info.agx3_root_reads,
+                                        vs_src->info.agx3_dynbuf_reads,
+                                        vs_src->info.agx3_push_read_dwords,
+                                        desc)) &&
             !hk_root_upload_needs_growth(
                desc->uploaded_root_size,
                hk_gfx_root_size_from_stages(
@@ -37468,13 +37497,32 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    fast->fs_root_reads = fs_src->info.agx3_root_reads;
    fast->fs_dynbuf_reads = fs_src->info.agx3_dynbuf_reads;
    fast->fs_push_read_dwords = fs_src->info.agx3_push_read_dwords;
+   const struct hk_shader *vs_src = hk_linked_shader_source(hw_vs, linked_vs);
+   const bool vs_preamble_uses_root =
+      hw_vs->b.info.has_preamble &&
+      (!hw_vs->b.info.agx3_root_uniform_usage_valid ||
+       hw_vs->b.info.agx3_preamble_uses_root_uniform);
    const bool vs_preamble_bypass_ok =
       !hw_vs->b.info.has_preamble ||
-      (hw_vs->b.info.agx3_root_uniform_usage_valid &&
-       !hw_vs->b.info.agx3_preamble_uses_root_uniform);
+      (!gfx->g17p_hoisted_preamble_va &&
+       (!vs_preamble_uses_root ||
+        (!linked_vs->g17p_prolog_uses_root &&
+         !linked_vs->g17p_unrecorded_reads &&
+         !(vs_src->info.agx3_root_reads & HK_ROOT_READS_ADDRESS))));
    fast->root_bypass_ok =
       root_growth_ok && vs_preamble_bypass_ok &&
       !(fs_src->info.agx3_root_reads & HK_ROOT_READS_ADDRESS);
+   const unsigned vs_launch_slot =
+      hk_ioto_launch_find_slot(gfx, 0, linked_vs, NULL);
+   const bool vs_launch_valid =
+      hk_ioto_launch_slot_valid(gfx, 0, vs_launch_slot) &&
+      gfx->g17p_launch[0][vs_launch_slot].linked == linked_vs;
+   fast->vs_has_general_root =
+      vs_launch_valid ? gfx->g17p_launch[0][vs_launch_slot].has_general_root
+                      : vs_preamble_uses_root;
+   fast->vs_root_reads = vs_src->info.agx3_root_reads;
+   fast->vs_dynbuf_reads = vs_src->info.agx3_dynbuf_reads;
+   fast->vs_push_read_dwords = vs_src->info.agx3_push_read_dwords;
    /* Only a draw that patches the vertex program reads its template. The first
     * one makes it (hk_agx3_fast_make_vs_template()). */
    fast->vs_template_pending = fast->root_bypass_ok || uses_base_param;
@@ -40428,13 +40476,30 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
          fast->desc_rebind_ready &&
          !(dirty_mask & HK_ROOT_DIRTY_BLEND_CONST) && !blend_value_changed;
       const bool bypass_unlaunched = !desc->root_change.bypass_launched;
+      const uint8_t bypass_dirty_bits =
+         dirty_mask & (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF |
+                       HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP);
+      const bool vs_general_root_conflict =
+         fast->vs_has_general_root &&
+         ((bypass_unlaunched && bypass_dirty_bits &&
+           !hk_root_reads_ignore_dirty(fast->vs_root_reads,
+                                       fast->vs_dynbuf_reads,
+                                       fast->vs_push_read_dwords, desc)) ||
+          (vb_dirty &&
+           (fast->vs_root_reads &
+            (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)) != 0));
       const bool perm_unsupported =
-         !fast->vs_template_pending && !fast->vs_template_stale &&
-         ((bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_PUSH) &&
-           !fast->push_bypass_ready) ||
-          (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) &&
-           !fast->dynbuf_bypass_ready) ||
-          (patch_draw_params && !fast->draw_params_ready));
+         vs_general_root_conflict ||
+         (!fast->vs_template_pending && !fast->vs_template_stale &&
+          ((bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_PUSH) &&
+            !fast->push_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) &&
+            !fast->dynbuf_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_BASE) &&
+            !fast->vb_base_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_CLAMP) &&
+            !fast->vb_clamp_bypass_ready) ||
+           (patch_draw_params && !fast->draw_params_ready)));
       const bool skip_bypass =
          can_fallback_rebind &&
          ((!fast->root_bypass_ok && !patch_draw_params) || perm_unsupported ||
@@ -40807,13 +40872,30 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
          (patch_draw_params ? BITFIELD_BIT(7) : 0);
       const bool can_fallback_rebind = fast->desc_rebind_ready;
       const bool bypass_unlaunched = !desc->root_change.bypass_launched;
+      const uint8_t bypass_dirty_bits =
+         dirty_mask & (HK_ROOT_DIRTY_PUSH | HK_ROOT_DIRTY_DYNBUF |
+                       HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP);
+      const bool vs_general_root_conflict =
+         fast->vs_has_general_root &&
+         ((bypass_unlaunched && bypass_dirty_bits &&
+           !hk_root_reads_ignore_dirty(fast->vs_root_reads,
+                                       fast->vs_dynbuf_reads,
+                                       fast->vs_push_read_dwords, desc)) ||
+          (vb_dirty &&
+           (fast->vs_root_reads &
+            (HK_ROOT_READS_ADDRESS | HK_ROOT_READS_VERTEX_INPUT)) != 0));
       const bool perm_unsupported =
-         !fast->vs_template_pending && !fast->vs_template_stale &&
-         ((bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_PUSH) &&
-           !fast->push_bypass_ready) ||
-          (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) &&
-           !fast->dynbuf_bypass_ready) ||
-          (patch_draw_params && !fast->draw_params_ready));
+         vs_general_root_conflict ||
+         (!fast->vs_template_pending && !fast->vs_template_stale &&
+          ((bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_PUSH) &&
+            !fast->push_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_DYNBUF) &&
+            !fast->dynbuf_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_BASE) &&
+            !fast->vb_base_bypass_ready) ||
+           (bypass_unlaunched && (dirty_mask & HK_ROOT_DIRTY_VB_CLAMP) &&
+            !fast->vb_clamp_bypass_ready) ||
+           (patch_draw_params && !fast->draw_params_ready)));
       const bool skip_bypass =
          can_fallback_rebind &&
          ((!fast->root_bypass_ok && !patch_draw_params) || perm_unsupported ||
