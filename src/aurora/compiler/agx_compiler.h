@@ -2120,6 +2120,10 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 #define AGX_HOIST_WINDOW 64
 bool agx_hoist_loads(agx_context *ctx);
+typedef BITSET_WORD *(*agx_ra_demand_alloc_fn)(void *memctx, unsigned words);
+/* Exposed for tests: override the >2048-SSA scratch allocator in
+ * ilp_block_ra_demand_ex(). */
+void agx_set_ra_demand_alloc_for_test(agx_ra_demand_alloc_fn fn);
 bool agx_order_sample_consumers(agx_context *ctx);
 
 /* A refused compile does not report its hoist distance. Only a successful
