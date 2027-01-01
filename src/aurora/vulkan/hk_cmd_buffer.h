@@ -2804,6 +2804,7 @@ struct hk_agx3_direct_draw_fast {
    uint8_t arm_state;
    uint8_t wasted_arms;
    uint8_t arm_backoff;
+   bool arm_forced;
    uint8_t bypass_fail_streak;
    uint8_t bypass_fail_mask;
    uint8_t bypass_fail_streak2;
@@ -11248,18 +11249,40 @@ enum hk_agx3_direct_draw_arm_state {
 #define HK_AGX3_ARM_BACKOFF 8
 
 static inline bool
-hk_agx3_direct_draw_fast_should_arm(struct hk_agx3_direct_draw_fast *fast)
+hk_agx3_direct_draw_fast_in_backoff(const struct hk_agx3_direct_draw_fast *fast)
 {
+   return fast->wasted_arms >= HK_AGX3_ARM_WASTE_LIMIT ||
+          (fast->wasted_arms + 1u == HK_AGX3_ARM_WASTE_LIMIT &&
+           fast->arm_state == HK_AGX3_ARM_UNUSED);
+}
+
+static inline bool
+hk_agx3_direct_draw_fast_should_arm(struct hk_agx3_direct_draw_fast *fast,
+                                    bool force_arm)
+{
+   const bool was_forced = fast->arm_forced;
+   fast->arm_forced = false;
    if (fast->arm_state == HK_AGX3_ARM_UNUSED) {
       if (fast->wasted_arms < UINT8_MAX)
          fast->wasted_arms++;
    } else if (fast->arm_state == HK_AGX3_ARM_USED) {
-      fast->wasted_arms = 0;
+      if (was_forced) {
+         /* A used forced multi-draw arm says nothing about single-draw
+          * stability; make the next unforced draw probe instead of clearing
+          * backoff or phase-locking the 1-in-8 probe onto run tails. */
+         fast->arm_backoff = HK_AGX3_ARM_BACKOFF - 1;
+      } else {
+         fast->wasted_arms = 0;
+      }
    }
    fast->arm_state = HK_AGX3_ARM_NONE;
 
    if (likely(fast->wasted_arms < HK_AGX3_ARM_WASTE_LIMIT))
       return true;
+   if (force_arm) {
+      fast->arm_forced = true;
+      return true;
+   }
    if (++fast->arm_backoff < HK_AGX3_ARM_BACKOFF)
       return false;
    fast->arm_backoff = 0;
