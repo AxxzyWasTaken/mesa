@@ -4901,9 +4901,14 @@ struct concurrent_timeline_ctx {
    struct agx_device *dev;
    struct drm_aurora_queue_progress *rw_prog;
    uint32_t hot_qid;
+   uint32_t witness_qid;
+   uint64_t witness_expected;
    uint32_t churn_qids[CHURN_QUEUE_COUNT];
    uint64_t churn_expected[CHURN_QUEUE_COUNT];
    uint32_t ready;
+   uint32_t witness_live;
+   uint32_t witness_readers;
+   uint32_t first_kick_done;
    uint32_t stop;
    uint64_t hot_reads;
    uint64_t churn_hits;
@@ -4913,6 +4918,7 @@ struct churn_ioctl_ctx {
    uint32_t next_id;
    uint32_t fixed_id;
    uint32_t hot_qid;
+   uint32_t witness_qid;
    uint32_t churn_qids[CHURN_QUEUE_COUNT];
    size_t page_size;
    uint32_t ring_bytes;
@@ -4924,12 +4930,30 @@ churn_progress_offset(const struct churn_ioctl_ctx *c, uint32_t qid)
 {
    if (qid == c->hot_qid)
       return c->ring_bytes;
+   if (qid == c->witness_qid)
+      return (uint64_t)c->ring_bytes +
+             (uint64_t)(CHURN_QUEUE_COUNT + 1u) * c->page_size;
    for (uint32_t i = 0; i < CHURN_QUEUE_COUNT; i++) {
       if (qid == c->churn_qids[i])
          return (uint64_t)c->ring_bytes + (uint64_t)(i + 1u) * c->page_size;
    }
    assert(!"unexpected queue_id in churn_mock_ioctl");
    return c->ring_bytes;
+}
+
+static void
+wait_for_atomic_u32(const uint32_t *val, uint32_t target)
+{
+   for (unsigned spins = 0; spins < 15000u; spins++) {
+      if (__atomic_load_n(val, __ATOMIC_ACQUIRE) >= target)
+         return;
+      if (spins < 10000u) {
+         thrd_yield();
+      } else {
+         struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
+         thrd_sleep(&ts, NULL);
+      }
+   }
 }
 
 static int
@@ -4963,19 +4987,34 @@ timeline_reader_thread(void *arg)
    uint64_t reads = 0;
    uint64_t hits = 0;
    bool signaled_ready = false;
+   bool seen_witness = false;
 
    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
       uint64_t done = 0;
       assert(agx_aurora_v2_queue_completed_timeline(ctx->dev, ctx->hot_qid,
                                                     &done));
-      /* Hot queue stays in [0..500]; churn queues carry distinct >= 0x10000
-       * signatures on separate pages, so reading the wrong slot fails here. */
+      /* Hot queue stays in [0..500]; witness and churn queues carry distinct
+       * >= 0x10000 signatures on separate pages, so reading the wrong slot
+       * fails here. */
       assert(done >= prev_hot && done <= 500u);
       prev_hot = done;
       reads++;
       if (!signaled_ready) {
          signaled_ready = true;
          __atomic_fetch_add(&ctx->ready, 1u, __ATOMIC_RELEASE);
+      }
+
+      if (!seen_witness &&
+          __atomic_load_n(&ctx->witness_live, __ATOMIC_ACQUIRE)) {
+         uint64_t wdone = 0;
+         bool ok = agx_aurora_v2_queue_completed_timeline(ctx->dev,
+                                                          ctx->witness_qid,
+                                                          &wdone);
+         assert(ok && wdone == ctx->witness_expected);
+         (void)ok;
+         (void)wdone;
+         seen_witness = true;
+         __atomic_fetch_add(&ctx->witness_readers, 1u, __ATOMIC_RELEASE);
       }
 
       for (uint32_t i = 0; i < CHURN_QUEUE_COUNT; i++) {
@@ -5001,6 +5040,7 @@ hot_submitter_thread(void *arg)
    uint8_t cmdbuf[sizeof(struct drm_asahi_cmd_header) +
                   sizeof(struct drm_asahi_cmd_compute)];
    size_t cmd_sz = build_compute_cmdbuf(cmdbuf, 1);
+   bool signaled_kick = false;
 
    while (!__atomic_load_n(&ctx->stop, __ATOMIC_ACQUIRE)) {
       struct drm_asahi_submit sub = {
@@ -5010,10 +5050,15 @@ hot_submitter_thread(void *arg)
       };
       int r = agx_aurora_v2_ops.submit(ctx->dev, &sub, NULL);
       assert(r == 0);
+      (void)r;
       /* Simulate kernel consuming the ring so it never fills. */
       struct agx_aurora_v2_queue *q = &ctx->dev->aurora_v2->queues[0];
       __atomic_store_n(&ctx->rw_prog->ring_cons, q->prod_bytes,
                        __ATOMIC_RELEASE);
+      if (!signaled_kick) {
+         signaled_kick = true;
+         __atomic_store_n(&ctx->first_kick_done, 1u, __ATOMIC_RELEASE);
+      }
    }
    return 0;
 }
@@ -5027,7 +5072,7 @@ test_lockless_completed_timeline_concurrent_stress(void)
 
    const size_t pgsz = (size_t)sysconf(_SC_PAGESIZE);
    const uint32_t ring_bytes = (uint32_t)MAX2((size_t)TEST_RING_BYTES, pgsz);
-   const size_t total_pages = 1u + CHURN_QUEUE_COUNT;
+   const size_t total_pages = 2u + CHURN_QUEUE_COUNT;
 
    FILE *file = tmpfile();
    assert(file != NULL);
@@ -5042,10 +5087,13 @@ test_lockless_completed_timeline_concurrent_stress(void)
 
    const uint32_t hot_qid = 17u;
    const uint32_t collide_qid = hot_qid + AGX_AURORA_V2_SLOT_HINT_SIZE;
+   const uint32_t witness_qid = hot_qid + 2u * AGX_AURORA_V2_SLOT_HINT_SIZE;
+   const uint64_t witness_expected = 0xa0000ull;
    struct churn_ioctl_ctx io = {
       .next_id = 0,
       .fixed_id = hot_qid,
       .hot_qid = hot_qid,
+      .witness_qid = witness_qid,
       .churn_qids = {100u, 101u, 102u, 103u, collide_qid},
       .page_size = pgsz,
       .ring_bytes = ring_bytes,
@@ -5053,8 +5101,8 @@ test_lockless_completed_timeline_concurrent_stress(void)
    st->ioctl_fn = churn_mock_ioctl;
    st->ioctl_user = &io;
 
-   /* Map distinct writable progress pages for hot + each churn queue. */
-   struct drm_aurora_queue_progress *rw_progs[1u + CHURN_QUEUE_COUNT];
+   /* Map distinct writable progress pages for hot + churn + witness queues. */
+   struct drm_aurora_queue_progress *rw_progs[2u + CHURN_QUEUE_COUNT];
    for (size_t p = 0; p < total_pages; p++) {
       rw_progs[p] = mmap(NULL, pgsz, PROT_READ | PROT_WRITE, MAP_SHARED, dev.fd,
                          (off_t)((uint64_t)ring_bytes + p * pgsz));
@@ -5067,6 +5115,8 @@ test_lockless_completed_timeline_concurrent_stress(void)
       __atomic_store_n(&rw_progs[i + 1u]->completed_timeline, expected_vals[i],
                        __ATOMIC_RELEASE);
    }
+   __atomic_store_n(&rw_progs[1u + CHURN_QUEUE_COUNT]->completed_timeline,
+                    witness_expected, __ATOMIC_RELEASE);
 
    /* Create hot queue (qid=17) and a same-bucket colliding queue (qid=273). */
    struct drm_asahi_queue_create qhot = {.vm_id = 1};
@@ -5098,6 +5148,8 @@ test_lockless_completed_timeline_concurrent_stress(void)
       .dev = &dev,
       .rw_prog = rw_progs[0],
       .hot_qid = qhot.queue_id,
+      .witness_qid = witness_qid,
+      .witness_expected = witness_expected,
    };
    memcpy(ctx.churn_qids, io.churn_qids, sizeof(ctx.churn_qids));
    memcpy(ctx.churn_expected, expected_vals, sizeof(ctx.churn_expected));
@@ -5106,11 +5158,34 @@ test_lockless_completed_timeline_concurrent_stress(void)
    for (unsigned i = 0; i < ARRAY_SIZE(readers); i++)
       assert(thrd_create(&readers[i], timeline_reader_thread, &ctx) ==
              thrd_success);
-   while (__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) < ARRAY_SIZE(readers))
-      thrd_yield();
+   wait_for_atomic_u32(&ctx.ready, ARRAY_SIZE(readers));
+   assert(__atomic_load_n(&ctx.ready, __ATOMIC_ACQUIRE) == ARRAY_SIZE(readers));
 
    thrd_t submitter;
    assert(thrd_create(&submitter, hot_submitter_thread, &ctx) == thrd_success);
+   wait_for_atomic_u32(&ctx.first_kick_done, 1u);
+   assert(__atomic_load_n(&ctx.first_kick_done, __ATOMIC_ACQUIRE) == 1u);
+
+   /* Register a same-bucket fixed witness queue and ensure all 4 readers
+    * observe its live progress value before destroying it and verifying that
+    * post-destroy lookups miss. */
+   io.fixed_id = witness_qid;
+   struct drm_asahi_queue_create qwit = {.vm_id = 1};
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_QUEUE_CREATE,
+                                         &qwit) == 0);
+   assert(qwit.queue_id == witness_qid);
+   __atomic_store_n(&ctx.witness_live, 1u, __ATOMIC_RELEASE);
+   wait_for_atomic_u32(&ctx.witness_readers, ARRAY_SIZE(readers));
+   assert(__atomic_load_n(&ctx.witness_readers, __ATOMIC_ACQUIRE) ==
+          ARRAY_SIZE(readers));
+
+   struct drm_asahi_queue_destroy dwit = {.queue_id = witness_qid};
+   assert(agx_aurora_v2_ops.simple_ioctl(&dev, DRM_IOCTL_ASAHI_QUEUE_DESTROY,
+                                         &dwit) == 0);
+   assert(__atomic_load_n(
+             &st->queue_slot_hint[hot_qid & AGX_AURORA_V2_SLOT_HINT_MASK],
+             __ATOMIC_ACQUIRE) == 1);
+   assert(!agx_aurora_v2_queue_completed_timeline(&dev, witness_qid, &done));
 
    /* Rapidly create and destroy churning queues (including same-bucket
     * collide_qid, with real mmap + munmap!) while 4 reader threads hammer
@@ -5134,7 +5209,8 @@ test_lockless_completed_timeline_concurrent_stress(void)
       assert(thrd_join(readers[i], NULL) == thrd_success);
 
    assert(ctx.hot_reads > 0);
-   assert(ctx.churn_hits > 0);
+   assert(__atomic_load_n(&ctx.witness_readers, __ATOMIC_ACQUIRE) ==
+          ARRAY_SIZE(readers));
    assert(__atomic_load_n(&io.kicks, __ATOMIC_RELAXED) > 0);
    assert(agx_aurora_v2_queue_completed_timeline(&dev, qhot.queue_id, &done) &&
           done == 500);
