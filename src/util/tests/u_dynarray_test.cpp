@@ -5,7 +5,32 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include "util/ralloc.h"
+
+static bool fail_trim_realloc;
+static unsigned trim_realloc_calls;
+
+static void *
+test_trim_realloc(void *ptr, size_t size)
+{
+   trim_realloc_calls++;
+   return fail_trim_realloc ? nullptr : realloc(ptr, size);
+}
+
+static void *
+test_trim_reralloc(const void *ctx, void *ptr, size_t size)
+{
+   trim_realloc_calls++;
+   return fail_trim_realloc ? nullptr : reralloc_size(ctx, ptr, size);
+}
+
+/* Only this test translation unit substitutes the inline allocators. */
+#define realloc test_trim_realloc
+#define reralloc_size test_trim_reralloc
 #include "util/u_dynarray.h"
+#undef reralloc_size
+#undef realloc
 
 TEST(util_dynarray, grow_within_capacity)
 {
@@ -79,4 +104,54 @@ TEST(util_dynarray, grow_zero_after_clear)
       EXPECT_EQ(second[i], 0);
 
    util_dynarray_fini(&array);
+}
+
+static void
+test_trim_failure(void *mem_ctx)
+{
+   struct util_dynarray array;
+   util_dynarray_init(&array, mem_ctx);
+   ASSERT_NE(util_dynarray_resize_bytes(&array, 64, 1), nullptr);
+   ASSERT_NE(util_dynarray_resize_bytes(&array, 16, 1), nullptr);
+   memset(array.data, 0xab, array.size);
+   void *data = array.data;
+   unsigned capacity = array.capacity;
+   ASSERT_GT(capacity, array.size);
+
+   unsigned calls = trim_realloc_calls;
+   fail_trim_realloc = true;
+   util_dynarray_trim(&array);
+   fail_trim_realloc = false;
+
+   EXPECT_EQ(trim_realloc_calls, calls + 1);
+   EXPECT_EQ(array.data, data);
+   EXPECT_EQ(array.capacity, capacity);
+   EXPECT_EQ(array.size, 16);
+
+   /* Recover the old allocation if this test is run on the broken code. */
+   if (!array.data) {
+      array.data = data;
+      array.capacity = capacity;
+   }
+
+   util_dynarray_trim(&array);
+   ASSERT_NE(array.data, nullptr);
+   EXPECT_EQ(array.capacity, array.size);
+   for (unsigned i = 0; i < array.size; ++i)
+      EXPECT_EQ(static_cast<uint8_t *>(array.data)[i], 0xab);
+
+   util_dynarray_fini(&array);
+}
+
+TEST(util_dynarray, trim_heap_failure)
+{
+   test_trim_failure(nullptr);
+}
+
+TEST(util_dynarray, trim_ralloc_failure)
+{
+   void *ctx = ralloc_context(nullptr);
+   ASSERT_NE(ctx, nullptr);
+   test_trim_failure(ctx);
+   ralloc_free(ctx);
 }

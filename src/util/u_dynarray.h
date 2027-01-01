@@ -201,11 +201,15 @@ util_dynarray_trim(struct util_dynarray *buf)
 
    if (buf->size != buf->capacity) {
       if (buf->size) {
+         void *data;
          if (buf->mem_ctx) {
-            buf->data = reralloc_size(buf->mem_ctx, buf->data, buf->size);
+            data = reralloc_size(buf->mem_ctx, buf->data, buf->size);
          } else {
-            buf->data = realloc(buf->data, buf->size);
+            data = realloc(buf->data, buf->size);
          }
+         if (!data)
+            return;
+         buf->data = data;
          buf->capacity = buf->size;
       } else {
          if (buf->mem_ctx) {
