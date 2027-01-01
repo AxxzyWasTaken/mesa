@@ -355,6 +355,37 @@ match_exit_mul_partner(unsigned v, agx_instr *U, agx_block *v_blk,
 }
 
 static bool
+match_const_sel_bias(const agx_instr *I, const bool *is_mov_imm,
+                     const uint64_t *mov_imm_val, unsigned nalloc,
+                     float *out_c2, float *out_c3)
+{
+   if (!I ||
+       (I->op != AGX_OPCODE_ICMPSEL && I->op != AGX_OPCODE_FCMPSEL) ||
+       I->saturate || I->invert_cond || I->fcmpsel_minifloat_select ||
+       I->nr_dests != 1 || I->nr_srcs != 4 ||
+       I->dest[0].type != AGX_INDEX_NORMAL || I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != 1)
+      return false;
+
+   if ((I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value != 0) ||
+       (I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value != 0))
+      return false;
+
+   float c2 = 0.0f, c3 = 0.0f;
+   if (!eval_const_float(I->src[2], is_mov_imm, mov_imm_val, nalloc, &c2) ||
+       !eval_const_float(I->src[3], is_mov_imm, mov_imm_val, nalloc, &c3))
+      return false;
+   if (fabsf(c2) > 256.0f || fabsf(c3) > 256.0f)
+      return false;
+
+   if (out_c2)
+      *out_c2 = c2;
+   if (out_c3)
+      *out_c3 = c3;
+   return true;
+}
+
+static bool
 is_const_255(agx_index idx, const bool *is_mov_imm, const uint64_t *mov_imm_val,
              unsigned nalloc)
 {
@@ -831,6 +862,9 @@ factor_normflt_dot_scale(agx_context *ctx)
    uint8_t *scale_exp = rzalloc_array(memctx, uint8_t, nalloc);
    bool *is_leaf = rzalloc_array(memctx, bool, nalloc);
    agx_index *leaf_lane = rzalloc_array(memctx, agx_index, nalloc);
+   unsigned *fadd_sel_bias = rzalloc_array(memctx, unsigned, nalloc);
+   uint8_t *fadd_sel_slot = rzalloc_array(memctx, uint8_t, nalloc);
+   bool any_fadd_sel_bias = false;
 
    /* Pass 1: forward propagation of homogeneous 255^k (k in {1, 2}) factors
     * within each basic block, seeded by both linear `* 255` leaves and
@@ -906,8 +940,24 @@ factor_normflt_dot_scale(agx_context *ctx)
                    I->src[1].value < nalloc &&
                    def_block[I->src[1].value] == block)
                   e1 = scale_exp[I->src[1].value];
-               if (e0 > 0 && e0 == e1)
+               if (e0 > 0 && e0 == e1) {
                   scale_exp[dst] = e0;
+               } else if ((e0 == 1 && e1 == 0) || (e1 == 1 && e0 == 0)) {
+                  const unsigned other_slot = (e0 == 1) ? 1u : 0u;
+                  const agx_index other = I->src[other_slot];
+                  if (other.type == AGX_INDEX_NORMAL &&
+                      other.size == AGX_SIZE_32 && !other.memory &&
+                      !other.abs && !other.neg && agx_channels(other) == 1 &&
+                      other.value < nalloc &&
+                      def_block[other.value] == block &&
+                      match_const_sel_bias(def_instr[other.value], is_mov_imm,
+                                           mov_imm_val, nalloc, NULL, NULL)) {
+                     scale_exp[dst] = 1;
+                     fadd_sel_bias[dst] = other.value + 1;
+                     fadd_sel_slot[dst] = (uint8_t)other_slot;
+                     any_fadd_sel_bias = true;
+                  }
+               }
             }
          } else if ((I->op == AGX_OPCODE_IADD && I->shift == 0) ||
                     (I->op == AGX_OPCODE_BITOP &&
@@ -1033,10 +1083,43 @@ factor_normflt_dot_scale(agx_context *ctx)
 
    uint32_t *comp_saved = rzalloc_array(memctx, uint32_t, nalloc);
    uint32_t *comp_exits = rzalloc_array(memctx, uint32_t, nalloc);
+   struct sel_bias_comp_key {
+      unsigned comp;
+      unsigned sel_val;
+      uint32_t count;
+   };
+   struct sel_bias_comp_key *seen_sel_bias = NULL;
+   unsigned nseen_sel_bias = 0, cap_seen_sel_bias = 0;
+
    for (unsigned v = 0; v < nalloc; ++v) {
       if (scale_exp[v] == 0)
          continue;
       unsigned r = uf_find(parent, v);
+      if (fadd_sel_bias[v]) {
+         const unsigned sv = fadd_sel_bias[v] - 1;
+         bool found = false;
+         for (unsigned i = 0; i < nseen_sel_bias; ++i) {
+            if (seen_sel_bias[i].comp == r && seen_sel_bias[i].sel_val == sv) {
+               seen_sel_bias[i].count++;
+               found = true;
+               break;
+            }
+         }
+         if (!found) {
+            if (nseen_sel_bias == cap_seen_sel_bias) {
+               cap_seen_sel_bias =
+                  cap_seen_sel_bias ? cap_seen_sel_bias * 2 : 16;
+               seen_sel_bias = reralloc_array_size(
+                  memctx, seen_sel_bias, sizeof(*seen_sel_bias),
+                  cap_seen_sel_bias);
+            }
+            seen_sel_bias[nseen_sel_bias++] = (struct sel_bias_comp_key){
+               .comp = r,
+               .sel_val = sv,
+               .count = 1,
+            };
+         }
+      }
       if (is_leaf[v]) {
          if (ext_uses[v] == 0)
             comp_saved[r]++;
@@ -1084,6 +1167,13 @@ factor_normflt_dot_scale(agx_context *ctx)
                comp_exits[r]++;
          }
       }
+   }
+
+   /* Account for cloning a constant-arm select bias if it has uses outside a
+    * single component. */
+   for (unsigned i = 0; i < nseen_sel_bias; ++i) {
+      if (seen_sel_bias[i].count < uses[seen_sel_bias[i].sel_val])
+         comp_exits[seen_sel_bias[i].comp]++;
    }
 
    bool *comp_win = rzalloc_array(memctx, bool, nalloc);
@@ -1462,8 +1552,57 @@ factor_normflt_dot_scale(agx_context *ctx)
       }
    }
 
-   /* 3b. Rewrite internal uses of leaves -> raw normflt lanes, and external
-    * uses of non-folded exits -> exit_rescaled[v]. */
+   /* 3b. Rewrite internal uses of leaves -> raw normflt lanes, external uses of
+    * non-folded exits -> exit_rescaled[v], and rescale winning select biases. */
+   if (any_fadd_sel_bias) {
+      uint32_t *sel_win_uses = rzalloc_array(memctx, uint32_t, nalloc);
+      bool *sel_inplace_done = rzalloc_array(memctx, bool, nalloc);
+      agx_index *sel_clone = rzalloc_array(memctx, agx_index, nalloc);
+      for (unsigned i = 0; i < nalloc; ++i)
+         sel_clone[i] = agx_null();
+
+      for (unsigned v = 0; v < nalloc; ++v) {
+         if (fadd_sel_bias[v] && comp_win[uf_find(parent, v)])
+            sel_win_uses[fadd_sel_bias[v] - 1]++;
+      }
+
+      for (unsigned v = 0; v < nalloc; ++v) {
+         if (!fadd_sel_bias[v] || !comp_win[uf_find(parent, v)])
+            continue;
+         agx_instr *I = def_instr[v];
+         if (!I)
+            continue;
+
+         const unsigned sv = fadd_sel_bias[v] - 1;
+         agx_instr *S = def_instr[sv];
+         float c2 = 0.0f, c3 = 0.0f;
+         match_const_sel_bias(S, is_mov_imm, mov_imm_val, nalloc, &c2, &c3);
+         if (sel_win_uses[sv] == uses[sv]) {
+            if (!sel_inplace_done[sv]) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(S));
+               S->src[2] = agx_mov_imm(&b, 32, fui(c2 / 255.0f));
+               S->src[3] = agx_mov_imm(&b, 32, fui(c3 / 255.0f));
+               sel_inplace_done[sv] = true;
+            }
+         } else {
+            if (agx_is_null(sel_clone[sv])) {
+               agx_builder b = agx_init_builder(ctx, agx_after_instr(S));
+               agx_index k2 = agx_mov_imm(&b, 32, fui(c2 / 255.0f));
+               agx_index k3 = agx_mov_imm(&b, 32, fui(c3 / 255.0f));
+               agx_index dst = agx_temp(ctx, AGX_SIZE_32);
+               if (S->op == AGX_OPCODE_ICMPSEL)
+                  agx_icmpsel_to(&b, dst, S->src[0], S->src[1], k2, k3,
+                                 S->icond);
+               else
+                  agx_fcmpsel_to(&b, dst, S->src[0], S->src[1], k2, k3,
+                                 S->fcond);
+               sel_clone[sv] = dst;
+            }
+            I->src[fadd_sel_slot[v]] = sel_clone[sv];
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
          const bool I_in_win =
