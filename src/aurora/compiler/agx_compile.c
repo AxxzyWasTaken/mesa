@@ -7032,8 +7032,12 @@ g18g_icmpsel_encodes(const agx_instr *I)
    const bool narrow_first =
       G18G_IS_REG(a) && G18G_IS_REG(b) &&
       a.size == AGX_SIZE_16 && b.size == AGX_SIZE_32;
+   const bool swap_half_ugt =
+      dest.size == AGX_SIZE_16 && I->icond == AGX_ICOND_UGT &&
+      G18G_IS_REG(a) && G18G_IS_REG(b) &&
+      a.size == AGX_SIZE_16 && b.size == AGX_SIZE_16;
    const bool swap_compare =
-      a.type == AGX_INDEX_IMMEDIATE || narrow_first;
+      a.type == AGX_INDEX_IMMEDIATE || narrow_first || swap_half_ugt;
    if (swap_compare) {
       const agx_index tmp = a;
       a = b;
@@ -12325,6 +12329,12 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
             return agx_subdivide_to(b, dst, s0, 0);
          return agx_mov_to(b, dst, s0);
       }
+      if (s0.size == AGX_SIZE_32 && s0.type == AGX_INDEX_NORMAL &&
+          agx_isa_is_agx3(b->shader->key->dev.encoding)) {
+         agx_index lo = agx_temp(b->shader, AGX_SIZE_16);
+         agx_subdivide_to(b, lo, s0, 0);
+         s0 = lo;
+      }
       return agx_and_to(b, dst, s0, agx_immediate(0xFF));
 
    case nir_op_iadd_sat: {
@@ -17202,8 +17212,10 @@ agx_optimize_nir_late_tail(nir_shader *nir, bool agx2_late, bool byte_indices,
    if (agx3b || m5)
       NIR_PASS(late_progress, nir, agx_nir_opt_narrow_signed_half);
    NIR_PASS(late_progress, nir, agx_nir_opt_redundant_shift_masks);
-   if (g18_scans)
+   if (g18_scans) {
+      NIR_PASS(late_progress, nir, agx_nir_opt_narrow_u8_cmp);
       NIR_PASS(late_progress, nir, agx_nir_avoid_square_overflow);
+   }
    NIR_PASS(late_progress, nir, agx_nir_fold_pixel_coord);
    if (agx3_compute_opts) {
       bool fused_selects = false;

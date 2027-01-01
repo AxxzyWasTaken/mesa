@@ -198,6 +198,43 @@ agx_is_top_bits_ubfe16(const nir_alu_instr *instr)
 }
 
 static inline bool
+agx_is_in_range_const_ibfe32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_ibitfield_extract || instr->def.bit_size != 32)
+      return false;
+   if (!nir_src_is_const(instr->src[1].src) ||
+       !nir_src_is_const(instr->src[2].src))
+      return false;
+
+   for (unsigned c = 0; c < instr->def.num_components; ++c) {
+      const int64_t off =
+         nir_src_comp_as_int(instr->src[1].src, instr->src[1].swizzle[c]);
+      const int64_t bits =
+         nir_src_comp_as_int(instr->src[2].src, instr->src[2].swizzle[c]);
+      if (off < 0 || bits < 1 || bits > 31 || off + bits > 32)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+agx_is_top_const_ibfe32(const nir_alu_instr *instr)
+{
+   if (!agx_is_in_range_const_ibfe32(instr))
+      return false;
+
+   for (unsigned c = 0; c < instr->def.num_components; ++c) {
+      const int64_t off =
+         nir_src_comp_as_int(instr->src[1].src, instr->src[1].swizzle[c]);
+      const int64_t bits =
+         nir_src_comp_as_int(instr->src[2].src, instr->src[2].swizzle[c]);
+      if (off + bits != 32)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
 agx_extract_iand_const(nir_scalar s, nir_scalar *base_out, uint64_t *mask_out)
 {
    s = nir_scalar_chase_movs(s);

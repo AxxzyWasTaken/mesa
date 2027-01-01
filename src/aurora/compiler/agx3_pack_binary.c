@@ -28829,8 +28829,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                agx3_src_is_register(a) &&
                agx3_src_is_register(b) && a.size == AGX_SIZE_16 &&
                b.size == AGX_SIZE_32;
+            /* G18G half-width register-register isel16 encodes ULT (not UGT);
+             * swap the comparands to turn UGT into ULT. */
+            const bool swap_half_ugt =
+               enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
+               dest.size == AGX_SIZE_16 && I->icond == AGX_ICOND_UGT &&
+               agx3_src_is_register(a) && agx3_src_is_register(b) &&
+               a.size == AGX_SIZE_16 && b.size == AGX_SIZE_16;
             const bool swap_compare =
-               a.type == AGX_INDEX_IMMEDIATE || narrow_first;
+               a.type == AGX_INDEX_IMMEDIATE || narrow_first || swap_half_ugt;
             if (swap_compare) {
                const agx_index tmp = a;
                a = b;
