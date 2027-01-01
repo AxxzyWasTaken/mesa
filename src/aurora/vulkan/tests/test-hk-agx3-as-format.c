@@ -1225,6 +1225,12 @@ compile_spirv(enum agx_chip chip, const char *name, const uint32_t *code,
    nir_remove_non_entrypoints(nir);
    nir_lower_variable_initializers(nir, ~nir_var_function_temp);
    hk_preprocess_nir_internal(&pdev.vk, nir);
+   /* AGX lowers NumSubgroups in terms of the workgroup size. Resolve it
+    * before descriptor lowering, as hk_preprocess_nir() does. */
+   const nir_lower_compute_system_values_options csv_opts = {
+      .has_base_workgroup_id = true,
+   };
+   nir_lower_compute_system_values(nir, &csv_opts);
    nir_lower_explicit_io(nir, nir_var_mem_push_const,
                          nir_address_format_32bit_offset);
    nir_lower_explicit_io(nir, nir_var_mem_global,

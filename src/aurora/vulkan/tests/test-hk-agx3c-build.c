@@ -2932,6 +2932,10 @@ check_packed_merge(struct context *ctx)
    VkPipeline pipeline = make_sort_pipeline(ctx, packed, VK_BUILD_FLAG_UNIFORM_MORTON, 4);
    ctx->used = 0;
    struct morton_sort_args push = {.leaf_count = COUNT, .pass = 5};
+   /* As in the runtime, pass a valid header even for a merge. Older
+    * Lavapipe can load the pass-zero bounds with no active lanes. */
+   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &push.header);
+   memset(header, 0, sizeof(*header));
    uint64_t *src = alloc_arena(ctx, COUNT * sizeof(*src), 64, &push.ids_odd);
    uint64_t *dst = alloc_arena(ctx, (COUNT + 1) * sizeof(*dst), 64, &push.ids_even);
 
