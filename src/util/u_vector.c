@@ -79,7 +79,7 @@ u_vector_add(struct u_vector *vector)
           * size, it may or may not still wrap around.
           */
          split = align(vector->tail, vector->size);
-         assert(vector->tail <= split && split < vector->head);
+         assert(split - vector->tail < vector->head - vector->tail);
          memcpy((char *)data + dst_tail, (char *)vector->data + src_tail,
                 split - vector->tail);
          memcpy((char *)data + (split & (size - 1)), vector->data,

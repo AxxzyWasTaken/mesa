@@ -99,3 +99,23 @@ TEST(Vector, Rollover)
    uint32_t start = (1ull << 32) - 4 * sizeof(uint64_t);
    test(8, 4, start);
 }
+
+TEST(Vector, GrowAcrossRollover)
+{
+   uint32_t start = (1ull << 32) - 4 * sizeof(uint64_t);
+   test(8, 0, start);
+}
+
+TEST(Vector, HeadAcrossRollover)
+{
+   struct u_vector vector;
+   ASSERT_TRUE(u_vector_init(&vector, 8, sizeof(uint64_t)));
+   vector.head = vector.tail = (1ull << 32) - 2 * sizeof(uint64_t);
+
+   for (uint64_t i = 0; i < 4; i++) {
+      *(uint64_t*)u_vector_add(&vector) = i;
+      EXPECT_EQ(i, *(uint64_t*)u_vector_head(&vector));
+   }
+
+   u_vector_finish(&vector);
+}

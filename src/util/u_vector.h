@@ -72,7 +72,7 @@ u_vector_length(struct u_vector *queue)
 static inline void *
 u_vector_head(struct u_vector *vector)
 {
-   assert(vector->tail < vector->head);
+   assert(vector->tail != vector->head);
    return (void *)((char *)vector->data +
                    ((vector->head - vector->element_size) &
                     (vector->size - 1)));
