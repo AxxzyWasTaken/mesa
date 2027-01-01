@@ -404,24 +404,98 @@ compute_sunk_lca(nir_block *src_block, nir_block *use_lca)
 }
 
 static bool
-block_has_sample_mask(nir_block *block)
+is_pixel_interlock_start(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx ||
+       intr->intrinsic == nir_intrinsic_store_local_pixel_agx ||
+       intr->intrinsic == nir_intrinsic_load_sample_groups_agx ||
+       intr->intrinsic == nir_intrinsic_begin_invocation_interlock)
+      return true;
+
+   return intr->intrinsic == nir_intrinsic_load_output &&
+          nir_intrinsic_io_semantics(intr).fb_fetch_output;
+}
+
+static nir_instr *
+block_first_pixel_interlock(nir_block *block)
 {
    nir_foreach_instr(instr, block) {
-      if (instr->type == nir_instr_type_intrinsic &&
-          nir_instr_as_intrinsic(instr)->intrinsic ==
-             nir_intrinsic_sample_mask_agx)
-         return true;
+      if (is_pixel_interlock_start(instr))
+         return instr;
    }
-   return false;
+   return NULL;
 }
 
 static bool
-block_has_local_pixel_load(nir_block *block)
+instr_is_before_block_interlock(const nir_instr *target)
 {
+   nir_foreach_instr(instr, target->block) {
+      if (instr == target)
+         return true;
+      if (is_pixel_interlock_start(instr))
+         return false;
+   }
+   return true;
+}
+
+/* Compute the set of blocks strictly reachable after a pixel-interlock start
+ * in some predecessor block. Forward CFG reachability from successors of any
+ * block containing a pixel-interlock start covers both blocks dominated by an
+ * earlier load_local_pixel_agx and merge blocks / loop backedges reachable
+ * after a conditional interlock. */
+static BITSET_WORD *
+compute_post_interlock_blocks(nir_function_impl *impl, void *mem_ctx)
+{
+   BITSET_WORD *post =
+      rzalloc_array(mem_ctx, BITSET_WORD, BITSET_WORDS(impl->num_blocks));
+   nir_block **worklist = ralloc_array(mem_ctx, nir_block *, impl->num_blocks);
+   unsigned wl_len = 0;
+
+   nir_foreach_block(block, impl) {
+      if (!block_first_pixel_interlock(block))
+         continue;
+      for (unsigned s = 0; s < 2; ++s) {
+         nir_block *succ = block->successors[s];
+         if (succ && succ != impl->end_block &&
+             !BITSET_TEST(post, succ->index)) {
+            BITSET_SET(post, succ->index);
+            worklist[wl_len++] = succ;
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < wl_len; ++i) {
+      nir_block *b = worklist[i];
+      for (unsigned s = 0; s < 2; ++s) {
+         nir_block *succ = b->successors[s];
+         if (succ && succ != impl->end_block &&
+             !BITSET_TEST(post, succ->index)) {
+            BITSET_SET(post, succ->index);
+            worklist[wl_len++] = succ;
+         }
+      }
+   }
+
+   return post;
+}
+
+static bool
+block_has_pre_interlock_sample_mask(nir_block *block,
+                                    const BITSET_WORD *post_interlock)
+{
+   if (BITSET_TEST(post_interlock, block->index))
+      return false;
+
    nir_foreach_instr(instr, block) {
+      if (is_pixel_interlock_start(instr))
+         return false;
       if (instr->type == nir_instr_type_intrinsic &&
           nir_instr_as_intrinsic(instr)->intrinsic ==
-             nir_intrinsic_load_local_pixel_agx)
+             nir_intrinsic_sample_mask_agx)
          return true;
    }
    return false;
@@ -496,13 +570,19 @@ clone_varying_slice(nir_builder *b, nir_intrinsic_instr *orig,
 
 static bool
 scalarize_varyings(nir_function_impl *impl, const struct cross_lane_info *cl,
-                   bool is_agx3)
+                   const BITSET_WORD *post_interlock, bool is_agx3)
 {
    bool progress = false;
    nir_builder b = nir_builder_create(impl);
 
    nir_foreach_block(block, impl) {
+      if (BITSET_TEST(post_interlock, block->index))
+         continue;
+
+      nir_instr *block_lpl = block_first_pixel_interlock(block);
       nir_foreach_instr_safe(instr, block) {
+         if (instr == block_lpl)
+            break;
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -528,11 +608,14 @@ scalarize_varyings(nir_function_impl *impl, const struct cross_lane_info *cl,
 
             if (alu->op == nir_op_bcsel &&
                 (src_idx == 1 || src_idx == 2) &&
-                !alu->src[0].src.ssa->divergent)
+                !alu->src[0].src.ssa->divergent &&
+                !BITSET_TEST(post_interlock, ub->index) &&
+                instr_is_before_block_interlock(&alu->instr))
                comp_wants_split[c] = true;
          }
 
          bool worth_splitting = false;
+         const unsigned src_depth = block_loop_depth(block);
          for (unsigned c = 0; c < ncomp; ++c) {
             if (!comp_used[c]) {
                worth_splitting = true;
@@ -541,8 +624,15 @@ scalarize_varyings(nir_function_impl *impl, const struct cross_lane_info *cl,
             if (cl_mask & BITFIELD_BIT(c))
                continue;
             comp_lca[c] = compute_sunk_lca(block, comp_lca[c]);
-            if (comp_lca[c] != block || comp_wants_split[c] ||
-                block_has_sample_mask(comp_lca[c]))
+            while (comp_lca[c] != block && comp_lca[c]->imm_dom &&
+                   (BITSET_TEST(post_interlock, comp_lca[c]->index) ||
+                    block_loop_depth(comp_lca[c]) > src_depth))
+               comp_lca[c] = comp_lca[c]->imm_dom;
+            if (!BITSET_TEST(post_interlock, comp_lca[c]->index) &&
+                block_loop_depth(comp_lca[c]) <= src_depth &&
+                (comp_lca[c] != block || comp_wants_split[c] ||
+                 block_has_pre_interlock_sample_mask(comp_lca[c],
+                                                     post_interlock)))
                worth_splitting = true;
          }
 
@@ -574,15 +664,17 @@ scalarize_varyings(nir_function_impl *impl, const struct cross_lane_info *cl,
                }
                bool c_cl = (cl_mask & BITFIELD_BIT(c)) != 0;
                bool c_split =
-                  !c_cl &&
-                  (comp_wants_split[c] || block_has_sample_mask(comp_lca[c]));
+                  !c_cl && (comp_wants_split[c] ||
+                            block_has_pre_interlock_sample_mask(
+                               comp_lca[c], post_interlock));
                unsigned end = c + 1;
                if (!c_split) {
                   while (end < ncomp && comp_used[end]) {
                      bool e_cl = (cl_mask & BITFIELD_BIT(end)) != 0;
                      bool e_split =
                         !e_cl && (comp_wants_split[end] ||
-                                  block_has_sample_mask(comp_lca[end]));
+                                  block_has_pre_interlock_sample_mask(
+                                     comp_lca[end], post_interlock));
                      if (e_cl != c_cl || e_split ||
                          (!c_cl && comp_lca[end] != comp_lca[c]))
                         break;
@@ -630,22 +722,31 @@ instr_is_varying_def(const nir_def *def)
  * sample_mask_agx). This exposes those varyings for post-kill sinking. */
 static bool
 sink_alu_past_sample_mask(nir_function_impl *impl,
-                          const struct cross_lane_info *cl)
+                          const struct cross_lane_info *cl,
+                          const BITSET_WORD *post_interlock)
 {
    bool progress = false;
 
+   impl->valid_metadata &= ~nir_metadata_instr_index;
+
    nir_foreach_block(block, impl) {
+      if (BITSET_TEST(post_interlock, block->index))
+         continue;
+
       nir_intrinsic_instr *last_sm = NULL;
+      nir_instr *first_lpl = NULL;
       unsigned idx = 0;
       nir_foreach_instr(instr, block) {
          instr->index = idx++;
-         if (instr->type == nir_instr_type_intrinsic &&
+         if (!first_lpl && is_pixel_interlock_start(instr))
+            first_lpl = instr;
+         if (!first_lpl && instr->type == nir_instr_type_intrinsic &&
              nir_instr_as_intrinsic(instr)->intrinsic ==
                 nir_intrinsic_sample_mask_agx)
             last_sm = nir_instr_as_intrinsic(instr);
       }
 
-      if (!last_sm || block_has_local_pixel_load(block))
+      if (!last_sm)
          continue;
 
       /* Forward pass before last_sm: mark non-cross-lane sinkable varyings and
@@ -759,7 +860,7 @@ sink_alu_past_sample_mask(nir_function_impl *impl,
 
 static bool
 sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
-                     bool is_agx3)
+                     const BITSET_WORD *post_interlock, bool is_agx3)
 {
    bool progress = false;
    nir_block *start = nir_start_block(impl);
@@ -767,7 +868,13 @@ sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
    unsigned start_varyings = count_start_block_varyings(impl);
 
    nir_foreach_block(block, impl) {
+      if (BITSET_TEST(post_interlock, block->index))
+         continue;
+
+      nir_instr *block_lpl = block_first_pixel_interlock(block);
       nir_foreach_instr_safe(instr, block) {
+         if (instr == block_lpl)
+            break;
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -784,8 +891,14 @@ sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
          if (!use_lca)
             continue;
 
+         const unsigned src_depth = block_loop_depth(block);
          nir_block *target = compute_sunk_lca(block, use_lca);
-         if (block_has_local_pixel_load(target))
+         while (target != block && target->imm_dom &&
+                (BITSET_TEST(post_interlock, target->index) ||
+                 block_loop_depth(target) > src_depth))
+            target = target->imm_dom;
+         if (BITSET_TEST(post_interlock, target->index) ||
+             block_loop_depth(target) > src_depth)
             continue;
 
          /* On AGX3, preserve fragment_input_started in start_block before any
@@ -795,9 +908,15 @@ sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
              !has_smooth_pixel && start_varyings <= 1)
             continue;
 
-         /* Find the earliest non-phi user inside target block. */
+         /* Find the earliest non-phi user inside target block, clamped to
+          * stay strictly before the block's first pixel-interlock barrier. */
          nir_instr *first_user = NULL;
+         nir_instr *target_lpl = NULL;
          nir_foreach_instr(ti, target) {
+            if (is_pixel_interlock_start(ti)) {
+               target_lpl = ti;
+               break;
+            }
             if (ti->type == nir_instr_type_phi)
                continue;
             bool uses_var = false;
@@ -813,15 +932,18 @@ sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
             }
          }
 
+         nir_instr *stop = first_user ? first_user : target_lpl;
+
          if (target == block) {
             /* Inside the same block, only move if it crosses a sample_mask_agx
-             * (moving after sample_mask_agx skips interpolation on killed
-             * quadgroups). */
-            if (!first_user)
+             * strictly before stop (moving after sample_mask_agx skips
+             * interpolation on killed quadgroups without widening any pixel
+             * interlock). */
+            if (!stop)
                continue;
             bool crosses_sm = false;
             for (nir_instr *scan = nir_instr_next(instr);
-                 scan && scan != first_user; scan = nir_instr_next(scan)) {
+                 scan && scan != stop; scan = nir_instr_next(scan)) {
                if (scan->type == nir_instr_type_intrinsic &&
                    nir_instr_as_intrinsic(scan)->intrinsic ==
                       nir_intrinsic_sample_mask_agx) {
@@ -831,13 +953,13 @@ sink_varyings_to_lca(nir_function_impl *impl, const struct cross_lane_info *cl,
             }
             if (!crosses_sm)
                continue;
-            nir_instr_move(nir_before_instr(first_user), instr);
+            nir_instr_move(nir_before_instr(stop), instr);
             progress = true;
             continue;
          }
 
-         nir_cursor dest = first_user ? nir_before_instr(first_user)
-                                      : nir_after_block_before_jump(target);
+         nir_cursor dest = stop ? nir_before_instr(stop)
+                                : nir_after_block_before_jump(target);
          nir_instr_move(dest, instr);
          if (block == start)
             start_varyings--;
@@ -880,21 +1002,34 @@ instr_allowed_in_uniform_guard_arm(nir_instr *instr,
 static bool
 try_guard_uniform_varying_bcsel_once(nir_function_impl *impl,
                                      const struct cross_lane_info *cl,
+                                     const BITSET_WORD *post_interlock,
                                      bool is_agx3)
 {
    nir_block *start = nir_start_block(impl);
    const bool has_smooth_pixel = varying_has_smooth_pixel_anywhere(impl);
    const unsigned start_varyings = count_start_block_varyings(impl);
 
+   impl->valid_metadata &= ~nir_metadata_instr_index;
+
    nir_foreach_block(block, impl) {
+      if (BITSET_TEST(post_interlock, block->index))
+         continue;
+
       unsigned idx = 0;
+      unsigned first_lpl_idx = UINT32_MAX;
       nir_foreach_instr(instr, block) {
+         if (first_lpl_idx == UINT32_MAX && is_pixel_interlock_start(instr))
+            first_lpl_idx = idx;
          instr->index = idx++;
          instr->pass_flags = 0;
       }
 
-      /* Walk backwards so outer uniform bcsels wrap inner ones cleanly. */
+      /* Walk backwards so outer uniform bcsels wrap inner ones cleanly,
+       * staying strictly before the block's first pixel-interlock barrier so
+       * load_local_pixel_agx is never wrapped in a newly created guard if. */
       nir_foreach_instr_reverse(instr, block) {
+         if (instr->index >= first_lpl_idx)
+            continue;
          if (instr->type != nir_instr_type_alu)
             continue;
          nir_alu_instr *last_sel = nir_instr_as_alu(instr);
@@ -1060,39 +1195,47 @@ try_guard_uniform_varying_bcsel_once(nir_function_impl *impl,
 bool
 agx_nir_opt_sink_varyings(nir_shader *shader, bool is_agx3)
 {
+   /* Split epilogs with ordered pixel interlock run inside a main-opened
+    * interlock, so never sink varyings inside them. Inline-blend / fbfetch
+    * main fragment shaders are handled using precise per-block pixel-interlock
+    * barriers. */
    if (shader->info.stage != MESA_SHADER_FRAGMENT ||
-       shader->info.fs.uses_fbfetch_output)
+       (shader->info.internal && shader->info.fs.pixel_interlock_ordered))
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
-   nir_metadata_require(impl, nir_metadata_dominance |
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance |
                                  nir_metadata_dominance_lca |
                                  nir_metadata_divergence);
 
    void *mem_ctx = ralloc_context(NULL);
    struct cross_lane_info cl;
    compute_cross_lane_info(impl, &cl, mem_ctx);
+   BITSET_WORD *post_interlock = compute_post_interlock_blocks(impl, mem_ctx);
 
    bool impl_progress = false;
-   if (scalarize_varyings(impl, &cl, is_agx3)) {
+   if (scalarize_varyings(impl, &cl, post_interlock, is_agx3)) {
       impl_progress = true;
       nir_progress(true, impl, nir_metadata_control_flow);
       nir_opt_copy_prop(shader);
       nir_opt_dce(shader);
       nir_divergence_analysis(shader);
-      nir_metadata_require(impl, nir_metadata_dominance |
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance |
                                     nir_metadata_dominance_lca |
                                     nir_metadata_divergence);
       /* Recompute cross-lane indices after creating scalar varyings. */
       ralloc_free(mem_ctx);
       mem_ctx = ralloc_context(NULL);
       compute_cross_lane_info(impl, &cl, mem_ctx);
+      post_interlock = compute_post_interlock_blocks(impl, mem_ctx);
    }
 
-   if (sink_alu_past_sample_mask(impl, &cl))
+   if (sink_alu_past_sample_mask(impl, &cl, post_interlock))
       impl_progress = true;
 
-   if (sink_varyings_to_lca(impl, &cl, is_agx3))
+   if (sink_varyings_to_lca(impl, &cl, post_interlock, is_agx3))
       impl_progress = true;
 
    ralloc_free(mem_ctx);
@@ -1102,13 +1245,17 @@ agx_nir_opt_sink_varyings(nir_shader *shader, bool is_agx3)
       if (iter > 0 || impl_progress) {
          nir_progress(true, impl, nir_metadata_none);
          nir_divergence_analysis(shader);
-         nir_metadata_require(impl, nir_metadata_dominance |
+         nir_metadata_require(impl, nir_metadata_block_index |
+                                       nir_metadata_dominance |
                                        nir_metadata_dominance_lca |
                                        nir_metadata_divergence);
       }
       mem_ctx = ralloc_context(NULL);
       compute_cross_lane_info(impl, &cl, mem_ctx);
-      bool stepped = try_guard_uniform_varying_bcsel_once(impl, &cl, is_agx3);
+      post_interlock = compute_post_interlock_blocks(impl, mem_ctx);
+      bool stepped =
+         try_guard_uniform_varying_bcsel_once(impl, &cl, post_interlock,
+                                              is_agx3);
       ralloc_free(mem_ctx);
       if (!stepped)
          break;
