@@ -450,25 +450,28 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
 static VkResult
 kopper_GetSwapchainImages(struct zink_screen *screen, struct kopper_swapchain *cswap)
 {
-   VkResult error = VKSCR(GetSwapchainImagesKHR)(screen->dev, cswap->swapchain, &cswap->num_images, NULL);
+   uint32_t num_images;
+   VkResult error = VKSCR(GetSwapchainImagesKHR)(screen->dev, cswap->swapchain, &num_images, NULL);
    zink_screen_handle_vkresult(screen, error);
    if (error != VK_SUCCESS)
       return error;
-   cswap->images = calloc(cswap->num_images, sizeof(struct kopper_swapchain_image));
-   if (!cswap->images) {
+   cswap->images = calloc(num_images, sizeof(struct kopper_swapchain_image));
+   VkImage *images = malloc(num_images * sizeof(*images));
+   if (!cswap->images || !images) {
       mesa_loge("ZINK: failed to allocate cswap->images!");
+      free(images);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
-   VkImage images[32];
-   error = VKSCR(GetSwapchainImagesKHR)(screen->dev, cswap->swapchain, &cswap->num_images, images);
-   assert(cswap->num_images <= ARRAY_SIZE(images));
+   error = VKSCR(GetSwapchainImagesKHR)(screen->dev, cswap->swapchain, &num_images, images);
    if (zink_screen_handle_vkresult(screen, error)) {
-      for (unsigned i = 0; i < cswap->num_images; i++) {
+      for (unsigned i = 0; i < num_images; i++) {
          cswap->images[i].image = images[i];
          _mesa_set_init(&cswap->images[i].surface_cache, NULL, NULL, equals_surface_key);
       }
+      cswap->num_images = num_images;
+      cswap->max_acquires = num_images - cswap->scci.minImageCount + 1;
    }
-   cswap->max_acquires = cswap->num_images - cswap->scci.minImageCount + 1;
+   free(images);
    return error;
 }
 
@@ -520,6 +523,11 @@ update_swapchain(struct zink_screen *screen, struct kopper_displaytarget *cdt, u
    struct kopper_swapchain *cswap = kopper_CreateSwapchain(screen, cdt, w, h, &error);
    if (!cswap)
       return error;
+   error = kopper_GetSwapchainImages(screen, cswap);
+   if (error != VK_SUCCESS) {
+      destroy_swapchain(screen, cswap);
+      return error;
+   }
    prune_old_swapchains(screen, cdt, false);
    for (struct kopper_swapchain **pswap = &cdt->old_swapchain; *pswap; pswap = &(*pswap)->next) {
       if (!(*pswap)->next) {
@@ -532,7 +540,7 @@ update_swapchain(struct zink_screen *screen, struct kopper_displaytarget *cdt, u
    cdt->swapchain = cswap;
    cdt->swapchain_serial++;
 
-   return kopper_GetSwapchainImages(screen, cdt->swapchain);
+   return VK_SUCCESS;
 }
 
 struct kopper_displaytarget *
