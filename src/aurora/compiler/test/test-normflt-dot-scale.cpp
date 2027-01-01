@@ -1510,4 +1510,216 @@ TEST(NormfltDotScale, SharedF16ConvertPartnerFoldAndSafety)
    }
 }
 
+TEST(NormfltDotScale, SharedSubblockPartnerMultiColumnExitAccounting)
+{
+   /* Positive 1 (IQ2_S / IQ2_XS shape): 8 normflt*255 leaves feed 8 column dot
+    * products that all exit into ffma(db, sum_j, acc_j) with the same shared
+    * partner db = fmul(d_f16, ffma(convert_u32_to_f(scale), 0.25f, 0.125f)).
+    * Counting unique shared partners gives 8 leaves vs 1 exit (net +7),
+    * eliminating all 8 leaf *255 multiplies and emitting 1 d_f16*255.0f. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index scale_u32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), scale_u32,
+                     AGX_ROUND_RTE);
+      agx_index k025 = agx_mov_imm(b, 32, fui(0.25f));
+      agx_index k0125 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_index sc_aff = agx_ffma(b, sc_f, k025, k0125);
+      agx_index db = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, db, d_f16, sc_aff);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fmul(b, lanes[i], k255);
+
+      for (unsigned col = 0; col < 8; ++col) {
+         agx_index s = agx_fmul(b, w[0], x0);
+         for (unsigned i = 1; i < 8; ++i)
+            s = agx_ffma(b, w[i], x0, s);
+         agx_unit_test(b, agx_ffma(b, db, s, acc));
+      }
+
+      agx_validate(b->shader, "before iq2_s multi-col partner");
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after iq2_s multi-col partner");
+
+      agx_instr *last_mul = nullptr;
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f, &last_mul), 1u);
+      ASSERT_NE(last_mul, nullptr);
+      EXPECT_EQ(last_mul->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(last_mul->src[0].value, d_f16.value);
+
+      ralloc_free(mem);
+   }
+
+   /* Positive 2 (IQ2_XXS / IQ3_XXS shape): single-use scaled f16 partner
+    * `fmul(fadd(d_f16, -0.0), 0.25f) * fadd(convert_u32_to_f(scale), 0.5f)`
+    * folds 255.0f into the 0.25f constant (-> 63.75f) with zero extra fmuls. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index scale_u32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), scale_u32,
+                     AGX_ROUND_RTE);
+      agx_index sc_plus = agx_fadd(b, sc_f, agx_mov_imm(b, 32, fui(0.5f)));
+      agx_index d32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d32, d_f16, agx_negzero());
+      agx_index d_qtr = agx_fmul(b, d32, agx_mov_imm(b, 32, fui(0.25f)));
+      agx_index db = agx_fmul(b, sc_plus, d_qtr);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fmul(b, lanes[i], k255);
+
+      for (unsigned col = 0; col < 8; ++col) {
+         agx_index s = agx_fmul(b, w[0], x0);
+         for (unsigned i = 1; i < 8; ++i)
+            s = agx_ffma(b, w[i], x0, s);
+         agx_unit_test(b, agx_ffma(b, db, s, acc));
+      }
+
+      agx_validate(b->shader, "before iq2_xxs scaled f16 partner");
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after iq2_xxs scaled f16 partner");
+
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 0u);
+      EXPECT_EQ(count_fmul_const(b->shader, 63.75f), 1u);
+
+      ralloc_free(mem);
+   }
+
+   /* Negative / boundary 1: affine constant > 256.0f fails overflow-safe gate,
+    * so the 8 exits are not deduplicated and the 8-leaf component is left alone. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index scale_u32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), scale_u32,
+                     AGX_ROUND_RTE);
+      agx_index sc_big = agx_fadd(b, sc_f, agx_mov_imm(b, 32, fui(512.0f)));
+      agx_index db = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, db, d_f16, sc_big);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fmul(b, lanes[i], k255);
+
+      for (unsigned col = 0; col < 8; ++col) {
+         agx_index s = agx_fmul(b, w[0], x0);
+         for (unsigned i = 1; i < 8; ++i)
+            s = agx_ffma(b, w[i], x0, s);
+         agx_unit_test(b, agx_ffma(b, db, s, acc));
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after unsafe affine constant gate");
+
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 8u);
+
+      ralloc_free(mem);
+   }
+
+   /* Negative / boundary 2: when a foldable partner db also has an unrelated
+    * external user, db is NOT mutated in-place; a single rescaled pK = db*255
+    * serves the 8 winning exits while the unrelated user still reads raw db. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index d_f16 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index scale_u32 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index h[4];
+      for (unsigned i = 0; i < 4; ++i)
+         h[i] = agx_preload(b, agx_register(4 + i, AGX_SIZE_16));
+      agx_index x0 = agx_preload(b, agx_register(8, AGX_SIZE_32));
+      agx_index acc = agx_preload(b, agx_register(10, AGX_SIZE_32));
+
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), scale_u32,
+                     AGX_ROUND_RTE);
+      agx_index db = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmul_to(b, db, d_f16, sc_f);
+      /* Unrelated user of db that must continue observing unscaled db. */
+      agx_instr *ext_user = agx_unit_test(b, db);
+
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index lanes[8], w[8];
+      for (unsigned p = 0; p < 4; ++p)
+         emit_u8_pair(b, h[p], &lanes[2 * p]);
+      for (unsigned i = 0; i < 8; ++i)
+         w[i] = agx_fmul(b, lanes[i], k255);
+
+      for (unsigned col = 0; col < 8; ++col) {
+         agx_index s = agx_fmul(b, w[0], x0);
+         for (unsigned i = 1; i < 8; ++i)
+            s = agx_ffma(b, w[i], x0, s);
+         agx_unit_test(b, agx_ffma(b, db, s, acc));
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after partial-use shared partner");
+
+      agx_instr *last_mul = nullptr;
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f, &last_mul), 1u);
+      ASSERT_NE(last_mul, nullptr);
+      EXPECT_EQ(last_mul->src[0].value, db.value);
+      EXPECT_EQ(ext_user->src[0].value, db.value);
+
+      ralloc_free(mem);
+   }
+}
+
 } // namespace
