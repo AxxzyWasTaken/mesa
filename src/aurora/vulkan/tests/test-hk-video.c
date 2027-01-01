@@ -21,6 +21,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stdalign.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4048,9 +4050,153 @@ test_video_followup_defense_in_depth(void)
    hk_DestroyCommandPool(dev_h, cpool_h, NULL);
 }
 
+struct video_alloc_tracker {
+   unsigned calls, live, foreign_frees, fail_at;
+};
+
+struct video_alloc_header {
+   max_align_t alignment;
+   struct video_alloc_tracker *owner;
+   size_t size;
+};
+
+static VKAPI_ATTR void *VKAPI_CALL
+video_test_allocate(void *data, size_t size, size_t alignment,
+                    VkSystemAllocationScope scope)
+{
+   struct video_alloc_tracker *tracker = data;
+   CHECK(alignment <= alignof(max_align_t));
+   CHECK(scope == VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (++tracker->calls == tracker->fail_at)
+      return NULL;
+   struct video_alloc_header *header = malloc(sizeof(*header) + size);
+   CHECK(header);
+   header->owner = tracker;
+   header->size = size;
+   tracker->live++;
+   return header + 1;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+video_test_free(void *data, void *ptr)
+{
+   if (!ptr)
+      return;
+   struct video_alloc_tracker *tracker = data;
+   struct video_alloc_header *header = (struct video_alloc_header *)ptr - 1;
+   if (header->owner != tracker)
+      tracker->foreign_frees++;
+   CHECK(header->owner->live);
+   header->owner->live--;
+   free(header);
+}
+
+static VKAPI_ATTR void *VKAPI_CALL
+video_test_reallocate(void *data, void *ptr, size_t size, size_t alignment,
+                      VkSystemAllocationScope scope)
+{
+   if (!size) {
+      video_test_free(data, ptr);
+      return NULL;
+   }
+   void *replacement = video_test_allocate(data, size, alignment, scope);
+   if (replacement && ptr) {
+      struct video_alloc_header *header = (struct video_alloc_header *)ptr - 1;
+      memcpy(replacement, ptr, MIN2(size, header->size));
+      video_test_free(data, ptr);
+   }
+   return replacement;
+}
+
+static VkAllocationCallbacks
+video_test_allocator(struct video_alloc_tracker *tracker)
+{
+   return (VkAllocationCallbacks) {
+      .pUserData = tracker,
+      .pfnAllocation = video_test_allocate,
+      .pfnReallocation = video_test_reallocate,
+      .pfnFree = video_test_free,
+   };
+}
+
+static void
+test_video_session_parameter_allocators(void)
+{
+   const VkVideoDecodeH264SessionParametersCreateInfoKHR dec264 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
+      .maxStdSPSCount = 1, .maxStdPPSCount = 1,
+   };
+   const VkVideoDecodeH265SessionParametersCreateInfoKHR dec265 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR,
+      .maxStdVPSCount = 1, .maxStdSPSCount = 1, .maxStdPPSCount = 1,
+   };
+   const VkVideoEncodeH264SessionParametersCreateInfoKHR enc264 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
+      .maxStdSPSCount = 1, .maxStdPPSCount = 1,
+   };
+   const VkVideoEncodeH265SessionParametersCreateInfoKHR enc265 = {
+      .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_SESSION_PARAMETERS_CREATE_INFO_KHR,
+      .maxStdVPSCount = 1, .maxStdSPSCount = 1, .maxStdPPSCount = 1,
+   };
+   const struct {
+      VkVideoCodecOperationFlagBitsKHR op;
+      const void *ci;
+      unsigned allocations;
+   } cases[] = {
+      { VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, &dec264, 3 },
+      { VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR, &dec265, 4 },
+      { VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR, &enc264, 3 },
+      { VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR, &enc265, 4 },
+   };
+
+   struct video_alloc_tracker device_tracker, object_tracker;
+   struct vk_device device = {0};
+   device.alloc = video_test_allocator(&device_tracker);
+   vk_object_base_init(&device, &device.base, VK_OBJECT_TYPE_DEVICE);
+   const VkAllocationCallbacks object_alloc = video_test_allocator(&object_tracker);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct vk_video_session session = { .op = cases[i].op };
+      vk_object_base_init(&device, &session.base, VK_OBJECT_TYPE_VIDEO_SESSION_KHR);
+      const VkVideoSessionParametersCreateInfoKHR ci = {
+         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
+         .pNext = cases[i].ci,
+         .videoSession = vk_video_session_to_handle(&session),
+      };
+
+      for (unsigned custom = 0; custom < 2; custom++) {
+         const VkAllocationCallbacks *alloc = custom ? &object_alloc : NULL;
+         struct video_alloc_tracker *owner = custom ? &object_tracker :
+                                                     &device_tracker;
+         struct video_alloc_tracker *other = custom ? &device_tracker :
+                                                     &object_tracker;
+         for (unsigned fail = 0; fail <= cases[i].allocations; fail++) {
+            device_tracker = (struct video_alloc_tracker){0};
+            object_tracker = (struct video_alloc_tracker){0};
+            owner->fail_at = fail;
+            struct vk_video_session_parameters *params =
+               vk_video_session_parameters_create(&device, &ci, alloc,
+                                                    sizeof(*params));
+            CHECK((params != NULL) == (fail == 0));
+            if (params) {
+               CHECK(params->op == cases[i].op);
+               CHECK(owner->live == cases[i].allocations);
+               vk_video_session_parameters_destroy(&device, alloc, params);
+            }
+            CHECK(owner->live == 0 && other->live == 0);
+            CHECK(owner->foreign_frees == 0 && other->foreign_frees == 0);
+            CHECK(other->calls == 0);
+         }
+      }
+      vk_object_base_finish(&session.base);
+   }
+   vk_object_base_finish(&device.base);
+}
+
 int
 main(void)
 {
+   test_video_session_parameter_allocators();
    test_v4l2_probe_and_queue_families();
    test_h265_caps_formats_quality_and_param_sets();
    test_v4l2_controls_rc_qp_and_eopnotsupp();
