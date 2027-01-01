@@ -405,9 +405,9 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    dev->vk.alloc = *vk_default_allocator();
    vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
 
-   /* 1. descriptorCount * stride wraps 32 bits to 0: must attempt a 4 GiB BO
-    * allocation and return VK_ERROR_OUT_OF_DEVICE_MEMORY rather than
-    * succeeding with bo_size == 0. */
+   /* 1. descriptorCount * stride wraps 32 bits to 0: must compute the full
+    * 4 GiB 64-bit capacity (and reject on 32-bit) rather than wrapping to 0,
+    * without eagerly allocating a BO at hk_CreateDescriptorPool() time. */
    const uint32_t ssbo_wrap_count =
       (uint32_t)((UINT64_C(1) << 32) / sizeof(struct hk_storage_buffer_address));
    const VkDescriptorPoolSize pool_size_wrap = {
@@ -423,19 +423,25 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    VkDescriptorPool pool = VK_NULL_HANDLE;
    mock_bo_alloc_calls = 0;
    mock_bo_alloc_last_size = 0;
+#if SIZE_MAX > UINT32_MAX
+   assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &pool_ci_desc_wrap,
+                                  NULL, &pool) == VK_SUCCESS);
+   assert(pool != VK_NULL_HANDLE);
+   assert(mock_bo_alloc_calls == 0);
+   assert(hk_descriptor_pool_from_handle(pool)->bo == NULL);
+   assert(hk_descriptor_pool_from_handle(pool)->capacity == (UINT64_C(1) << 32));
+   hk_DestroyDescriptorPool(hk_device_to_handle(dev), pool, NULL);
+   pool = VK_NULL_HANDLE;
+#else
    assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &pool_ci_desc_wrap,
                                   NULL, &pool) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(pool == VK_NULL_HANDLE);
-#if SIZE_MAX > UINT32_MAX
-   assert(mock_bo_alloc_calls >= 1);
-   assert(mock_bo_alloc_last_size == (UINT64_C(1) << 32));
-#else
    assert(mock_bo_alloc_calls == 0);
 #endif
 
-   /* 2. maxSets * HK_MIN_UBO_ALIGNMENT wraps 32 bits to 0: must attempt a
-    * 4 GiB BO allocation and fail instead of succeeding with bo_size == 0. */
+   /* 2. maxSets * HK_MIN_UBO_ALIGNMENT wraps 32 bits to 0: must compute a
+    * 4 GiB 64-bit capacity rather than wrapping to 0. */
    const uint32_t max_sets_wrap =
       (uint32_t)((UINT64_C(1) << 32) / HK_MIN_UBO_ALIGNMENT);
    const VkDescriptorPoolCreateInfo pool_ci_sets_wrap = {
@@ -446,20 +452,27 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
    };
    mock_bo_alloc_calls = 0;
    mock_bo_alloc_last_size = 0;
+#if SIZE_MAX > UINT32_MAX
+   assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &pool_ci_sets_wrap,
+                                  NULL, &pool) == VK_SUCCESS);
+   assert(pool != VK_NULL_HANDLE);
+   assert(mock_bo_alloc_calls == 0);
+   assert(hk_descriptor_pool_from_handle(pool)->bo == NULL);
+   assert(hk_descriptor_pool_from_handle(pool)->capacity == (UINT64_C(1) << 32));
+   hk_DestroyDescriptorPool(hk_device_to_handle(dev), pool, NULL);
+   pool = VK_NULL_HANDLE;
+#else
    assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &pool_ci_sets_wrap,
                                   NULL, &pool) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(pool == VK_NULL_HANDLE);
-#if SIZE_MAX > UINT32_MAX
-   assert(mock_bo_alloc_calls >= 1);
-   assert(mock_bo_alloc_last_size == (UINT64_C(1) << 32));
-#else
    assert(mock_bo_alloc_calls == 0);
 #endif
 
    /* 2b. Per-type descriptor pool sizing avoids inflating small-descriptor slots
     * to the pool-wide max_align while still covering worst-case alternating
-    * inter-binding alignment padding. */
+    * inter-binding alignment padding, and defers BO creation until first set
+    * allocation (starting with HK_DESC_POOL_INITIAL_CHUNK_SIZE). */
    {
       const VkDescriptorPoolSize mixed_sizes[] = {
          { .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 10000 },
@@ -476,9 +489,11 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
       mock_bo_alloc_calls = 0;
       mock_bo_alloc_last_size = 0;
       assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &mixed_ci,
-                                     NULL, &pool) ==
-             VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      assert(mock_bo_alloc_calls >= 1);
+                                     NULL, &pool) == VK_SUCCESS);
+      assert(mock_bo_alloc_calls == 0);
+      struct hk_descriptor_pool *mixed_pool =
+         hk_descriptor_pool_from_handle(pool);
+      assert(mixed_pool->bo == NULL);
       /* Old global max_align (32 B on AGX3, 16 B on AGX2) bloated 10k UBO +
        * 10k AS to >= 640 KiB on AGX3; per-type sizing stays near ~320 KiB
        * (UBO 160 KB + AS 80 KB + SI 1.5 KB + worst-case padding + sets). */
@@ -486,7 +501,41 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
          (uint64_t)32 * 10000 + (uint64_t)32 * 10000 + (uint64_t)96 * 16 +
          (uint64_t)HK_MIN_UBO_ALIGNMENT * 64;
       if (agx_chip_agx3_path(chip))
-         assert(mock_bo_alloc_last_size < agx3_old_size * 2 / 3);
+         assert(mixed_pool->capacity < agx3_old_size * 2 / 3);
+
+      /* First allocation requests only the initial lazy chunk, not full capacity. */
+      const VkDescriptorSetLayoutBinding ubo_b = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_ALL,
+      };
+      const VkDescriptorSetLayoutCreateInfo ubo_lci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &ubo_b,
+      };
+      VkDescriptorSetLayout ubo_lh = VK_NULL_HANDLE;
+      assert(hk_CreateDescriptorSetLayout(hk_device_to_handle(dev), &ubo_lci,
+                                          NULL, &ubo_lh) == VK_SUCCESS);
+      VkDescriptorSet ubo_set = VK_NULL_HANDLE;
+      const VkDescriptorSetAllocateInfo ubo_ai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &ubo_lh,
+      };
+      assert(hk_AllocateDescriptorSets(hk_device_to_handle(dev), &ubo_ai,
+                                       &ubo_set) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(ubo_set == VK_NULL_HANDLE);
+      assert(mock_bo_alloc_calls >= 1);
+      assert(mock_bo_alloc_last_size == HK_DESC_POOL_INITIAL_CHUNK_SIZE);
+      assert(mixed_pool->bo == NULL);
+      vk_descriptor_set_layout_unref(
+         &dev->vk, &hk_descriptor_set_layout_from_handle(ubo_lh)->vk);
+      hk_DestroyDescriptorPool(hk_device_to_handle(dev), pool, NULL);
+      pool = VK_NULL_HANDLE;
 
       /* Inline uniform block pool with 64 KiB of inline bytes across 8 bindings
        * must NOT multiply every byte by HK_MIN_UBO_ALIGNMENT (64x = 4 MiB). */
@@ -510,14 +559,15 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
       mock_bo_alloc_calls = 0;
       mock_bo_alloc_last_size = 0;
       assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &iub_pool_ci,
-                                     NULL, &pool) ==
-             VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      assert(mock_bo_alloc_calls >= 1);
-      assert(mock_bo_alloc_last_size <= 128 * 1024);
+                                     NULL, &pool) == VK_SUCCESS);
+      assert(mock_bo_alloc_calls == 0);
+      assert(hk_descriptor_pool_from_handle(pool)->capacity <= 128 * 1024);
+      hk_DestroyDescriptorPool(hk_device_to_handle(dev), pool, NULL);
+      pool = VK_NULL_HANDLE;
 
       /* Adversarial alternating layout: 64 AS (8 B) interleaved with 64
        * STORAGE_IMAGE (96 B / 32 B align on AGX3) must fit inside the computed
-       * pool BO size with zero underallocation. */
+       * pool capacity with zero underallocation. */
       VkDescriptorSetLayoutBinding alt_bindings[128];
       for (unsigned b = 0; b < 64; ++b) {
          alt_bindings[2 * b] = (VkDescriptorSetLayoutBinding){
@@ -562,10 +612,11 @@ check_pool_and_variable_set_size_overflow(enum agx_chip chip)
       mock_bo_alloc_calls = 0;
       mock_bo_alloc_last_size = 0;
       assert(hk_CreateDescriptorPool(hk_device_to_handle(dev), &alt_pool_ci,
-                                     NULL, &pool) ==
-             VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      assert(mock_bo_alloc_calls >= 1);
-      assert(mock_bo_alloc_last_size >= actual_set_size);
+                                     NULL, &pool) == VK_SUCCESS);
+      assert(mock_bo_alloc_calls == 0);
+      assert(hk_descriptor_pool_from_handle(pool)->capacity >= actual_set_size);
+      hk_DestroyDescriptorPool(hk_device_to_handle(dev), pool, NULL);
+      pool = VK_NULL_HANDLE;
       vk_descriptor_set_layout_unref(&dev->vk, &alt_layout->vk);
    }
 
