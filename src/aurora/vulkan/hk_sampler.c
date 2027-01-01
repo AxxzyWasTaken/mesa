@@ -101,7 +101,7 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
 {
    if (info->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
        info->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT)
-      return info->borderColor;
+      return vk_sampler_effective_border_color(info);
 
    const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
       vk_find_struct_const(info->pNext,

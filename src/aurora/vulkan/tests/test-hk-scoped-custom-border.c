@@ -859,6 +859,61 @@ fold_compare_helper(enum agx_chip chip, bool scaled_sampling,
 }
 
 static void
+test_unused_invalid_border_color(void)
+{
+   struct scoped_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+   VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+   const VkBorderColor unused_colors[] = {
+      (VkBorderColor)6, VK_BORDER_COLOR_MAX_ENUM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(unused_colors); i++) {
+      VkSamplerCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+         .borderColor = unused_colors[i],
+      };
+      struct vk_sampler_state state;
+      vk_sampler_state_init(&state, &ci);
+      CHECK(state.border_color == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+      VkFormat format = VK_FORMAT_R8_UNORM;
+      VkClearColorValue value = vk_sampler_border_color_value(&ci, &format);
+      CHECK(format == VK_FORMAT_UNDEFINED);
+      for (unsigned j = 0; j < 4; j++) {
+         CHECK(value.uint32[j] == 0);
+         CHECK(state.border_color_value.uint32[j] == 0);
+      }
+
+      VkSampler sampler;
+      CHECK(hk_CreateSampler(vk_dev, &ci, NULL, &sampler) == VK_SUCCESS);
+      struct hk_sampler *hs = hk_sampler_from_handle(sampler);
+      CHECK(hs->vk.border_color == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+      CHECK(!hs->has_border && !hs->deferred_rgba4_border);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+      hk_DestroySampler(vk_dev, sampler, NULL);
+
+      /* Valid values keep their identity even when unused. */
+      ci.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+      vk_sampler_state_init(&state, &ci);
+      CHECK(state.border_color == VK_BORDER_COLOR_INT_OPAQUE_WHITE);
+      CHECK(state.border_color_value.uint32[3] == 1);
+      ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+      CHECK(vk_sampler_effective_border_color(&ci) ==
+            VK_BORDER_COLOR_INT_OPAQUE_WHITE);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
+static void
 test_fold_custom_border_color_and_sampler_creation(void)
 {
    const uint32_t f_trans[4] = {0x00000000u, 0x00000000u, 0x00000000u,
@@ -2445,6 +2500,7 @@ test_gen4_m3_deferred_rgba4_lod_bias_layout(void)
 int
 main(void)
 {
+   test_unused_invalid_border_color();
    test_fold_custom_border_color_and_sampler_creation();
    test_gen4_m3_deferred_rgba4_lod_bias_layout();
    test_chip_scoped_custom_border(AGX_CHIP_G13G);
