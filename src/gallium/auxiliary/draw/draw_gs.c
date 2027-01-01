@@ -899,7 +899,11 @@ draw_create_geometry_shader(struct draw_context *draw,
    } else {
       nir_tgsi_scan_shader(state->ir.nir, &gs->info, true);
       nir_shader *nir = state->ir.nir;
-      gs->num_vertex_streams = util_last_bit(nir->info.gs.active_stream_mask);
+      /* A shader that never emits a vertex has no active stream. Its caller
+       * still reads the (empty) output of stream 0.
+       */
+      gs->num_vertex_streams =
+         MAX2(util_last_bit(nir->info.gs.active_stream_mask), 1);
    }
 
 #if DRAW_LLVM_AVAILABLE
