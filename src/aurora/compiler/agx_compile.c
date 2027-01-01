@@ -36719,6 +36719,73 @@ agx3_compute_hoist_recovery_better(const struct agx_shader_info *base,
    return true;
 }
 
+static bool
+agx_nir_has_loop_shared_write_or_barrier(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      bool in_loop = false;
+      for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+         if (n->type == nir_cf_node_loop) {
+            in_loop = true;
+            break;
+         }
+      }
+      if (!in_loop)
+         continue;
+
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+         case nir_intrinsic_store_shared:
+         case nir_intrinsic_shared_atomic:
+         case nir_intrinsic_shared_atomic_swap:
+         case nir_intrinsic_barrier:
+            return true;
+         default:
+            break;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* On AGX3 compute shaders, dropping load hoisting shader-wide (hoist_window = 0)
+ * can collapse double-buffered wide device loads back onto a single reused
+ * register tuple, serializing every column fetch in a memory-bound loop.
+ * Reject a modest (< 20%) occupancy-tier lift when unhoisting destroys loop
+ * memory-level parallelism (>= 2x fewer overlaps and >= 3x shorter issue
+ * distance) on a non-spilling device-load loop. */
+bool
+agx3_compute_unhoist_collapses_loop_mlp(const struct agx_shader_info *hoisted,
+                                        const struct agx_shader_info *unhoisted)
+{
+   if (!hoisted || !unhoisted || !hoisted->nr_gprs || !unhoisted->nr_gprs)
+      return false;
+
+   if (agx_spill_ops(&hoisted->stats) != 0 ||
+       agx_spill_ops(&unhoisted->stats) != 0 ||
+       agx_effective_scratch_B(hoisted) != 0 ||
+       agx_effective_scratch_B(unhoisted) != 0)
+      return false;
+
+   const unsigned hoisted_threads =
+      agx_occupancy_for_register_count(hoisted->nr_gprs).max_threads;
+   const unsigned unhoisted_threads =
+      agx_occupancy_for_register_count(unhoisted->nr_gprs).max_threads;
+   if (unhoisted_threads <= hoisted_threads)
+      return false;
+
+   if (unhoisted_threads * 5u >= hoisted_threads * 6u)
+      return false;
+
+   return hoisted->loop_device_loads >= 64u &&
+          hoisted->loop_mem_overlaps >= 512u &&
+          unhoisted->loop_mem_overlaps * 2u <= hoisted->loop_mem_overlaps &&
+          unhoisted->loop_mem_issue_dist * 3u <= hoisted->loop_mem_issue_dist;
+}
+
 /* Splitting image writes only removes copies, so accept nothing in return for
  * them: no register, spill, wait, load or lost overlap. */
 bool
@@ -38474,6 +38541,16 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          bool shifted = false;
          unsigned trial_max_dist = 0;
          struct agx_pack_gate gate = agx_tier_lift_gate(out);
+         const bool allow_in_tier_local_batch =
+            ri == 0 && (m5_main || g18g_main) &&
+            nir->info.stage == MESA_SHADER_COMPUTE &&
+            out->shared_loads >= 2u && out->has_multi_mem_block &&
+            !out->m5_matmad_ilp_capped &&
+            !agx_nir_has_loop_shared_write_or_barrier(impl);
+         const unsigned cur_tier_max =
+            agx_occupancy_for_register_count(out->nr_gprs).max_registers;
+         if (allow_in_tier_local_batch)
+            gate.max_gprs = cur_tier_max;
          ok = ok && agx_compile_function_nir_ex(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
             AGX_SAMPLED_CAP_DENSE, selected_budget, opt_select_shifted_half,
@@ -38489,8 +38566,20 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             const unsigned native_slack = MAX2(8u, base_native / 32);
             const unsigned staging_slack =
                MAX2(8u, out->stats.staging_copies / 8);
-            take_trial =
+            const bool in_tier_local_win =
+               allow_in_tier_local_batch &&
+               trial_threads == cur_threads &&
+               info.nr_gprs <= cur_tier_max &&
+               info.loop_mem_overlaps > out->loop_mem_overlaps &&
+               info.nonloop_mem_overlaps >= out->nonloop_mem_overlaps &&
+               info.loop_mem_issue_dist >= out->loop_mem_issue_dist;
+            const bool tier_lift_ok =
                trial_threads > cur_threads &&
+               !((m5_main || g18g_main) &&
+                 nir->info.stage == MESA_SHADER_COMPUTE &&
+                 agx3_compute_unhoist_collapses_loop_mlp(out, &info));
+            take_trial =
+               (tier_lift_ok || in_tier_local_win) &&
                agx_spill_ops(&info.stats) == 0 &&
                agx_effective_scratch_B(&info) == 0 &&
                info.device_loads <= out->device_loads &&
@@ -38681,8 +38770,11 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                   info.nr_gprs > next && info.nr_gprs - next <= max_delta &&
                   out->nr_gprs - next > max_delta;
             }
+            const bool mlp_collapse =
+               (m5_main || g18g_main) &&
+               agx3_compute_unhoist_collapses_loop_mlp(out, &info);
             take_unhoist =
-               unhoisted_threads > hoisted_threads ||
+               (unhoisted_threads > hoisted_threads && !mlp_collapse) ||
                pushed_out_of_remat_window ||
                (unhoisted_threads == hoisted_threads &&
                 unhoisted_spills < hoisted_spills);
@@ -39769,6 +39861,7 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
             const unsigned air_slack = MAX2(8u, base_instrs / 32);
             const unsigned native_slack = MAX2(8u, base_native / 32);
             if (uclean && uthreads > cur_threads &&
+                !agx3_compute_unhoist_collapses_loop_mlp(out, &uinfo) &&
                 uinfo.stats.texture_operations <=
                    out->stats.texture_operations &&
                 uinfo.device_loads <= out->device_loads &&
