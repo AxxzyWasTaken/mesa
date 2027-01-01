@@ -160,6 +160,18 @@ create_gs(struct pipe_context *pctx)
    return pctx->create_gs_state(pctx, finish(&b, &state));
 }
 
+/* No primitive: it never emits a vertex, so that it has no active stream */
+static void *
+create_silent_gs(struct pipe_context *pctx)
+{
+   nir_builder b = begin_gs(MESA_PRIM_TRIANGLE_STRIP, 1, 0);
+   b.shader->info.gs.active_stream_mask = 0;
+   nir_store_var(&b, output(&b, VARYING_SLOT_POS, glsl_vec4_type()),
+                 nir_imm_vec4(&b, 0, 0, 0, 1), 0xf);
+   struct pipe_shader_state state;
+   return pctx->create_gs_state(pctx, finish(&b, &state));
+}
+
 /* One point for each triangle, in stream 1 and for transform feedback only */
 #define POINT_VALUE 5.0f
 
@@ -342,7 +354,9 @@ test_cpu_stages(struct pipe_context *pctx, const char *name,
       if (expected[i] != NOT_CHECKED)
          expect(name, statistics[i], value, expected[i]);
       expect(name, "number of draws on the GPU", hw_draws, 1);
-      expect(name, "number of lost draws", lost_draws, 0);
+      /* Without a primitive there is nothing to draw. */
+      expect(name, "number of lost draws", lost_draws,
+             !expected[PIPE_STAT_QUERY_C_PRIMITIVES]);
       expect(name, "number of kernels", kernels, 0);
    }
 
@@ -670,7 +684,8 @@ main(void)
    void *vs = create_vs(pctx), *fs = create_fs(pctx);
    void *tcs = create_tcs(pctx), *tes = create_tes(pctx);
    void *gs = create_gs(pctx), *stream_gs = create_stream_gs(pctx);
-   CHECK(vs && fs && tcs && tes && gs && stream_gs);
+   void *silent_gs = create_silent_gs(pctx);
+   CHECK(vs && fs && tcs && tes && gs && stream_gs && silent_gs);
    pctx->bind_vs_state(pctx, vs);
    pctx->bind_fs_state(pctx, fs);
 
@@ -770,6 +785,16 @@ main(void)
    /* A vertex that two triangles use can be shaded once or twice. */
    expected[PIPE_STAT_QUERY_VS_INVOCATIONS] = NOT_CHECKED;
    test_cpu_stages(pctx, "geometry shader, indices", &indexed, 6, expected);
+
+   uint64_t expected_silent[ARRAY_SIZE(expected)];
+   memcpy(expected_silent, expected, sizeof(expected));
+   expected_silent[PIPE_STAT_QUERY_GS_PRIMITIVES] = 0;
+   expected_silent[PIPE_STAT_QUERY_C_INVOCATIONS] = 0;
+   expected_silent[PIPE_STAT_QUERY_C_PRIMITIVES] = 0;
+   pctx->bind_gs_state(pctx, silent_gs);
+   test_cpu_stages(pctx, "geometry shader without a vertex", &triangles, 6,
+                   expected_silent);
+
    pctx->bind_gs_state(pctx, stream_gs);
    test_stream(pctx, screen);
    pctx->bind_gs_state(pctx, NULL);
@@ -815,6 +840,7 @@ main(void)
    pctx->delete_tes_state(pctx, tes);
    pctx->delete_gs_state(pctx, gs);
    pctx->delete_gs_state(pctx, stream_gs);
+   pctx->delete_gs_state(pctx, silent_gs);
    pctx->delete_rasterizer_state(pctx, cso_rast);
    pctx->delete_rasterizer_state(pctx, cso_discard);
    pctx->delete_blend_state(pctx, cso_blend);
