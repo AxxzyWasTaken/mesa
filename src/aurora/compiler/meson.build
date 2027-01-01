@@ -1048,6 +1048,7 @@ if with_tests
          'test/test-spill-fallback.cpp',
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
+         'test/test-spill-accum-chains.cpp',
          'test/test-spill-repeat-varying.cpp',
          'test/test-agx3-spill-split-occupancy.cpp',
          'test/test-coarse-dynamic-bounds.cpp',

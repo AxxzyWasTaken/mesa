@@ -6632,6 +6632,546 @@ agx_readonly_local_load_remat_halves(const agx_context *ctx)
    return MIN2(peak_halves, 64u);
 }
 
+static bool
+spill_accum_chain_is_pure_region_instr(const agx_instr *I)
+{
+   if (!agx_opcodes_info[I->op].can_eliminate)
+      return false;
+
+   if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start)
+      return false;
+
+   for (unsigned d = 0; d < I->nr_dests; ++d) {
+      if (I->dest[d].type == AGX_INDEX_NULL)
+         continue;
+      if (I->dest[d].type != AGX_INDEX_NORMAL || I->dest[d].memory)
+         return false;
+   }
+
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (I->src[s].type == AGX_INDEX_REGISTER || I->src[s].memory)
+         return false;
+   }
+
+   switch (I->op) {
+   case AGX_OPCODE_PHI:
+   case AGX_OPCODE_PRELOAD:
+   case AGX_OPCODE_UNIFORM_STORE:
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_WAIT:
+   case AGX_OPCODE_STOP:
+   case AGX_OPCODE_TRAP:
+      return false;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_LOCAL_LOAD:
+      if (I->coherent)
+         return false;
+      break;
+   default:
+      break;
+   }
+
+   switch (agx_opcodes_info[I->op].schedule_class) {
+   case AGX_SCHEDULE_CLASS_STORE:
+   case AGX_SCHEDULE_CLASS_BARRIER:
+   case AGX_SCHEDULE_CLASS_ATOMIC:
+   case AGX_SCHEDULE_CLASS_INVALID:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+spill_accum_is_fma(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_HFMA || I->op == AGX_OPCODE_FFMA) &&
+          I->nr_dests == 1 && I->nr_srcs == 3 &&
+          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
+          agx_channels(I->dest[0]) == 1 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32);
+}
+
+static bool
+spill_accum_is_chain_start(const agx_instr *I, enum agx_size size)
+{
+   return (I->op == AGX_OPCODE_HFMA || I->op == AGX_OPCODE_FFMA ||
+           I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_FMUL) &&
+          I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+          !I->dest[0].memory && agx_channels(I->dest[0]) == 1 &&
+          I->dest[0].size == size;
+}
+
+static int32_t
+spill_accum_src_load_pos(const agx_instr *I, const int32_t *def_pos,
+                         agx_instr *const *instrs, unsigned alloc,
+                         int32_t region_start, int32_t region_end)
+{
+   for (unsigned s = 0; s < 2; ++s) {
+      agx_index src = I->src[s];
+      if (src.type != AGX_INDEX_NORMAL || src.memory || src.value >= alloc)
+         continue;
+      int32_t dp = def_pos[src.value];
+      if (dp < region_start || dp > region_end)
+         continue;
+      const agx_instr *D = instrs[dp];
+      if (D->op == AGX_OPCODE_SPLIT && D->nr_srcs >= 1 &&
+          D->src[0].type == AGX_INDEX_NORMAL && !D->src[0].memory &&
+          D->src[0].value < alloc) {
+         int32_t ldp = def_pos[D->src[0].value];
+         if (ldp >= region_start && ldp <= region_end &&
+             (instrs[ldp]->op == AGX_OPCODE_DEVICE_LOAD ||
+              instrs[ldp]->op == AGX_OPCODE_LOCAL_LOAD))
+            return ldp;
+      }
+      if (D->op == AGX_OPCODE_DEVICE_LOAD || D->op == AGX_OPCODE_LOCAL_LOAD)
+         return dp;
+   }
+   return -1;
+}
+
+struct spill_accum_chain {
+   int32_t *steps;
+   unsigned len;
+   int32_t group_key;
+   int32_t chunk_id;
+};
+
+struct spill_accum_chunk {
+   int32_t group_key;
+   unsigned *chain_ids;
+   unsigned nr_chains;
+   unsigned cap_chains;
+   unsigned max_len;
+   unsigned halves;
+};
+
+static void
+spill_accum_emit_node(int32_t root, int32_t region_start, int32_t region_end,
+                      agx_instr *const *instrs, const int32_t *def_pos,
+                      unsigned alloc, bool *emitted, int32_t *out_order,
+                      unsigned *out_count, int32_t *dfs_nodes,
+                      uint16_t *dfs_src_idx)
+{
+   if (root < region_start || root > region_end ||
+       emitted[root - region_start])
+      return;
+
+   unsigned sp = 0;
+   dfs_nodes[sp] = root;
+   dfs_src_idx[sp] = 0;
+   sp++;
+
+   while (sp > 0) {
+      int32_t p = dfs_nodes[sp - 1];
+      uint16_t si = dfs_src_idx[sp - 1];
+      if (emitted[p - region_start]) {
+         sp--;
+         continue;
+      }
+
+      const agx_instr *I = instrs[p];
+      bool pushed = false;
+      while (si < I->nr_srcs) {
+         agx_index src = I->src[si++];
+         if (src.type != AGX_INDEX_NORMAL || src.memory || src.value >= alloc)
+            continue;
+         int32_t dp = def_pos[src.value];
+         if (dp >= region_start && dp <= region_end &&
+             !emitted[dp - region_start]) {
+            dfs_src_idx[sp - 1] = si;
+            dfs_nodes[sp] = dp;
+            dfs_src_idx[sp] = 0;
+            sp++;
+            pushed = true;
+            break;
+         }
+      }
+
+      if (!pushed) {
+         emitted[p - region_start] = true;
+         out_order[(*out_count)++] = p;
+         sp--;
+      }
+   }
+}
+
+/*
+ * When an unrolled outer-product or FlashAttention block overflows the register
+ * file (`total_chain_halves > k / 2`), row-major scheduling updates every
+ * accumulator at step t before advancing to step t+1, forcing each spilled
+ * accumulator to round-trip through scratch on every step.
+ *
+ * Group pure single-block accumulator chains by their shared tile load and
+ * emit them chunk-major (all steps of chunk c before chunk c+1) in a valid
+ * intra-block topological order, prefetching the next step's tile load one
+ * step ahead. Every individual accumulator executes the exact same operations
+ * in the exact same order (bit-exact), while each spilled accumulator loads
+ * once, stays resident across its full FMA chain, and stores once.
+ */
+static void
+group_spilling_accum_chains(agx_context *ctx, unsigned k)
+{
+   const unsigned alloc = ctx->alloc;
+   if (!alloc || !k)
+      return;
+
+   uint32_t *global_use_cnt = NULL;
+   bool progress = false;
+
+   agx_foreach_block(ctx, block) {
+      unsigned nr_instrs = 0;
+      unsigned nr_fma = 0;
+      agx_foreach_instr_in_block(block, I) {
+         nr_instrs++;
+         if (I->op == AGX_OPCODE_HFMA || I->op == AGX_OPCODE_FFMA)
+            nr_fma++;
+      }
+      if (nr_fma < 128 || nr_instrs < 128)
+         continue;
+
+      if (!global_use_cnt) {
+         global_use_cnt = calloc(alloc, sizeof(*global_use_cnt));
+         if (!global_use_cnt)
+            return;
+         agx_foreach_block(ctx, other) {
+            agx_foreach_instr_in_block(other, I) {
+               agx_foreach_ssa_src(I, s) {
+                  if (!I->src[s].memory && I->src[s].value < alloc)
+                     global_use_cnt[I->src[s].value]++;
+               }
+            }
+         }
+      }
+
+      void *tmp = ralloc_context(NULL);
+      agx_instr **instrs = ralloc_array(tmp, agx_instr *, nr_instrs);
+      int32_t *def_pos = ralloc_array(tmp, int32_t, alloc);
+      int32_t *chain_prev = ralloc_array(tmp, int32_t, nr_instrs);
+      int32_t *chain_next = ralloc_array(tmp, int32_t, nr_instrs);
+      if (!instrs || !def_pos || !chain_prev || !chain_next) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      memset(def_pos, 0xff, alloc * sizeof(*def_pos));
+      memset(chain_prev, 0xff, nr_instrs * sizeof(*chain_prev));
+      memset(chain_next, 0xff, nr_instrs * sizeof(*chain_next));
+
+      unsigned idx = 0;
+      agx_foreach_instr_in_block(block, I) {
+         instrs[idx] = I;
+         agx_foreach_ssa_dest(I, d) {
+            if (!I->dest[d].memory && I->dest[d].value < alloc)
+               def_pos[I->dest[d].value] = (int32_t)idx;
+         }
+         idx++;
+      }
+
+      for (unsigned p = 0; p < nr_instrs; ++p) {
+         const agx_instr *I = instrs[p];
+         if (!spill_accum_is_fma(I))
+            continue;
+         agx_index acc = I->src[2];
+         if (acc.type != AGX_INDEX_NORMAL || acc.memory || acc.abs ||
+             acc.neg || acc.size != I->dest[0].size || agx_channels(acc) != 1 ||
+             acc.value >= alloc || global_use_cnt[acc.value] != 1)
+            continue;
+         int32_t dp = def_pos[acc.value];
+         if (dp < 0 || dp >= (int32_t)p || chain_next[dp] >= 0)
+            continue;
+         if (!spill_accum_is_chain_start(instrs[dp], I->dest[0].size))
+            continue;
+         chain_prev[p] = dp;
+         chain_next[dp] = (int32_t)p;
+      }
+
+      unsigned nr_chains = 0;
+      unsigned total_chain_halves = 0;
+      for (unsigned p = 0; p < nr_instrs; ++p) {
+         if (chain_prev[p] < 0 || chain_next[p] >= 0)
+            continue;
+         unsigned len = 1;
+         int32_t cur = (int32_t)p;
+         while (chain_prev[cur] >= 0) {
+            cur = chain_prev[cur];
+            len++;
+         }
+         if (len >= 4) {
+            nr_chains++;
+            total_chain_halves += agx_size_align_16(instrs[p]->dest[0].size);
+         }
+      }
+
+      if (nr_chains < 32 || total_chain_halves <= k / 2) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      struct spill_accum_chain *chains =
+         rzalloc_array(tmp, struct spill_accum_chain, nr_chains);
+      int32_t region_start = (int32_t)nr_instrs;
+      int32_t region_end = -1;
+      uint64_t total_stride = 0;
+      uint64_t total_edges = 0;
+      unsigned ci = 0;
+
+      for (unsigned p = 0; p < nr_instrs; ++p) {
+         if (chain_prev[p] < 0 || chain_next[p] >= 0)
+            continue;
+         unsigned len = 1;
+         int32_t cur = (int32_t)p;
+         while (chain_prev[cur] >= 0) {
+            cur = chain_prev[cur];
+            len++;
+         }
+         if (len < 4)
+            continue;
+
+         chains[ci].len = len;
+         chains[ci].steps = ralloc_array(tmp, int32_t, len);
+         chains[ci].group_key = -1;
+         chains[ci].chunk_id = -1;
+         cur = (int32_t)p;
+         for (unsigned k_idx = len; k_idx > 0; --k_idx) {
+            chains[ci].steps[k_idx - 1] = cur;
+            cur = chain_prev[cur];
+         }
+         if (chains[ci].steps[0] < region_start)
+            region_start = chains[ci].steps[0];
+         if (chains[ci].steps[len - 1] > region_end)
+            region_end = chains[ci].steps[len - 1];
+         total_stride +=
+            (uint64_t)(chains[ci].steps[len - 1] - chains[ci].steps[0]);
+         total_edges += len - 1;
+         ci++;
+      }
+
+      if (region_start >= region_end || !total_edges ||
+          total_stride / total_edges < 32) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      bool pure = true;
+      for (int32_t p = region_start; p <= region_end; ++p) {
+         if (!spill_accum_chain_is_pure_region_instr(instrs[p])) {
+            pure = false;
+            break;
+         }
+      }
+      if (!pure) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      /* Group chains by shared tile load on their first FMA step. */
+      struct spill_accum_chunk *chunks =
+         rzalloc_array(tmp, struct spill_accum_chunk, nr_chains);
+      unsigned nr_chunks = 0;
+      unsigned grouped_chains = 0;
+
+      for (unsigned c = 0; c < nr_chains; ++c) {
+         int32_t key = -1;
+         for (unsigned s = 0; s < chains[c].len && key < 0; ++s) {
+            const agx_instr *I = instrs[chains[c].steps[s]];
+            if (spill_accum_is_fma(I)) {
+               key = spill_accum_src_load_pos(I, def_pos, instrs, alloc,
+                                              region_start, region_end);
+            }
+         }
+         chains[c].group_key = key;
+         if (key < 0)
+            continue;
+
+         int32_t cid = -1;
+         for (unsigned g = 0; g < nr_chunks; ++g) {
+            if (chunks[g].group_key == key) {
+               cid = (int32_t)g;
+               break;
+            }
+         }
+         if (cid < 0) {
+            cid = (int32_t)nr_chunks++;
+            chunks[cid].group_key = key;
+            chunks[cid].cap_chains = 16;
+            chunks[cid].chain_ids =
+               ralloc_array(tmp, unsigned, chunks[cid].cap_chains);
+         }
+         struct spill_accum_chunk *ch = &chunks[cid];
+         if (ch->nr_chains == ch->cap_chains) {
+            ch->cap_chains *= 2;
+            ch->chain_ids =
+               reralloc(tmp, ch->chain_ids, unsigned, ch->cap_chains);
+         }
+         ch->chain_ids[ch->nr_chains++] = c;
+         ch->halves +=
+            agx_size_align_16(instrs[chains[c].steps[0]]->dest[0].size);
+         if (chains[c].len > ch->max_len)
+            ch->max_len = chains[c].len;
+         chains[c].chunk_id = cid;
+         grouped_chains++;
+      }
+
+      if (nr_chunks < 2 || grouped_chains * 2 < nr_chains) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      /* Reject if any chunk alone would exceed register capacity. */
+      bool chunk_too_big = false;
+      for (unsigned g = 0; g < nr_chunks; ++g) {
+         if (chunks[g].nr_chains > 64 || chunks[g].halves > k / 2) {
+            chunk_too_big = true;
+            break;
+         }
+      }
+      if (chunk_too_big) {
+         ralloc_free(tmp);
+         continue;
+      }
+
+      const unsigned region_len = (unsigned)(region_end - region_start + 1);
+      bool *is_chain_or_load = rzalloc_array(tmp, bool, region_len);
+      bool *emitted = rzalloc_array(tmp, bool, region_len);
+      int32_t *out_order = ralloc_array(tmp, int32_t, region_len);
+      int32_t *dfs_nodes = ralloc_array(tmp, int32_t, region_len);
+      uint16_t *dfs_src_idx = ralloc_array(tmp, uint16_t, region_len);
+
+      /* Mark chain instructions and the tile loads/splits feeding them. */
+      for (unsigned c = 0; c < nr_chains; ++c) {
+         for (unsigned s = 0; s < chains[c].len; ++s) {
+            int32_t p = chains[c].steps[s];
+            is_chain_or_load[p - region_start] = true;
+            const agx_instr *I = instrs[p];
+            if (!spill_accum_is_fma(I))
+               continue;
+            for (unsigned src_i = 0; src_i < 2; ++src_i) {
+               agx_index src = I->src[src_i];
+               if (src.type != AGX_INDEX_NORMAL || src.memory ||
+                   src.value >= alloc)
+                  continue;
+               int32_t dp = def_pos[src.value];
+               if (dp < region_start || dp > region_end)
+                  continue;
+               const agx_instr *D = instrs[dp];
+               if (D->op == AGX_OPCODE_SPLIT && D->nr_srcs >= 1 &&
+                   D->src[0].type == AGX_INDEX_NORMAL && !D->src[0].memory &&
+                   D->src[0].value < alloc) {
+                  int32_t ldp = def_pos[D->src[0].value];
+                  if (ldp >= region_start && ldp <= region_end &&
+                      (instrs[ldp]->op == AGX_OPCODE_DEVICE_LOAD ||
+                       instrs[ldp]->op == AGX_OPCODE_LOCAL_LOAD)) {
+                     is_chain_or_load[dp - region_start] = true;
+                     is_chain_or_load[ldp - region_start] = true;
+                  }
+               } else if (D->op == AGX_OPCODE_DEVICE_LOAD ||
+                          D->op == AGX_OPCODE_LOCAL_LOAD) {
+                  is_chain_or_load[dp - region_start] = true;
+               }
+            }
+         }
+      }
+
+      /* Propagate chain/load taint forward so pre-emission only hoists pure
+       * scalar setup (such as softmax exp2 / row-sum updates and address math)
+       * that depends on neither tile loads nor accumulator chains. */
+      for (int32_t p = region_start; p <= region_end; ++p) {
+         if (is_chain_or_load[p - region_start])
+            continue;
+         const agx_instr *I = instrs[p];
+         agx_foreach_ssa_src(I, s) {
+            if (!I->src[s].memory && I->src[s].value < alloc) {
+               int32_t dp = def_pos[I->src[s].value];
+               if (dp >= region_start && dp <= region_end &&
+                   is_chain_or_load[dp - region_start]) {
+                  is_chain_or_load[p - region_start] = true;
+                  break;
+               }
+            }
+         }
+      }
+
+      unsigned out_count = 0;
+
+      /* 1. Emit scalar non-chain/non-tile-load setup first so dead pre-chain
+       *    values (e.g. fp32 attention logits) free their registers before
+       *    accumulator chunks begin. */
+      for (int32_t p = region_start; p <= region_end; ++p) {
+         if (!is_chain_or_load[p - region_start]) {
+            spill_accum_emit_node(p, region_start, region_end, instrs, def_pos,
+                                  alloc, emitted, out_order, &out_count,
+                                  dfs_nodes, dfs_src_idx);
+         }
+      }
+
+      /* 2. Emit each chunk's chains across all steps before moving to the next
+       *    chunk, prefetching the next step's tile load one step ahead so load
+       *    latency overlaps with the current step's FMAs. */
+      for (unsigned g = 0; g < nr_chunks; ++g) {
+         const struct spill_accum_chunk *ch = &chunks[g];
+         for (unsigned step = 0; step < ch->max_len; ++step) {
+            if (step + 1 < ch->max_len) {
+               for (unsigned m = 0; m < ch->nr_chains; ++m) {
+                  const struct spill_accum_chain *c = &chains[ch->chain_ids[m]];
+                  if (step + 1 < c->len) {
+                     int32_t ldp = spill_accum_src_load_pos(
+                        instrs[c->steps[step + 1]], def_pos, instrs, alloc,
+                        region_start, region_end);
+                     if (ldp >= region_start) {
+                        spill_accum_emit_node(ldp, region_start, region_end,
+                                              instrs, def_pos, alloc, emitted,
+                                              out_order, &out_count, dfs_nodes,
+                                              dfs_src_idx);
+                        break;
+                     }
+                  }
+               }
+            }
+            for (unsigned m = 0; m < ch->nr_chains; ++m) {
+               const struct spill_accum_chain *c = &chains[ch->chain_ids[m]];
+               if (step < c->len) {
+                  spill_accum_emit_node(c->steps[step], region_start,
+                                        region_end, instrs, def_pos, alloc,
+                                        emitted, out_order, &out_count,
+                                        dfs_nodes, dfs_src_idx);
+               }
+            }
+         }
+      }
+
+      /* 3. Emit any remaining ungrouped instructions in original order. */
+      for (int32_t p = region_start; p <= region_end; ++p) {
+         if (!emitted[p - region_start]) {
+            spill_accum_emit_node(p, region_start, region_end, instrs, def_pos,
+                                  alloc, emitted, out_order, &out_count,
+                                  dfs_nodes, dfs_src_idx);
+         }
+      }
+
+      assert(out_count == region_len);
+
+      struct list_head *anchor = instrs[region_start]->link.prev;
+      for (int32_t p = region_start; p <= region_end; ++p)
+         list_del(&instrs[p]->link);
+      for (unsigned i = 0; i < out_count; ++i) {
+         agx_instr *I = instrs[out_order[i]];
+         list_add(&I->link, anchor);
+         anchor = &I->link;
+      }
+      progress = true;
+
+      ralloc_free(tmp);
+   }
+
+   free(global_use_cnt);
+
+   if (progress)
+      agx_compute_liveness(ctx);
+}
+
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
@@ -6656,6 +7196,10 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    const bool opt_spill_stage = ctx->key && spill_stage;
    if (!remat_only && !ctx->is_preamble && ctx->any_cf && opt_spill_stage)
       repeat_shared_ffmas(ctx);
+
+   if (!remat_only && !ctx->is_preamble && opt_spill_stage &&
+       agx_isa_is_agx3(ctx->key->dev.encoding))
+      group_spilling_accum_chains(ctx, k);
 
    if (!ctx->is_preamble && opt_spill_stage)
       hoist_vector_splits(ctx, k, remat_only);
