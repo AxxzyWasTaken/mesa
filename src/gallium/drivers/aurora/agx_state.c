@@ -12411,8 +12411,12 @@ agx_record_cdm_dispatch(struct agx_batch *batch, uint32_t start, uint32_t end,
 #define AGX_M5_COMMAND_MAX_DISPATCHES 256
 #define AGX_M5_COMMAND_MAX_WORK (UINT64_C(1) << 32)
 
-/* A launch with the barrier behind it */
-#define AGX_M5_LAUNCH_MAX_SIZE (AGX3_CDM_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE)
+/* M5 launches with a larger frame for each thread do not overlap, as in hk. */
+#define AGX_M5_OVERLAP_MAX_SCRATCH_B 512
+
+static_assert(AGX3_CDM_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE <=
+                 sizeof(((struct agx_m5_launch *)NULL)->bytes),
+              "a launch with the barrier behind it");
 
 static uint64_t
 agx_m5_dispatch_work(struct agx_grid grid, uint32_t program_B)
@@ -12437,14 +12441,13 @@ agx_m5_dispatch_work(struct agx_grid grid, uint32_t program_B)
  * them. Nothing changes if this fails. */
 static bool
 agx_m5_append_dispatch(struct agx_batch *batch,
-                       const struct agx3_compute_dispatch_sink *launch,
-                       struct agx_grid grid, uint64_t work, bool loops,
-                       bool overlap, bool overlap_end)
+                       const struct agx_m5_launch *launch,
+                       struct agx_grid grid)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
    uint8_t *base = batch->cdm.bo ? agx_bo_map(batch->cdm.bo) : NULL;
    uint8_t terminate[AGX3_CDM_STREAM_TERMINATE_SIZE];
-   if (!base || !launch->length ||
+   if (!base || !launch->size_B ||
        !agx3_cdm_stream_terminate_pack(dev->chip, terminate))
       return false;
 
@@ -12455,47 +12458,116 @@ agx_m5_append_dispatch(struct agx_batch *batch,
 
    if (agx_m5_render_resources(dev) && count &&
        batch->m5_command.dispatches < AGX_M5_COMMAND_MAX_DISPATCHES &&
-       !(loops && batch->m5_command.loops) &&
+       !(launch->loops && batch->m5_command.loops) &&
        batch->m5_command.work < AGX_M5_COMMAND_MAX_WORK &&
-       work <= AGX_M5_COMMAND_MAX_WORK - batch->m5_command.work) {
+       launch->work <= AGX_M5_COMMAND_MAX_WORK - batch->m5_command.work) {
       const struct agx_cdm_dispatch *prev =
          util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch);
 
       joined = batch->cdm.current == base + prev->end;
       if (joined) {
          back = AGX3_CDM_STREAM_TERMINATE_SIZE +
-                (overlap && prev->overlap && !prev->overlap_end
+                (launch->overlap && prev->overlap && !prev->overlap_end
                     ? AGX3_CDM_BARRIER_SIZE : 0);
          assert(prev->end - prev->start > back);
       }
    }
 
    uint8_t *start = batch->cdm.current - back;
-   if ((size_t)(batch->cdm.end - start) < launch->length + sizeof(terminate))
+   if ((size_t)(batch->cdm.end - start) < launch->size_B + sizeof(terminate))
       return false;
 
-   uint8_t *end = start + launch->length + sizeof(terminate);
+   uint8_t *end = start + launch->size_B + sizeof(terminate);
    if (!agx_record_cdm_dispatch(batch, start - base, end - base, grid, joined))
       return false;
 
    struct agx_cdm_dispatch *dispatch =
       util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch);
-   dispatch->overlap = overlap;
-   dispatch->overlap_end = overlap_end;
+   dispatch->overlap = launch->overlap;
+   dispatch->overlap_end = launch->overlap_end;
    if (joined) {
       dispatch[-1].end -= back;
       batch->m5_command.dispatches++;
-      batch->m5_command.work += work;
-      batch->m5_command.loops |= loops;
+      batch->m5_command.work += launch->work;
+      batch->m5_command.loops |= launch->loops;
    } else {
       batch->m5_command.dispatches = 1;
-      batch->m5_command.work = work;
-      batch->m5_command.loops = loops;
+      batch->m5_command.work = launch->work;
+      batch->m5_command.loops = launch->loops;
    }
 
-   memcpy(start, launch->data, launch->length);
-   memcpy(start + launch->length, terminate, sizeof(terminate));
+   memcpy(start, launch->bytes, launch->size_B);
+   memcpy(start + launch->size_B, terminate, sizeof(terminate));
    batch->cdm.current = end;
+   return true;
+}
+
+/* Put the launches of the tessellated draws that were kept back in the stream:
+ * those of all the draws for the first stage, which run beside each other, then
+ * those for the next one. Anything else the batch computes comes after them. */
+void
+agx_m5_flush_tess(struct agx_batch *batch)
+{
+   const unsigned draws =
+      util_dynarray_num_elements(&batch->m5_tess.params, uint64_t);
+   if (!draws)
+      return;
+
+   const uint64_t *params = batch->m5_tess.params.data;
+   batch->m5_tess.stage = AGX_TESS_STAGE_PREFIX_SUM;
+   if (draws == 1) {
+      libagx_prefix_sum_tess(batch, agx_1d(1024), AGX_BARRIER_ALL, *params, 0,
+                             0, 0, false);
+   } else {
+      const uint64_t list = agx_pool_upload_aligned(
+         &batch->pool, params, draws * sizeof(*params), sizeof(*params));
+      libagx_prefix_sum_tess_batch(batch, agx_1d(draws * 1024), AGX_BARRIER_ALL,
+                                   list, draws);
+   }
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
+   util_dynarray_clear(&batch->m5_tess.params);
+
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i) {
+      struct util_dynarray *launches = &batch->m5_tess.launches[i];
+      struct agx_m5_launch *end = util_dynarray_end(launches);
+
+      util_dynarray_foreach(launches, struct agx_m5_launch, launch) {
+         launch->overlap_end = launch + 1 == end;
+         if (!agx_m5_append_dispatch(batch, launch, agx_1d(1))) {
+            agx_native_descriptor_reject_batch(batch, "tessellation stages");
+            break;
+         }
+      }
+      util_dynarray_clear(launches);
+   }
+}
+
+/* Add an M5 launch to the batch, or to the stage of tessellated draws that is
+ * being recorded. */
+static bool
+agx_m5_append_launch(struct agx_batch *batch, struct agx_m5_launch *launch,
+                     struct agx_grid grid)
+{
+   if (batch->m5_tess.stage == AGX_TESS_STAGE_NONE) {
+      agx_m5_flush_tess(batch);
+      return agx_m5_append_dispatch(batch, launch, grid);
+   }
+
+   /* The application's vertex and control shaders. Take 64 rounds for a loop,
+    * so that the draws still share commands. */
+   if (launch->loops) {
+      launch->loops = false;
+      if (__builtin_mul_overflow(launch->work, 64, &launch->work))
+         launch->work = UINT64_MAX;
+   }
+
+   struct agx_m5_launch *held =
+      util_dynarray_grow(&batch->m5_tess.launches[batch->m5_tess.stage],
+                         struct agx_m5_launch, 1);
+   if (!held)
+      return false;
+
+   *held = *launch;
    return true;
 }
 
@@ -13089,10 +13161,16 @@ agx_g17p_append_compute(struct agx_batch *batch,
                                                shader_sync_size)))
          return false;
 
-      uint8_t packed[AGX_M5_LAUNCH_MAX_SIZE];
+      struct agx_m5_launch m5_launch = {
+         .loops = info->has_loops || agx_is_indirect(grid),
+         .work = agx_m5_dispatch_work(grid, shader_binary_size),
+         /* The draws of a stage only share memory that they read. */
+         .overlap = batch->m5_tess.stage != AGX_TESS_STAGE_NONE &&
+                    tps_size <= AGX_M5_OVERLAP_MAX_SCRATCH_B,
+      };
       struct agx3_compute_dispatch_sink sink = {
-         .data = packed,
-         .capacity = sizeof(packed),
+         .data = m5_launch.bytes,
+         .capacity = sizeof(m5_launch.bytes),
       };
       if (indirect_local) {
          /* The kernel that writes this grid is already its own dispatch earlier
@@ -13118,9 +13196,8 @@ agx_g17p_append_compute(struct agx_batch *batch,
       /* This append bypasses agx_launch_internal(), so terminate and record the
        * dispatch here too. agx_batch_submit() sends the recorded extents, and a
        * dispatch left unrecorded is a batch with no submittable compute. */
-      if (!agx_m5_append_dispatch(
-             batch, &sink, grid, agx_m5_dispatch_work(grid, shader_binary_size),
-             info->has_loops || agx_is_indirect(grid), false, false))
+      m5_launch.size_B = sink.length;
+      if (!agx_m5_append_launch(batch, &m5_launch, grid))
          return false;
 
       /* The dispatch's storage, as hk_m5_compute_resources() lists it. */
@@ -14232,10 +14309,18 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
       return;
    }
 
-   uint8_t packed[AGX_M5_LAUNCH_MAX_SIZE];
+   const bool overlap =
+      (barrier & AGX_BARRIER_OVERLAP) && !cs->info.agx3_tps_size;
+   struct agx_m5_launch m5_launch = {
+      /* The loops of these kernels end soon: they go over a patch or a block. */
+      .loops = agx_is_indirect(grid),
+      .work = agx_m5_dispatch_work(grid, cs->info.main_size),
+      .overlap = overlap || batch->m5_tess.stage != AGX_TESS_STAGE_NONE,
+      .overlap_end = overlap && (barrier & AGX_BARRIER_ALL),
+   };
    struct agx3_compute_dispatch_sink sink = {
-      .data = packed,
-      .capacity = sizeof(packed),
+      .data = m5_launch.bytes,
+      .capacity = sizeof(m5_launch.bytes),
    };
    const uint32_t local[3] = {cs->b.workgroup.x, cs->b.workgroup.y,
                               cs->b.workgroup.z};
@@ -14258,14 +14343,8 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
                                                         flags, &sink);
    }
 
-   /* The loops of these kernels end soon: they go over a patch or a block. */
-   const bool overlap =
-      (barrier & AGX_BARRIER_OVERLAP) && !cs->info.agx3_tps_size;
-   if (!launched ||
-       !agx_m5_append_dispatch(
-          batch, &sink, grid, agx_m5_dispatch_work(grid, cs->info.main_size),
-          agx_is_indirect(grid), overlap,
-          overlap && (barrier & AGX_BARRIER_ALL))) {
+   m5_launch.size_B = sink.length;
+   if (!launched || !agx_m5_append_launch(batch, &m5_launch, grid)) {
       agx_native_descriptor_reject_batch(batch, "precompiled compute launch");
       return;
    }
@@ -14483,6 +14562,8 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
                  agx_m5_precomp_statistics(program) ||
                  agx_m5_precomp_buffer_ops(program) ||
                  agx_m5_precomp_decompress(program) ||
+                 /* A stage of draws that tessellate on the GPU */
+                 batch->m5_tess.stage != AGX_TESS_STAGE_NONE ||
                  (agx_m5_gpu_tess(batch->ctx) &&
                   agx_m5_precomp_admitted(program, batch->ctx->in_tess))))
          agx_launch_precomp_g17_m5(batch, grid, barrier, program, cs, args,
@@ -19461,8 +19542,13 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
 static bool
 agx_m5_compute_stream_full(const struct agx_batch *batch)
 {
+   size_t size = 0x10000;
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      size += batch->m5_tess.launches[i].size;
+
    return agx_chip_hal300_path(agx_device(batch->ctx->base.screen)->chip) &&
-          batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
+          batch->cdm.bo &&
+          (size_t)(batch->cdm.end - batch->cdm.current) < size;
 }
 
 /* Whether to count the input assembly statistics of this draw. This is before
@@ -20624,6 +20710,13 @@ agx_tess_query_address(struct agx_batch *batch, struct agx_query *query)
    return agx_get_query_address(batch, repeated ? NULL : query);
 }
 
+/* Whether the address that a query gave is one that is read */
+static bool
+agx_query_counts(uint64_t address)
+{
+   return address && address != AGX_SCRATCH_PAGE_ADDRESS;
+}
+
 /* Most bytes one patch can take from the geometry heap: a list of indices and
  * one of domain points. A patch cut into at most n segments per edge has at
  * most (n + 1)^2 points and two triangles for each of them; n is 64 when a
@@ -21002,12 +21095,6 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       tess_grid = agx_grid_indirect_local(grids + 2 * grid_stride);
    }
 
-   agx_launch(batch, vs_grid, agx_workgroup(64, 1, 1), ctx->vs, ctx->linked.vs,
-              MESA_SHADER_VERTEX, 0, 0);
-
-   agx_launch(batch, tcs_grid, agx_workgroup(tcs->tess.output_patch_size, 1, 1),
-              ctx->tcs, NULL, MESA_SHADER_TESS_CTRL, 0, 0);
-
    uint64_t c_prims = agx_tess_query_address(
       batch, ctx->pipeline_statistics[PIPE_STAT_QUERY_C_PRIMITIVES]);
    uint64_t c_invs = agx_tess_query_address(
@@ -21030,14 +21117,43 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       prims_generated = 0;
    }
 
+   const bool count = agx_query_counts(c_prims) || agx_query_counts(c_invs) ||
+                      agx_query_counts(prims_generated);
+
+   /* M5: the draws of a batch go through the stages together, if neither these
+    * counters, which are not atomic, nor a shader needs them in order. */
+   const bool together =
+      m5 && !indirect && !count && !tcs->info.writes_memory &&
+      !ctx->stage[MESA_SHADER_VERTEX].shader->info.writes_memory;
+
+   if (together)
+      batch->m5_tess.stage = AGX_TESS_STAGE_VS;
+   agx_launch(batch, vs_grid, agx_workgroup(64, 1, 1), ctx->vs, ctx->linked.vs,
+              MESA_SHADER_VERTEX, 0, 0);
+
+   if (together)
+      batch->m5_tess.stage = AGX_TESS_STAGE_TCS;
+   agx_launch(batch, tcs_grid, agx_workgroup(tcs->tess.output_patch_size, 1, 1),
+              ctx->tcs, NULL, MESA_SHADER_TESS_CTRL, 0, 0);
+
    /* Generate counts, then prefix sum them, then finally tessellate. */
+   if (together)
+      batch->m5_tess.stage = AGX_TESS_STAGE_COUNT;
    libagx_tessellate(batch, tess_grid, AGX_BARRIER_ALL, mode,
                      POLY_TESS_MODE_COUNT, state);
-   libagx_prefix_sum_tess(batch, agx_1d(1024), AGX_BARRIER_ALL, state, c_prims,
-                          c_invs, prims_generated,
-                          c_prims || c_invs || prims_generated);
+
+   if (together) {
+      util_dynarray_append(&batch->m5_tess.params, state);
+      batch->m5_tess.stage = AGX_TESS_STAGE_TESSELLATE;
+   } else {
+      libagx_prefix_sum_tess(batch, agx_1d(1024), AGX_BARRIER_ALL, state,
+                             c_prims, c_invs, prims_generated,
+                             c_prims || c_invs || prims_generated);
+   }
+
    libagx_tessellate(batch, tess_grid, AGX_BARRIER_ALL, mode,
                      POLY_TESS_MODE_WITH_COUNTS, state);
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
 
    /* The front face used to depend on tessellation. It no longer does, but it
     * is not known whether other state still relies on this. */

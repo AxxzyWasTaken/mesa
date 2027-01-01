@@ -288,6 +288,8 @@ hook_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                                batch->draws_refused || batch->native_rejected
                           : !discard;
       if (batch) {
+         /* The stages of draws that go through them together */
+         agx_m5_flush_tess(batch);
          kernels += util_dynarray_num_elements(&batch->cdm_dispatch,
                                                struct agx_cdm_dispatch);
          if (active_query) {

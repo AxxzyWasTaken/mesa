@@ -640,6 +640,10 @@ agx_batch_init(struct agx_context *ctx,
    }
 
    util_dynarray_init(&batch->cdm_dispatch, ctx);
+   batch->m5_tess.stage = AGX_TESS_STAGE_NONE;
+   util_dynarray_init(&batch->m5_tess.params, ctx);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_init(&batch->m5_tess.launches[i], ctx);
    util_dynarray_init(&batch->scissor, ctx);
    util_dynarray_init(&batch->depth_bias, ctx);
    util_dynarray_init(&batch->timestamps, ctx);
@@ -1030,6 +1034,9 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
    batch->waited_flush_seqid = 0;
    batch->waited_flush_gen = 0;
    util_dynarray_fini(&batch->cdm_dispatch);
+   util_dynarray_fini(&batch->m5_tess.params);
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      util_dynarray_fini(&batch->m5_tess.launches[i]);
    util_dynarray_fini(&batch->scissor);
    util_dynarray_fini(&batch->depth_bias);
    agx_batch_clear_timestamps(dev, batch);
@@ -3919,7 +3926,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (compute && !split_compute && m5_compute_commands) {
       /* The G17 runtime (M5 Pro, M5 Max, and M5 on it) takes a mixed
        * command array. Recording has put the dispatches into as few compute
-       * commands as it may (agx_m5_begin_dispatch()). Command i waits on the
+       * commands as it may (agx_m5_append_dispatch()). Command i waits on the
        * i before it and on all earlier work; the storage list precedes them
        * all.
        *

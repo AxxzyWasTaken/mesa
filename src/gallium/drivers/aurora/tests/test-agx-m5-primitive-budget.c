@@ -10,6 +10,9 @@
  *
  * Patches are limited by the geometry heap instead. The GPU does not run, so
  * the test says how much of the heap they took.
+ *
+ * The draws of a batch go through the compute stages ahead of the tessellated
+ * primitives together, unless something needs them in order.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -323,6 +326,100 @@ test_tessellation(struct pipe_context *pctx, struct pipe_screen *screen,
    return ok;
 }
 
+static unsigned
+held_launches(const struct agx_batch *batch)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < AGX_TESS_STAGES; ++i)
+      n += util_dynarray_num_elements(&batch->m5_tess.launches[i],
+                                      struct agx_m5_launch);
+   return n;
+}
+
+/* Whether the dispatches from the first one on are those of draws that went
+ * through the stages together: the vertex shaders, the control shaders and the
+ * counts of all the draws, one sum, and the tessellation. Those of a stage run
+ * beside each other, and the next stage waits for them. */
+static bool
+stages_together(const struct agx_batch *batch, unsigned first, unsigned draws)
+{
+   const struct agx_cdm_dispatch *d = batch->cdm_dispatch.data;
+   const unsigned count = util_dynarray_num_elements(&batch->cdm_dispatch,
+                                                     struct agx_cdm_dispatch);
+   if (count != first + 4 * draws + 1)
+      return false;
+
+   for (unsigned i = first, stage = 0; stage < 5; ++stage) {
+      const unsigned launches = stage == 3 ? 1 : draws;
+
+      for (unsigned l = 0; l < launches; ++l, ++i) {
+         if (!d[i].overlap || d[i].overlap_end != (l + 1 == launches) ||
+             d[i].joined != (i != 0))
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool
+test_stages(struct pipe_context *pctx, void *tes)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   const struct pipe_draw_info info = {
+      .mode = MESA_PRIM_PATCHES,
+      .instance_count = 1,
+   };
+   const struct pipe_draw_start_count_bias draw = {.count = 12};
+   bool ok = true;
+
+   num_renders = 0;
+   patch_heap_B = 512;
+   pctx->bind_tes_state(pctx, tes);
+
+   for (unsigned i = 0; i < 5; ++i)
+      pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   struct agx_batch *batch = ctx->batch;
+   ok &= expect("launches kept back", held_launches(batch), 4 * 5);
+   ok &= expect("bytes of dispatches", batch->cdm_dispatch.size, 0);
+
+   agx_m5_flush_tess(batch);
+   ok &= expect("launches kept back", held_launches(batch), 0);
+   ok &= expect("stages together", stages_together(batch, 0, 5), true);
+
+   /* A single draw goes the same way. */
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   agx_m5_flush_tess(batch);
+   ok &= expect("one more draw", stages_together(batch, 4 * 5 + 1, 1), true);
+
+   /* The counters are not atomic: a draw that is counted comes after the ones
+    * before it, stage by stage. */
+   struct pipe_query *q =
+      pctx->create_query(pctx, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
+   CHECK(q);
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   ok &= expect("launches kept back", held_launches(batch), 4);
+   pctx->begin_query(pctx, q);
+   pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
+   pctx->end_query(pctx, q);
+   ok &= expect("still one batch", ctx->batch == batch, true);
+   ok &= expect("launches kept back", held_launches(batch), 0);
+
+   const unsigned first = 4 * 5 + 1 + 5;
+   const struct agx_cdm_dispatch *d = batch->cdm_dispatch.data;
+   ok &= expect("dispatches",
+                util_dynarray_num_elements(&batch->cdm_dispatch,
+                                           struct agx_cdm_dispatch),
+                first + 5 + 5);
+   for (unsigned i = 0; i < 5; ++i)
+      ok &= expect("in order", d[first + 5 + i].overlap, false);
+
+   agx_sync_all(ctx, "test");
+   ok &= expect("renders", num_renders, 1);
+   pctx->destroy_query(pctx, q);
+   pctx->bind_tes_state(pctx, NULL);
+   return ok;
+}
+
 static struct pipe_resource *
 create_target(struct pipe_screen *screen, unsigned samples, unsigned layers)
 {
@@ -448,6 +545,7 @@ main(void)
 
    /* The driver adds the control shader. */
    ok &= test_tessellation(pctx, screen, tes);
+   ok &= test_stages(pctx, tes[0]);
 
    pctx->bind_vs_state(pctx, NULL);
    pctx->bind_fs_state(pctx, NULL);
