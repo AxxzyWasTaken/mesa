@@ -712,6 +712,10 @@ uint16_t agx_sampler_heap_add(struct agx_device *dev,
 
 struct agx_cdm_dispatch {
    uint32_t start, end;
+   /* M5: runs in the command of the dispatch before it, whose stream
+    * continues here (agx_m5_begin_dispatch()). Not set on the first dispatch
+    * of a command. */
+   bool joined;
    /* G18G: the command carries DRM_ASAHI_COMPUTE_USES_TEXTURE_STATE. */
    bool texture_state;
    /* Disjoint precompiled launch that may overlap an immediately preceding
@@ -1054,16 +1058,20 @@ struct agx_batch {
    struct agx_encoder vdm;
    struct agx_encoder cdm;
 
-   /* The native M5 compute profile covers one dispatch per command: its
-    * captured control stream is a single launch, its grid, a barrier and the
-    * terminator, and the descriptor carries one dispatch identity, one
-    * submission index and one pair of dispatch stamps. A geometry-shader or
-    * transform-feedback prepass issues several launches, so on AGX3c each one
-    * is terminated where it ends and submitted as its own command, in order.
-    * Byte offsets into cdm.bo; empty on every other part, where the whole
-    * stream is submitted once. A batch can contain more launches than one
-    * geometry prepass, so retain a record for every emitted dispatch. */
+   /* On HAL300 each dispatch ends in a barrier and a terminator, and has a
+    * record of its byte offsets in cdm.bo. On G18G every one is submitted as
+    * its own command, in order. On the M5 parts a dispatch continues the
+    * stream of the one before it, in place of that one's terminator, until
+    * the command holds enough (agx_m5_begin_dispatch()). Empty on every other
+    * part, where the whole stream is submitted once. */
    struct util_dynarray cdm_dispatch; /* struct agx_cdm_dispatch */
+
+   /* Dispatches and estimated work in the last M5 compute command. */
+   struct {
+      unsigned dispatches;
+      uint64_t work;
+      bool loops;
+   } m5_command;
 
    /* Scissor and depth-bias descriptors, uploaded at GPU time */
    struct util_dynarray scissor, depth_bias;

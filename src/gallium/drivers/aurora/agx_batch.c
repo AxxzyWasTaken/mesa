@@ -381,10 +381,20 @@ agx_append_m5_compute_resources(struct agx_device *dev,
    return true;
 }
 
-/* Compute commands for the recorded dispatches first..end-1 of the batch's
- * count, one command each (see agx_batch_submit()). Each waits on the one
- * before it in its submission, the first on the queue's earlier submissions
- * or an earlier command of a coalesced submission. Only an independent first
+/* The number of M5 compute commands that the batch's dispatches make. */
+static unsigned
+agx_m5_compute_command_count(const struct agx_batch *batch)
+{
+   unsigned count = 0;
+   util_dynarray_foreach(&batch->cdm_dispatch, struct agx_cdm_dispatch, it)
+      count += !it->joined;
+   return count;
+}
+
+/* Compute commands first..end-1 of the batch's count, each with a dispatch and
+ * those joined to it (see agx_batch_submit()). Each waits on the one before it
+ * in its submission, the first on the queue's earlier submissions or an
+ * earlier command of a coalesced submission. Only an independent first
  * dispatch can omit both waits. The timestamps bracket the entire batch. */
 static void
 agx_append_m5_compute_commands(struct agx_batch *batch,
@@ -393,16 +403,27 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
                                uint16_t vdm_barrier, uint16_t cdm_barrier,
                                uint16_t nr_cdm, struct util_dynarray *cmdbuf)
 {
-   const struct agx_cdm_dispatch *cdm_dispatch = batch->cdm_dispatch.data;
+   const struct agx_cdm_dispatch *next = batch->cdm_dispatch.data;
+   const struct agx_cdm_dispatch *const stop =
+      next + util_dynarray_num_elements(&batch->cdm_dispatch,
+                                        struct agx_cdm_dispatch);
    const uint64_t cdm_base = batch->cdm.bo->va->addr;
 
    uint16_t cur_vdm_barrier = vdm_barrier;
    uint16_t cur_cdm_barrier = cdm_barrier;
 
-   for (unsigned i = first; i < end; ++i) {
+   for (unsigned i = 0; i < end; ++i) {
+      const struct agx_cdm_dispatch *const head = next++;
+      while (next < stop && next->joined)
+         ++next;
+      if (i < first)
+         continue;
+
+      /* Two commands may only overlap if each is a single dispatch: in a longer
+       * one there can be work that waits, or that has to be waited for. */
       if (i > first &&
-          !(cdm_dispatch[i].overlap && cdm_dispatch[i - 1].overlap &&
-            !cdm_dispatch[i - 1].overlap_end)) {
+          !(head->overlap && next == head + 1 && head[-1].overlap &&
+            !head[-1].overlap_end && !head[-1].joined)) {
          /* Earlier dispatches in this batch already waited on vdm_barrier;
           * chaining on cur_cdm_barrier preserves that ordering without
           * re-stalling behind unrelated prior renders. */
@@ -412,8 +433,8 @@ agx_append_m5_compute_commands(struct agx_batch *batch,
       struct drm_asahi_cmd_header header =
          agx_cmd_header(true, cur_vdm_barrier, cur_cdm_barrier);
       struct drm_asahi_cmd_compute one = *compute;
-      one.cdm_ctrl_stream_base = cdm_base + cdm_dispatch[i].start;
-      one.cdm_ctrl_stream_end = cdm_base + cdm_dispatch[i].end;
+      one.cdm_ctrl_stream_base = cdm_base + head->start;
+      one.cdm_ctrl_stream_end = cdm_base + next[-1].end;
       if (i != 0)
          memset(&one.ts.start, 0, sizeof(one.ts.start));
       if (i + 1 != count)
@@ -627,6 +648,7 @@ agx_batch_init(struct agx_context *ctx,
    util_dynarray_init(&batch->m5_render_programs, ctx);
    util_dynarray_init(&batch->m5_compute_programs, ctx);
    memset(&batch->m5_tile_program, 0, sizeof(batch->m5_tile_program));
+   memset(&batch->m5_command, 0, sizeof(batch->m5_command));
    batch->m5_shader_writes = false;
    batch->prims_unknown = false;
    batch->known_prims = 0;
@@ -3130,8 +3152,7 @@ agx_storage_only(const struct agx_device *dev, const struct agx_batch *batch)
    if (agx_chip_m5_paths(dev->chip) &&
        (!agx_m5_render_resources(dev) || !batch->ctx->sib.anchor ||
         !agx_kernel_compute_overlap_supported(dev) ||
-        util_dynarray_num_elements(&batch->cdm_dispatch,
-                                   struct agx_cdm_dispatch) >
+        agx_m5_compute_command_count(batch) >
            MAX2(dev->params.max_commands_per_submission, 2)))
       return false;
 
@@ -3333,7 +3354,7 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
          batch->native_rejected = true;
    }
 
-   /* M5 (G17G/G17S/G17C/G17D) records each dispatch as its own command, so a
+   /* M5 (G17G/G17S/G17C/G17D) submits the dispatches it recorded, so a
     * compute batch with none (its shader was empty) has no work, and the G17
     * runtime refuses a submission without a command. Leave compute out; a
     * render still goes. With no render, retire the batch: nothing waits on its
@@ -3835,7 +3856,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     *
     * The G17 runtime that runs G17S and G17C has none of that restriction:
     * it takes a mixed command array and orders it with barriers, so the
-    * recorded dispatches go as separate commands of this one submission. So
+    * recorded dispatches go as commands of this one submission. So
     * does G17G where it runs on that runtime (agx_m5_render_resources); only
     * on the M5 runtime of older kernels does it take one dispatch per
     * submission. */
@@ -3859,25 +3880,24 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    /* Submit! */
    if (compute && !split_compute && m5_compute_commands) {
       /* The G17 runtime (M5 Pro, M5 Max, and M5 on it) takes a mixed
-       * command array, so each recorded dispatch is its own compute command
-       * here, the single-dispatch stream the Gallium M5 compute path builds
-       * and the M5 runtime takes one ioctl at a time. Command i waits on the
+       * command array. Recording has put the dispatches into as few compute
+       * commands as it may (agx_m5_begin_dispatch()). Command i waits on the
        * i before it and on all earlier work; the storage list precedes them
        * all.
        *
        * The kernel takes at most max_commands_per_submission render and
        * compute commands in one submission (64) and refuses a longer one
-       * with EINVAL, and a batch records a command per dispatch. The
-       * leading dispatches then go in submissions of their own, as many as
-       * fit in each, each with the storage list. Barrier 0 on their first
-       * command keeps the chain in order, and this submission keeps the
-       * last dispatches and the render. */
+       * with EINVAL. The leading commands then go in submissions of their
+       * own, as many as fit in each, each with the storage list. Barrier 0 on
+       * their first command keeps the chain in order, and this submission
+       * keeps the last commands and the render. */
       const unsigned limit = MAX2(dev->params.max_commands_per_submission, 2);
       const unsigned tail = limit - (render ? 1 : 0);
+      const unsigned count = agx_m5_compute_command_count(batch);
       unsigned first = 0;
 
-      while (cdm_dispatch_count - first > tail) {
-         const unsigned n = MIN2(limit, cdm_dispatch_count - first - tail);
+      while (count - first > tail) {
+         const unsigned n = MIN2(limit, count - first - tail);
          struct util_dynarray chunk = UTIL_DYNARRAY_INIT;
          struct drm_asahi_sync *chunk_syncs =
             malloc((in_sync_count + 1) * sizeof(*chunk_syncs));
@@ -3900,8 +3920,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             const uint16_t chunk_cdm =
                first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
             agx_append_m5_compute_commands(batch, compute, first, first + n,
-                                           cdm_dispatch_count, chunk_vdm,
-                                           chunk_cdm, 0, &chunk);
+                                           count, chunk_vdm, chunk_cdm, 0,
+                                           &chunk);
 
             struct drm_asahi_submit chunk_submit = {
                .flags = 0,
@@ -3949,10 +3969,9 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
          first || m5_unordered ? DRM_ASAHI_BARRIER_NONE : vdm_barrier;
       const uint16_t tail_cdm =
          first ? 0 : (m5_unordered ? DRM_ASAHI_BARRIER_NONE : cdm_barrier);
-      agx_append_m5_compute_commands(batch, compute, first, cdm_dispatch_count,
-                                     cdm_dispatch_count, tail_vdm, tail_cdm, 0,
-                                     &cmdbuf);
-      compute_commands = cdm_dispatch_count - first;
+      agx_append_m5_compute_commands(batch, compute, first, count, count,
+                                     tail_vdm, tail_cdm, 0, &cmdbuf);
+      compute_commands = count - first;
    } else if (compute && !split_compute) {
       /* Barrier on prior dependent submissions (NONE when disjoint on AGX3). */
       struct drm_asahi_cmd_header header =
@@ -4861,17 +4880,15 @@ agx_submit_pending(struct agx_context *ctx)
 
       if (entry->has_compute) {
          if (agx_m5_render_resources(dev)) {
-            const unsigned cdm_dispatch_count = util_dynarray_num_elements(
-               &batch->cdm_dispatch, struct agx_cdm_dispatch);
+            batch_compute_cmds = agx_m5_compute_command_count(batch);
             ASSERTED bool encoded = agx_append_m5_compute_resources(
                dev, batch, &cmdbuf, prev_m5_comp_res);
             assert(encoded);
             prev_m5_comp_res = batch->m5_compute_programs.size > 0;
             agx_append_m5_compute_commands(
-               batch, &entry->compute, 0, cdm_dispatch_count,
-               cdm_dispatch_count, vdm, cdm, nr_cdm, &cmdbuf);
-            batch_compute_cmds = cdm_dispatch_count;
-            nr_cdm += cdm_dispatch_count;
+               batch, &entry->compute, 0, batch_compute_cmds,
+               batch_compute_cmds, vdm, cdm, nr_cdm, &cmdbuf);
+            nr_cdm += batch_compute_cmds;
          } else {
             struct drm_asahi_cmd_header header = agx_cmd_header(true, vdm, cdm);
             util_dynarray_append(&cmdbuf, header);
@@ -5160,10 +5177,9 @@ agx_batch_queue_or_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (!agx_validate_batch_for_submit(ctx, batch, &compute, &render))
       return;
 
-   const unsigned cdm_dispatch_count =
-      util_dynarray_num_elements(&batch->cdm_dispatch, struct agx_cdm_dispatch);
    const unsigned compute_cmds =
-      !compute ? 0 : (agx_m5_render_resources(dev) ? cdm_dispatch_count : 1);
+      !compute ? 0
+      : agx_m5_render_resources(dev) ? agx_m5_compute_command_count(batch) : 1;
    const unsigned batch_cmds = compute_cmds + (render ? 1 : 0);
    const unsigned limit = dev->params.max_commands_per_submission;
 

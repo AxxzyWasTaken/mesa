@@ -101,8 +101,9 @@ create_image_cs(struct pipe_context *pctx, enum glsl_sampler_dim dim)
    return end_cs(pctx, &b);
 }
 
-/* Every launch recorded in the open batch ends in the memory-scoped flush,
- * ahead of its stream terminator. Returns the number of launches. */
+/* Every launch recorded in the open batch ends in the memory-scoped flush, the
+ * last of a command ahead of the stream terminator. Returns the number of
+ * launches. */
 static unsigned
 check_launch_tails(struct agx_context *ctx)
 {
@@ -111,9 +112,13 @@ check_launch_tails(struct agx_context *ctx)
    const uint8_t *cdm = agx_bo_map(batch->cdm.bo);
    unsigned count = 0;
 
+   const struct agx_cdm_dispatch *stop =
+      util_dynarray_end(&batch->cdm_dispatch);
    util_dynarray_foreach(&batch->cdm_dispatch, struct agx_cdm_dispatch, d) {
       uint32_t tail;
-      const uint32_t after = AGX3_CDM_STREAM_TERMINATE_SIZE + sizeof(tail);
+      const bool last = d + 1 == stop || !d[1].joined;
+      const uint32_t after =
+         sizeof(tail) + (last ? AGX3_CDM_STREAM_TERMINATE_SIZE : 0);
       CHECK(d->end >= d->start + after);
       memcpy(&tail, cdm + d->end - after, sizeof(tail));
       if (tail != CDM_FLUSH_MEMORY_SCOPE) {
