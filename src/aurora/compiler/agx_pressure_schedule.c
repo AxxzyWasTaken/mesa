@@ -4401,6 +4401,97 @@ ilp_mark_consumed_with_dist(unsigned v, const int *load_id,
 
 /* Measure simultaneous in-flight sample overlap and issue-to-use distance
  * across non-loop and loop blocks (ignoring SPLIT/COLLECT plumbing). */
+/* Count how many device_load instructions in `block` issue while at least one
+ * earlier device_load in the same block is still unconsumed. A serialized loop
+ * (where each load is consumed before the next issues) returns 0 or near-0. */
+static unsigned
+ilp_block_device_load_overlaps(const agx_context *ctx, const agx_block *block,
+                               void *memctx)
+{
+   if (!ctx->alloc)
+      return 0;
+
+   unsigned nloads = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         nloads++;
+   }
+   if (nloads < 2)
+      return 0;
+
+   int *load_id = ralloc_array(memctx, int, ctx->alloc);
+   agx_instr **load_collect = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+   bool *consumed = rzalloc_array(memctx, bool, nloads);
+   if (!load_id || !load_collect || !consumed) {
+      ralloc_free(load_id);
+      ralloc_free(load_collect);
+      ralloc_free(consumed);
+      return 0;
+   }
+   for (unsigned v = 0; v < ctx->alloc; ++v)
+      load_id[v] = -1;
+
+   unsigned lid = 0, in_flight = 0, overlapping = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+      if (I->op == AGX_OPCODE_SPLIT && I->src[0].type == AGX_INDEX_NORMAL) {
+         const unsigned sv = I->src[0].value;
+         if (sv < ctx->alloc) {
+            if (load_id[sv] >= 0) {
+               agx_foreach_ssa_dest(I, d)
+                  load_id[I->dest[d].value] = load_id[sv];
+            } else if (load_collect[sv]) {
+               agx_foreach_ssa_dest(I, d)
+                  load_collect[I->dest[d].value] = load_collect[sv];
+            }
+         }
+         continue;
+      }
+      if (I->op == AGX_OPCODE_COLLECT) {
+         bool from_load = false;
+         agx_foreach_ssa_src(I, si) {
+            const unsigned sv = I->src[si].value;
+            if (sv < ctx->alloc && (load_id[sv] >= 0 || load_collect[sv])) {
+               from_load = true;
+               break;
+            }
+         }
+         if (from_load) {
+            agx_foreach_ssa_dest(I, d)
+               load_collect[I->dest[d].value] = I;
+         }
+         continue;
+      }
+
+      agx_foreach_ssa_src(I, si) {
+         const unsigned sv = I->src[si].value;
+         if (sv < ctx->alloc) {
+            ilp_mark_consumed_with_dist(sv, load_id, load_collect, consumed,
+                                        &in_flight, NULL, 0, NULL);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         if (in_flight > 0)
+            overlapping++;
+         in_flight++;
+         agx_foreach_ssa_dest(I, d)
+            load_id[I->dest[d].value] = (int)lid;
+         lid++;
+      }
+   }
+
+   ralloc_free(load_id);
+   ralloc_free(load_collect);
+   ralloc_free(consumed);
+   return overlapping;
+}
+
 void
 agx_measure_sample_overlaps(const agx_context *ctx,
                             struct agx_sample_overlap_stats *out)
@@ -8293,6 +8384,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                g18_hoist_trailing_matmad_barrier(block);
             signed g18_matmad_ra_cap = 0;
             signed g18_matmad_ra_peak = 0;
+            signed g18_devload_ra_cap = 0;
+            signed g18_devload_ra_peak = 0;
             if (g18_compute && in_loop[block->index] && loads &&
                 load_cap == 0 && !ctx->ra_budget_cut && ra_size16 &&
                 device_loads >= 2 && !g18_direct_matmad_stores) {
@@ -8337,12 +8430,41 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      if (cap >= g18_matmad_ra_peak + 8)
                         g18_matmad_ra_cap = cap;
                   }
+               } else if (ctx->occupancy_remat_cap == 0 && samples == 0 &&
+                          device_loads >= 8 && program_peak >= 0 &&
+                          program_peak <= 112 && ctx->nir &&
+                          !ctx->nir->info.workgroup_size_variable) {
+                  /* High-occupancy G18G pure device-load loops sitting near
+                   * their occupancy ceiling get load_cap == 0 and serialize
+                   * every load one-by-one. When the loop's device loads are
+                   * genuinely serialized (< 1/4 overlapping before first use),
+                   * allow growth up to the 128-half (832-thread) tier so the
+                   * ILP scheduler can overlap multi-load waves without
+                   * disturbing loops that already pair loads at 1024 threads. */
+                  const unsigned tpw = ctx->nir->info.workgroup_size[0] *
+                                       ctx->nir->info.workgroup_size[1] *
+                                       ctx->nir->info.workgroup_size[2];
+                  const unsigned tier128_threads =
+                     agx_occupancy_for_register_count(128).max_threads;
+                  g18_devload_ra_peak =
+                     ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+                  if (tpw > 0 && tpw <= tier128_threads &&
+                      g18_devload_ra_peak <= 104) {
+                     const signed cap =
+                        MIN2(128 - AGX_ILP_M5_OCCUPANCY_MARGIN,
+                             g18_static_compute_cap);
+                     if (cap >= g18_devload_ra_peak + 16 &&
+                         ilp_block_device_load_overlaps(ctx, block, memctx) *
+                            4u < device_loads)
+                        g18_devload_ra_cap = cap;
+                  }
                }
             }
             const bool g18_matmad_loop = g18_matmad_ra_cap > 0;
+            const bool g18_devload_loop = g18_devload_ra_cap > 0;
             if (loads && !g18_direct_matmad_stores &&
                 (dynamic || load_cap > 0 || g18_subpeak_load_enter ||
-                 g18_matmad_loop)) {
+                 g18_matmad_loop || g18_devload_loop)) {
                /* Prefer to hoist a bounded window of loads ahead of the oldest
                 * one no instruction has read yet, whichever first fits the
                 * register budget. This ranks candidates; register
@@ -8526,6 +8648,10 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                } else if (g18_matmad_loop) {
                   m5_matmad_ra_cap = g18_matmad_ra_cap;
                   cs_hard_cap = g18_matmad_ra_cap;
+                  cs_cap_sizes = ra_size16;
+                  cs_strict_ra = true;
+               } else if (g18_devload_loop) {
+                  cs_hard_cap = g18_devload_ra_cap;
                   cs_cap_sizes = ra_size16;
                   cs_strict_ra = true;
                }
@@ -8772,6 +8898,8 @@ agx_ilp_schedule_ex(agx_context *ctx, bool live_sets_valid)
                      w_growth = g18_matmad_loop
                         ? MAX2(m5_matmad_ra_cap - peak, 0)
                         : MIN2(w_growth, MAX2(m5_matmad_ra_cap - peak, 0));
+                  } else if (g18_devload_loop) {
+                     w_growth = MAX2(g18_devload_ra_cap - g18_devload_ra_peak, 0);
                   }
                   if (occ_cap && w_growth <= 0)
                      continue;
