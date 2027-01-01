@@ -35,10 +35,11 @@ ensure_capacity(struct _mesa_string_buffer *str, uint32_t needed_capacity)
    while (needed_capacity > new_capacity)
       new_capacity *= 2;
 
-   str->buf = reralloc_array_size(str, str->buf, sizeof(char), new_capacity);
-   if (str->buf == NULL)
+   char *buf = reralloc_array_size(str, str->buf, sizeof(char), new_capacity);
+   if (buf == NULL)
       return false;
 
+   str->buf = buf;
    str->capacity = new_capacity;
    return true;
 }
@@ -119,8 +120,10 @@ _mesa_string_buffer_vprintf(struct _mesa_string_buffer *str,
       va_end(arg_copy);
 
       /* Error in vsnprintf() or measured len overflows size_t */
-      if (unlikely(len < 0 || str->length + len + 1 < str->length))
+      if (unlikely(len < 0 || str->length + len + 1 < str->length)) {
+         str->buf[str->length] = '\0';
          return false;
+      }
 
       /* There was enough space for the string; we're done */
       if (len < space_left) {
@@ -128,10 +131,16 @@ _mesa_string_buffer_vprintf(struct _mesa_string_buffer *str,
          return true;
       }
 
-      /* Not enough space, resize and retry */
-      ensure_capacity(str, str->length + len + 1);
+      /* Not enough space, resize and retry. If allocation fails, discard
+       * the partial append and leave the original string usable.
+       */
+      if (!ensure_capacity(str, str->length + len + 1)) {
+         str->buf[str->length] = '\0';
+         return false;
+      }
    }
 
+   str->buf[str->length] = '\0';
    return false;
 }
 
