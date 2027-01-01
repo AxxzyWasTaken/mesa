@@ -486,6 +486,8 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
                     .indirect = true}},
       /* The draw module takes this in parts, as does M5's GPU path. */
       {"large", {MESA_PRIM_PATCHES, 1500, 2, .first = 3}},
+      /* One part of this outputs more vertices than 16-bit indices reach. */
+      {"many vertices", {MESA_PRIM_PATCHES, 12000, 1}},
    };
 
    pctx->bind_tes_state(pctx, tes);
@@ -512,7 +514,7 @@ test_tess(struct pipe_context *pctx, struct pipe_resource *args, bool m5,
                    varying_counts(reads, leaves[l].swtnl));
             last_part = MAX2(last_part, leaves[l].first_patch);
          }
-         EXPECT((last_part > 0) == (gpu_tess && d->prims == 1500));
+         EXPECT((last_part > 0) == (gpu_tess && d->prims >= 1500));
          if (m5 && !gpu_tess && reads->id)
             expect_cpu_ids(d, 0);
          pctx->flush(pctx, NULL, 0);
