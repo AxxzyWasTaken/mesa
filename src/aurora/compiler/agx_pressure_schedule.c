@@ -11084,10 +11084,12 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
       return instr->op != AGX_OPCODE_TEXTURE_SAMPLE &&
              instr->op != AGX_OPCODE_TEXTURE_LOAD &&
              instr->op != AGX_OPCODE_IMAGE_LOAD &&
+             instr->op != AGX_OPCODE_LOCAL_LOAD &&
              (instr->op != AGX_OPCODE_DEVICE_LOAD ||
               instr->memory_can_reorder);
-   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE ||
-       P->op == AGX_OPCODE_ST_VARY)
+   if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
+      return instr->op != AGX_OPCODE_LOCAL_LOAD;
+   if (P->op == AGX_OPCODE_ST_VARY)
       return true;
 
    /* On AGX3, same-base non-coherent loads stay in ascending address order so
@@ -11103,7 +11105,7 @@ hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
     * when their addresses are distinct-base or disjoint, so texture fetches
     * batch ahead of wide vector loads and kill shared coord/grad vectors early. */
    if (P->op == AGX_OPCODE_DEVICE_LOAD) {
-      if (P->coherent)
+      if (P->coherent || instr->op == AGX_OPCODE_LOCAL_LOAD)
          return false;
       if (agx3 && instr->op == AGX_OPCODE_DEVICE_LOAD) {
          if (allow_narrow_cross_wide && agx_instr_dest_halves(P) > 4u &&
@@ -11731,18 +11733,50 @@ agx_hoist_loads(agx_context *ctx)
             ctx->m5_hoist_max_dist = MAX2(ctx->m5_hoist_max_dist, 1u);
          }
       }
-      const unsigned nr_passes = (narrow_first_cap && ra_size16) ? 2u : 1u;
+      /* On AGX3 compute blocks with an RA demand cap, threadgroup SRAM
+       * local_load instructions are async scoreboarded reads (e.g. shared
+       * lookup tables in quantized GEMM/GEMV decode loops) that otherwise stay
+       * serialized one consumer at a time. When a block contains non-coherent
+       * local_load instructions, schedule hoisting in three passes ordered by
+       * latency/register-cost hierarchy:
+       *   Pass 0: narrow (<= 4-half) device loads and texture reads
+       *   Pass 1: non-coherent local_loads (FIFO-ordered, never crossing
+       *           barriers, local stores/atomics, or device loads)
+       *   Pass 2: wide (> 4-half) vector device loads into remaining headroom
+       * Blocks without non-coherent local_loads keep the existing 1- or 2-pass
+       * flow unchanged. */
+      bool split_local = false;
+      if (agx3 && ctx->stage == MESA_SHADER_COMPUTE && ra_size16) {
+         agx_foreach_instr_in_block(block, I) {
+            if (instr_after_logical_end(I))
+               break;
+            if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent) {
+               split_local = true;
+               break;
+            }
+         }
+      }
+      const unsigned nr_passes =
+         split_local ? 3u : ((narrow_first_cap && ra_size16) ? 2u : 1u);
       for (unsigned hoist_pass = 0; hoist_pass < nr_passes; ++hoist_pass) {
+         const bool local_pass = split_local && hoist_pass == 1u;
+         const bool narrow_pass =
+            split_local ? (hoist_pass == 0u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 0u);
+         const bool wide_pass =
+            split_local ? (hoist_pass == 2u)
+                        : (narrow_first_cap && ra_size16 && hoist_pass == 1u);
          const bool allow_narrow_cross_wide =
-            narrow_first_cap && ra_size16 && hoist_pass == 0;
+            narrow_first_cap && ra_size16 && narrow_pass;
          if (narrow_first_cap && ra_size16) {
-            if (hoist_pass == 0) {
-               /* Pass 0: on non-compute blocks already above ra_cap, stop
-                * after the surgical shared-grad group pass so unrelated
-                * high-width sample/gradient chains do not inflate RA above
-                * the tier. On compute blocks (unless SUBPEAK_ONLY is set),
-                * hoist narrow (<= 4-half) loads strictly without growing
-                * orig_demand while Pass 1 still skips wide loads above ra_cap. */
+            if (narrow_pass || local_pass) {
+               /* Pass 0 / local pass: on non-compute blocks already above
+                * ra_cap, stop after the surgical shared-grad group pass so
+                * unrelated high-width sample/gradient chains do not inflate RA
+                * above the tier. On compute blocks (unless SUBPEAK_ONLY is
+                * set), hoist narrow (<= 4-half) loads and non-coherent
+                * local_loads strictly without growing orig_demand while the
+                * wide pass still skips wide loads above ra_cap. */
                if (orig_demand > ra_cap) {
                   if (ctx->stage != MESA_SHADER_COMPUTE || subpeak_only_cap)
                      continue;
@@ -11751,7 +11785,7 @@ agx_hoist_loads(agx_context *ctx)
                   block_eff_cap = ra_cap;
                }
             } else {
-               /* Pass 1: strictly cap wide (> 4-half) vector loads at ra_cap
+               /* Wide pass: strictly cap wide (> 4-half) vector loads at ra_cap
                 * so peak blocks do not overflow the tier with simultaneous
                 * 8-half vector loads. */
                const signed cur_demand =
@@ -11770,9 +11804,11 @@ agx_hoist_loads(agx_context *ctx)
             break;
 
          const bool is_dev_load =
-            I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+            !local_pass && I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent;
+         const bool is_local_load =
+            local_pass && I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent;
          const bool is_tex_load =
-            hoist_tex && !block->no_hoist_tex && !I->coherent &&
+            !local_pass && hoist_tex && !block->no_hoist_tex && !I->coherent &&
             (I->op == AGX_OPCODE_TEXTURE_LOAD ||
              I->op == AGX_OPCODE_IMAGE_LOAD ||
              hoist_is_explicit_lod_sample(I));
@@ -11793,17 +11829,17 @@ agx_hoist_loads(agx_context *ctx)
                }
             }
          }
-         if (!is_dev_load && !is_tex_load)
+         if (!is_dev_load && !is_tex_load && !is_local_load)
             continue;
          if (is_dev_load && hoist_pass == 0)
             block_dev_loads++;
-         if (narrow_first_cap && ra_size16) {
+         if (!local_pass && (narrow_pass || wide_pass)) {
             unsigned dest_halves = 0;
             agx_foreach_ssa_dest(I, d)
                dest_halves += agx_index_size_16(I->dest[d]);
             const bool is_wide_dev = is_dev_load && dest_halves > 4u;
-            if ((hoist_pass == 0 && is_wide_dev) ||
-                (hoist_pass == 1 && !is_wide_dev))
+            if ((narrow_pass && is_wide_dev) ||
+                (wide_pass && !is_wide_dev))
                continue;
          }
          if (load_dep_if &&

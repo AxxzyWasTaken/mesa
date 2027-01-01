@@ -4991,3 +4991,248 @@ TEST_F(HoistLoads, ComputeHoistRecoveryBetterGate)
    EXPECT_FALSE(
       agx3_compute_hoist_recovery_better(&spill_base, &scratch_worse, 252));
 }
+
+/* On RA-capped AGX3 compute blocks, agx_hoist_loads() batches independent
+ * non-coherent local_loads across ALU (preserving FIFO local_load order and
+ * staying behind earlier device_loads), while uncapped, AGX2, and non-compute
+ * blocks leave local_loads unhoisted. */
+TEST_F(HoistLoads, ComputeRaCappedLocalLoadBatchingAndGating)
+{
+   auto run_case = [](enum agx_isa_encoding enc, enum agx_chip chip,
+                      bool emit_agx3d, mesa_shader_stage stage, unsigned cap,
+                      bool coherent, bool expect_hoisted) {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip = chip;
+      key.dev.emit_agx3d = emit_agx3d;
+      b->shader->key = &key;
+      b->shader->stage = stage;
+      b->shader->m5_hoist_ra_cap = cap;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index off_d = agx_mov_imm(b, 32, 0);
+      agx_index idx0 = agx_mov_imm(b, 16, 0);
+      agx_index idx1 = agx_mov_imm(b, 16, 4);
+
+      agx_index d0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *dev_ld =
+         agx_device_load_to(b, d0, base, off_d, AGX_FORMAT_I32, 0x1, 0, false);
+
+      agx_index l0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ll0 =
+         agx_local_load_to(b, l0, agx_immediate(0), idx0, AGX_FORMAT_I32, 0x1);
+      ll0->coherent = coherent;
+      agx_index a0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *alu_mid = agx_fadd_to(b, a0, d0, l0);
+
+      agx_index l1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ll1 =
+         agx_local_load_to(b, l1, agx_immediate(0), idx1, AGX_FORMAT_I32, 0x1);
+      ll1->coherent = coherent;
+      agx_index out = agx_fadd(b, a0, l1);
+      agx_unit_test(b, out);
+
+      agx_validate(b->shader, "before local_load hoist");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "after local_load hoist");
+
+      unsigned pos = 0, p_dev = ~0u, p_ll0 = ~0u, p_alu = ~0u, p_ll1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == dev_ld) p_dev = pos;
+         else if (I == ll0) p_ll0 = pos;
+         else if (I == alu_mid) p_alu = pos;
+         else if (I == ll1) p_ll1 = pos;
+         pos++;
+      }
+      ASSERT_NE(p_dev, ~0u);
+      ASSERT_NE(p_ll0, ~0u);
+      ASSERT_NE(p_alu, ~0u);
+      ASSERT_NE(p_ll1, ~0u);
+
+      /* FIFO order and device_load priority are always preserved. */
+      EXPECT_LT(p_dev, p_ll0);
+      EXPECT_LT(p_ll0, p_ll1);
+      if (expect_hoisted)
+         EXPECT_LT(p_ll1, p_alu);
+      else
+         EXPECT_GT(p_ll1, p_alu);
+      ralloc_free(local);
+   };
+
+   /* Positive: RA-capped AGX3 compute (G18G / AGX3C / AGX3B) batches ll1 above alu. */
+   run_case(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, MESA_SHADER_COMPUTE,
+            AGX_HOIST_RA_CAP_TIER, false, true);
+   run_case(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, MESA_SHADER_COMPUTE,
+            AGX_HOIST_RA_CAP_TIER_SAFE, false, true);
+   run_case(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, MESA_SHADER_COMPUTE,
+            64u | AGX_HOIST_RA_CAP_NARROW_FIRST, false, true);
+
+   /* Negative: coherent local_load, uncapped (ra_cap == 0), fragment, and AGX2. */
+   run_case(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, MESA_SHADER_COMPUTE,
+            AGX_HOIST_RA_CAP_TIER, true, false);
+   run_case(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, MESA_SHADER_COMPUTE,
+            0u, false, false);
+   run_case(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, MESA_SHADER_FRAGMENT,
+            AGX_HOIST_RA_CAP_TIER, false, false);
+   run_case(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false, MESA_SHADER_COMPUTE,
+            AGX_HOIST_RA_CAP_TIER, false, false);
+}
+
+/* Non-coherent local_load hoisting must never cross local_store, local_atomic,
+ * threadgroup_barrier, or scoped_barrier_agx3. */
+TEST_F(HoistLoads, ComputeLocalLoadNeverCrossesLocalHazards)
+{
+   enum hazard_kind {
+      HAZARD_LOCAL_STORE,
+      HAZARD_LOCAL_ATOMIC,
+      HAZARD_THREADGROUP_BARRIER,
+      HAZARD_SCOPED_BARRIER,
+   };
+
+   auto run_hazard = [](enum hazard_kind kind) {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G18G;
+      key.dev.emit_agx3d = true;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_ra_cap = AGX_HOIST_RA_CAP_TIER;
+
+      agx_index idx = agx_mov_imm(b, 16, 0);
+      agx_index val = agx_mov_imm(b, 32, 0x3f800000);
+      agx_index x = agx_fadd(b, val, val);
+
+      agx_instr *hazard = NULL;
+      switch (kind) {
+      case HAZARD_LOCAL_STORE:
+         hazard =
+            agx_local_store(b, val, agx_immediate(0), idx, AGX_FORMAT_I32, 0x1);
+         break;
+      case HAZARD_LOCAL_ATOMIC: {
+         agx_index old = agx_temp(b->shader, AGX_SIZE_32);
+         hazard = agx_local_atomic_to(b, old, val, agx_immediate(0), idx,
+                                      AGX_ATOMIC_OPC_ADD);
+         agx_unit_test(b, old);
+         break;
+      }
+      case HAZARD_THREADGROUP_BARRIER:
+         hazard = agx_threadgroup_barrier(b);
+         break;
+      case HAZARD_SCOPED_BARRIER:
+         hazard = agx_scoped_barrier_agx3(b, 0x8);
+         break;
+      }
+
+      agx_index l0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ll0 =
+         agx_local_load_to(b, l0, agx_immediate(0), idx, AGX_FORMAT_I32, 0x1);
+      agx_unit_test(b, agx_fadd(b, x, l0));
+
+      agx_validate(b->shader, "before local hazard check");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "after local hazard check");
+
+      unsigned pos = 0, p_hazard = ~0u, p_ll0 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == hazard) p_hazard = pos;
+         else if (I == ll0) p_ll0 = pos;
+         pos++;
+      }
+      ASSERT_NE(p_hazard, ~0u);
+      ASSERT_NE(p_ll0, ~0u);
+      EXPECT_GT(p_ll0, p_hazard);
+      ralloc_free(local);
+   };
+
+   run_hazard(HAZARD_LOCAL_STORE);
+   run_hazard(HAZARD_LOCAL_ATOMIC);
+   run_hazard(HAZARD_THREADGROUP_BARRIER);
+   run_hazard(HAZARD_SCOPED_BARRIER);
+}
+
+/* Three-pass hierarchy on RA-capped AGX3 compute blocks with local_loads:
+ * Pass 0 hoists narrow device_loads first, Pass 1 batches local_loads ahead of
+ * wide (> 4-half) vector device_loads so wide loads cannot starve shared LUT
+ * batching out of tight RA headroom. */
+TEST_F(HoistLoads, ComputeThreePassLocalLoadPrioritizedOverWideDeviceLoad)
+{
+   void *local = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(local);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base0 = agx_uniform(0, AGX_SIZE_64);
+   agx_index base1 = agx_uniform(4, AGX_SIZE_64);
+   agx_index off0 = agx_mov_imm(b, 32, 0);
+   agx_index off1 = agx_mov_imm(b, 32, 16);
+   agx_index idx0 = agx_mov_imm(b, 16, 0);
+   agx_index idx1 = agx_mov_imm(b, 16, 4);
+
+   /* Anchor wide load w0, followed by two local_loads separated by ALU,
+    * followed by a later wide load w1 that would consume 8 halves if hoisted
+    * ahead of the local_load pass. */
+   agx_index w0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_device_load_to(b, w0, base0, off0, AGX_FORMAT_I32, 0xf, 0, false);
+   agx_instr *sp0 = agx_split(b, 4, w0);
+   for (unsigned i = 0; i < 4; i++)
+      sp0->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index l0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ll0 =
+      agx_local_load_to(b, l0, agx_immediate(0), idx0, AGX_FORMAT_I32, 0x1);
+   agx_index a0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *alu_mid = agx_fadd_to(b, a0, sp0->dest[0], l0);
+   agx_index a1 = agx_fadd(b, a0, sp0->dest[1]);
+   agx_index a2 = agx_fadd(b, a1, sp0->dest[2]);
+   agx_index a3 = agx_fadd(b, a2, sp0->dest[3]);
+
+   agx_index l1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ll1 =
+      agx_local_load_to(b, l1, agx_immediate(0), idx1, AGX_FORMAT_I32, 0x1);
+   agx_index mid = agx_fadd(b, a3, l1);
+
+   agx_index w1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *wide1 =
+      agx_device_load_to(b, w1, base1, off1, AGX_FORMAT_I32, 0xf, 0, false);
+   agx_instr *sp1 = agx_split(b, 4, w1);
+   for (unsigned i = 0; i < 4; i++)
+      sp1->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_index out = mid;
+   for (unsigned i = 0; i < 4; i++)
+      out = agx_fadd(b, out, sp1->dest[i]);
+   agx_unit_test(b, out);
+
+   /* Tight RA cap: enough for local_load batching (2 halves) but not enough
+    * for both wide1 (8 halves) and ll1 to sit in flight simultaneously. */
+   b->shader->m5_hoist_ra_cap = 18u | AGX_HOIST_RA_CAP_NARROW_FIRST;
+
+   agx_validate(b->shader, "before 3-pass local priority");
+   agx_hoist_loads(b->shader);
+   agx_validate(b->shader, "after 3-pass local priority");
+
+   unsigned pos = 0, p_ll0 = ~0u, p_alu = ~0u, p_ll1 = ~0u, p_w1 = ~0u;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I == ll0) p_ll0 = pos;
+      else if (I == alu_mid) p_alu = pos;
+      else if (I == ll1) p_ll1 = pos;
+      else if (I == wide1) p_w1 = pos;
+      pos++;
+   }
+   ASSERT_NE(p_ll0, ~0u);
+   ASSERT_NE(p_alu, ~0u);
+   ASSERT_NE(p_ll1, ~0u);
+   ASSERT_NE(p_w1, ~0u);
+   EXPECT_LT(p_ll0, p_ll1);
+   EXPECT_LT(p_ll1, p_alu);
+   EXPECT_GT(p_w1, p_alu);
+   ralloc_free(local);
+}
