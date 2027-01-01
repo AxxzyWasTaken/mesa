@@ -920,6 +920,10 @@ static signed ilp_ra_reserved_halves(const agx_context *ctx);
 static signed ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
                                        const uint8_t *ra_size16,
                                        BITSET_WORD *live);
+static signed ilp_block_ra_demand_live_ex(agx_context *ctx, agx_block *block,
+                                          const uint8_t *ra_size16,
+                                          BITSET_WORD *live,
+                                          bool coalesce_killed_splits);
 static signed ilp_block_ra_demand(agx_context *ctx, agx_block *block,
                                   const uint8_t *ra_size16, void *memctx);
 static signed agx_prev_occupancy_tier_max(signed peak);
@@ -2544,19 +2548,27 @@ agx_pressure_schedule(agx_context *ctx)
        * 248-half spill ceiling can still land in the lowest 384-thread
        * occupancy tier (> 232 halves) by holding all independent columns live
        * at once. Try column-batched wide device-load slicing (preserving full
-       * intra-column MLP), and if still > 232 halves, K-paired slicing, and
-       * adopt it only when it drops RA demand out of the 384-thread tier
-       * (<= 232 halves). */
+       * intra-column MLP), then column-batched slicing across compiler-only
+       * subgroup-shared barriers for non-spilling 384-thread blocks, and
+       * finally K-paired slicing (accounting for in-place coalesced killed
+       * splits when no texture bank constraints are present). */
       if (has_spill_budget && ctx->key && agx_is_agx3d(&ctx->key->dev) &&
           !ctx->is_preamble && !ctx->key->is_helper && !ctx->key->fast_compile &&
           ctx->stage == MESA_SHADER_COMPUTE && !has_matmad &&
           block_peak > 232) {
          unsigned nr_wide_dev = 0;
+         bool has_subgroup_bar = false;
+         bool has_tex = false;
          agx_foreach_instr_in_block(block, I) {
             if (instr_after_logical_end(I))
                break;
-            if (is_pressure_wide_dev_load(I, 4) && ++nr_wide_dev >= 4)
-               break;
+            if (is_pressure_wide_dev_load(I, 4))
+               nr_wide_dev++;
+            else if (I->op == AGX_OPCODE_SCOPED_BARRIER_AGX3 &&
+                     I->imm == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
+               has_subgroup_bar = true;
+            else if (is_pressure_tex_read(I))
+               has_tex = true;
          }
          if (nr_wide_dev >= 4) {
             if (!ra_size16 && ctx->alloc > 0) {
@@ -2580,34 +2592,47 @@ agx_pressure_schedule(agx_context *ctx)
                   unsigned nr_orig = 0;
                   agx_instr **orig_order = save_block_order(block, &nr_orig);
                   if (orig_order) {
-                     const enum pressure_slice_mode rescue_modes[2] = {
-                        PRESSURE_SLICE_DEV_LOAD_BATCH,
-                        PRESSURE_SLICE_DEV_LOAD_K_PAIR,
+                     /* Column-batched slicing preserves intra-column cache
+                      * locality, so any escape out of the 384-thread tier
+                      * (<= 232 halves) pays off. Crossing a subgroup-shared
+                      * barrier or K-paired slicing carries extra ordering /
+                      * cache-line cost, so require at least a two-tier jump
+                      * into >= 512 threads (<= 208 halves). */
+                     const struct {
+                        enum pressure_slice_mode mode;
+                        bool cross_subgroup_shared;
+                        bool coalesce_splits;
+                        signed target_ra;
+                     } rescue_tries[3] = {
+                        {PRESSURE_SLICE_DEV_LOAD_BATCH, false, false, 232},
+                        {PRESSURE_SLICE_DEV_LOAD_BATCH, true, false, 208},
+                        {PRESSURE_SLICE_DEV_LOAD_K_PAIR, false, !has_tex, 208},
                      };
                      bool accepted = false;
-                     for (unsigned rm = 0; rm < ARRAY_SIZE(rescue_modes); ++rm) {
-                        if (rm == 0 && block->dev_load_sliced)
+                     for (unsigned rm = 0; rm < ARRAY_SIZE(rescue_tries); ++rm) {
+                        if (rescue_tries[rm].mode ==
+                               PRESSURE_SLICE_DEV_LOAD_BATCH &&
+                            block->dev_load_sliced)
+                           continue;
+                        if (rescue_tries[rm].cross_subgroup_shared &&
+                            (!has_subgroup_bar || cur_ra > pressure_budget))
                            continue;
                         restore_block_order(block, orig_order, nr_orig);
-                        sctx.dag = create_dag_ex(ctx, block, memctx,
-                                                 native_uniforms, &all_nodes,
-                                                 &dag_state, false, true, false);
+                        sctx.dag = create_dag_ex(
+                           ctx, block, memctx, native_uniforms, &all_nodes,
+                           &dag_state, false, true,
+                           rescue_tries[rm].cross_subgroup_shared);
                         if (!sctx.dag)
                            continue;
                         signed tmp_peak = 0;
                         pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                                 true, pressure_budget, true,
-                                                false, rescue_modes[rm], false,
-                                                &tmp_peak);
-                        const signed cand_ra = ilp_block_ra_demand_live(
-                           ctx, block, ra_size16, live);
-                        /* Column-batched slicing preserves intra-column cache
-                         * locality, so any escape out of the 384-thread tier
-                         * (<= 232 halves) pays off. K-paired slicing scatters
-                         * column accesses across cache lines, so require at
-                         * least a two-tier jump into >= 512 threads (<= 208). */
-                        const signed target_ra = rm == 0 ? 232 : 208;
-                        if (cand_ra <= target_ra) {
+                                                false, rescue_tries[rm].mode,
+                                                false, &tmp_peak);
+                        const signed cand_ra = ilp_block_ra_demand_live_ex(
+                           ctx, block, ra_size16, live,
+                           rescue_tries[rm].coalesce_splits);
+                        if (cand_ra <= rescue_tries[rm].target_ra) {
                            block_peak = MIN2(block_peak, tmp_peak);
                            block->dev_load_sliced = true;
                            accepted = true;
@@ -3318,8 +3343,9 @@ ilp_order_ra_demand(const agx_context *ctx, struct sched_node **order,
 }
 
 static signed
-ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
-                         const uint8_t *ra_size16, BITSET_WORD *live)
+ilp_block_ra_demand_live_ex(agx_context *ctx, agx_block *block,
+                            const uint8_t *ra_size16, BITSET_WORD *live,
+                            bool coalesce_killed_splits)
 {
    signed live_after = ilp_ra_reserved_halves(ctx);
    U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
@@ -3354,7 +3380,14 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
             unread_dest_w += ra_size16[dv];
       }
 
-      signed demand_at_i = live_after + unread_dest_w + killed_w;
+      /* RA coalesces a killed SPLIT in place into its source vector, so the
+       * destinations do not simultaneously occupy separate registers from the
+       * killed source. */
+      const bool coalesced_split =
+         coalesce_killed_splits && I->op == AGX_OPCODE_SPLIT && killed_w > 0;
+      signed demand_at_i = coalesced_split
+                              ? (live_after + unread_dest_w)
+                              : (live_after + unread_dest_w + killed_w);
       if (I->op == AGX_OPCODE_PRELOAD) {
          signed floor = (signed)(I->src[0].value + agx_size_align_16(I->src[0].size));
          demand_at_i = MAX2(demand_at_i, floor);
@@ -3370,6 +3403,13 @@ ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
    }
    clear_block_live(live, block, ctx->alloc);
    return max_demand;
+}
+
+static signed
+ilp_block_ra_demand_live(agx_context *ctx, agx_block *block,
+                         const uint8_t *ra_size16, BITSET_WORD *live)
+{
+   return ilp_block_ra_demand_live_ex(ctx, block, ra_size16, live, false);
 }
 
 static signed
