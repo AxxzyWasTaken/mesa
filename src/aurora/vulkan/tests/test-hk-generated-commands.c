@@ -845,6 +845,7 @@ check_dynamic_layout_failure(void)
 int
 main(void)
 {
+   vk_object_base_init(NULL, &device.base, VK_OBJECT_TYPE_DEVICE);
    device.alloc = *vk_default_allocator();
 
    check_dynamic_layout_failure();
@@ -870,5 +871,6 @@ main(void)
    struct vk_indirect_command_layout *layout = create_layout(tokens, 2, 40);
    CHECK(layout->index_mode_is_dx && layout->index_src_offset_B == 4);
    destroy_layout(layout);
+   vk_object_base_finish(&device.base);
    return 0;
 }
