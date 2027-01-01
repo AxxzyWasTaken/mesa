@@ -4022,3 +4022,113 @@ TEST_F(SpillRepeatPair, ReadonlyLocalLoadRematHalvesUsesPeakLiveNotSum)
       ralloc_free(mem);
    }
 }
+
+/* Inside a long loop under mandatory spilling, a chain of 1-cycle iadd row
+ * indices sharing a uniform-derived remat-only ALU step (e.g. bfeil(0, u, 8))
+ * consumed in reverse order at the end of the loop (a3 -> a2 -> a1 -> a0)
+ * should repeat a1/a2/a3 from a0 instead of spilling a loop-invariant value
+ * to scratch. When every temporary fallback store is removed by spill DCE,
+ * has_spill_pcopy_reserved and ra_failed must be cleared so RA keeps the full
+ * register file. Under remat_only, the loop chain must not be evicted.
+ */
+TEST_F(SpillRepeatPair, InLoopReverseConsumedRematAluChainClearsPcopyReserved)
+{
+   for (bool remat_only : {false, true}) {
+      SCOPED_TRACE(remat_only ? "remat_only" : "mandatory");
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = false;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *header = agx_test_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      header->loop_header = true;
+      agx_block_add_successor(entry, header);
+      agx_block_add_successor(header, body);
+      agx_block_add_successor(header, exit);
+      agx_block_add_successor(body, header);
+
+      b->cursor = agx_after_block(entry);
+      agx_index step = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfeil_to(b, step, agx_zero(), agx_uniform(2, AGX_SIZE_32),
+                   agx_immediate(8), 0);
+
+      b->cursor = agx_after_block(header);
+      agx_index iv = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *iv_phi = agx_phi_to(b, iv, 2);
+      iv_phi->src[0] = agx_immediate(0);
+      /* Loop condition reads iv in the header (matches iq4_xs break_if_icmp). */
+      agx_unit_test(b, iv);
+
+      b->cursor = agx_after_block(body);
+      agx_index guard = agx_dfdx(b, agx_uniform(0, AGX_SIZE_32));
+      agx_index a0 = agx_dfdx(b, agx_uniform(24, AGX_SIZE_32));
+      agx_index a1 = agx_iadd(b, a0, step, 0);
+      agx_index a2 = agx_iadd(b, a1, step, 0);
+      agx_index a3 = agx_iadd(b, a2, step, 0);
+      /* First use of a0..a3 at the top of the loop body (matches iq4_xs). */
+      agx_unit_test(b, a3);
+      agx_unit_test(b, a2);
+      agx_unit_test(b, a1);
+      agx_unit_test(b, a0);
+
+      /* Pressure spike inside the loop body (9 * 2 = 18 halves of non-remat
+       * leaves plus guard, iv, a0 = 24 halves; a1/a2/a3 = 6 more halves ->
+       * 30 halves total against k = 26, forcing all three to be evicted). */
+      agx_index peak[9];
+      for (unsigned i = 0; i < ARRAY_SIZE(peak); ++i)
+         peak[i] = agx_dfdx(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
+      for (unsigned i = 0; i < ARRAY_SIZE(peak); ++i)
+         agx_unit_test(b, peak[i]);
+
+      /* Reverse-order consumption at the end of the loop: a3 -> a2 -> a1 -> a0
+       * so a0 has a slightly larger next-use distance than a1/a2/a3, while
+       * non-repeatable guard is consumed last so it would spill without
+       * repeating a1/a2/a3. */
+      agx_unit_test(b, a3);
+      agx_unit_test(b, a2);
+      agx_unit_test(b, a1);
+      agx_unit_test(b, a0);
+      agx_unit_test(b, guard);
+
+      agx_index iv_next = agx_iadd(b, iv, agx_immediate(1), 0);
+      iv_phi->src[1] = iv_next;
+
+      b->cursor = agx_after_block(exit);
+      agx_unit_test(b, iv);
+
+      agx_compute_liveness(b->shader);
+      agx_spill(b->shader, 26, remat_only);
+
+      unsigned stores = 0, fills = 0, bfeils = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_MOV && I->dest[0].memory)
+            stores++;
+         if (I->op == AGX_OPCODE_MOV && I->src[0].memory)
+            fills++;
+         if (I->op == AGX_OPCODE_BFEIL)
+            bfeils++;
+      }
+
+      EXPECT_EQ(stores, 0u);
+      EXPECT_EQ(fills, 0u);
+      EXPECT_FALSE(b->shader->has_spill_pcopy_reserved);
+      EXPECT_FALSE(b->shader->ra_failed);
+      if (!remat_only) {
+         /* a1/a2/a3 repeated from a0 + remat step (bfeil) -> fits k = 26. */
+         agx_compute_liveness(b->shader);
+         EXPECT_LE(agx_calc_register_demand(b->shader, false), 26u);
+         EXPECT_GE(bfeils, 2u);
+      } else {
+         /* remat_only does not evict in-loop repeat chains. */
+         EXPECT_EQ(bfeils, 1u);
+      }
+      ralloc_free(mem);
+   }
+}

@@ -2084,7 +2084,10 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
    const bool is_load = is_remat_load_op(I);
    const struct spill_block *sb = &ctx->blocks[ctx->block->index];
    const bool in_loop = sb->in_loop;
-   const bool cross_block = node_dist >= sb->cycles - ctx->ip;
+   const dist_t rem_cycles =
+      use_entry_nu ? sb->cycles
+                   : (ctx->ip < sb->cycles ? sb->cycles - ctx->ip : 0);
+   const bool cross_block = node_dist >= rem_cycles;
    if ((!ctx->remat_only || !in_loop || node_dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
        !is_load && I->op != AGX_OPCODE_COLLECT &&
        is_remat_alu_tree(ctx, node))
@@ -2139,6 +2142,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
             return false;
          unsigned j_live = ~0u;
          unsigned j_remat = ~0u;
+         unsigned j_remat_alu = ~0u;
          bool j_uses_k = false;
          bool j_ok = true;
          agx_foreach_ssa_src(J, js) {
@@ -2149,6 +2153,14 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                   break;
                }
                j_remat = jv;
+               continue;
+            }
+            if (!ctx->remat_only && is_remat_only_alu(ctx, jv)) {
+               if (j_remat_alu != ~0u && j_remat_alu != jv) {
+                  j_ok = false;
+                  break;
+               }
+               j_remat_alu = jv;
                continue;
             }
             if (j_live != ~0u && j_live != jv) {
@@ -2173,6 +2185,7 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                }
                unsigned k_live = ~0u;
                unsigned k_remat = ~0u;
+               unsigned k_remat_alu = ~0u;
                bool k_ok = true;
                agx_foreach_ssa_src(K, ks) {
                   unsigned kv = K->src[ks].value;
@@ -2184,6 +2197,14 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                      k_remat = kv;
                      continue;
                   }
+                  if (!ctx->remat_only && is_remat_only_alu(ctx, kv)) {
+                     if (k_remat_alu != ~0u && k_remat_alu != kv) {
+                        k_ok = false;
+                        break;
+                     }
+                     k_remat_alu = kv;
+                     continue;
+                  }
                   if (k_live != ~0u && k_live != kv) {
                      k_ok = false;
                      break;
@@ -2191,10 +2212,13 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
                   const dist_t kv_dist =
                      candidate_next_use_dist(ctx, use_entry_nu, kv);
                   const bool k_nearby =
-                     !in_loop &&
-                     node_dist < 256 &&
-                     kv_dist < 256 &&
-                     kv_dist < node_dist + 96;
+                     (!in_loop &&
+                      node_dist < 256 &&
+                      kv_dist < 256 &&
+                      kv_dist < node_dist + 96) ||
+                     (in_loop && !ctx->remat_only && !cross_block &&
+                      kv_dist < rem_cycles &&
+                      kv_dist < node_dist + 64);
                   if (!BITSET_TEST(ctx->W, kv) ||
                       (cross_block && ctx->last_use_blk[kv] < ctx->last_use_blk[node]) ||
                       (kv_dist >= node_dist && !k_nearby)) {
@@ -2214,9 +2238,12 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
             const dist_t jv_dist =
                candidate_next_use_dist(ctx, use_entry_nu, jv);
             const bool j_nearby =
-               !in_loop && node_dist < 256 &&
-               jv_dist < node_dist + 32 &&
-               jv_dist < 256;
+               (!in_loop && node_dist < 256 &&
+                jv_dist < node_dist + 32 &&
+                jv_dist < 256) ||
+               (in_loop && !ctx->remat_only && !cross_block &&
+                jv_dist < rem_cycles &&
+                jv_dist < node_dist + 64);
             if ((cross_block && ctx->last_use_blk[jv] < ctx->last_use_blk[node]) ||
                 (jv_dist >= node_dist && !j_nearby)) {
                j_ok = false;
@@ -2232,10 +2259,13 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
       }
       const dist_t v_dist = candidate_next_use_dist(ctx, use_entry_nu, v);
       const bool v_nearby =
-         !in_loop && !is_load && I->op != AGX_OPCODE_COLLECT &&
-         node_dist < 256 &&
-         v_dist < node_dist + 32 &&
-         v_dist < 256;
+         !is_load && I->op != AGX_OPCODE_COLLECT &&
+         ((!in_loop && node_dist < 256 &&
+           v_dist < node_dist + 32 &&
+           v_dist < 256) ||
+          (in_loop && !ctx->remat_only && !cross_block &&
+           v_dist < rem_cycles &&
+           v_dist < node_dist + 64));
       if ((cross_block && ctx->last_use_blk[v] < ctx->last_use_blk[node]) ||
           (v_dist >= node_dist && !v_nearby))
          return false;
@@ -2271,7 +2301,8 @@ is_cheap_repeat_candidate(const struct spill_ctx *ctx, unsigned node,
          ? 2u
          : 1u;
    return non_remat_srcs <= max_alu_srcs &&
-          (remat_alu_srcs + repeated_alu_srcs) <= 1 &&
+          (ctx->remat_only ? (remat_alu_srcs + repeated_alu_srcs) <= 1
+                           : (remat_alu_srcs <= 1 && repeated_alu_srcs <= 1)) &&
           (non_remat_srcs + remat_alu_srcs) <= max_alu_srcs &&
           (remat_srcs + remat_alu_srcs + repeated_alu_srcs) <= 2;
 }
@@ -7257,6 +7288,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
    uint32_t *def_blk = ralloc_array(memctx, uint32_t, ctx->alloc);
    memset(def_blk, 0xff, ctx->alloc * sizeof(*def_blk));
+   const bool had_pcopy_reserved = ctx->has_spill_pcopy_reserved;
+   const bool had_ra_failed = ctx->ra_failed;
+   const bool had_remat_fallback_spilled = ctx->remat_fallback_spilled;
 
    /* Preloads that could sit in the prefix memory parallel copies overwrite.
     * Without a prefix there are none. */
@@ -8292,5 +8326,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          ctx->ra_failed = true;
       ctx->has_spill_pcopy_reserved = true;
       ctx->remat_fallback_spilled |= remat_only;
+   } else if (!had_pcopy_reserved) {
+      ctx->has_spill_pcopy_reserved = false;
+      ctx->ra_failed = had_ra_failed;
+      ctx->remat_fallback_spilled = had_remat_fallback_spilled;
    }
 }
