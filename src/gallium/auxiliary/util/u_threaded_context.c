@@ -3025,10 +3025,16 @@ tc_buffer_map(struct pipe_context *_pipe,
 
             void *ret = pipe->buffer_map(pipe, tres->latest ? tres->latest : resource,
                                          0, PIPE_MAP_READ, &box2, &transfer2);
-            memcpy(&((uint8_t*)tres->cpu_storage)[tres->valid_buffer_range.start],
-                   ret,
-                   valid_range_len);
-            pipe->buffer_unmap(pipe, transfer2);
+            if (ret) {
+               memcpy(&((uint8_t*)tres->cpu_storage)[tres->valid_buffer_range.start],
+                      ret,
+                      valid_range_len);
+               pipe->buffer_unmap(pipe, transfer2);
+            } else {
+               /* Without the valid data, the CPU storage can't be used. */
+               align_free(tres->cpu_storage);
+               tres->cpu_storage = NULL;
+            }
 
             tc_clear_driver_thread(tc);
          }
@@ -3043,6 +3049,11 @@ tc_buffer_map(struct pipe_context *_pipe,
       void *map = NULL;
       if (tres->cpu_storage) {
          struct threaded_transfer *ttrans = slab_zalloc(&tc->pool_transfers);
+         if (!ttrans) {
+            if (clientptr_heap)
+               simple_mtx_unlock(&tres->cpu_storage_lock);
+            return NULL;
+         }
          ttrans->b.resource = resource;
          ttrans->b.usage = usage;
          ttrans->b.box = *box;
@@ -3078,9 +3089,16 @@ tc_buffer_map(struct pipe_context *_pipe,
       struct threaded_transfer *ttrans = slab_zalloc(&tc->pool_transfers);
       uint8_t *map;
 
+      if (!ttrans)
+         return NULL;
+
       if (usage & PIPE_MAP_CLIENT_POINTER) {
          if (!tc->base.clientptr_uploader)
             tc->base.clientptr_uploader = u_upload_clone_clientptr(&tc->base, tc->base.stream_uploader, resource->clientptr_heap);
+         if (!tc->base.clientptr_uploader) {
+            slab_free(&tc->pool_transfers, ttrans);
+            return NULL;
+         }
 
          u_upload_alloc_clientptr_ref(tc->base.clientptr_uploader,
                      box->width + (box->x % tc->map_buffer_alignment),
@@ -3149,8 +3167,10 @@ tc_buffer_map(struct pipe_context *_pipe,
 
    void *ret = pipe->buffer_map(pipe, tres->latest ? tres->latest : resource,
                                 level, usage, box, transfer);
-   threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
-   threaded_transfer(*transfer)->cpu_storage_mapped = false;
+   if (ret) {
+      threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
+      threaded_transfer(*transfer)->cpu_storage_mapped = false;
+   }
 
    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC))
       tc_clear_driver_thread(tc);

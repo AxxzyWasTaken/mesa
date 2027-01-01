@@ -534,6 +534,21 @@ if with_tests
     protocol : 'gtest',
   )
 
+  if cc.has_link_argument('-Wl,--wrap=malloc')
+    test('u_threaded_context',
+      executable(
+        'u_threaded_context_test',
+        'util/u_threaded_context_test.cpp',
+        include_directories : [inc_include, inc_src, inc_gallium, inc_gallium_aux],
+        link_with : libgallium,
+        link_args : ['-Wl,--wrap=malloc', '-Wl,--wrap=calloc'],
+        dependencies : [idep_gtest, idep_mesautil],
+      ),
+      suite : ['gallium'] + (with_gallium_aurora ? ['asahi'] : []),
+      protocol : 'gtest',
+    )
+  endif
+
   if draw_with_llvm and host_machine.system() != 'windows'
     lp_bld_nir_soa_test = executable(
       'lp_bld_nir_soa_test',
