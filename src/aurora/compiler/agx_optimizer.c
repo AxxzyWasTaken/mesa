@@ -2001,6 +2001,9 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
          assert(fp16 || (def->dest[0].size == AGX_SIZE_32));
 
          float f = fp16 ? _mesa_half_to_float(def->imm) : uif(def->imm);
+         /* The immediate replaces the source along with its modifier. */
+         if (src.abs)
+            f = fabsf(f);
          if (!agx_minifloat_exact(f))
             continue;
 
