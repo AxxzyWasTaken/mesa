@@ -74,6 +74,7 @@ bool agx_nir_lower_g18_tile_samples(struct nir_shader *s, unsigned nr_samples);
 bool agx_nir_lower_g17p_1x_tile_samples(struct nir_shader *s);
 bool agx_nir_fold_u8_roundtrip(struct nir_shader *shader);
 bool agx_nir_fold_packed_3bit_signed(struct nir_shader *shader);
+bool agx_nir_opt_packed_sbfe(struct nir_shader *shader);
 bool agx_nir_fold_d3d_float_to_int(struct nir_shader *shader);
 bool agx_nir_opt_u8_absdiff(struct nir_shader *shader);
 bool agx_nir_opt_m5_narrow_to_float(struct nir_shader *shader);
